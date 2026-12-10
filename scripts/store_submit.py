@@ -9,8 +9,14 @@ only the Python standard library.
 
     python3 scripts/store_submit.py submit --commit <40 hex> --version X.Y.Z \\
         --out <new folder> [--publish-mode manual|immediate] \\
-        [--replace-pending] [--dry-run]
+        [--replace-pending] [--dry-run] [--listing <listing.json>]
+    python3 scripts/store_submit.py listing --commit <40 hex on master> --out <new folder> \\
+        [--publish-mode manual|immediate] [--dry-run] [--listing <listing.json>]
     python3 scripts/store_submit.py status --out <new folder>
+
+The Store listing text and images come from apps/desktop/store/listing.json
+(validated before any GitHub or Store request) and must be the files committed
+at --commit (git blob SHA-1 against the GitHub contents API).
 
 Exit 0 on success, 1 when refused or failed, 2 for a usage error.
 """
@@ -28,15 +34,19 @@ import os
 import re
 import shutil
 import ssl
+import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 
 
 def _load_fetch_store_package():
@@ -98,6 +108,50 @@ PACKAGE_DEFAULTS = {
     "minimumSystemRam": "None",
 }
 
+# Store listing file and the images it names (all under apps/desktop/store/).
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LISTING_REPO_DIR = "apps/desktop/store"
+LISTING_FILE_NAME = "listing.json"
+LISTING_REPO_PATH = LISTING_REPO_DIR + "/" + LISTING_FILE_NAME
+LISTING_SCHEMA_VERSION = "store-listing-1.0"
+LISTING_LANGUAGE = "en-us"
+MAX_LISTING_FILE_BYTES = 1024 * 1024
+# Source: https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/msix/add-and-edit-store-listing-info
+MAX_DESCRIPTION_CHARS = 10000
+MAX_SHORT_DESCRIPTION_CHARS = 1000
+MAX_FEATURES = 20
+MAX_FEATURE_CHARS = 200
+# Source: https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/msix/add-additional-information
+MAX_COPYRIGHT_CHARS = 200
+MAX_LICENSE_TERMS_CHARS = 10000
+# Source: https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/msix/screenshots-and-images
+MAX_CAPTION_CHARS = 200
+MIN_SCREENSHOTS = 1
+MAX_SCREENSHOTS = 10
+MAX_LISTING_IMAGE_BYTES = 50 * 1024 * 1024
+ICON_PIXELS = (300, 300)
+MIN_SCREENSHOT_LONG_SIDE = 1366
+MIN_SCREENSHOT_SHORT_SIDE = 768
+# Source: https://learn.microsoft.com/en-us/windows/uwp/monetize/manage-app-submissions (image resource)
+IMAGE_TYPE_SCREENSHOT = "Screenshot"
+IMAGE_TYPE_ICON = "Icon"
+REPLACED_IMAGE_TYPES = (IMAGE_TYPE_ICON, IMAGE_TYPE_SCREENSHOT)
+# Image fileName values are paths relative to the root of the uploaded zip.
+LISTING_ZIP_FOLDER = "listing"
+# (key, maximum characters, required, newlines allowed); order is the plan's order.
+LISTING_TEXT_FIELDS = (
+    ("description", MAX_DESCRIPTION_CHARS, True, True),
+    ("shortDescription", MAX_SHORT_DESCRIPTION_CHARS, False, True),
+    ("copyrightAndTrademarkInfo", MAX_COPYRIGHT_CHARS, False, False),
+    ("licenseTerms", MAX_LICENSE_TERMS_CHARS, False, True),
+)
+LISTING_REQUIRED_KEYS = ("schema_version", "language", "description", "features", "icon", "screenshots")
+LISTING_KEYS = frozenset(LISTING_REQUIRED_KEYS + ("shortDescription", "copyrightAndTrademarkInfo", "licenseTerms"))
+LISTING_SCREENSHOT_KEYS = frozenset(("file", "caption"))
+FEATURE_BULLETS = ("-", "*", "•")
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+PNG_IEND_CHUNK = b"\x00\x00\x00\x00IEND\xaeB`\x82"
+
 # Source: https://learn.microsoft.com/en-us/windows/uwp/monetize/get-status-for-an-app-submission
 STATUS_COMMIT_STARTED = "CommitStarted"
 CLEANUP_NONE_COMMIT_SENT = "none (commit sent)"
@@ -146,6 +200,29 @@ _BLOB_HOST_RE = re.compile(r"[a-z0-9][a-z0-9.-]*\.blob\.core\.windows\.net")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _ACCESS_TOKEN_RE = re.compile(r"[A-Za-z0-9._~+/=-]+")
 _HEADING_RE = re.compile(r"#{1,6}(?=\s)")
+# Listing text refuses these Unicode categories ("\n" stays where a field allows it): control,
+# format, surrogate, private use, unassigned, line separator and paragraph separator.
+_LISTING_REFUSED_CATEGORIES = frozenset(("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"))
+_LISTING_VARIATION_SELECTORS = ((0xFE00, 0xFE0F), (0xE0100, 0xE01EF))
+# Ideographic and full-width full stops read as "." in host names.
+_LISTING_DOTS = {0x3002: ".", 0xFF0E: ".", 0xFF61: "."}
+_LISTING_HTML_RE = re.compile(r"<[A-Za-z/!?]")
+_LISTING_URL_RE = re.compile(r"https?://|www\.", re.IGNORECASE)
+_LISTING_PATH_PART_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,99}")
+# Messages show a listing-controlled path or key with only these characters ("?" for any other).
+_LISTING_ECHO_RE = re.compile(r"[^A-Za-z0-9._/-]")
+_GIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_BINARY = getattr(os, "O_BINARY", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+# Read at import: opening each path part relative to its parent folder needs dir_fd support.
+_LISTING_OPEN_BY_DIR_FD = (
+    hasattr(os, "O_DIRECTORY")
+    and os.open in os.supports_dir_fd
+    and os.stat in os.supports_dir_fd
+    and os.stat in os.supports_follow_symlinks
+)
 
 
 class Refused(Exception):
@@ -814,6 +891,531 @@ def format_release_notes(markdown_text, version, limit=MAX_RELEASE_NOTES_CHARS):
     return (body + "\n\n" + footer) if body else footer
 
 
+@dataclass(frozen=True)
+class ListingImage:
+    """One validated listing image, held in memory so the zip carries the bytes that were checked."""
+
+    image_type: str
+    zip_name: str
+    caption: str
+    width: int
+    height: int
+    data: bytes
+    sha256: str
+
+
+@dataclass(frozen=True)
+class StoreListing:
+    """The validated Store listing: text fields given in the file, features, images, and the
+    git blob SHA-1 of every file read (path inside apps/desktop/store, blob SHA-1)."""
+
+    source: str
+    text: dict
+    features: tuple
+    images: tuple
+    blobs: tuple
+
+
+def default_listing_path():
+    """<repo>/apps/desktop/store/listing.json for the checkout that runs this script."""
+    return os.path.join(REPO_ROOT, *LISTING_REPO_PATH.split("/"))
+
+
+def git_blob_sha1(data):
+    """The object id git gives these bytes as a blob (what the GitHub contents API reports as sha)."""
+    return hashlib.sha1(b"blob %d\x00" % len(data) + data).hexdigest()
+
+
+def _echo(value, limit=120):
+    """A listing-controlled path or key for a message: only [A-Za-z0-9._/-], anything else as "?"."""
+    return _LISTING_ECHO_RE.sub("?", str(value))[:limit]
+
+
+def _refused_listing_character(value, newlines):
+    """(index, code point, kind) of the first character the listing text rules refuse, or None."""
+    for index, char in enumerate(value):
+        if newlines and char == "\n":
+            continue
+        code = ord(char)
+        for low, high in _LISTING_VARIATION_SELECTORS:
+            if low <= code <= high:
+                return index, code, "variation selector"
+        category = unicodedata.category(char)
+        if category in _LISTING_REFUSED_CATEGORIES:
+            return index, code, category
+    return None
+
+
+def _check_listing_text(label, value, max_chars, *, required, newlines):
+    """Refuse a listing text value that breaks the Store's plain-text rules."""
+    if not isinstance(value, str):
+        raise Refused("Store listing %s must be a string" % label)
+    refused = _refused_listing_character(value, newlines)
+    if refused is not None:
+        index, code, kind = refused
+        raise Refused(
+            "Store listing %s has a character not allowed in Store text (U+%04X, %s, at character %d)"
+            % (label, code, kind, index + 1)
+        )
+    min_chars = 1 if required else 0
+    if not min_chars <= len(value) <= max_chars:
+        raise Refused(
+            "Store listing %s has %d characters; allowed %d to %d" % (label, len(value), min_chars, max_chars)
+        )
+    if required and not value.strip():
+        raise Refused("Store listing %s is blank" % label)
+    # The rules run on the text as written and on its NFKC form (full-width "<", ":", "/" and dots).
+    normalized = unicodedata.normalize("NFKC", value).translate(_LISTING_DOTS)
+    for rule_re, what, why in (
+        (_LISTING_HTML_RE, "HTML markup", "the Store takes plain text"),
+        (_LISTING_URL_RE, "a URL", "links belong on the Partner Center Properties page"),
+    ):
+        match = rule_re.search(value)
+        if match:
+            raise Refused("Store listing %s has %s at character %d; %s" % (label, what, match.start() + 1, why))
+        match = rule_re.search(normalized)
+        if match:
+            raise Refused(
+                "Store listing %s has %s in its NFKC form (character %d of that form); %s"
+                % (label, what, match.start() + 1, why)
+            )
+    return value
+
+
+def _png_dimensions(label, shown, data):
+    """Width and height from the IHDR chunk of a whole PNG file (signature, IHDR with CRC, IEND)."""
+    if not data.startswith(PNG_SIGNATURE):
+        raise Refused("Store listing %s %s is not a PNG file (wrong signature)" % (label, shown))
+    # Signature, IHDR (length, type, 13 data bytes, CRC) and the 12-byte IEND chunk.
+    if len(data) < len(PNG_SIGNATURE) + 25 + len(PNG_IEND_CHUNK):
+        raise Refused("Store listing %s %s is a truncated PNG file" % (label, shown))
+    length, chunk_type = struct.unpack(">I4s", data[8:16])
+    ihdr = data[16:29]
+    (crc,) = struct.unpack(">I", data[29:33])
+    if length != 13 or chunk_type != b"IHDR" or (zlib.crc32(b"IHDR" + ihdr) & 0xFFFFFFFF) != crc:
+        raise Refused("Store listing %s %s has no valid PNG IHDR header" % (label, shown))
+    width, height = struct.unpack(">II", ihdr[:8])
+    if not (0 < width < 2 ** 31 and 0 < height < 2 ** 31):
+        raise Refused("Store listing %s %s has no valid PNG IHDR header" % (label, shown))
+    if not data.endswith(PNG_IEND_CHUNK):
+        raise Refused("Store listing %s %s is a truncated PNG file (no IEND chunk at the end)" % (label, shown))
+    return width, height
+
+
+class _ListingFileProblem(Exception):
+    """Why a listing file could not be read; callers turn it into their Refused message."""
+
+    def __init__(self, kind, detail=None):
+        super().__init__(kind)
+        self.kind = kind
+        self.detail = detail
+
+
+def _os_problem(err):
+    if isinstance(err, (FileNotFoundError, NotADirectoryError)):
+        return _ListingFileProblem("missing")
+    return _ListingFileProblem("unreadable", sanitize_line(err.strerror or type(err).__name__))
+
+
+def _check_listing_entry(info, last, max_bytes):
+    # Windows reports a directory junction (a reparse point) as a folder, not a symlink.
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise _ListingFileProblem("symlink")
+    if not last and not stat.S_ISDIR(info.st_mode):
+        raise _ListingFileProblem("missing")
+    if last and not stat.S_ISREG(info.st_mode):
+        raise _ListingFileProblem("not_regular")
+    if last and info.st_size > max_bytes:
+        raise _ListingFileProblem("too_big", info.st_size)
+
+
+def _open_listing_file_by_dir_fd(base_dir, parts, max_bytes):
+    """Open base_dir/parts one part at a time, each relative to its parent folder's descriptor,
+    never following a symlink; return (descriptor, lstat result of the file)."""
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
+    file_flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_BINARY | _O_CLOEXEC
+    try:
+        dir_fd = os.open(base_dir, dir_flags)
+    except OSError as err:
+        raise _os_problem(err) from None
+    try:
+        for index, part in enumerate(parts):
+            last = index == len(parts) - 1
+            try:
+                info = os.stat(part, dir_fd=dir_fd, follow_symlinks=False)
+            except OSError as err:
+                raise _os_problem(err) from None
+            _check_listing_entry(info, last, max_bytes)
+            try:
+                fd = os.open(part, file_flags if last else dir_flags, dir_fd=dir_fd)
+            except OSError as err:
+                raise _os_problem(err) from None
+            if last:
+                return fd, info
+            opened = os.fstat(fd)
+            if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                os.close(fd)
+                raise _ListingFileProblem("changed")
+            os.close(dir_fd)
+            dir_fd = fd
+    finally:
+        os.close(dir_fd)
+    raise _ListingFileProblem("missing")
+
+
+def _open_listing_file_by_path(base_dir, parts, max_bytes):
+    """Where dir_fd is not available (Windows): lstat every part, then open the whole path."""
+    current = base_dir
+    info = None
+    for index, part in enumerate(parts):
+        current = os.path.join(current, part)
+        try:
+            info = os.lstat(current)
+        except OSError as err:
+            raise _os_problem(err) from None
+        _check_listing_entry(info, index == len(parts) - 1, max_bytes)
+    try:
+        fd = os.open(current, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_BINARY | _O_CLOEXEC)
+    except OSError as err:
+        raise _os_problem(err) from None
+    return fd, info
+
+
+def _read_listing_file(base_dir, parts, max_bytes):
+    """Bytes of the regular file base_dir/parts and its (st_dev, st_ino); no symlink in any part,
+    and the file opened is the file checked."""
+    if _LISTING_OPEN_BY_DIR_FD:
+        fd, info = _open_listing_file_by_dir_fd(base_dir, parts, max_bytes)
+    else:
+        fd, info = _open_listing_file_by_path(base_dir, parts, max_bytes)
+    with os.fdopen(fd, "rb") as handle:
+        opened = os.fstat(handle.fileno())
+        if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino) or not stat.S_ISREG(opened.st_mode):
+            raise _ListingFileProblem("changed")
+        data = handle.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise _ListingFileProblem("too_big", len(data))
+    return data, (info.st_dev, info.st_ino)
+
+
+def _read_listing_image(base_dir, label, value):
+    """Read one image named by the listing: a plain relative path below base_dir, no symlinks."""
+    if not isinstance(value, str) or not value:
+        raise Refused("Store listing %s must be a non-empty relative path" % label)
+    shown = _echo(value)
+    parts = value.split("/")
+    if len(value) > 255 or not all(_LISTING_PATH_PART_RE.fullmatch(part) for part in parts):
+        raise Refused(
+            "Store listing %s %s is not a plain relative path inside the listing folder "
+            "(parts of letters, digits, '.', '_' or '-' joined by '/', none starting with '.' or '-')"
+            % (label, shown)
+        )
+    try:
+        data, file_key = _read_listing_file(base_dir, parts, MAX_LISTING_IMAGE_BYTES)
+    except _ListingFileProblem as problem:
+        messages = {
+            "missing": "not found",
+            "symlink": "is or passes through a symlink",
+            "not_regular": "is not a regular file",
+            "changed": "changed while it was read",
+            "too_big": "is %s bytes; the Store takes at most %d" % (problem.detail, MAX_LISTING_IMAGE_BYTES),
+            "unreadable": "cannot be read (%s)" % problem.detail,
+        }
+        raise Refused("Store listing %s %s %s" % (label, shown, messages[problem.kind])) from None
+    return value, data, file_key
+
+
+def _listing_object_pairs(pairs):
+    """json object hook that refuses a key given twice instead of keeping the last value."""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise Refused("Store listing repeats the key %s" % _echo(key, 80))
+        result[key] = value
+    return result
+
+
+def _listing_display_path(path):
+    if os.path.abspath(path) == default_listing_path():
+        return LISTING_REPO_PATH
+    return _echo(path, 300)
+
+
+def _check_default_listing_folder(path):
+    """The default listing folder must be <repo>/apps/desktop/store itself once every link is resolved."""
+    if os.path.abspath(path) != default_listing_path():
+        return
+    expected = os.path.join(os.path.realpath(REPO_ROOT), *LISTING_REPO_DIR.split("/"))
+    if os.path.realpath(os.path.dirname(os.path.abspath(path))) != expected:
+        raise Refused(
+            "Store listing folder %s resolves to another folder; it must be %s inside this repository"
+            % (LISTING_REPO_DIR, LISTING_REPO_DIR)
+        )
+
+
+def _read_listing_json(path, shown):
+    """Parse the listing file; return (data, raw bytes)."""
+    absolute = os.path.abspath(path)
+    try:
+        raw, _ = _read_listing_file(os.path.dirname(absolute), [os.path.basename(absolute)], MAX_LISTING_FILE_BYTES)
+    except _ListingFileProblem as problem:
+        if problem.kind == "missing":
+            raise Refused("Store listing %s not found; submit takes the Store listing from this file" % shown) from None
+        if problem.kind in ("symlink", "not_regular"):
+            raise Refused("Store listing %s must be a regular file, not a symlink" % shown) from None
+        if problem.kind == "too_big":
+            raise Refused("Store listing %s is larger than %d bytes" % (shown, MAX_LISTING_FILE_BYTES)) from None
+        if problem.kind == "changed":
+            raise Refused("Store listing %s changed while it was read" % shown) from None
+        raise Refused("Store listing %s cannot be read (%s)" % (shown, problem.detail)) from None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Refused("Store listing %s is not UTF-8 text" % shown) from None
+    try:
+        return json.loads(text, object_pairs_hook=_listing_object_pairs), raw
+    except ValueError as err:
+        where = (
+            " (line %d column %d)" % (err.lineno, err.colno) if isinstance(err, json.JSONDecodeError) else ""
+        )
+        raise Refused("Store listing %s is not valid JSON%s" % (shown, where)) from None
+
+
+def load_store_listing(path):
+    """Read and validate the Store listing file and its images; refuse at the first problem."""
+    shown = _listing_display_path(path)
+    _check_default_listing_folder(path)
+    data, raw = _read_listing_json(path, shown)
+    if not isinstance(data, dict):
+        raise Refused("Store listing %s must be a JSON object" % shown)
+    unknown = sorted(key for key in data if key not in LISTING_KEYS)
+    if unknown:
+        raise Refused("Store listing has unknown keys: %s" % ", ".join(_echo(key, 60) for key in unknown[:10]))
+    missing = [key for key in LISTING_REQUIRED_KEYS if key not in data]
+    if missing:
+        raise Refused("Store listing is missing required keys: %s" % ", ".join(missing))
+    if data["schema_version"] != LISTING_SCHEMA_VERSION:
+        raise Refused('Store listing schema_version must be "%s"' % LISTING_SCHEMA_VERSION)
+    if data["language"] != LISTING_LANGUAGE:
+        raise Refused('Store listing language must be "%s"' % LISTING_LANGUAGE)
+
+    text = {}
+    for key, max_chars, required, newlines in LISTING_TEXT_FIELDS:
+        if key in data:
+            text[key] = _check_listing_text(key, data[key], max_chars, required=required, newlines=newlines)
+
+    features = data["features"]
+    if not isinstance(features, list):
+        raise Refused("Store listing features must be a list of strings")
+    if len(features) > MAX_FEATURES:
+        raise Refused("Store listing features has %d entries; allowed 0 to %d" % (len(features), MAX_FEATURES))
+    for index, feature in enumerate(features):
+        label = "features[%d]" % index
+        _check_listing_text(label, feature, MAX_FEATURE_CHARS, required=True, newlines=False)
+        if feature.lstrip().startswith(FEATURE_BULLETS):
+            raise Refused("Store listing %s starts with a bullet character; the Store adds the bullets" % label)
+
+    screenshots = data["screenshots"]
+    if not isinstance(screenshots, list):
+        raise Refused("Store listing screenshots must be a list")
+    if not MIN_SCREENSHOTS <= len(screenshots) <= MAX_SCREENSHOTS:
+        raise Refused(
+            "Store listing screenshots has %d entries; allowed %d to %d"
+            % (len(screenshots), MIN_SCREENSHOTS, MAX_SCREENSHOTS)
+        )
+    captions = []
+    for index, entry in enumerate(screenshots):
+        label = "screenshots[%d]" % index
+        if not isinstance(entry, dict):
+            raise Refused("Store listing %s must be an object with file and caption" % label)
+        extra = sorted(key for key in entry if key not in LISTING_SCREENSHOT_KEYS)
+        if extra:
+            raise Refused("Store listing %s has unknown keys: %s" % (label, ", ".join(_echo(key, 60) for key in extra[:10])))
+        if "file" not in entry:
+            raise Refused("Store listing %s has no file" % label)
+        caption = entry.get("caption", "")
+        _check_listing_text(label + ".caption", caption, MAX_CAPTION_CHARS, required=False, newlines=False)
+        captions.append(caption)
+
+    base_dir = os.path.dirname(os.path.abspath(path))
+    seen_names = set()
+    seen_files = set()
+    blobs = [(LISTING_FILE_NAME, git_blob_sha1(raw))]
+
+    def read_image(label, value):
+        name, payload, file_key = _read_listing_image(base_dir, label, value)
+        if name in seen_names or file_key in seen_files:
+            raise Refused("Store listing %s %s is used more than once" % (label, _echo(name)))
+        seen_names.add(name)
+        seen_files.add(file_key)
+        blobs.append((name, git_blob_sha1(payload)))
+        return name, payload
+
+    images = []
+    for index, entry in enumerate(screenshots):
+        label = "screenshots[%d].file" % index
+        name, payload = read_image(label, entry["file"])
+        width, height = _png_dimensions(label, _echo(name), payload)
+        if max(width, height) < MIN_SCREENSHOT_LONG_SIDE or min(width, height) < MIN_SCREENSHOT_SHORT_SIDE:
+            raise Refused(
+                "Store listing %s %s is %dx%d; screenshots must be at least %dx%d (landscape) or %dx%d (portrait)"
+                % (
+                    label, _echo(name), width, height,
+                    MIN_SCREENSHOT_LONG_SIDE, MIN_SCREENSHOT_SHORT_SIDE,
+                    MIN_SCREENSHOT_SHORT_SIDE, MIN_SCREENSHOT_LONG_SIDE,
+                )
+            )
+        images.append(ListingImage(
+            image_type=IMAGE_TYPE_SCREENSHOT,
+            zip_name="%s/screenshot-%02d.png" % (LISTING_ZIP_FOLDER, index + 1),
+            caption=captions[index],
+            width=width,
+            height=height,
+            data=payload,
+            sha256=hashlib.sha256(payload).hexdigest(),
+        ))
+
+    name, payload = read_image("icon", data["icon"])
+    width, height = _png_dimensions("icon", _echo(name), payload)
+    if (width, height) != ICON_PIXELS:
+        raise Refused(
+            "Store listing icon %s is %dx%d; the Store icon must be %dx%d"
+            % (_echo(name), width, height, ICON_PIXELS[0], ICON_PIXELS[1])
+        )
+    images.append(ListingImage(
+        image_type=IMAGE_TYPE_ICON,
+        zip_name="%s/icon.png" % LISTING_ZIP_FOLDER,
+        caption="",
+        width=width,
+        height=height,
+        data=payload,
+        sha256=hashlib.sha256(payload).hexdigest(),
+    ))
+    return StoreListing(
+        source=shown, text=text, features=tuple(features), images=tuple(images), blobs=tuple(blobs)
+    )
+
+
+def _contents_entries(gh_runner, repo_dir, commit):
+    """{name: entry} of the GitHub contents API listing of repo_dir at commit; {} when it is absent."""
+    endpoint = "repos/%s/contents/%s?ref=%s" % (REPOSITORY, repo_dir, commit)
+    data = _gh_api_json(gh_runner, endpoint, allow_not_found=True)
+    if data is None:
+        return {}
+    if not isinstance(data, list):
+        raise Refused("unexpected GitHub contents response for %s at %s (not a folder)" % (repo_dir, commit))
+    entries = {}
+    for entry in data:
+        if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+            raise Refused("unexpected GitHub contents response for %s at %s" % (repo_dir, commit))
+        entries[entry["name"]] = entry
+    return entries
+
+
+def verify_listing_at_commit(gh_runner, listing, commit):
+    """Refuse unless listing.json and every image read are the blobs committed at <commit>
+    under apps/desktop/store (git blob SHA-1 of the checked bytes against the contents API sha)."""
+    folders = {}
+    for rel_path, _ in listing.blobs:
+        folder = rel_path.rpartition("/")[0]
+        if folder not in folders:
+            repo_dir = LISTING_REPO_DIR + ("/" + folder if folder else "")
+            folders[folder] = _contents_entries(gh_runner, repo_dir, commit)
+    for rel_path, blob_sha in listing.blobs:
+        folder, _, name = rel_path.rpartition("/")
+        repo_path = "%s/%s" % (LISTING_REPO_DIR, rel_path)
+        entry = folders[folder].get(name)
+        if entry is None:
+            raise Refused(
+                "Store listing file %s is not committed at %s; commit the listing before the release"
+                % (_echo(repo_path, 300), commit)
+            )
+        committed = entry.get("sha")
+        if not isinstance(committed, str) or not _GIT_SHA_RE.fullmatch(committed):
+            raise Refused("unexpected GitHub contents response for %s at %s" % (_echo(repo_path, 300), commit))
+        if entry.get("type") != "file" or committed != blob_sha:
+            raise Refused(
+                "Store listing file %s differs from the one committed at %s (blob %s here, %s committed)"
+                % (_echo(repo_path, 300), commit, blob_sha[:12], committed[:12])
+            )
+
+
+def _text_digest(value):
+    return {"chars": len(value), "sha256": hashlib.sha256(value.encode("utf-8")).hexdigest()}
+
+
+def listing_summary(listing):
+    """The plan's listing object: counts and digests, never the listing text itself."""
+    features_json = json.dumps(list(listing.features), ensure_ascii=False, separators=(",", ":"))
+    return {
+        "source": listing.source,
+        "schema_version": LISTING_SCHEMA_VERSION,
+        "language": LISTING_LANGUAGE,
+        "text": {key: _text_digest(value) for key, value in listing.text.items()},
+        "features": {
+            "count": len(listing.features),
+            "sha256": hashlib.sha256(features_json.encode("utf-8")).hexdigest(),
+        },
+        "images": [
+            {
+                "imageType": image.image_type,
+                "zip_name": image.zip_name,
+                "width": image.width,
+                "height": image.height,
+                "size": len(image.data),
+                "sha256": image.sha256,
+                "caption": _text_digest(image.caption),
+            }
+            for image in listing.images
+        ],
+    }
+
+
+def listing_submission_changes(listing):
+    """The plan's description of what apply_listing() changes in the copied submission."""
+    return {
+        "listings.en-us.baseListing.fields_from_listing": list(listing.text) + ["features"],
+        "listings.en-us.baseListing.images": {
+            "existing_imageTypes": list(REPLACED_IMAGE_TYPES),
+            "existing_fileStatus": FILE_STATUS_PENDING_DELETE,
+            "append": [
+                {
+                    "fileName": image.zip_name,
+                    "fileStatus": FILE_STATUS_PENDING_UPLOAD,
+                    "imageType": image.image_type,
+                }
+                for image in listing.images
+            ],
+        },
+    }
+
+
+def apply_listing(base_listing, listing):
+    """Set the listing text from the file and replace the Screenshot and Icon images in base_listing."""
+    for key, value in listing.text.items():
+        base_listing[key] = value
+    base_listing["features"] = list(listing.features)
+
+    existing = base_listing.get("images")
+    if existing is None:
+        images = []
+    elif isinstance(existing, list):
+        images = existing
+    else:
+        raise Refused("copied submission en-us baseListing has invalid images")
+    for image in images:
+        if isinstance(image, dict) and image.get("imageType") in REPLACED_IMAGE_TYPES:
+            image["fileStatus"] = FILE_STATUS_PENDING_DELETE
+    for image in listing.images:
+        images.append({
+            "fileName": image.zip_name,
+            "fileStatus": FILE_STATUS_PENDING_UPLOAD,
+            "imageType": image.image_type,
+            "description": image.caption,
+        })
+    base_listing["images"] = images
+
+
 def _read_store_credentials(env, redactor):
     """Read and validate Store credentials strictly from environment variables."""
     tenant_id = (env.get(ENV_TENANT_ID) or "").strip()
@@ -1018,8 +1620,8 @@ def check_version_higher_than_published(last_published_submission, target_versio
         )
 
 
-def edit_submission(submission, package_filename, release_notes, cert_notes, publish_mode):
-    """Apply Store submission edits while leaving all other copied fields intact."""
+def _copied_en_us_base_listing(submission):
+    """A deep copy of the created submission and its listings["en-us"].baseListing."""
     if not isinstance(submission, dict):
         raise Refused("Store API returned an invalid submission object")
     edited = copy.deepcopy(submission)
@@ -1029,7 +1631,25 @@ def edit_submission(submission, package_filename, release_notes, cert_notes, pub
     base_listing = listings["en-us"].get("baseListing")
     if not isinstance(base_listing, dict):
         raise Refused("copied submission en-us listing has no baseListing")
+    return edited, base_listing
 
+
+def edit_listing_submission(submission, listing, publish_mode):
+    """Listing-only edit: the listing text and images change; applicationPackages, releaseNotes,
+    notesForCertification and every other field stay as copied; targetPublishMode changes only
+    when publish_mode is given."""
+    edited, base_listing = _copied_en_us_base_listing(submission)
+    apply_listing(base_listing, listing)
+    if publish_mode is not None:
+        edited["targetPublishMode"] = PUBLISH_MODES[publish_mode]
+    return edited
+
+
+def edit_submission(submission, package_filename, release_notes, cert_notes, publish_mode, listing):
+    """Apply Store submission edits while leaving all other copied fields intact."""
+    edited, base_listing = _copied_en_us_base_listing(submission)
+
+    apply_listing(base_listing, listing)
     base_listing["releaseNotes"] = release_notes
 
     existing = edited.get("applicationPackages")
@@ -1057,15 +1677,24 @@ def edit_submission(submission, package_filename, release_notes, cert_notes, pub
     return edited
 
 
-def upload_package_zip(client, redactor, file_upload_url, package_path, block_size=UPLOAD_BLOCK_SIZE):
-    """Zip the .appx at the archive root and upload via Azure Blob Put Block + Put Block List."""
+def upload_package_zip(
+    client, redactor, file_upload_url, package_path, block_size=UPLOAD_BLOCK_SIZE, listing_images=()
+):
+    """Zip the .appx at the archive root (when package_path is given; a listing-only submission has
+    none) and the listing images under listing/, and upload via Azure Blob Put Block + Put Block List."""
     validate_upload_url(file_upload_url)
-    package_filename = os.path.basename(package_path)
 
     with tempfile.TemporaryDirectory(prefix="myflames-store-upload-") as tmpdir:
         zip_path = os.path.join(tmpdir, "submission.zip")
         with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as archive:
-            archive.write(package_path, arcname=package_filename)
+            if package_path is not None:
+                archive.write(package_path, arcname=os.path.basename(package_path))
+            for image in listing_images:
+                # Generated names (listing/icon.png, listing/screenshot-NN.png); the bytes validated at load.
+                entry = zipfile.ZipInfo(image.zip_name, date_time=(1980, 1, 1, 0, 0, 0))
+                entry.compress_type = zipfile.ZIP_STORED
+                entry.external_attr = 0o644 << 16
+                archive.writestr(entry, image.data)
 
         block_ids = []
         with open(zip_path, "rb") as handle:
@@ -1318,148 +1947,11 @@ def _cleanup_created_submission(client, token, redactor, submission_id):
     return "deleted"
 
 
-def run_submit(
-    args,
-    *,
-    env,
-    gh_runner,
-    transport,
-    sleep,
-    monotonic,
-    block_size,
-    poll_interval,
-    poll_timeout,
-    redactor,
+def _create_edit_upload_commit(
+    client, token, redactor, record_base, record_path, edit, upload, *, sleep, monotonic, poll_interval, poll_timeout
 ):
-    """Execute the `submit` subcommand workflow."""
-    if os.path.lexists(args.out):
-        raise Refused("output folder %s already exists; give a new folder" % args.out)
-
-    created_at = utc_now_iso()
-    release_info = verify_github_release(gh_runner, args.commit, args.version)
-    package_path, package_sha256, run_id, wack = fetch_and_check_package(
-        gh_runner, args.commit, args.version, args.out
-    )
-    package_filename = os.path.basename(package_path)
-
-    notes_md = _gh_file_text(gh_runner, "docs/release-notes/%s.md" % args.version, args.commit)
-    if len(notes_md) > MAX_RELEASE_NOTES_SOURCE_CHARS:
-        raise Refused("docs/release-notes/%s.md is longer than %d characters" % (args.version, MAX_RELEASE_NOTES_SOURCE_CHARS))
-    release_notes = format_release_notes(notes_md, args.version)
-
-    cert_notes_raw = _gh_file_text(
-        gh_runner, CERTIFICATION_NOTES_REPO_PATH, args.commit, optional=True
-    )
-    cert_notes = cert_notes_raw.strip() if cert_notes_raw is not None else None
-
-    if args.dry_run:
-        plan = {
-            "dry_run": True,
-            "store_id": STORE_APP_ID,
-            "commit": args.commit,
-            "version": args.version,
-            "package_version": "%s.0" % args.version,
-            "release": release_info,
-            "package": {
-                "file": package_filename,
-                "sha256": package_sha256,
-                "run_id": run_id,
-            },
-            "wack": {
-                "overall_result": wack["overall_result"],
-                "failed_tests": wack["failed_tests"],
-            },
-            "publish_mode": PUBLISH_MODES[args.publish_mode],
-            "release_notes": release_notes,
-            "release_notes_chars": len(release_notes),
-            "certification_notes": cert_notes,
-            "submission_changes": {
-                "targetPublishMode": PUBLISH_MODES[args.publish_mode],
-                "listings.en-us.baseListing.releaseNotes": release_notes,
-                CERTIFICATION_NOTES_FIELD: cert_notes,
-                "applicationPackages": {
-                    "existing_fileStatus": FILE_STATUS_PENDING_DELETE,
-                    "append": {
-                        "fileName": package_filename,
-                        "fileStatus": FILE_STATUS_PENDING_UPLOAD,
-                        "minimumDirectXVersion": PACKAGE_DEFAULTS["minimumDirectXVersion"],
-                        "minimumSystemRam": PACKAGE_DEFAULTS["minimumSystemRam"],
-                    },
-                },
-            },
-        }
-        plan_path = os.path.join(args.out, "plan.json")
-        _write_json(plan_path, plan, redactor)
-        print("dry run: wrote %s (package %s, %d release-note chars)" % (plan_path, package_filename, len(release_notes)))
-        return 0
-
-    tenant_id, client_id, client_secret = _read_store_credentials(env, redactor)
-    client = HttpClient(transport, redactor, sleep=sleep)
-    token = request_access_token(client, tenant_id, client_id, client_secret, redactor)
-
-    app_data = _store_api_request(client, token, redactor, "GET", "applications/%s" % STORE_APP_ID)
-    if not isinstance(app_data, dict):
-        raise Refused("Store API returned an invalid application response")
-
-    pending = app_data.get("pendingApplicationSubmission")
-    pending_id = None
-    if isinstance(pending, dict) and pending.get("id"):
-        pending_id = _require_safe_id(pending.get("id"), "pending submission id")
-        if not args.replace_pending:
-            raise Refused(
-                "a pending submission %s exists in Partner Center; finish or delete it there, "
-                "or run again with --replace-pending" % pending_id
-            )
-
-    last_published_ref = app_data.get("lastPublishedApplicationSubmission")
-    if not isinstance(last_published_ref, dict) or not last_published_ref.get("id"):
-        raise Refused(
-            "application %s has no lastPublishedApplicationSubmission; complete one submission "
-            "in Partner Center first" % STORE_APP_ID
-        )
-    last_published_id = _require_safe_id(last_published_ref.get("id"), "last published submission id")
-    last_published = _store_api_request(
-        client,
-        token,
-        redactor,
-        "GET",
-        "applications/%s/submissions/%s" % (STORE_APP_ID, last_published_id),
-    )
-    if not isinstance(last_published, dict):
-        raise Refused("Store API returned an invalid last published submission")
-    check_version_higher_than_published(last_published, args.version)
-    # Everything checkable without changing the Store is checked before any DELETE.
-    _require_en_us_base_listing(last_published, "last published submission %s" % last_published_id)
-
-    if pending_id is not None and args.replace_pending:
-        # A 404 means the pending submission is already gone.
-        _store_api_request(
-            client,
-            token,
-            redactor,
-            "DELETE",
-            "applications/%s/submissions/%s" % (STORE_APP_ID, pending_id),
-            allow_not_found=True,
-        )
-
-    record_base = {
-        "version": args.version,
-        "commit": args.commit,
-        "package": {
-            "file": package_filename,
-            "sha256": package_sha256,
-        },
-        "wack": {
-            "overall_result": wack["overall_result"],
-            "failed_tests": wack["failed_tests"],
-        },
-        "store_id": STORE_APP_ID,
-        "publish_mode": PUBLISH_MODES[args.publish_mode],
-        "release_notes_chars": len(release_notes),
-        "created_at": created_at,
-    }
-    record_path = os.path.join(args.out, "store-submission-%s.json" % args.version)
-
+    """Create a submission (a copy of the last published one), PUT edit(submission), upload(fileUploadUrl),
+    commit and poll; a failure before the commit deletes the draft this run created."""
     submission = _create_submission(client, token, redactor, record_base, record_path)
     submission_id = submission["id"]
     file_upload_url = submission.get("fileUploadUrl")
@@ -1471,7 +1963,7 @@ def run_submit(
         known_status = sanitize_line(redactor.scrub(str(submission.get("status") or "PendingCommit")))
         validate_upload_url(file_upload_url)
         step = "edit"
-        edited = edit_submission(submission, package_filename, release_notes, cert_notes, args.publish_mode)
+        edited = edit(submission)
         step = "put"
         _store_api_request(
             client,
@@ -1482,7 +1974,7 @@ def run_submit(
             json_body=edited,
         )
         step = "upload"
-        upload_package_zip(client, redactor, file_upload_url, package_path, block_size=block_size)
+        upload(file_upload_url)
     except Exception as err:
         cleanup = _cleanup_created_submission(client, token, redactor, submission_id)
         failure = (
@@ -1578,6 +2070,286 @@ def run_submit(
     return 0
 
 
+def _last_published_submission(client, token, redactor, app_data):
+    """(id, submission) of the application's last published submission."""
+    last_published_ref = app_data.get("lastPublishedApplicationSubmission")
+    if not isinstance(last_published_ref, dict) or not last_published_ref.get("id"):
+        raise Refused(
+            "application %s has no lastPublishedApplicationSubmission; complete one submission "
+            "in Partner Center first" % STORE_APP_ID
+        )
+    last_published_id = _require_safe_id(last_published_ref.get("id"), "last published submission id")
+    last_published = _store_api_request(
+        client,
+        token,
+        redactor,
+        "GET",
+        "applications/%s/submissions/%s" % (STORE_APP_ID, last_published_id),
+    )
+    if not isinstance(last_published, dict):
+        raise Refused("Store API returned an invalid last published submission")
+    return last_published_id, last_published
+
+
+def _store_application(client, token, redactor):
+    app_data = _store_api_request(client, token, redactor, "GET", "applications/%s" % STORE_APP_ID)
+    if not isinstance(app_data, dict):
+        raise Refused("Store API returned an invalid application response")
+    return app_data
+
+
+def _pending_submission_id(app_data):
+    pending = app_data.get("pendingApplicationSubmission")
+    if isinstance(pending, dict) and pending.get("id"):
+        return _require_safe_id(pending.get("id"), "pending submission id")
+    return None
+
+
+def run_submit(
+    args,
+    *,
+    env,
+    gh_runner,
+    transport,
+    sleep,
+    monotonic,
+    block_size,
+    poll_interval,
+    poll_timeout,
+    redactor,
+):
+    """Execute the `submit` subcommand workflow."""
+    if os.path.lexists(args.out):
+        raise Refused("output folder %s already exists; give a new folder" % args.out)
+
+    # The listing is local and checked first: a bad listing stops before any GitHub or Store request.
+    listing = load_store_listing(args.listing if args.listing is not None else default_listing_path())
+    listing_plan = listing_summary(listing)
+
+    created_at = utc_now_iso()
+    release_info = verify_github_release(gh_runner, args.commit, args.version)
+    # The listing read from this checkout must be the one committed at the release commit.
+    verify_listing_at_commit(gh_runner, listing, args.commit)
+    listing_plan["verified_at_commit"] = args.commit
+    package_path, package_sha256, run_id, wack = fetch_and_check_package(
+        gh_runner, args.commit, args.version, args.out
+    )
+    package_filename = os.path.basename(package_path)
+
+    notes_md = _gh_file_text(gh_runner, "docs/release-notes/%s.md" % args.version, args.commit)
+    if len(notes_md) > MAX_RELEASE_NOTES_SOURCE_CHARS:
+        raise Refused("docs/release-notes/%s.md is longer than %d characters" % (args.version, MAX_RELEASE_NOTES_SOURCE_CHARS))
+    release_notes = format_release_notes(notes_md, args.version)
+
+    cert_notes_raw = _gh_file_text(
+        gh_runner, CERTIFICATION_NOTES_REPO_PATH, args.commit, optional=True
+    )
+    cert_notes = cert_notes_raw.strip() if cert_notes_raw is not None else None
+
+    if args.dry_run:
+        plan = {
+            "dry_run": True,
+            "store_id": STORE_APP_ID,
+            "commit": args.commit,
+            "version": args.version,
+            "package_version": "%s.0" % args.version,
+            "release": release_info,
+            "package": {
+                "file": package_filename,
+                "sha256": package_sha256,
+                "run_id": run_id,
+            },
+            "wack": {
+                "overall_result": wack["overall_result"],
+                "failed_tests": wack["failed_tests"],
+            },
+            "publish_mode": PUBLISH_MODES[args.publish_mode],
+            "release_notes": release_notes,
+            "release_notes_chars": len(release_notes),
+            "certification_notes": cert_notes,
+            "listing": listing_plan,
+            "submission_changes": {
+                "targetPublishMode": PUBLISH_MODES[args.publish_mode],
+                "listings.en-us.baseListing.releaseNotes": release_notes,
+                **listing_submission_changes(listing),
+                CERTIFICATION_NOTES_FIELD: cert_notes,
+                "applicationPackages": {
+                    "existing_fileStatus": FILE_STATUS_PENDING_DELETE,
+                    "append": {
+                        "fileName": package_filename,
+                        "fileStatus": FILE_STATUS_PENDING_UPLOAD,
+                        "minimumDirectXVersion": PACKAGE_DEFAULTS["minimumDirectXVersion"],
+                        "minimumSystemRam": PACKAGE_DEFAULTS["minimumSystemRam"],
+                    },
+                },
+            },
+        }
+        plan_path = os.path.join(args.out, "plan.json")
+        _write_json(plan_path, plan, redactor)
+        print(
+            "dry run: wrote %s (package %s, %d release-note chars, listing with %d images)"
+            % (plan_path, package_filename, len(release_notes), len(listing.images))
+        )
+        return 0
+
+    tenant_id, client_id, client_secret = _read_store_credentials(env, redactor)
+    client = HttpClient(transport, redactor, sleep=sleep)
+    token = request_access_token(client, tenant_id, client_id, client_secret, redactor)
+
+    app_data = _store_application(client, token, redactor)
+    pending_id = _pending_submission_id(app_data)
+    if pending_id is not None:
+        if not args.replace_pending:
+            raise Refused(
+                "a pending submission %s exists in Partner Center; finish or delete it there, "
+                "or run again with --replace-pending" % pending_id
+            )
+
+    last_published_id, last_published = _last_published_submission(client, token, redactor, app_data)
+    check_version_higher_than_published(last_published, args.version)
+    # Everything checkable without changing the Store is checked before any DELETE.
+    _require_en_us_base_listing(last_published, "last published submission %s" % last_published_id)
+
+    if pending_id is not None and args.replace_pending:
+        # A 404 means the pending submission is already gone.
+        _store_api_request(
+            client,
+            token,
+            redactor,
+            "DELETE",
+            "applications/%s/submissions/%s" % (STORE_APP_ID, pending_id),
+            allow_not_found=True,
+        )
+
+    record_base = {
+        "version": args.version,
+        "commit": args.commit,
+        "package": {
+            "file": package_filename,
+            "sha256": package_sha256,
+        },
+        "wack": {
+            "overall_result": wack["overall_result"],
+            "failed_tests": wack["failed_tests"],
+        },
+        "store_id": STORE_APP_ID,
+        "publish_mode": PUBLISH_MODES[args.publish_mode],
+        "release_notes_chars": len(release_notes),
+        "listing": listing_plan,
+        "created_at": created_at,
+    }
+    record_path = os.path.join(args.out, "store-submission-%s.json" % args.version)
+
+    def edit(submission):
+        return edit_submission(submission, package_filename, release_notes, cert_notes, args.publish_mode, listing)
+
+    def upload(file_upload_url):
+        upload_package_zip(
+            client, redactor, file_upload_url, package_path, block_size=block_size, listing_images=listing.images
+        )
+
+    return _create_edit_upload_commit(
+        client, token, redactor, record_base, record_path, edit, upload,
+        sleep=sleep, monotonic=monotonic, poll_interval=poll_interval, poll_timeout=poll_timeout,
+    )
+
+
+LISTING_ONLY_KIND = "listing-only"
+PUBLISH_MODE_AS_COPIED = "as copied from the last published submission"
+
+
+def run_listing(
+    args,
+    *,
+    env,
+    gh_runner,
+    transport,
+    sleep,
+    monotonic,
+    block_size,
+    poll_interval,
+    poll_timeout,
+    redactor,
+):
+    """Execute the `listing` subcommand: a submission that changes only the Store listing."""
+    if os.path.lexists(args.out):
+        raise Refused("output folder %s already exists; give a new folder" % args.out)
+
+    listing = load_store_listing(args.listing if args.listing is not None else default_listing_path())
+    listing_plan = listing_summary(listing)
+    created_at = utc_now_iso()
+    try:
+        fetch_store_package.check_on_master(lambda endpoint: _gh_api_json(gh_runner, endpoint), args.commit)
+    except fetch_store_package.Refused as err:
+        raise Refused(str(err)) from None
+    # The listing read from this checkout must be the one committed at <commit>.
+    verify_listing_at_commit(gh_runner, listing, args.commit)
+    listing_plan["verified_at_commit"] = args.commit
+    publish_mode = PUBLISH_MODES[args.publish_mode] if args.publish_mode is not None else None
+    os.makedirs(args.out, exist_ok=False)
+
+    if args.dry_run:
+        plan = {
+            "dry_run": True,
+            "kind": LISTING_ONLY_KIND,
+            "store_id": STORE_APP_ID,
+            "commit": args.commit,
+            "publish_mode": publish_mode or PUBLISH_MODE_AS_COPIED,
+            "listing": listing_plan,
+            "submission_changes": dict(
+                listing_submission_changes(listing),
+                targetPublishMode=publish_mode or PUBLISH_MODE_AS_COPIED,
+                applicationPackages="unchanged",
+                **{
+                    "listings.en-us.baseListing.releaseNotes": "unchanged",
+                    CERTIFICATION_NOTES_FIELD: "unchanged",
+                }
+            ),
+        }
+        plan_path = os.path.join(args.out, "plan.json")
+        _write_json(plan_path, plan, redactor)
+        print("dry run: wrote %s (listing-only, %d images)" % (plan_path, len(listing.images)))
+        return 0
+
+    tenant_id, client_id, client_secret = _read_store_credentials(env, redactor)
+    client = HttpClient(transport, redactor, sleep=sleep)
+    token = request_access_token(client, tenant_id, client_id, client_secret, redactor)
+
+    app_data = _store_application(client, token, redactor)
+    pending_id = _pending_submission_id(app_data)
+    if pending_id is not None:
+        raise Refused(
+            "a pending submission %s exists in Partner Center; finish or delete it there before a "
+            "listing-only submission" % pending_id
+        )
+    last_published_id, last_published = _last_published_submission(client, token, redactor, app_data)
+    _require_en_us_base_listing(last_published, "last published submission %s" % last_published_id)
+
+    record_base = {
+        "kind": LISTING_ONLY_KIND,
+        "commit": args.commit,
+        "store_id": STORE_APP_ID,
+        "publish_mode": publish_mode or PUBLISH_MODE_AS_COPIED,
+        "listing": listing_plan,
+        "created_at": created_at,
+    }
+    record_path = os.path.join(args.out, "store-listing-%s.json" % args.commit[:12])
+
+    def edit(submission):
+        edited = edit_listing_submission(submission, listing, args.publish_mode)
+        mode = edited.get("targetPublishMode")
+        record_base["publish_mode"] = sanitize_line(redactor.scrub(mode))[:40] if isinstance(mode, str) else "unknown"
+        return edited
+
+    def upload(file_upload_url):
+        upload_package_zip(client, redactor, file_upload_url, None, block_size=block_size, listing_images=listing.images)
+
+    return _create_edit_upload_commit(
+        client, token, redactor, record_base, record_path, edit, upload,
+        sleep=sleep, monotonic=monotonic, poll_interval=poll_interval, poll_timeout=poll_timeout,
+    )
+
+
 def run_status(args, *, env, transport, sleep, redactor):
     """Execute the `status` subcommand workflow."""
     if os.path.lexists(args.out):
@@ -1665,6 +2437,38 @@ def _build_parser():
         action="store_true",
         help="Verify GitHub release and package, write plan.json, and make no Store requests.",
     )
+    submit_p.add_argument(
+        "--listing",
+        default=None,
+        metavar="PATH",
+        help="Store listing JSON (default: %s in this repository); images are named relative to its folder."
+        % LISTING_REPO_PATH,
+    )
+
+    listing_p = sub.add_parser(
+        "listing",
+        help="Submit only the Store listing (text, screenshots, icon) from a commit on master; packages stay as published.",
+    )
+    listing_p.add_argument("--commit", required=True, help="40-character lowercase hex commit SHA on master.")
+    listing_p.add_argument("--out", required=True, help="New output folder (must not exist).")
+    listing_p.add_argument(
+        "--publish-mode",
+        choices=("manual", "immediate"),
+        default=None,
+        help="Store targetPublishMode (default: as in the last published submission).",
+    )
+    listing_p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Verify the listing against the commit, write plan.json, and make no Store requests.",
+    )
+    listing_p.add_argument(
+        "--listing",
+        default=None,
+        metavar="PATH",
+        help="Store listing JSON (default: %s in this repository); images are named relative to its folder."
+        % LISTING_REPO_PATH,
+    )
 
     status_p = sub.add_parser("status", help="Show the pending or last published Store submission status.")
     status_p.add_argument("--out", required=True, help="New output folder (must not exist).")
@@ -1690,10 +2494,11 @@ def main(
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else 2
 
-    if args.command == "submit":
+    if args.command in ("submit", "listing"):
         if not _COMMIT_RE.fullmatch(args.commit):
             print("usage error: --commit must be 40 lowercase hex characters", file=sys.stderr)
             return 2
+    if args.command == "submit":
         if not _VERSION_RE.fullmatch(args.version):
             print("usage error: --version must match X.Y.Z", file=sys.stderr)
             return 2
@@ -1709,8 +2514,9 @@ def main(
     redactor = Redactor()
 
     try:
-        if args.command == "submit":
-            return run_submit(
+        if args.command in ("submit", "listing"):
+            runner = run_submit if args.command == "submit" else run_listing
+            return runner(
                 args,
                 env=active_env,
                 gh_runner=active_gh,

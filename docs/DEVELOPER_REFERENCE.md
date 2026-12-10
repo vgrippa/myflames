@@ -1699,8 +1699,12 @@ submission API directly instead of the third-party `msstore` .NET preview CLI
 so the client secret stays in reviewed stdlib code.
 
 - **CLI (`scripts/store_submit.py`).**
-  `python3 scripts/store_submit.py submit --commit <40 hex> --version X.Y.Z --out <new folder> [--publish-mode manual|immediate] [--replace-pending] [--dry-run]`
-  (`--publish-mode` defaults to `manual`) and
+  `python3 scripts/store_submit.py submit --commit <40 hex> --version X.Y.Z --out <new folder> [--publish-mode manual|immediate] [--replace-pending] [--dry-run] [--listing PATH]`
+  (`--publish-mode` defaults to `manual`; `--listing` defaults to
+  `apps/desktop/store/listing.json` in the checkout that runs the script and
+  exists for tests),
+  `python3 scripts/store_submit.py listing --commit <40 hex on master> --out <new folder> [--publish-mode manual|immediate] [--dry-run] [--listing PATH]`
+  (**Listing-only submission** below) and
   `python3 scripts/store_submit.py status --out <new folder>`.
   Exit codes: `0` success, `1` refused or failed (one line saying why, then any
   Store error codes), `2` usage error.
@@ -1708,6 +1712,9 @@ so the client secret stays in reviewed stdlib code.
   1. *Inputs*: `--commit` must be 40 lowercase hex characters, `--version` must
      match `^\d+\.\d+\.\d+$`, and `--out` must not already exist (created new);
      validated by the script because workflow inputs arrive through `env`.
+     Next the Store listing file and its images are read and validated
+     (**Store listing** below), so a missing or bad listing refuses before any
+     `gh` call, any Store request and before `--out` is created.
   2. *Release* (`gh api` with `GH_TOKEN` from env, repository
      `vgrippa/myflames` hard-coded): release `v<version>` exists, is not a draft
      and not a prerelease; tag `v<version>` resolves to `<commit>`
@@ -1718,7 +1725,11 @@ so the client secret stays in reviewed stdlib code.
      alone proves nothing; `fetch_store_package.py` makes the same check);
      `apps/desktop/package.json` at `<commit>` has `"version": "<version>"`.
      An access token outside `[A-Za-z0-9._~+/=-]` is refused, and any
-     unexpected error prints one line with its type only.
+     unexpected error prints one line with its type only. Then the listing
+     is bound to `<commit>` (**Store listing**, *Bound to the commit*): a
+     listing file that is not committed there, or differs from the committed
+     one, refuses before the package download, before Store credentials are
+     read and before any Store request.
   3. *Package and WACK gate*: imports and runs `scripts/fetch_store_package.py`
      (never copying its logic) to download the `myflames-windows-x64-store`
      artifact from `<commit>`'s successful push run of `Windows desktop` on
@@ -1748,9 +1759,10 @@ so the client secret stays in reviewed stdlib code.
      backend on loopback running user-chosen database client tools), and that
      there is no account, sign-in or purchases.
   6. *Dry run (`--dry-run`)*: stops here, writes `<out>/plan.json` (release,
-     package, release notes text, certification notes, publish mode and the
-     submission fields that would change), needs no Store secrets and makes zero
-     Store requests.
+     package, release notes text, certification notes, publish mode, the
+     `listing` object and the submission fields that would change, including
+     the listing fields taken from the file and the images appended), needs no
+     Store secrets and makes zero Store requests.
   7. *Store API* (constants: token host `login.microsoftonline.com`, API host
      `manage.devcenter.microsoft.com`, base
      `https://manage.devcenter.microsoft.com/v1.0/my/`, application
@@ -1773,11 +1785,14 @@ so the client secret stays in reviewed stdlib code.
        one). Mark every existing `applicationPackages` entry
        `fileStatus: PendingDelete`, append
        `{fileName: <package file name>, fileStatus: PendingUpload, minimumDirectXVersion: None, minimumSystemRam: None}`,
-       set `listings["en-us"].baseListing.releaseNotes`, set
+       apply the Store listing (**Store listing** below), set
+       `listings["en-us"].baseListing.releaseNotes`, set
        `notesForCertification`, set `targetPublishMode` to `Manual` or
        `Immediate`, keep everything else as copied, and `PUT`.
-     - *Upload*: create a zip containing only the `.appx` at the zip root and
-       upload it to `fileUploadUrl`, which must use `https` on a host ending in
+     - *Upload*: create a zip holding the `.appx` at the zip root and the
+       listing images at `listing/screenshot-01.png` ... `listing/screenshot-NN.png`
+       and `listing/icon.png` (the bytes validated when the listing was read),
+       and upload it to `fileUploadUrl`, which must use `https` on a host ending in
        `.blob.core.windows.net` (refused otherwise), via Azure Blob REST using
        `Put Block` (4 MiB blocks with `Content-MD5` and `x-ms-version: 2019-12-12`)
        and `Put Block List` (never a single `Put Blob`, so packages over the
@@ -1801,7 +1816,153 @@ so the client secret stays in reviewed stdlib code.
      writes `<out>/store-submission-<version>.json` (`version`, `commit`,
      `package` `{file, sha256}`, `store_id`, `submission_id`, `publish_mode`,
      `status`, `status_details` with codes and details only,
-     `release_notes_chars`, `created_at`, `finished_at`).
+     `release_notes_chars`, `listing` (the same object as the plan's),
+     `created_at`, `finished_at`); partial records carry `listing` too.
+- **Store listing (`apps/desktop/store/listing.json`).** Every submission
+  takes the `en-us` listing text and images from this UTF-8 JSON file; there
+  is no fallback to the copied submission's text, so a missing file refuses
+  (`Store listing apps/desktop/store/listing.json not found; submit takes the Store listing from this file`).
+  The listing must be committed at the commit being submitted: it is read
+  from the checkout that runs the script and checked against that commit
+  (*Bound to the commit* below).
+  - *Schema*:
+    `{"schema_version": "store-listing-1.0", "language": "en-us", "shortDescription": "...", "description": "...", "features": ["..."], "copyrightAndTrademarkInfo": "...", "licenseTerms": "...", "icon": "icon-300.png", "screenshots": [{"file": "screenshots/01-visual-explain.png", "caption": "..."}]}`.
+    Required: `schema_version`, `language`, `description`, `features`, `icon`,
+    `screenshots`; optional: `shortDescription`, `copyrightAndTrademarkInfo`,
+    `licenseTerms`, and `caption` in a screenshot entry (default `""`). Unknown
+    keys (top level or in a screenshot entry) and a key given twice are
+    refused; the file is at most 1 MiB and must be a regular file, not a
+    symlink.
+  - *Text rules* (Microsoft's listing pages: "Add and edit Store listing info",
+    "Add additional information", "App screenshots, images, and trailers"):
+    `description` 1 to 10,000 characters and not blank; `shortDescription` at
+    most 1,000; `features` a list of 0 to 20 strings, each 1 to 200 characters,
+    not blank and not starting (after leading spaces) with a bullet character
+    (`-`, `*`, `•`), since the Store adds the bullets;
+    `copyrightAndTrademarkInfo` at most 200; `licenseTerms` at most 10,000;
+    captions at most 200. Every text value is plain text: no character of
+    Unicode category Cc (control), Cf (format, such as U+202E, U+200B, U+FEFF,
+    U+00AD and the U+E0000 tag characters), Cs (surrogate), Co (private use),
+    Cn (unassigned, per the running Python's Unicode database), Zl or Zp
+    (U+2028, U+2029), and no variation selector (U+FE00 to U+FE0F, U+E0100 to
+    U+E01EF), except `\n` in `description`, `shortDescription` and
+    `licenseTerms`; no HTML (`<` followed by a letter, `/`, `!` or `?`); and no
+    URL (`http://`, `https://`, `www.`, any letter case). The HTML and URL
+    rules run on the text as written and on its NFKC form, with the full stops
+    U+3002, U+FF0E and U+FF61 read as `.` (so `ｈｔｔｐｓ：／／`, `＜b＞` and
+    `www。x。com` are refused). Nothing is stripped: a value that breaks a rule
+    is refused, naming the field, the code point and its category, and the
+    character position. Counts are Python string lengths (code points).
+  - *Images*: `icon` and each screenshot `file` are relative paths inside the
+    listing file's folder: parts of letters, digits, `.`, `_` and `-` joined by
+    `/`, no part starting with `.` or `-` (so no `..`, no absolute path, no
+    backslash or drive letter), at most 255 characters. Each path part is
+    opened relative to its parent folder's descriptor (`os.open` with
+    `dir_fd`; on a platform without `dir_fd`, such as Windows, every part is
+    checked with `lstat` and the whole path opened): the part is checked with
+    `lstat` (a symlink anywhere is refused), folders are opened with
+    `O_DIRECTORY | O_NOFOLLOW` and must be the folder checked, and the file is
+    opened with `O_NOFOLLOW | O_NONBLOCK` and must be the regular file checked
+    (same device and inode), so a file, folder, symlink or FIFO put in its
+    place in between is refused. Where `dir_fd` is unavailable (Windows), each
+    part is checked with `lstat` (a symlink or a reparse point such as a
+    directory junction is refused) and the file opened must be the file checked
+    (same device and inode). The file is at most 50 MB (52,428,800 bytes),
+    and each file (by path and by device and inode) is used once.
+    `listing.json` is opened the same way from its folder. With the default
+    path, the listing folder, once every link is resolved, must be
+    `apps/desktop/store` of this repository itself
+    (`Store listing folder apps/desktop/store resolves to another folder; it must be apps/desktop/store inside this repository`). Each image must be a whole PNG: the PNG
+    signature, an `IHDR` first chunk with length 13 and a matching CRC, width
+    and height from 1 to 2^31-1, and the `IEND` chunk as the last 12 bytes.
+    The icon (`imageType` `Icon`, the 1:1 300 x 300 app tile icon) is exactly
+    300 x 300; each of the 1 to 10 screenshots (`imageType` `Screenshot`, the
+    desktop screenshot) is at least 1366 x 768 in landscape or 768 x 1366 in
+    portrait. Images are held in memory after validation, so the zip carries
+    exactly the checked bytes.
+  - *Submission edit* (in the copied submission's
+    `listings["en-us"].baseListing`): `description`, `features` and each
+    optional text field the file gives (`shortDescription`,
+    `copyrightAndTrademarkInfo`, `licenseTerms`) take the file's values; an
+    optional field the file leaves out keeps the copied value; `title`,
+    `keywords` and every other field stay as copied, and `releaseNotes` comes
+    from the release notes as before. In `images`, every existing entry whose
+    `imageType` is `Screenshot` or `Icon` gets `fileStatus: PendingDelete`
+    (keeping its `id`, `fileName` and other values); other image types (store
+    logos, promotional art, Xbox images) stay untouched. One entry per new image
+    is appended, screenshots in the file's order and then the icon:
+    `{"fileName": "listing/screenshot-NN.png" | "listing/icon.png", "fileStatus": "PendingUpload", "imageType": "Screenshot" | "Icon", "description": <caption or "">}`.
+    Zip names are generated by the script, never taken from the JSON.
+    Microsoft's image resource lists `fileStatus` values `None`,
+    `PendingUpload`, `Uploaded` and `PendingDelete`, and `fileName` is the
+    image's path relative to the zip root (Microsoft's C# submission sample
+    uses `img/screenshot.png`); StoreBroker's `-UpdateListings` documents the
+    same replacement ("deleting any existing screenshots along the way").
+  - *Bound to the commit*: after the release checks, the script lists
+    `apps/desktop/store` and each image subfolder at `<commit>` through the
+    GitHub contents API (`gh api repos/vgrippa/myflames/contents/apps/desktop/store?ref=<commit>`,
+    one call per folder) and compares the git blob SHA-1
+    (`sha1("blob <length>\0" + bytes)`) of `listing.json` and of every image
+    it read with the entry's `sha`; the entry must be of type `file`. A file
+    missing at the commit refuses
+    (`Store listing file apps/desktop/store/<path> is not committed at <commit>; commit the listing before the release`),
+    and a different blob refuses
+    (`Store listing file apps/desktop/store/<path> differs from the one committed at <commit> (blob <12 hex> here, <12 hex> committed)`),
+    as does a contents answer that is not a folder listing or an entry whose
+    `sha` is not 40 lowercase hex characters
+    (`unexpected GitHub contents response for <path> at <commit>`).
+  - *Messages*: a path or key that comes from the listing (or the `--listing`
+    path) is shown with only `A-Z`, `a-z`, `0-9`, `.`, `_`, `/` and `-`, any
+    other character as `?`, and at most 120 characters (300 for the listing
+    path); text values are never echoed, only their field, code point and
+    position.
+  - *Plan and record `listing` object*: `source` (the listing path, shown as
+    `apps/desktop/store/listing.json` for the default), `verified_at_commit`
+    (the commit the files were checked against), `schema_version`,
+    `language`, `text` (for each text field given: `chars` and `sha256` of its
+    UTF-8 text), `features` (`count` and the `sha256` of the compact JSON
+    array), and `images` (per image in upload order: `imageType`, `zip_name`,
+    `width`, `height`, `size`, `sha256`, and the caption's `chars` and
+    `sha256`). The listing text itself is never written to the plan or the
+    record. The plan's `submission_changes` also lists
+    `listings.en-us.baseListing.fields_from_listing` and
+    `listings.en-us.baseListing.images` (`existing_imageTypes`
+    `["Icon", "Screenshot"]`, `existing_fileStatus` `PendingDelete`, and the
+    appended entries without captions).
+  - *Not in the file*: support contact, website and privacy policy are not
+    submission API fields: Microsoft marks `supportContact`, `websiteUrl` and
+    `privacyPolicy` obsolete in the base listing resource (ignored if set), and
+    they are set on the Partner Center Properties page. `title` is the reserved
+    app name and stays as copied.
+- **Listing-only submission (`listing` subcommand).** Publishes listing text
+  and images without a new package (for example new screenshots between
+  releases). `--commit` (40 lowercase hex characters, else exit 2) must be on
+  `master` (the same `refs/heads/master` compare check as `submit`); no
+  release, tag, version, package download or WACK report is involved. The
+  listing is loaded and validated first, then bound to `<commit>` exactly as
+  in `submit`, all before `--out` is created and before any Store request.
+  `--dry-run` writes `<out>/plan.json` (`kind: "listing-only"`, `commit`,
+  `publish_mode`, the `listing` object and `submission_changes` with the
+  listing fields and images, `applicationPackages`, `releaseNotes` and
+  `notesForCertification` marked `unchanged`) without Store secrets or
+  requests. A real run reads the credentials, `GET`s the application and
+  refuses when a submission is pending
+  (`a pending submission <id> exists in Partner Center; finish or delete it there before a listing-only submission`;
+  there is no replace option), requires the last published submission with an
+  `en-us` `baseListing` (no package version check), creates a submission (a
+  copy of the last published one), applies the listing (the same edit as
+  `submit`: text fields, `Screenshot` and `Icon` images `PendingDelete`, new
+  images appended), leaves `applicationPackages`, `releaseNotes`,
+  `notesForCertification` and every other field as copied, sets
+  `targetPublishMode` only when `--publish-mode` is given (otherwise the
+  copied mode stays), `PUT`s, uploads a zip holding only the listing images
+  (`listing/screenshot-NN.png`, `listing/icon.png`), commits and polls like
+  `submit`, with the same draft cleanup before the commit and no `DELETE`
+  after it. It writes `<out>/store-listing-<first 12 hex of commit>.json`
+  (`kind: "listing-only"`, `commit`, `store_id`, `publish_mode` as set or as
+  copied, `listing`, `submission_id`, `status`, `status_details`,
+  `created_at`, `finished_at`; partial records carry `failed_step`, `error`
+  and `cleanup`).
 - **`status` subcommand.** Obtains a token, `GET`s the application and the
   pending submission's status (or last published submission when none is
   pending), prints status and status details (errors and warnings), and writes
@@ -1824,10 +1985,13 @@ so the client secret stays in reviewed stdlib code.
   workflow artifacts.
 - **Workflow (`.github/workflows/store-submit.yml`) and `microsoft-store`
   environment.** `name: Microsoft Store`, `on: workflow_dispatch` only, with
-  inputs `action` (`submit` | `status`, default `submit`), `version` (string,
-  required), `commit` (string, required for `submit`), `publish_mode` (`manual`
-  | `immediate`, default `manual`), `replace_pending` (boolean, default
-  `false`) and `dry_run` (boolean, default `false`). Uses
+  inputs `action` (`submit` | `listing` | `status`, default `submit`),
+  `version` (string, required; for `listing`, the label of the run and its
+  artifacts), `commit` (string, required for `submit` and `listing`),
+  `publish_mode` (`manual` | `immediate`, default `manual`, passed to both
+  `submit` and `listing`), `replace_pending` (boolean, default `false`;
+  `submit` only, and `listing` with it set exits 2) and `dry_run` (boolean,
+  default `false`). Uses
   `permissions: {contents: read, actions: read}`,
   `concurrency: {group: microsoft-store, cancel-in-progress: false}`,
   `actions/checkout` with `persist-credentials: false`, Python 3.14 via
@@ -1837,9 +2001,12 @@ so the client secret stays in reviewed stdlib code.
   shows the action, version, commit, publish mode, `replace pending` and
   `dry run` on the approval screen (display text only; the script validates
   the commit and version itself). `StoreSubmitWorkflowInvariantsTest` pins
-  these guards. Job `rehearse` (when `dry_run`;
-  requires `action=submit`) uses no environment and no Store secrets, runs
-  `submit --dry-run` and uploads only the `--out` folder's top-level `*.json`
+  these guards and runs each job's step with a recording `python3` to pin the
+  arguments of every action. Job `rehearse` (when `dry_run`; `action` must be
+  `submit` or `listing`) uses no environment and no Store secrets, runs
+  `submit ... --dry-run` or
+  `listing --commit "$STORE_COMMIT" --out "$out_dir" --publish-mode "$STORE_PUBLISH_MODE" --dry-run`
+  and uploads only the `--out` folder's top-level `*.json`
   files (`store-out/*.json`, never the downloaded package) as
   `store-plan-<version>`. Job `store` (when not `dry_run`) checks
   `github.repository == 'vgrippa/myflames' && github.ref == 'refs/heads/master'`,
@@ -1848,7 +2015,9 @@ so the client secret stays in reviewed stdlib code.
   admins cannot bypass, deployments only from branch `master`, holding secrets
   `MYFLAMES_STORE_TENANT_ID`, `MYFLAMES_STORE_CLIENT_ID` and
   `MYFLAMES_STORE_CLIENT_SECRET`), sets `timeout-minutes: 45`, passes the three
-  secrets and `GH_TOKEN: ${{ github.token }}` in `env`, and uploads only the
+  secrets and `GH_TOKEN: ${{ github.token }}` in `env`, runs `submit`,
+  `listing --commit "$STORE_COMMIT" --out "$out_dir" --publish-mode "$STORE_PUBLISH_MODE"`
+  or `status`, and uploads only the
   `--out` folder's top-level `*.json` files as `store-<action>-<version>` with
   `if: always()` (never the `.appx` or upload `.zip`).
 - **Automatic submission on release (`store` job in
@@ -1909,7 +2078,33 @@ so the client secret stays in reviewed stdlib code.
   never sent to the blob host; release notes within limit and ending with the
   release link; `--dry-run` makes zero Store requests and runs without secrets;
   `CommitFailed` exits 1 with codes; existing `--out` refused; bad commit or
-  version exits 2.
+  version exits 2. Listing tests build small fixture listings and PNGs in a
+  temporary folder (never the real `listing.json`; `run_cli` passes
+  `--listing` to the fixture) and cover each schema and text rule with good and
+  bad values, image paths (absolute, `..`, backslash, symlinked file or folder,
+  hard-linked or repeated file, folder, missing, over 50 MB), PNG parsing
+  (wrong signature, empty, truncated before or after `IHDR`, missing `IEND`,
+  bad `IHDR` CRC or type, zero or oversized dimensions), icon and screenshot
+  sizes in both orientations, the submission edit (fields set, optional fields
+  kept when absent, `Screenshot` and `Icon` images marked `PendingDelete` with
+  their `id`, other image types untouched, new entries in order), zip names and
+  validated bytes, the plan's `listing` object (digests, no listing text), and
+  refusal of a missing or bad listing before any `gh` or Store request; one
+  case per refused Unicode class (U+202E, U+200B, U+FEFF, U+00AD, U+E0041,
+  U+FE0F, U+E0100, U+E000, U+FFFF, U+2028, U+2029, U+0085, U+0080 to U+009F in
+  single-line fields, a lone surrogate) and per NFKC or markup form
+  (full-width `https://`, `＜b＞`, `www。x。com`, `<!-- -->`, `<?`); swaps made
+  by patching `os.open` just before the open (another regular file, a symlink
+  to a hard link of the same file for the image and for `listing.json`, a
+  symlinked folder holding hard links of the same files, a FIFO); the
+  255-character path cap; the symlinked default folder; the message alphabet;
+  the commit binding (matching, different blob, missing file or folder,
+  non-file entry, malformed answers, all before credentials and any Store
+  request, also in dry runs); and the `listing` subcommand (dry-run plan,
+  packages, release notes and certification notes untouched, the copied or
+  given publish mode, a zip of only the listing images, refusal when pending,
+  off `master` or on a binding mismatch, draft cleanup, usage errors) and the
+  workflow's arguments for every action.
 
 ### Release notes
 

@@ -10,9 +10,12 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
+import struct
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 import urllib.error
@@ -20,6 +23,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -68,6 +72,88 @@ def wack_report_xml(overall="PASS", fail_names=(), doctype=False):
         head + "<REPORT%s VERSION=\"10.0\"><REQUIREMENTS><REQUIREMENT NUMBER=\"1\">%s</REQUIREMENT>"
         "</REQUIREMENTS></REPORT>" % (overall_attr, "".join(tests))
     )
+
+
+def _png_chunk(kind, payload):
+    crc = zlib.crc32(kind + payload) & 0xFFFFFFFF
+    return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", crc)
+
+
+def png_bytes(width, height, payload=b""):
+    """A small PNG whose IHDR states width x height (signature, IHDR, one IDAT, IEND)."""
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00" + payload))
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+FIXTURE_LISTING = {
+    "schema_version": "store-listing-1.0",
+    "language": "en-us",
+    "shortDescription": "Fixture short description.",
+    "description": "Fixture description, first line.\nSecond line of the fixture description.",
+    "features": ["Fixture feature one", "Fixture feature two"],
+    "copyrightAndTrademarkInfo": "Copyright 2026 fixture owner",
+    "licenseTerms": "Fixture license terms.\nSecond line.",
+    "icon": "icon-300.png",
+    "screenshots": [
+        {"file": "screenshots/01-landscape.png", "caption": "Landscape fixture caption"},
+        {"file": "screenshots/02-portrait.png", "caption": ""},
+    ],
+}
+
+
+def fixture_images():
+    return {
+        "icon-300.png": png_bytes(300, 300, b"icon"),
+        "screenshots/01-landscape.png": png_bytes(1366, 768, b"landscape"),
+        "screenshots/02-portrait.png": png_bytes(768, 1366, b"portrait"),
+    }
+
+
+def git_blob(data):
+    return hashlib.sha1(b"blob %d\x00" % len(data) + data).hexdigest()
+
+
+def fixture_store_files():
+    """The bytes write_listing() puts in a folder by default, by path inside apps/desktop/store."""
+    files = dict(fixture_images())
+    files["listing.json"] = json.dumps(FIXTURE_LISTING, indent=2).encode("utf-8")
+    return files
+
+
+def store_files_in(folder):
+    """Every regular file below folder (no symlinks), by '/'-joined path relative to folder."""
+    files = {}
+    for root, dirs, names in os.walk(folder):
+        for name in names:
+            full = os.path.join(root, name)
+            if os.path.islink(full) or not os.path.isfile(full):
+                continue
+            rel = os.path.relpath(full, folder).replace(os.sep, "/")
+            with open(full, "rb") as handle:
+                files[rel] = handle.read()
+    return files
+
+
+def write_listing(folder, listing=None, images=None, raw=None):
+    """Write listing.json (or raw bytes) and the named images into folder; return the listing path."""
+    os.makedirs(folder, exist_ok=True)
+    for name, data in (fixture_images() if images is None else images).items():
+        path = os.path.join(folder, *name.split("/"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as handle:
+            handle.write(data)
+    listing_path = os.path.join(folder, "listing.json")
+    with open(listing_path, "wb") as handle:
+        if raw is not None:
+            handle.write(raw)
+        else:
+            handle.write(json.dumps(FIXTURE_LISTING if listing is None else listing, indent=2).encode("utf-8"))
+    return listing_path
 
 
 def _b64_content(text):
@@ -156,7 +242,13 @@ class FakeGitHub:
         wack_report=True,
         wack_symlink_target=None,
         wack_sha256="match",
+        store_files=None,
+        store_overrides=None,
     ):
+        # apps/desktop/store at the release commit: {path inside it: bytes}; overrides map a path
+        # to a committed blob sha, to None (not committed) or to a full contents entry dict.
+        self.store_files = store_files
+        self.store_overrides = dict(store_overrides or {})
         self.version = version
         self.commit = commit
         self.tag_commit = tag_commit
@@ -241,6 +333,14 @@ class FakeGitHub:
                     )
                 content = _b64_content(self.cert_notes)
                 return subprocess.CompletedProcess(["gh", *args], 0, stdout=json.dumps(content), stderr="")
+            listing_dir = re.fullmatch(
+                r"repos/vgrippa/myflames/contents/apps/desktop/store((?:/[A-Za-z0-9._-]+)*)\?ref=([0-9a-f]{40})",
+                endpoint,
+            )
+            if listing_dir:
+                if listing_dir.group(2) != self.commit:
+                    raise AssertionError("listing read at another commit: %s" % endpoint)
+                return self._store_folder(args, listing_dir.group(1).lstrip("/"))
             raise AssertionError("unexpected gh api endpoint: %s" % endpoint)
 
         if args[:2] == ["run", "download"]:
@@ -288,6 +388,37 @@ class FakeGitHub:
             return subprocess.CompletedProcess(["gh", *args], 0, stdout="", stderr="")
 
         raise AssertionError("unexpected gh command: %r" % (args,))
+
+    def _store_folder(self, args, folder):
+        files = fixture_store_files() if self.store_files is None else self.store_files
+        prefix = folder + "/" if folder else ""
+        entries = {}
+        for rel, data in files.items():
+            if not rel.startswith(prefix):
+                continue
+            rest = rel[len(prefix):]
+            name, sep, _ = rest.partition("/")
+            repo_path = "apps/desktop/store/" + prefix + name
+            if sep:
+                entries[name] = {"name": name, "path": repo_path, "sha": "d" * 40, "type": "dir"}
+            else:
+                entries[name] = {"name": name, "path": repo_path, "sha": git_blob(data), "size": len(data), "type": "file"}
+        for rel, value in self.store_overrides.items():
+            parent, _, name = rel.rpartition("/")
+            if parent != folder:
+                continue
+            if value is None:
+                entries.pop(name, None)
+            elif isinstance(value, dict):
+                entries[name] = value
+            else:
+                entries[name] = dict(entries.get(name, {"name": name, "type": "file"}), sha=value)
+        if not entries:
+            return subprocess.CompletedProcess(
+                ["gh", *args], 1, stdout=json.dumps({"message": "Not Found", "status": "404"}),
+                stderr="gh: Not Found (HTTP 404)",
+            )
+        return subprocess.CompletedProcess(["gh", *args], 0, stdout=json.dumps(list(entries.values())), stderr="")
 
 
 class FakeStoreTransport:
@@ -613,6 +744,7 @@ class StoreSubmitTestBase(unittest.TestCase):
         self.parent = tempfile.mkdtemp(prefix="store-submit-test-")
         self.addCleanup(shutil.rmtree, self.parent, True)
         self.out_dir = os.path.join(self.parent, "out")
+        self.listing_path = write_listing(os.path.join(self.parent, "store-listing-fixture"))
 
     def run_cli(
         self,
@@ -625,7 +757,19 @@ class StoreSubmitTestBase(unittest.TestCase):
         poll_interval=30,
         poll_timeout=1200,
         monotonic=None,
+        use_fixture_listing=True,
     ):
+        # The real apps/desktop/store/listing.json is not a test input: submit gets the fixture.
+        if use_fixture_listing and argv and argv[0] in ("submit", "listing") and "--listing" not in argv:
+            argv = list(argv) + ["--listing", self.listing_path]
+        # The fake release commit holds the listing folder this run reads.
+        if isinstance(gh, FakeGitHub) and gh.store_files is None and argv and argv[0] in ("submit", "listing"):
+            if "--listing" in argv:
+                folder = os.path.dirname(os.path.abspath(argv[argv.index("--listing") + 1]))
+            else:
+                folder = os.path.dirname(submit.default_listing_path())
+            if os.path.isdir(folder):
+                gh.store_files = store_files_in(folder)
         sleeps = []
         clock = [0.0]
 
@@ -725,7 +869,20 @@ class SubmitHappyPathTest(StoreSubmitTestBase):
         notes = put_body["listings"]["en-us"]["baseListing"]["releaseNotes"]
         self.assertLessEqual(len(notes), submit.MAX_RELEASE_NOTES_CHARS)
         self.assertTrue(notes.endswith("Full release notes: https://github.com/vgrippa/myflames/releases/tag/v3.7.1"))
-        self.assertEqual(len(put_body["listings"]["en-us"]["baseListing"]["images"]), 1)
+        base_listing = put_body["listings"]["en-us"]["baseListing"]
+        self.assertEqual(base_listing["title"], "myflames")
+        self.assertEqual(base_listing["description"], FIXTURE_LISTING["description"])
+        self.assertEqual(base_listing["features"], FIXTURE_LISTING["features"])
+        self.assertEqual(
+            [(i["fileName"], i["fileStatus"], i["imageType"]) for i in base_listing["images"]],
+            [
+                ("screen1.png", "PendingDelete", "Screenshot"),
+                ("listing/screenshot-01.png", "PendingUpload", "Screenshot"),
+                ("listing/screenshot-02.png", "PendingUpload", "Screenshot"),
+                ("listing/icon.png", "PendingUpload", "Icon"),
+            ],
+        )
+        self.assertEqual(base_listing["images"][0]["id"], "img-1")
         pkgs = put_body["applicationPackages"]
         self.assertEqual(len(pkgs), 2)
         self.assertEqual(pkgs[0]["fileStatus"], "PendingDelete")
@@ -759,11 +916,23 @@ class SubmitHappyPathTest(StoreSubmitTestBase):
                 self.assertEqual(lower_headers["content-md5"], expected_md5)
         self.assertEqual(len(block_id_lens), 1, "all Azure block IDs must have identical length")
 
-        # Verify uploaded zip contains only the .appx at the zip root with exact bytes.
+        # Verify the uploaded zip holds the .appx at the zip root and the listing images under listing/.
         uploaded_zip = store.reassemble_uploaded_zip()
+        images = fixture_images()
         with zipfile.ZipFile(io.BytesIO(uploaded_zip)) as archive:
-            self.assertEqual(archive.namelist(), ["myflames-3.7.1-windows-x64-store.appx"])
+            self.assertEqual(
+                archive.namelist(),
+                [
+                    "myflames-3.7.1-windows-x64-store.appx",
+                    "listing/screenshot-01.png",
+                    "listing/screenshot-02.png",
+                    "listing/icon.png",
+                ],
+            )
             self.assertEqual(archive.read("myflames-3.7.1-windows-x64-store.appx"), gh.appx_bytes)
+            self.assertEqual(archive.read("listing/screenshot-01.png"), images["screenshots/01-landscape.png"])
+            self.assertEqual(archive.read("listing/screenshot-02.png"), images["screenshots/02-portrait.png"])
+            self.assertEqual(archive.read("listing/icon.png"), images["icon-300.png"])
 
         # Verify output JSON and no stray zip in --out.
         out_json_path = os.path.join(self.out_dir, "store-submission-%s.json" % VERSION)
@@ -782,6 +951,11 @@ class SubmitHappyPathTest(StoreSubmitTestBase):
         self.assertEqual(record["package"]["file"], "myflames-3.7.1-windows-x64-store.appx")
         self.assertEqual(record["package"]["sha256"], hashlib.sha256(gh.appx_bytes).hexdigest())
         self.assertEqual(record["release_notes_chars"], len(notes))
+        self.assertEqual(record["listing"]["features"]["count"], 2)
+        self.assertEqual(
+            [image["zip_name"] for image in record["listing"]["images"]],
+            ["listing/screenshot-01.png", "listing/screenshot-02.png", "listing/icon.png"],
+        )
         self.assertIn("created_at", record)
         self.assertIn("finished_at", record)
 
@@ -2054,6 +2228,1056 @@ class SecurityGateFollowUpTest(StoreSubmitTestBase):
         self.assertEqual(submit._retry_delay(1, {"Retry-After": "٥"}), 2.0)
 
 
+def _listing(**changes):
+    """A copy of FIXTURE_LISTING with keys replaced; a value of None removes the key."""
+    listing = json.loads(json.dumps(FIXTURE_LISTING))
+    for key, value in changes.items():
+        if value is None:
+            listing.pop(key, None)
+        else:
+            listing[key] = value
+    return listing
+
+
+class StoreListingLoaderTest(unittest.TestCase):
+    """apps/desktop/store/listing.json: schema, Store text rules, image paths and PNG checks."""
+
+    def setUp(self):
+        self.parent = tempfile.mkdtemp(prefix="store-listing-test-")
+        self.addCleanup(shutil.rmtree, self.parent, True)
+        self.count = 0
+
+    def folder(self):
+        self.count += 1
+        return os.path.join(self.parent, "case-%03d" % self.count)
+
+    def load(self, listing=None, images=None, raw=None):
+        return submit.load_store_listing(write_listing(self.folder(), listing, images, raw))
+
+    def assertRefused(self, expected, listing=None, images=None, raw=None):
+        with self.assertRaises(submit.Refused) as ctx:
+            self.load(listing, images, raw)
+        message = str(ctx.exception)
+        self.assertIn(expected, message)
+        self.assertNotIn("\n", message)
+        return message
+
+    def test_fixture_loads_text_features_and_images_in_order(self):
+        listing = self.load()
+        self.assertEqual(
+            listing.text,
+            {
+                "description": FIXTURE_LISTING["description"],
+                "shortDescription": FIXTURE_LISTING["shortDescription"],
+                "copyrightAndTrademarkInfo": FIXTURE_LISTING["copyrightAndTrademarkInfo"],
+                "licenseTerms": FIXTURE_LISTING["licenseTerms"],
+            },
+        )
+        self.assertEqual(listing.features, tuple(FIXTURE_LISTING["features"]))
+        images = fixture_images()
+        self.assertEqual(
+            [(i.image_type, i.zip_name, i.width, i.height, i.caption) for i in listing.images],
+            [
+                ("Screenshot", "listing/screenshot-01.png", 1366, 768, "Landscape fixture caption"),
+                ("Screenshot", "listing/screenshot-02.png", 768, 1366, ""),
+                ("Icon", "listing/icon.png", 300, 300, ""),
+            ],
+        )
+        self.assertEqual(listing.images[0].data, images["screenshots/01-landscape.png"])
+        self.assertEqual(listing.images[2].sha256, hashlib.sha256(images["icon-300.png"]).hexdigest())
+
+    def test_optional_text_fields_may_be_absent_and_caption_defaults_to_empty(self):
+        listing = self.load(_listing(
+            shortDescription=None, copyrightAndTrademarkInfo=None, licenseTerms=None,
+            screenshots=[{"file": "screenshots/01-landscape.png"}],
+        ))
+        self.assertEqual(list(listing.text), ["description"])
+        self.assertEqual(listing.images[0].caption, "")
+        empty = self.load(_listing(shortDescription="", copyrightAndTrademarkInfo="", licenseTerms="", features=[]))
+        self.assertEqual(empty.text["shortDescription"], "")
+        self.assertEqual(empty.features, ())
+
+    def test_file_level_refusals(self):
+        missing = os.path.join(self.parent, "nowhere", "listing.json")
+        with self.assertRaises(submit.Refused) as ctx:
+            submit.load_store_listing(missing)
+        self.assertIn("not found; submit takes the Store listing from this file", str(ctx.exception))
+        self.assertRefused("is not valid JSON (line 1 column", raw=b"{not json")
+        self.assertRefused("is not UTF-8 text", raw=b'{"description": "\xff"}')
+        self.assertRefused("must be a JSON object", raw=b"[]")
+        self.assertRefused("repeats the key description", raw=b'{"description": "a", "description": "b"}')
+        self.assertRefused("is larger than 1048576 bytes", raw=b" " * (submit.MAX_LISTING_FILE_BYTES + 1))
+        # A symlinked listing file and a folder are refused.
+        real = write_listing(self.folder())
+        link = os.path.join(self.parent, "link-listing.json")
+        os.symlink(real, link)
+        for path in (link, os.path.dirname(real)):
+            with self.subTest(path=path):
+                with self.assertRaises(submit.Refused) as ctx:
+                    submit.load_store_listing(path)
+                self.assertIn("must be a regular file, not a symlink", str(ctx.exception))
+
+    def test_schema_keys_version_and_language(self):
+        self.assertRefused("unknown keys: supportContact", _listing(supportContact="x"))
+        self.assertRefused("unknown keys: title, websiteUrl", _listing(title="x", websiteUrl="y"))
+        for key in submit.LISTING_REQUIRED_KEYS:
+            with self.subTest(missing=key):
+                self.assertRefused("missing required keys: %s" % key, _listing(**{key: None}))
+        for bad in ("store-listing-1.1", "store-listing-1", 1):
+            with self.subTest(schema_version=bad):
+                self.assertRefused('schema_version must be "store-listing-1.0"', _listing(schema_version=bad))
+        for bad in ("en-US", "pt-br", ""):
+            with self.subTest(language=bad):
+                self.assertRefused('language must be "en-us"', _listing(language=bad))
+
+    def test_description_rules(self):
+        self.load(_listing(description="d" * 10000))
+        self.load(_listing(description="Multi\nline, a < b and a<3 and email-like text."))
+        cases = (
+            ("", "description has 0 characters; allowed 1 to 10000"),
+            ("d" * 10001, "description has 10001 characters; allowed 1 to 10000"),
+            ("   \n ", "description is blank"),
+            (5, "description must be a string"),
+            ("Bold <b>text</b>", "description has HTML markup at character 6"),
+            ("Close </p>", "description has HTML markup at character 7"),
+            ("See http://example.com", "description has a URL at character 5"),
+            ("See HTTPS://example.com", "description has a URL at character 5"),
+            ("See www.example.com", "description has a URL at character 5"),
+            ("Tab\there", "description has a character not allowed in Store text (U+0009, Cc, at character 4)"),
+            ("CR\r\nLF", "description has a character not allowed in Store text (U+000D, Cc, at character 3)"),
+            ("Del\x7f", "description has a character not allowed in Store text (U+007F, Cc, at character 4)"),
+            ("Next\x85line", "description has a character not allowed in Store text (U+0085, Cc, at character 5)"),
+            ("Nul\x00", "description has a character not allowed in Store text (U+0000, Cc, at character 4)"),
+        )
+        for value, expected in cases:
+            with self.subTest(value=value):
+                self.assertRefused(expected, _listing(description=value))
+
+    def test_short_description_copyright_and_license_rules(self):
+        self.load(_listing(shortDescription="s" * 1000, copyrightAndTrademarkInfo="c" * 200, licenseTerms="l" * 10000))
+        self.load(_listing(shortDescription="a\nb", licenseTerms="a\nb"))
+        cases = (
+            ("shortDescription", "s" * 1001, "shortDescription has 1001 characters; allowed 0 to 1000"),
+            ("shortDescription", "go to www.x.io", "shortDescription has a URL"),
+            ("shortDescription", "<i>x", "shortDescription has HTML markup"),
+            ("shortDescription", 1, "shortDescription must be a string"),
+            ("copyrightAndTrademarkInfo", "c" * 201, "copyrightAndTrademarkInfo has 201 characters; allowed 0 to 200"),
+            ("copyrightAndTrademarkInfo", "a\nb", "copyrightAndTrademarkInfo has a character not allowed in Store text (U+000A, Cc"),
+            ("licenseTerms", "l" * 10001, "licenseTerms has 10001 characters; allowed 0 to 10000"),
+            ("licenseTerms", "https://example.com/terms", "licenseTerms has a URL"),
+            ("licenseTerms", "a\tb", "licenseTerms has a character not allowed in Store text (U+0009, Cc"),
+        )
+        for key, value, expected in cases:
+            with self.subTest(key=key, value=value[:20] if isinstance(value, str) else value):
+                self.assertRefused(expected, _listing(**{key: value}))
+
+    def test_features_rules(self):
+        self.load(_listing(features=["f%02d %s" % (i, "x" * 190) for i in range(20)]))
+        self.load(_listing(features=["Plain - dash inside", "Stars * inside", "f" * 200]))
+        cases = (
+            ("not a list", "features must be a list of strings"),
+            (["f"] * 21, "features has 21 entries; allowed 0 to 20"),
+            (["ok", 3], "features[1] must be a string"),
+            ([""], "features[0] has 0 characters; allowed 1 to 200"),
+            (["  "], "features[0] is blank"),
+            (["f" * 201], "features[0] has 201 characters; allowed 1 to 200"),
+            (["- Dash bullet"], "features[0] starts with a bullet character; the Store adds the bullets"),
+            (["ok", "* Star bullet"], "features[1] starts with a bullet character"),
+            (["\u2022 Dot bullet"], "features[0] starts with a bullet character"),
+            (["  - Indented bullet"], "features[0] starts with a bullet character"),
+            (["Two\nlines"], "features[0] has a character not allowed in Store text (U+000A, Cc, at character 4)"),
+            (["<em>x</em>"], "features[0] has HTML markup at character 1"),
+            (["Docs at www.example.com"], "features[0] has a URL at character 9"),
+        )
+        for value, expected in cases:
+            with self.subTest(value=value if isinstance(value, str) else value[:2]):
+                self.assertRefused(expected, _listing(features=value))
+
+    def test_screenshot_entries(self):
+        images = fixture_images()
+        many = {}
+        entries = []
+        for index in range(11):
+            name = "screenshots/s%02d.png" % index
+            many[name] = png_bytes(1920, 1080, name.encode("ascii"))
+            entries.append({"file": name, "caption": "c" * 200})
+        many["icon-300.png"] = images["icon-300.png"]
+        loaded = self.load(_listing(screenshots=entries[:10]), images=many)
+        self.assertEqual(
+            [i.zip_name for i in loaded.images],
+            ["listing/screenshot-%02d.png" % n for n in range(1, 11)] + ["listing/icon.png"],
+        )
+        cases = (
+            ([], "screenshots has 0 entries; allowed 1 to 10"),
+            (entries, "screenshots has 11 entries; allowed 1 to 10"),
+            ({"file": "x"}, "screenshots must be a list"),
+            (["screenshots/s00.png"], "screenshots[0] must be an object with file and caption"),
+            ([{"file": "screenshots/s00.png", "alt": "x"}], "screenshots[0] has unknown keys: alt"),
+            ([{"caption": "x"}], "screenshots[0] has no file"),
+            ([{"file": "screenshots/s00.png", "caption": "c" * 201}],
+             "screenshots[0].caption has 201 characters; allowed 0 to 200"),
+            ([{"file": "screenshots/s00.png", "caption": "a\nb"}],
+             "screenshots[0].caption has a character not allowed in Store text (U+000A, Cc"),
+            ([{"file": "screenshots/s00.png", "caption": "see www.x.io"}], "screenshots[0].caption has a URL"),
+        )
+        for value, expected in cases:
+            with self.subTest(expected=expected):
+                self.assertRefused(expected, _listing(screenshots=value), images=many)
+
+    def test_image_paths_stay_inside_the_listing_folder(self):
+        not_plain = "is not a plain relative path inside the listing folder"
+        for bad in (
+            "/etc/icon-300.png", "../icon-300.png", "screenshots/../icon-300.png", "./icon-300.png",
+            ".icon.png", "-icon.png", "screenshots\\01-landscape.png", "C:/icon-300.png",
+            "screenshots//01-landscape.png", "screenshots/", "icon 300.png", "a" * 256,
+        ):
+            with self.subTest(icon=bad):
+                echoed = re.sub(r"[^A-Za-z0-9._/-]", "?", bad)[:120]
+                self.assertRefused("icon %s %s" % (echoed, not_plain), _listing(icon=bad))
+        self.assertRefused("icon must be a non-empty relative path", _listing(icon=""))
+        self.assertRefused("icon must be a non-empty relative path", _listing(icon=7))
+        self.assertRefused("icon missing.png not found", _listing(icon="missing.png"))
+        self.assertRefused("icon icon-300.png/x.png not found", _listing(icon="icon-300.png/x.png"))
+        self.assertRefused("screenshots[0].file screenshots is not a regular file",
+                           _listing(screenshots=[{"file": "screenshots"}]))
+
+    def test_symlinks_and_duplicates_refused(self):
+        folder = write_listing(self.folder())
+        base = os.path.dirname(folder)
+        os.symlink(os.path.join(base, "icon-300.png"), os.path.join(base, "icon-link.png"))
+        os.symlink(os.path.join(base, "screenshots"), os.path.join(base, "shots-link"))
+        os.link(os.path.join(base, "screenshots", "01-landscape.png"), os.path.join(base, "hard.png"))
+        cases = (
+            (_listing(icon="icon-link.png"), "icon icon-link.png is or passes through a symlink"),
+            (_listing(screenshots=[{"file": "shots-link/01-landscape.png"}]),
+             "screenshots[0].file shots-link/01-landscape.png is or passes through a symlink"),
+            (_listing(screenshots=[{"file": "screenshots/01-landscape.png"}, {"file": "screenshots/01-landscape.png"}]),
+             "screenshots[1].file screenshots/01-landscape.png is used more than once"),
+            (_listing(screenshots=[{"file": "screenshots/01-landscape.png"}, {"file": "hard.png"}]),
+             "screenshots[1].file hard.png is used more than once"),
+            (_listing(icon="screenshots/01-landscape.png"), "icon screenshots/01-landscape.png is used more than once"),
+        )
+        for listing, expected in cases:
+            with self.subTest(expected=expected):
+                with open(folder, "w", encoding="utf-8") as handle:
+                    json.dump(listing, handle)
+                with self.assertRaises(submit.Refused) as ctx:
+                    submit.load_store_listing(folder)
+                self.assertIn(expected, str(ctx.exception))
+
+    def test_image_over_50_mb_refused_before_reading(self):
+        folder = write_listing(self.folder())
+        big = os.path.join(os.path.dirname(folder), "big.png")
+        with open(big, "wb") as handle:
+            handle.truncate(submit.MAX_LISTING_IMAGE_BYTES + 1)
+        with open(folder, "w", encoding="utf-8") as handle:
+            json.dump(_listing(screenshots=[{"file": "big.png"}]), handle)
+        with self.assertRaises(submit.Refused) as ctx:
+            submit.load_store_listing(folder)
+        self.assertIn("screenshots[0].file big.png is 52428801 bytes; the Store takes at most 52428800", str(ctx.exception))
+
+    def test_png_parse_signature_truncation_and_header(self):
+        good = png_bytes(300, 300)
+        bad_crc = bytearray(good)
+        bad_crc[30] ^= 0xFF
+        not_ihdr = good[:12] + b"IHDX" + good[16:]
+        cases = (
+            (b"", "is not a PNG file (wrong signature)"),
+            (b"\xff\xd8\xff\xe0" + b"\x00" * 60, "is not a PNG file (wrong signature)"),
+            (b"GIF89a" + good[6:], "is not a PNG file (wrong signature)"),
+            (good[:8], "is a truncated PNG file"),
+            (good[:40], "is a truncated PNG file"),
+            (good[:-1], "is a truncated PNG file (no IEND chunk at the end)"),
+            (good[:-12], "is a truncated PNG file (no IEND chunk at the end)"),
+            (bytes(bad_crc), "has no valid PNG IHDR header"),
+            (not_ihdr, "has no valid PNG IHDR header"),
+            (png_bytes(0, 300), "has no valid PNG IHDR header"),
+            (png_bytes(300, 2 ** 31), "has no valid PNG IHDR header"),
+        )
+        for data, expected in cases:
+            with self.subTest(expected=expected, size=len(data)):
+                images = fixture_images()
+                images["icon-300.png"] = data
+                self.assertRefused("icon icon-300.png " + expected, images=images)
+
+    def test_icon_and_screenshot_dimensions(self):
+        for size, ok in (((300, 300), True), ((301, 300), False), ((300, 299), False), ((600, 600), False)):
+            with self.subTest(icon=size):
+                images = fixture_images()
+                images["icon-300.png"] = png_bytes(*size)
+                if ok:
+                    self.load(images=images)
+                else:
+                    self.assertRefused("icon icon-300.png is %dx%d; the Store icon must be 300x300" % size, images=images)
+        for size, ok in (
+            ((1366, 768), True), ((768, 1366), True), ((3840, 2160), True), ((2160, 3840), True),
+            ((1365, 768), False), ((1366, 767), False), ((767, 1366), False), ((768, 1365), False),
+            ((1366, 1366), True), ((5000, 700), False),
+        ):
+            with self.subTest(screenshot=size):
+                images = fixture_images()
+                images["screenshots/01-landscape.png"] = png_bytes(*size)
+                if ok:
+                    self.load(images=images)
+                else:
+                    self.assertRefused(
+                        "screenshots[0].file screenshots/01-landscape.png is %dx%d; screenshots must be at least "
+                        "1366x768 (landscape) or 768x1366 (portrait)" % size,
+                        images=images,
+                    )
+
+
+class ListingSubmissionEditTest(unittest.TestCase):
+    """The copied submission takes the listing text and replaces Screenshot and Icon images only."""
+
+    def setUp(self):
+        self.parent = tempfile.mkdtemp(prefix="store-listing-edit-")
+        self.addCleanup(shutil.rmtree, self.parent, True)
+        self.listing = submit.load_store_listing(write_listing(self.parent))
+
+    def _copied(self):
+        submission = _base_submission()
+        base = submission["listings"]["en-us"]["baseListing"]
+        base.update({
+            "shortDescription": "Old short",
+            "copyrightAndTrademarkInfo": "Old copyright",
+            "licenseTerms": "Old terms",
+            "features": ["Old feature"],
+            "keywords": ["mysql"],
+            "privacyPolicy": "",
+            "recommendedHardware": [],
+        })
+        base["images"] = [
+            {"fileName": "screen1.png", "fileStatus": "Uploaded", "id": "img-1", "description": "Old", "imageType": "Screenshot"},
+            {"fileName": "logo.png", "fileStatus": "Uploaded", "id": "img-2", "imageType": "Icon"},
+            {"fileName": "poster.png", "fileStatus": "Uploaded", "id": "img-3", "imageType": "StoreLogo9x16"},
+            {"fileName": "hero.png", "fileStatus": "Uploaded", "id": "img-4", "imageType": "PromotionalArt16x9"},
+            {"fileName": "xbox.png", "fileStatus": "Uploaded", "id": "img-5", "imageType": "XboxScreenshot"},
+            "not an image object",
+        ]
+        return submission
+
+    def _edit(self, submission, listing=None):
+        return submit.edit_submission(
+            submission, "myflames-3.7.1-windows-x64-store.appx", "New notes", "Cert notes", "manual",
+            self.listing if listing is None else listing,
+        )
+
+    def test_fields_set_others_kept_and_images_replaced_in_order(self):
+        copied = self._copied()
+        edited = self._edit(copied)
+        base = edited["listings"]["en-us"]["baseListing"]
+        self.assertEqual(base["description"], FIXTURE_LISTING["description"])
+        self.assertEqual(base["shortDescription"], FIXTURE_LISTING["shortDescription"])
+        self.assertEqual(base["features"], FIXTURE_LISTING["features"])
+        self.assertEqual(base["copyrightAndTrademarkInfo"], FIXTURE_LISTING["copyrightAndTrademarkInfo"])
+        self.assertEqual(base["licenseTerms"], FIXTURE_LISTING["licenseTerms"])
+        self.assertEqual(base["releaseNotes"], "New notes")
+        self.assertEqual(base["title"], "myflames")
+        self.assertEqual(base["keywords"], ["mysql"])
+        self.assertEqual(base["privacyPolicy"], "")
+        self.assertEqual(base["recommendedHardware"], [])
+        self.assertEqual(edited["applicationCategory"], "DeveloperTools")
+        self.assertEqual(
+            base["images"][:6],
+            [
+                {"fileName": "screen1.png", "fileStatus": "PendingDelete", "id": "img-1", "description": "Old", "imageType": "Screenshot"},
+                {"fileName": "logo.png", "fileStatus": "PendingDelete", "id": "img-2", "imageType": "Icon"},
+                {"fileName": "poster.png", "fileStatus": "Uploaded", "id": "img-3", "imageType": "StoreLogo9x16"},
+                {"fileName": "hero.png", "fileStatus": "Uploaded", "id": "img-4", "imageType": "PromotionalArt16x9"},
+                {"fileName": "xbox.png", "fileStatus": "Uploaded", "id": "img-5", "imageType": "XboxScreenshot"},
+                "not an image object",
+            ],
+        )
+        self.assertEqual(
+            base["images"][6:],
+            [
+                {"fileName": "listing/screenshot-01.png", "fileStatus": "PendingUpload", "imageType": "Screenshot",
+                 "description": "Landscape fixture caption"},
+                {"fileName": "listing/screenshot-02.png", "fileStatus": "PendingUpload", "imageType": "Screenshot",
+                 "description": ""},
+                {"fileName": "listing/icon.png", "fileStatus": "PendingUpload", "imageType": "Icon", "description": ""},
+            ],
+        )
+        # The copy given to edit_submission is not changed.
+        self.assertEqual(copied["listings"]["en-us"]["baseListing"]["images"][0]["fileStatus"], "Uploaded")
+
+    def test_optional_fields_absent_from_the_file_keep_the_copied_values(self):
+        folder = os.path.join(self.parent, "short")
+        listing = submit.load_store_listing(write_listing(
+            folder, _listing(shortDescription=None, copyrightAndTrademarkInfo=None, licenseTerms=None)
+        ))
+        base = self._edit(self._copied(), listing)["listings"]["en-us"]["baseListing"]
+        self.assertEqual(base["shortDescription"], "Old short")
+        self.assertEqual(base["copyrightAndTrademarkInfo"], "Old copyright")
+        self.assertEqual(base["licenseTerms"], "Old terms")
+        self.assertEqual(base["description"], FIXTURE_LISTING["description"])
+
+    def test_missing_or_invalid_images_array(self):
+        copied = self._copied()
+        del copied["listings"]["en-us"]["baseListing"]["images"]
+        base = self._edit(copied)["listings"]["en-us"]["baseListing"]
+        self.assertEqual([i["fileName"] for i in base["images"]],
+                         ["listing/screenshot-01.png", "listing/screenshot-02.png", "listing/icon.png"])
+        copied = self._copied()
+        copied["listings"]["en-us"]["baseListing"]["images"] = {"fileName": "x"}
+        with self.assertRaises(submit.Refused) as ctx:
+            self._edit(copied)
+        self.assertIn("copied submission en-us baseListing has invalid images", str(ctx.exception))
+
+    def test_zip_carries_validated_bytes_under_generated_names(self):
+        listing_path = os.path.join(self.parent, "listing.json")
+        listing = submit.load_store_listing(listing_path)
+        # Changing a file after validation does not change what is uploaded.
+        with open(os.path.join(self.parent, "icon-300.png"), "wb") as handle:
+            handle.write(b"changed after validation")
+        pkg = os.path.join(self.parent, "myflames-3.7.1-windows-x64-store.appx")
+        with open(pkg, "wb") as handle:
+            handle.write(_make_appx_bytes())
+        store = FakeStoreTransport()
+        client = submit.HttpClient(store, submit.Redactor(), sleep=lambda seconds: None)
+        submit.upload_package_zip(client, submit.Redactor(), SAS_URL, pkg, block_size=256, listing_images=listing.images)
+        with zipfile.ZipFile(io.BytesIO(store.reassemble_uploaded_zip())) as archive:
+            names = archive.namelist()
+            self.assertEqual(names, ["myflames-3.7.1-windows-x64-store.appx", "listing/screenshot-01.png",
+                                     "listing/screenshot-02.png", "listing/icon.png"])
+            self.assertEqual(archive.read("listing/icon.png"), fixture_images()["icon-300.png"])
+        for source_name in fixture_images():
+            self.assertNotIn(source_name, names)
+
+
+class ListingSubmitFlowTest(StoreSubmitTestBase):
+    """submit refuses a missing or bad listing before any request, and records the listing in the plan."""
+
+    def test_missing_listing_file_refused_before_any_request(self):
+        gh = FakeGitHub()
+        store = FakeStoreTransport()
+        missing = os.path.join(self.parent, "no-such-folder", "listing.json")
+        code, stdout, stderr, _ = self.run_cli(SUBMIT_ARGS + ["--out", self.out_dir, "--listing", missing], gh=gh, transport=store)
+        self.assertEqual(code, 1)
+        self.assertEqual(stderr.count("\n"), 1)
+        self.assertIn("refused: Store listing %s not found; submit takes the Store listing from this file" % missing, stderr)
+        self.assertEqual((gh.calls, store.requests), ([], []))
+        self.assertFalse(os.path.exists(self.out_dir))
+
+    def test_default_listing_path_is_the_repository_file(self):
+        self.assertEqual(submit.default_listing_path(), str(ROOT / "apps" / "desktop" / "store" / "listing.json"))
+        fake_repo = os.path.join(self.parent, "repo")
+        os.makedirs(fake_repo)
+        gh = FakeGitHub(store_files={})
+        store = FakeStoreTransport()
+        with mock.patch.object(submit, "REPO_ROOT", fake_repo):
+            code, _, stderr, _ = self.run_cli(
+                SUBMIT_ARGS + ["--out", self.out_dir, "--dry-run"], env={}, gh=gh, transport=store,
+                use_fixture_listing=False,
+            )
+        self.assertEqual(code, 1)
+        self.assertIn("refused: Store listing apps/desktop/store/listing.json not found", stderr)
+        self.assertEqual((gh.calls, store.requests), ([], []))
+        write_listing(os.path.join(fake_repo, "apps", "desktop", "store"))
+        with mock.patch.object(submit, "REPO_ROOT", fake_repo):
+            code, _, stderr, _ = self.run_cli(
+                SUBMIT_ARGS + ["--out", self.out_dir, "--dry-run"], env={}, gh=FakeGitHub(), transport=store,
+                use_fixture_listing=False,
+            )
+        self.assertEqual(code, 0, stderr)
+        plan = json.loads(Path(self.out_dir, "plan.json").read_text(encoding="utf-8"))
+        self.assertEqual(plan["listing"]["source"], "apps/desktop/store/listing.json")
+
+    def test_bad_listing_refused_before_any_request(self):
+        bad_images = fixture_images()
+        bad_images["icon-300.png"] = png_bytes(512, 512)
+        cases = (
+            ("bad text", _listing(description="<p>html</p>"), None, "description has HTML markup"),
+            ("bad feature", _listing(features=["- bullet"]), None, "features[0] starts with a bullet"),
+            ("bad icon", None, bad_images, "icon icon-300.png is 512x512"),
+            ("escaping path", _listing(icon="../icon-300.png"), None, "is not a plain relative path"),
+        )
+        for label, listing, images, expected in cases:
+            for dry_run in (False, True):
+                with self.subTest(label, dry_run=dry_run):
+                    folder = os.path.join(self.parent, "%s-%s" % (label.replace(" ", "-"), dry_run))
+                    path = write_listing(folder, listing, images)
+                    out_dir = os.path.join(folder, "out")
+                    gh = FakeGitHub()
+                    store = FakeStoreTransport()
+                    argv = SUBMIT_ARGS + ["--out", out_dir, "--listing", path] + (["--dry-run"] if dry_run else [])
+                    code, stdout, stderr, _ = self.run_cli(argv, gh=gh, transport=store)
+                    self.assertEqual(code, 1)
+                    self.assertTrue(stderr.startswith("refused: Store listing "), stderr)
+                    self.assertIn(expected, stderr)
+                    self.assertEqual(stderr.count("\n"), 1)
+                    self.assertEqual((gh.calls, store.requests), ([], []))
+                    self.assertFalse(os.path.exists(out_dir))
+
+    def test_dry_run_plan_listing_object_has_counts_and_digests_only(self):
+        code, stdout, stderr, _ = self.run_cli(
+            SUBMIT_ARGS + ["--out", self.out_dir, "--dry-run"], env={}, gh=FakeGitHub(), transport=FakeStoreTransport()
+        )
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("listing with 3 images", stdout)
+        plan_text = Path(self.out_dir, "plan.json").read_text(encoding="utf-8")
+        plan = json.loads(plan_text)
+        images = fixture_images()
+
+        def digest(text):
+            return {"chars": len(text), "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}
+
+        self.assertEqual(
+            plan["listing"],
+            {
+                "source": self.listing_path,
+                "verified_at_commit": COMMIT,
+                "schema_version": "store-listing-1.0",
+                "language": "en-us",
+                "text": {
+                    "description": digest(FIXTURE_LISTING["description"]),
+                    "shortDescription": digest(FIXTURE_LISTING["shortDescription"]),
+                    "copyrightAndTrademarkInfo": digest(FIXTURE_LISTING["copyrightAndTrademarkInfo"]),
+                    "licenseTerms": digest(FIXTURE_LISTING["licenseTerms"]),
+                },
+                "features": {
+                    "count": 2,
+                    "sha256": hashlib.sha256(
+                        json.dumps(FIXTURE_LISTING["features"], separators=(",", ":")).encode("utf-8")
+                    ).hexdigest(),
+                },
+                "images": [
+                    {"imageType": "Screenshot", "zip_name": "listing/screenshot-01.png", "width": 1366, "height": 768,
+                     "size": len(images["screenshots/01-landscape.png"]),
+                     "sha256": hashlib.sha256(images["screenshots/01-landscape.png"]).hexdigest(),
+                     "caption": digest("Landscape fixture caption")},
+                    {"imageType": "Screenshot", "zip_name": "listing/screenshot-02.png", "width": 768, "height": 1366,
+                     "size": len(images["screenshots/02-portrait.png"]),
+                     "sha256": hashlib.sha256(images["screenshots/02-portrait.png"]).hexdigest(),
+                     "caption": digest("")},
+                    {"imageType": "Icon", "zip_name": "listing/icon.png", "width": 300, "height": 300,
+                     "size": len(images["icon-300.png"]),
+                     "sha256": hashlib.sha256(images["icon-300.png"]).hexdigest(),
+                     "caption": digest("")},
+                ],
+            },
+        )
+        changes = plan["submission_changes"]
+        self.assertEqual(
+            changes["listings.en-us.baseListing.fields_from_listing"],
+            ["description", "shortDescription", "copyrightAndTrademarkInfo", "licenseTerms", "features"],
+        )
+        self.assertEqual(
+            changes["listings.en-us.baseListing.images"],
+            {
+                "existing_imageTypes": ["Icon", "Screenshot"],
+                "existing_fileStatus": "PendingDelete",
+                "append": [
+                    {"fileName": "listing/screenshot-01.png", "fileStatus": "PendingUpload", "imageType": "Screenshot"},
+                    {"fileName": "listing/screenshot-02.png", "fileStatus": "PendingUpload", "imageType": "Screenshot"},
+                    {"fileName": "listing/icon.png", "fileStatus": "PendingUpload", "imageType": "Icon"},
+                ],
+            },
+        )
+        # The listing text itself is not in the plan (the plan carries counts and digests).
+        for text in ("first line", "Fixture short", "Fixture feature one", "Copyright 2026", "Fixture license", "Landscape fixture"):
+            self.assertNotIn(text, plan_text)
+
+    def test_ten_screenshots_upload_in_file_order(self):
+        names = ["shots/z%02d.png" % (9 - n) for n in range(10)]
+        images = {name: png_bytes(1366, 768, name.encode("ascii")) for name in names}
+        images["icon-300.png"] = png_bytes(300, 300)
+        path = write_listing(
+            os.path.join(self.parent, "ten"),
+            _listing(screenshots=[{"file": name, "caption": "Shot %d" % n} for n, name in enumerate(names)]),
+            images,
+        )
+        store = FakeStoreTransport()
+        code, _, stderr, _ = self.run_cli(SUBMIT_ARGS + ["--out", self.out_dir, "--listing", path], gh=FakeGitHub(), transport=store)
+        self.assertEqual(code, 0, stderr)
+        appended = [i for i in store.put_submission_body["listings"]["en-us"]["baseListing"]["images"]
+                    if i["fileStatus"] == "PendingUpload"]
+        self.assertEqual([i["description"] for i in appended], ["Shot %d" % n for n in range(10)] + [""])
+        with zipfile.ZipFile(io.BytesIO(store.reassemble_uploaded_zip())) as archive:
+            for n, name in enumerate(names):
+                self.assertEqual(archive.read("listing/screenshot-%02d.png" % (n + 1)), images[name])
+            self.assertEqual(len(archive.namelist()), 12)
+
+
+def _swap_before_open(test, match, action):
+    """Patch store_submit.os.open: the first open whose (path, flags) match() runs action(flags) first."""
+    real_open = os.open
+    state = {"done": False}
+
+    def fake_open(path, flags, mode=0o777, *, dir_fd=None):
+        if not state["done"] and match(os.fspath(path), flags):
+            state["done"] = True
+            action(flags)
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    patcher = mock.patch.object(submit.os, "open", fake_open)
+    patcher.start()
+    test.addCleanup(patcher.stop)
+    return state
+
+
+def _file_open(name):
+    directory = getattr(os, "O_DIRECTORY", 0)
+    return lambda path, flags: os.path.basename(path) == name and not flags & directory
+
+
+class ListingTextClassesTest(unittest.TestCase):
+    """Unicode classes, NFKC forms and markup forms the listing text rules refuse."""
+
+    def setUp(self):
+        self.parent = tempfile.mkdtemp(prefix="store-listing-text-")
+        self.addCleanup(shutil.rmtree, self.parent, True)
+        self.count = 0
+
+    def load(self, listing=None, raw=None):
+        self.count += 1
+        return submit.load_store_listing(write_listing(os.path.join(self.parent, "c%03d" % self.count), listing, raw=raw))
+
+    def refused(self, expected, listing=None, raw=None):
+        with self.assertRaises(submit.Refused) as ctx:
+            self.load(listing, raw)
+        self.assertIn(expected, str(ctx.exception))
+
+    def test_one_case_per_refused_class(self):
+        not_allowed = "has a character not allowed in Store text"
+        cases = (
+            ("description", "a\u202eb", "description %s (U+202E, Cf, at character 2)" % not_allowed),
+            ("description", "a\u200bb", "description %s (U+200B, Cf, at character 2)" % not_allowed),
+            ("description", "\ufeffa", "description %s (U+FEFF, Cf, at character 1)" % not_allowed),
+            ("description", "soft\u00adhyphen", "description %s (U+00AD, Cf, at character 5)" % not_allowed),
+            ("description", "tag\U000E0041", "description %s (U+E0041, Cf, at character 4)" % not_allowed),
+            ("description", "heart\u2764\ufe0f", "description %s (U+FE0F, variation selector, at character 7)" % not_allowed),
+            ("description", "x\U000E0100", "description %s (U+E0100, variation selector, at character 2)" % not_allowed),
+            ("description", "pua\ue000", "description %s (U+E000, Co, at character 4)" % not_allowed),
+            ("description", "non\uffff", "description %s (U+FFFF, Cn, at character 4)" % not_allowed),
+            ("copyrightAndTrademarkInfo", "a\u2028b", "copyrightAndTrademarkInfo %s (U+2028, Zl, at character 2)" % not_allowed),
+            ("copyrightAndTrademarkInfo", "a\u2029b", "copyrightAndTrademarkInfo %s (U+2029, Zp, at character 2)" % not_allowed),
+            ("description", "a\u2028b", "description %s (U+2028, Zl, at character 2)" % not_allowed),
+            ("licenseTerms", "a\u2029b", "licenseTerms %s (U+2029, Zp, at character 2)" % not_allowed),
+            ("features", ["next\u0085line"], "features[0] %s (U+0085, Cc, at character 5)" % not_allowed),
+            ("description", "Visit \uff48\uff54\uff54\uff50\uff53\uff1a\uff0f\uff0fx",
+             "description has a URL in its NFKC form (character 7 of that form)"),
+            ("description", "\uff1cb\uff1ebold", "description has HTML markup in its NFKC form (character 1 of that form)"),
+            ("description", "www\u3002x\u3002com", "description has a URL in its NFKC form (character 1 of that form)"),
+            ("description", "<!-- -->", "description has HTML markup at character 1"),
+            ("description", "<?xml?>", "description has HTML markup at character 1"),
+        )
+        for key, value, expected in cases:
+            with self.subTest(expected=expected):
+                self.refused(expected, _listing(**{key: value}))
+        self.load(_listing(description="Caf\u00e9 \U0001F600, 3 < 4, em dash \u2014 and \u2764 kept.\nLine two."))
+
+    def test_lone_surrogate_is_refused_by_the_rule(self):
+        raw = json.dumps(_listing(description="a\ud800b")).encode("ascii")
+        self.refused("description has a character not allowed in Store text (U+D800, Cs, at character 2)", raw=raw)
+        raw = json.dumps(_listing(screenshots=[{"file": "screenshots/01-landscape.png", "caption": "\udc00"}])).encode("ascii")
+        self.refused("screenshots[0].caption has a character not allowed in Store text (U+DC00, Cs, at character 1)", raw=raw)
+
+    def test_c1_controls_in_single_line_fields(self):
+        for key, value, label in (
+            ("copyrightAndTrademarkInfo", "\x80", "copyrightAndTrademarkInfo"),
+            ("features", ["x\x9f"], "features[0]"),
+            ("screenshots", [{"file": "screenshots/01-landscape.png", "caption": "a\x85"}], "screenshots[0].caption"),
+        ):
+            with self.subTest(key=key):
+                code = (value if isinstance(value, str) else (value[0] if isinstance(value[0], str) else value[0]["caption"]))[-1]
+                self.refused("%s has a character not allowed in Store text (U+%04X, Cc" % (label, ord(code)), _listing(**{key: value}))
+
+
+class _ListingOpenGuards:
+    """The file opened is the file checked: no symlink, no swap, no FIFO (both ways of opening)."""
+
+    def setUp(self):
+        self.parent = tempfile.mkdtemp(prefix="store-listing-open-")
+        self.addCleanup(shutil.rmtree, self.parent, True)
+        self.path = write_listing(os.path.join(self.parent, "store"))
+        self.base = os.path.dirname(self.path)
+        self.icon = os.path.join(self.base, "icon-300.png")
+
+    def refused(self, expected):
+        with self.assertRaises(submit.Refused) as ctx:
+            submit.load_store_listing(self.path)
+        self.assertIn(expected, str(ctx.exception))
+
+    def test_image_replaced_just_before_open_is_refused(self):
+        def swap(flags):
+            other = os.path.join(self.base, "other.png")
+            with open(other, "wb") as handle:
+                handle.write(png_bytes(300, 300, b"another file"))
+            os.replace(other, self.icon)
+
+        state = _swap_before_open(self, _file_open("icon-300.png"), swap)
+        self.refused("Store listing icon icon-300.png changed while it was read")
+        self.assertTrue(state["done"])
+
+    def test_image_open_does_not_follow_a_symlink_to_the_same_file(self):
+        def swap(flags):
+            os.link(self.icon, os.path.join(self.base, "icon-keep.png"))
+            os.remove(self.icon)
+            os.symlink("icon-keep.png", self.icon)
+
+        _swap_before_open(self, _file_open("icon-300.png"), swap)
+        self.refused("Store listing icon icon-300.png cannot be read (")
+
+    def test_listing_open_does_not_follow_a_symlink_to_the_same_file(self):
+        def swap(flags):
+            os.link(self.path, os.path.join(self.base, "listing-keep.json"))
+            os.remove(self.path)
+            os.symlink("listing-keep.json", self.path)
+
+        _swap_before_open(self, _file_open("listing.json"), swap)
+        self.refused("Store listing %s cannot be read (" % self.path)
+
+    def test_screenshots_folder_that_is_a_symlink_is_refused(self):
+        shots = os.path.join(self.base, "screenshots")
+        elsewhere = os.path.join(self.parent, "elsewhere")
+        shutil.copytree(shots, elsewhere)
+        shutil.rmtree(shots)
+        os.symlink(elsewhere, shots)
+        with self.assertRaises(submit.Refused):
+            submit.load_store_listing(self.path)
+
+    def test_a_reparse_point_counts_as_a_symlink(self):
+        junction = types.SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_size=0,
+                                         st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        with self.assertRaises(submit._ListingFileProblem) as ctx:
+            submit._check_listing_entry(junction, False, 100)
+        self.assertEqual(ctx.exception.args[0], "symlink")
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs mkfifo")
+    def test_fifo_swapped_in_before_open_is_refused_without_blocking(self):
+        def swap(flags):
+            if not flags & os.O_NONBLOCK:
+                raise AssertionError("the image open would wait on a FIFO")
+            os.remove(self.icon)
+            os.mkfifo(self.icon)
+
+        _swap_before_open(self, _file_open("icon-300.png"), swap)
+        self.refused("Store listing icon icon-300.png changed while it was read")
+
+class ListingOpenGuardsTest(_ListingOpenGuards, unittest.TestCase):
+    """Opening part by part through dir_fd (macOS, Linux), plus the folder and path rules."""
+
+    def test_folder_swapped_for_a_symlink_before_open_is_refused(self):
+        shots = os.path.join(self.base, "screenshots")
+        other = os.path.join(self.base, "shots2")
+        os.makedirs(other)
+        for name in os.listdir(shots):
+            os.link(os.path.join(shots, name), os.path.join(other, name))
+
+        def swap(flags):
+            os.rename(shots, shots + "-old")
+            os.symlink("shots2", shots)
+
+        # Opening the folder part (or, path by path, the file below it) swaps the folder first.
+        state = _swap_before_open(self, lambda path, flags: path == "screenshots" or "/screenshots/" in path, swap)
+        with self.assertRaises(submit.Refused) as ctx:
+            submit.load_store_listing(self.path)
+        self.assertTrue(state["done"])
+        # The folder open refuses the symlink itself (ENOTDIR or ELOOP), not a later same-file check.
+        self.assertIn("Store listing screenshots[0].file screenshots/01-landscape.png ", str(ctx.exception))
+        self.assertNotIn("changed while it was read", str(ctx.exception))
+
+    def test_folder_replaced_by_another_folder_before_open_is_refused(self):
+        shots = os.path.join(self.base, "screenshots")
+        other = os.path.join(self.base, "shots2")
+        os.makedirs(other)
+        for name in os.listdir(shots):
+            os.link(os.path.join(shots, name), os.path.join(other, name))
+
+        def swap(flags):
+            os.rename(shots, shots + "-old")
+            os.rename(other, shots)
+
+        directory = getattr(os, "O_DIRECTORY", 0)
+        _swap_before_open(self, lambda path, flags: path == "screenshots" and bool(flags & directory), swap)
+        self.refused("Store listing screenshots[0].file screenshots/01-landscape.png changed while it was read")
+
+    def test_path_cap_is_255_characters(self):
+        for length, expected in ((256, "is not a plain relative path"), (255, "not found")):
+            with self.subTest(length=length):
+                path = "a" * 100 + "/" + "b" * 100 + "/" + "c" * (length - 202)
+                self.assertEqual(len(path), length)
+                with open(self.path, "w", encoding="utf-8") as handle:
+                    json.dump(_listing(icon=path), handle)
+                # Messages show at most 120 characters of a listing-controlled path.
+                self.refused("Store listing icon %s %s" % (path[:120], expected))
+
+    def test_default_folder_through_a_symlinked_parent_is_refused(self):
+        repo = os.path.join(self.parent, "repo")
+        elsewhere = os.path.join(self.parent, "elsewhere")
+        write_listing(os.path.join(elsewhere, "desktop", "store"))
+        os.makedirs(os.path.join(repo, "apps"))
+        os.symlink(os.path.join(elsewhere, "desktop"), os.path.join(repo, "apps", "desktop"))
+        with mock.patch.object(submit, "REPO_ROOT", repo):
+            with self.assertRaises(submit.Refused) as ctx:
+                submit.load_store_listing(submit.default_listing_path())
+        self.assertIn(
+            "Store listing folder apps/desktop/store resolves to another folder; "
+            "it must be apps/desktop/store inside this repository",
+            str(ctx.exception),
+        )
+        real = os.path.join(self.parent, "real")
+        write_listing(os.path.join(real, "apps", "desktop", "store"))
+        with mock.patch.object(submit, "REPO_ROOT", real):
+            self.assertEqual(submit.load_store_listing(submit.default_listing_path()).source, "apps/desktop/store/listing.json")
+
+    def test_messages_show_listing_paths_and_keys_with_a_safe_alphabet(self):
+        cases = (
+            (json.dumps(dict(FIXTURE_LISTING, **{"bad key\u202e\n": 1})).encode("utf-8"), "unknown keys: bad?key??"),
+            (json.dumps(_listing(icon="\u00edcone\u202e.png")).encode("utf-8"), "icon ?cone?.png is not a plain relative path"),
+            (b'{"dup\xc3\xa9": 1, "dup\xc3\xa9": 2}', "repeats the key dup?"),
+            (json.dumps(_listing(screenshots=[{"file": "screenshots/01-landscape.png", "x\"y": 1}])).encode("utf-8"),
+             "screenshots[0] has unknown keys: x?y"),
+        )
+        for raw, expected in cases:
+            with self.subTest(expected=expected):
+                with open(self.path, "wb") as handle:
+                    handle.write(raw)
+                self.refused(expected)
+        spaced = os.path.join(self.parent, "with space", "listing.json")
+        with self.assertRaises(submit.Refused) as ctx:
+            submit.load_store_listing(spaced)
+        self.assertIn("with?space/listing.json not found", str(ctx.exception))
+
+
+class ListingOpenGuardsWithoutDirFdTest(_ListingOpenGuards, unittest.TestCase):
+    """The same guards where the platform has no dir_fd (Windows): lstat per part, then the whole path."""
+
+    def setUp(self):
+        super().setUp()
+        # Windows: no dir_fd, no O_NOFOLLOW, no O_NONBLOCK.
+        for name, value in (("_LISTING_OPEN_BY_DIR_FD", False), ("_O_NOFOLLOW", 0), ("_O_NONBLOCK", 0)):
+            patcher = mock.patch.object(submit, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    # Without O_NOFOLLOW the guarantee is that the file read is the file checked: a symlink to
+    # the same file swapped in before the open reads that same file.
+    def test_image_open_does_not_follow_a_symlink_to_the_same_file(self):
+        def swap(flags):
+            os.link(self.icon, os.path.join(self.base, "icon-keep.png"))
+            os.remove(self.icon)
+            os.symlink("icon-keep.png", self.icon)
+
+        _swap_before_open(self, _file_open("icon-300.png"), swap)
+        submit.load_store_listing(self.path)
+
+    def test_listing_open_does_not_follow_a_symlink_to_the_same_file(self):
+        def swap(flags):
+            os.link(self.path, os.path.join(self.base, "listing-keep.json"))
+            os.remove(self.path)
+            os.symlink("listing-keep.json", self.path)
+
+        _swap_before_open(self, _file_open("listing.json"), swap)
+        submit.load_store_listing(self.path)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs mkfifo")
+    def test_fifo_swapped_in_before_open_is_refused_without_blocking(self):
+        # Without O_NONBLOCK an open would wait on a FIFO, so here the per-part lstat check is
+        # what refuses one: a FIFO in place of the file is never opened.
+        os.remove(self.icon)
+        os.mkfifo(self.icon)
+        self.refused("Store listing icon icon-300.png is not a regular file")
+
+
+class ListingCommitBindingTest(StoreSubmitTestBase):
+    """listing.json and every image must be the blobs committed at the release commit."""
+
+    def test_matching_files_are_read_at_the_release_commit(self):
+        gh = FakeGitHub()
+        code, _, stderr, _ = self.run_cli(SUBMIT_ARGS + ["--out", self.out_dir, "--dry-run"], env={}, gh=gh,
+                                          transport=FakeStoreTransport())
+        self.assertEqual(code, 0, stderr)
+        contents = [call[1] for call in gh.calls if call[0] == "api" and "/contents/apps/desktop/store" in call[1]
+                    and "notes-for-certification" not in call[1]]
+        self.assertEqual(contents, [
+            "repos/vgrippa/myflames/contents/apps/desktop/store?ref=%s" % COMMIT,
+            "repos/vgrippa/myflames/contents/apps/desktop/store/screenshots?ref=%s" % COMMIT,
+        ])
+
+    def test_mismatch_or_missing_refused_before_credentials_and_any_store_request(self):
+        files = fixture_store_files()
+        portrait = git_blob(files["screenshots/02-portrait.png"])
+        cases = (
+            ({"screenshots/02-portrait.png": "0" * 40},
+             "Store listing file apps/desktop/store/screenshots/02-portrait.png differs from the one committed at %s "
+             "(blob %s here, 000000000000 committed)" % (COMMIT, portrait[:12])),
+            ({"listing.json": "1" * 40}, "Store listing file apps/desktop/store/listing.json differs from the one committed at"),
+            ({"icon-300.png": None},
+             "Store listing file apps/desktop/store/icon-300.png is not committed at %s; commit the listing before the release" % COMMIT),
+            ({"screenshots/01-landscape.png": None, "screenshots/02-portrait.png": None},
+             "Store listing file apps/desktop/store/screenshots/01-landscape.png is not committed at"),
+            ({"icon-300.png": {"name": "icon-300.png", "type": "symlink", "sha": git_blob(files["icon-300.png"])}},
+             "Store listing file apps/desktop/store/icon-300.png differs from the one committed at"),
+            ({"icon-300.png": {"name": "icon-300.png", "type": "file", "sha": "XYZ"}},
+             "unexpected GitHub contents response for apps/desktop/store/icon-300.png at %s" % COMMIT),
+        )
+        for overrides, expected in cases:
+            for dry_run in (False, True):
+                with self.subTest(expected=expected[:60], dry_run=dry_run):
+                    out_dir = os.path.join(self.parent, "bind-%d-%s" % (len(expected), dry_run))
+                    gh = FakeGitHub(store_overrides=overrides)
+                    store = FakeStoreTransport()
+                    argv = SUBMIT_ARGS + ["--out", out_dir] + (["--dry-run"] if dry_run else [])
+                    code, _, stderr, _ = self.run_cli(argv, env={}, gh=gh, transport=store)
+                    self.assertEqual(code, 1)
+                    self.assertIn("refused: " + expected, stderr)
+                    self.assertEqual(stderr.count("\n"), 1)
+                    self.assertEqual((store.requests, gh.downloads), ([], []))
+                    self.assertFalse(os.path.exists(out_dir))
+
+    def test_contents_answer_must_be_a_folder_listing(self):
+        for answer, expected in (
+            ({"type": "file", "name": "store"}, "unexpected GitHub contents response for apps/desktop/store at %s (not a folder)" % COMMIT),
+            ([{"sha": "a" * 40}], "unexpected GitHub contents response for apps/desktop/store at %s" % COMMIT),
+        ):
+            with self.subTest(expected=expected):
+                gh = FakeGitHub(store_files=fixture_store_files())
+
+                def odd_gh(args, gh=gh, answer=answer):
+                    if args[:2] == ["api", "repos/vgrippa/myflames/contents/apps/desktop/store?ref=%s" % COMMIT]:
+                        return subprocess.CompletedProcess(["gh", *args], 0, stdout=json.dumps(answer), stderr="")
+                    return gh(args)
+
+                out_dir = os.path.join(self.parent, "odd-%d" % len(expected))
+                store = FakeStoreTransport()
+                code, _, stderr, _ = self.run_cli(SUBMIT_ARGS + ["--out", out_dir], env={}, gh=odd_gh, transport=store)
+                self.assertEqual(code, 1)
+                self.assertIn(expected, stderr)
+                self.assertEqual(store.requests, [])
+
+
+LISTING_ARGS = ["listing", "--commit", COMMIT]
+
+
+class ListingOnlySubmissionTest(StoreSubmitTestBase):
+    """store_submit.py listing: the listing changes, packages and notes stay as published."""
+
+    def test_dry_run_plan_is_listing_only_and_makes_no_store_request(self):
+        for extra, mode in (([], "as copied from the last published submission"), (["--publish-mode", "immediate"], "Immediate")):
+            with self.subTest(mode=mode):
+                out_dir = os.path.join(self.parent, "plan-%s" % mode[:2])
+                gh = FakeGitHub()
+                store = FakeStoreTransport()
+                code, stdout, stderr, _ = self.run_cli(LISTING_ARGS + ["--out", out_dir, "--dry-run"] + extra,
+                                                       env={}, gh=gh, transport=store)
+                self.assertEqual(code, 0, stderr)
+                self.assertIn("listing-only, 3 images", stdout)
+                self.assertEqual(store.requests, [])
+                self.assertEqual(gh.downloads, [])
+                endpoints = [call[1] for call in gh.calls]
+                self.assertFalse(any("releases/tags" in e or "actions/workflows" in e or "package.json" in e
+                                     or "release-notes" in e or "notes-for-certification" in e for e in endpoints))
+                self.assertIn("repos/vgrippa/myflames/compare/%s...%s" % (COMMIT, MASTER_SHA), endpoints)
+                plan = json.loads(Path(out_dir, "plan.json").read_text(encoding="utf-8"))
+                self.assertEqual(plan["kind"], "listing-only")
+                self.assertEqual(plan["commit"], COMMIT)
+                self.assertEqual(plan["publish_mode"], mode)
+                self.assertEqual(plan["listing"]["verified_at_commit"], COMMIT)
+                self.assertEqual([i["zip_name"] for i in plan["listing"]["images"]],
+                                 ["listing/screenshot-01.png", "listing/screenshot-02.png", "listing/icon.png"])
+                changes = plan["submission_changes"]
+                self.assertEqual(changes["applicationPackages"], "unchanged")
+                self.assertEqual(changes["listings.en-us.baseListing.releaseNotes"], "unchanged")
+                self.assertEqual(changes["notesForCertification"], "unchanged")
+                self.assertEqual(changes["targetPublishMode"], mode)
+                self.assertEqual(changes["listings.en-us.baseListing.images"]["existing_fileStatus"], "PendingDelete")
+                self.assertNotIn("release_notes", plan)
+                self.assertNotIn("package", plan)
+
+    def test_submission_changes_only_the_listing_and_uploads_only_its_images(self):
+        gh = FakeGitHub()
+        store = FakeStoreTransport(last_published_version="9.9.9.0")
+        code, stdout, stderr, _ = self.run_cli(LISTING_ARGS + ["--out", self.out_dir], gh=gh, transport=store)
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("in certification; Microsoft emails the result", stdout)
+        self.assertEqual(gh.downloads, [])
+        copied = _base_submission(sub_id="200", pkg_version="9.9.9.0")
+        put = store.put_submission_body
+        self.assertEqual(put["applicationPackages"], copied["applicationPackages"])
+        self.assertEqual(put["notesForCertification"], "Previous notes")
+        self.assertEqual(put["targetPublishMode"], "Manual")
+        base = put["listings"]["en-us"]["baseListing"]
+        self.assertEqual(base["releaseNotes"], "Old release notes")
+        self.assertEqual(base["description"], FIXTURE_LISTING["description"])
+        self.assertEqual(base["features"], FIXTURE_LISTING["features"])
+        self.assertEqual(
+            [(i["fileName"], i["fileStatus"]) for i in base["images"]],
+            [("screen1.png", "PendingDelete"), ("listing/screenshot-01.png", "PendingUpload"),
+             ("listing/screenshot-02.png", "PendingUpload"), ("listing/icon.png", "PendingUpload")],
+        )
+        for key in copied:
+            if key not in ("listings", "applicationPackages", "notesForCertification", "targetPublishMode"):
+                self.assertEqual(put[key], copied[key], key)
+        images = fixture_images()
+        with zipfile.ZipFile(io.BytesIO(store.reassemble_uploaded_zip())) as archive:
+            self.assertEqual(archive.namelist(), ["listing/screenshot-01.png", "listing/screenshot-02.png", "listing/icon.png"])
+            self.assertEqual(archive.read("listing/icon.png"), images["icon-300.png"])
+        self.assertIn(COMMIT_KEY, _api_calls(store))
+        record = json.loads(Path(self.out_dir, "store-listing-%s.json" % COMMIT[:12]).read_text(encoding="utf-8"))
+        self.assertEqual(record["kind"], "listing-only")
+        self.assertEqual(record["commit"], COMMIT)
+        self.assertEqual(record["publish_mode"], "Manual")
+        self.assertEqual(record["status"], "PreProcessing")
+        self.assertEqual(record["listing"]["verified_at_commit"], COMMIT)
+        self.assertNotIn("package", record)
+
+    def test_publish_mode_given_replaces_the_copied_one(self):
+        store = FakeStoreTransport()
+        code, _, stderr, _ = self.run_cli(LISTING_ARGS + ["--out", self.out_dir, "--publish-mode", "immediate"],
+                                          gh=FakeGitHub(), transport=store)
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(store.put_submission_body["targetPublishMode"], "Immediate")
+        record = json.loads(Path(self.out_dir, "store-listing-%s.json" % COMMIT[:12]).read_text(encoding="utf-8"))
+        self.assertEqual(record["publish_mode"], "Immediate")
+
+    def test_pending_submission_refused_without_any_change(self):
+        store = FakeStoreTransport(pending_id="199")
+        code, _, stderr, _ = self.run_cli(LISTING_ARGS + ["--out", self.out_dir], gh=FakeGitHub(), transport=store)
+        self.assertEqual(code, 1)
+        self.assertIn("refused: a pending submission 199 exists in Partner Center; finish or delete it there "
+                      "before a listing-only submission", stderr)
+        self.assertEqual([m for m, _ in _api_calls(store)], ["GET"])
+
+    def test_binding_mismatch_and_commit_off_master_refused_before_any_store_request(self):
+        cases = (
+            (FakeGitHub(store_overrides={"icon-300.png": "2" * 40}),
+             "Store listing file apps/desktop/store/icon-300.png differs from the one committed at %s" % COMMIT),
+            (FakeGitHub(compare_status="diverged", merge_base=OTHER_COMMIT), "not on master"),
+        )
+        for gh, expected in cases:
+            with self.subTest(expected=expected):
+                out_dir = os.path.join(self.parent, "refused-%d" % len(expected))
+                store = FakeStoreTransport()
+                code, _, stderr, _ = self.run_cli(LISTING_ARGS + ["--out", out_dir], gh=gh, transport=store)
+                self.assertEqual(code, 1)
+                self.assertIn(expected, stderr)
+                self.assertEqual(store.requests, [])
+                self.assertFalse(os.path.exists(out_dir))
+
+    def test_upload_failure_deletes_the_run_submission(self):
+        blob_err = submit.HttpResponse(403, {"Content-Type": "text/plain"}, b"denied")
+        store = FakeStoreTransport(blob_error=blob_err)
+        code, _, stderr, _ = self.run_cli(LISTING_ARGS + ["--out", self.out_dir], gh=FakeGitHub(), transport=store)
+        self.assertEqual(code, 1)
+        self.assertIn(DELETE_OWN_KEY, _api_calls(store))
+        record = json.loads(Path(self.out_dir, "store-listing-%s.json" % COMMIT[:12]).read_text(encoding="utf-8"))
+        self.assertEqual((record["kind"], record["failed_step"], record["cleanup"]), ("listing-only", "upload", "deleted"))
+
+    def test_usage_errors_exit_2(self):
+        for argv in (["listing", "--commit", "abc", "--out", self.out_dir], ["listing", "--out", self.out_dir],
+                     ["listing", "--commit", COMMIT, "--out", self.out_dir, "--replace-pending"],
+                     ["listing", "--commit", COMMIT, "--out", self.out_dir, "--version", VERSION]):
+            with self.subTest(argv=argv):
+                gh = FakeGitHub()
+                with contextlib.redirect_stderr(io.StringIO()):
+                    code, _, _, _ = self.run_cli(argv, gh=gh, transport=FakeStoreTransport())
+                self.assertEqual(code, 2)
+                self.assertEqual(gh.calls, [])
+
+
 class StoreSubmitWorkflowInvariantsTest(unittest.TestCase):
     """store-submit.yml holds the Store credential: its guards are pinned here."""
 
@@ -2208,6 +3432,53 @@ class StoreSubmitWorkflowInvariantsTest(unittest.TestCase):
         for path in paths:
             self.assertTrue(path.endswith("/store-out/*.json"), path)
 
+
+    def _run_store_step(self, job, action, publish_mode="manual", replace_pending="false"):
+        """Run the job's store_submit.py step with a python3 that records its argv."""
+        block = self._run_blocks(self._job_block(job))[-1]
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = os.path.join(tmp, "calls")
+            fake = os.path.join(tmp, "python3")
+            with open(fake, "w", encoding="utf-8") as handle:
+                handle.write('#!/bin/bash\nprintf "%s\\0" "$@" >> "$CALLS"\n')
+            os.chmod(fake, 0o755)
+            env = {"PATH": "%s:/usr/bin:/bin" % tmp, "CALLS": calls, "RUNNER_TEMP": tmp,
+                   "STORE_ACTION": action, "STORE_VERSION": VERSION, "STORE_COMMIT": COMMIT,
+                   "STORE_PUBLISH_MODE": publish_mode, "STORE_REPLACE_PENDING": replace_pending}
+            done = subprocess.run(["bash", "-c", block], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  universal_newlines=True)
+            argv = open(calls, encoding="utf-8").read().split("\0")[:-1] if os.path.exists(calls) else []
+            return done, [arg.replace(tmp, "$RUNNER_TEMP") for arg in argv]
+
+    def test_listing_action_runs_the_listing_subcommand(self):
+        listing = ["-I", "scripts/store_submit.py", "listing", "--commit", COMMIT,
+                   "--out", "$RUNNER_TEMP/store-out", "--publish-mode", "immediate"]
+        done, argv = self._run_store_step("rehearse", "listing", "immediate")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(argv, listing + ["--dry-run"])
+        done, argv = self._run_store_step("store", "listing", "immediate")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(argv, listing)
+        for job in ("rehearse", "store"):
+            with self.subTest(job=job):
+                done, argv = self._run_store_step(job, "listing", replace_pending="true")
+                self.assertEqual((done.returncode, argv), (2, []))
+                self.assertIn("replace_pending applies only to action=submit", done.stdout)
+        done, argv = self._run_store_step("rehearse", "status")
+        self.assertEqual((done.returncode, argv), (2, []))
+        done, argv = self._run_store_step("store", "submit")
+        self.assertEqual(argv, ["-I", "scripts/store_submit.py", "submit", "--commit", COMMIT, "--version", VERSION,
+                                "--out", "$RUNNER_TEMP/store-out", "--publish-mode", "manual"])
+
+    def test_action_choices(self):
+        start = self.lines.index("      action:")
+        options = []
+        for line in self.lines[start + 1:]:
+            if line.startswith("          - "):
+                options.append(line.strip()[2:])
+            elif options:
+                break
+        self.assertEqual(options, ["submit", "listing", "status"])
 
 if __name__ == "__main__":
     unittest.main()
