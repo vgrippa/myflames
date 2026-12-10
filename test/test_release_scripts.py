@@ -1071,6 +1071,99 @@ class DocsSyncWorkflowTest(unittest.TestCase):
         self.assertIn("persist-credentials: false", settings)
         self.assertNotIn("refs/tags/", release_job)
 
+    def store_job(self):
+        workflow = (REPO / ".github/workflows/docs-sync.yml").read_text(encoding="utf-8")
+        jobs = workflow.split("\njobs:\n", 1)[1]
+        return jobs.split("\n  store:\n", 1)[1]
+
+    def test_store_job_dispatches_only_published_final_releases_and_holds_no_secret(self):
+        job = self.store_job()
+        lines = [line.strip() for line in job.splitlines()]
+        self.assertIn("needs: release", lines)
+        self.assertIn("if: github.event_name == 'release' && !github.event.release.prerelease", lines)
+        permissions = job.split("    permissions:\n", 1)[1].split("\n    env:", 1)[0]
+        self.assertEqual(sorted(line.strip() for line in permissions.splitlines() if line.strip()),
+                         ["actions: write", "contents: read"])
+        self.assertNotIn("secrets.", job)
+        self.assertNotIn("environment:", job)
+        step = workflow_step(REPO / ".github/workflows/docs-sync.yml", "Submit the release to the Microsoft Store")
+        self.assertNotIn("${{", step)
+        self.assert_store_job_shape(job)
+
+    def assert_store_job_shape(self, job):
+        """The job holds actions: write: one shell step, no action, and only its two expressions."""
+        self.assertEqual(workflow_scan.expression_lines(job),
+                         ["GH_TOKEN: ${{ github.token }}", "TAG: ${{ github.event.release.tag_name }}"])
+        self.assertEqual(workflow_scan.run_key_count(job), 1)
+        self.assertNotIn("uses:", job)
+        self.assertNotIn("secrets.", job)
+
+    def test_store_job_shape_refuses_an_added_action_expression_or_script(self):
+        job = self.store_job()
+        mutants = (
+            job + "      - uses: some/action@v1\n",
+            job + '      - run: echo "${{ github.event.release.body }}"\n',
+            job + "      - uses: actions/checkout@v6\n      - run: python3 scripts/anything.py\n",
+        )
+        for mutant in mutants:
+            with self.subTest(mutant=mutant[-60:]):
+                with self.assertRaises(AssertionError):
+                    self.assert_store_job_shape(mutant)
+
+    def test_only_store_submit_names_an_environment_or_reads_a_secret(self):
+        # A tripwire: only store-submit.yml's store job may reach the Store credential.
+        for path in sorted((REPO / ".github" / "workflows").glob("*.yml")):
+            text = path.read_text(encoding="utf-8")
+            with self.subTest(workflow=path.name):
+                self.assertNotIn("pull_request_target", text)
+                environments = re.findall(r"(?m)^\s*environment\s*:\s*(\S.*)$", text)
+                secrets = re.findall(r"secrets\.[A-Za-z_]+", text)
+                if path.name == "store-submit.yml":
+                    self.assertEqual(environments, ["microsoft-store"])
+                    self.assertEqual(sorted(set(secrets)), ["secrets.MYFLAMES_STORE_CLIENT_ID",
+                                                            "secrets.MYFLAMES_STORE_CLIENT_SECRET",
+                                                            "secrets.MYFLAMES_STORE_TENANT_ID"])
+                else:
+                    self.assertEqual(environments, [])
+                    self.assertEqual(secrets, [])
+
+    def run_store_step(self, tag, sha):
+        script = workflow_step(REPO / ".github/workflows/docs-sync.yml", "Submit the release to the Microsoft Store")
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = Path(tmp) / "calls"
+            fake = Path(tmp) / "gh"
+            fake.write_text('#!/bin/bash\nprintf "%s\\0" "$@" >> "$CALLS"\nprintf "\\n" >> "$CALLS"\n'
+                            'if [ "$1" = api ]; then printf "%s\\n" "$FAKE_SHA"; fi\n', encoding="utf-8")
+            fake.chmod(0o755)
+            env = {"PATH": "%s:/usr/bin:/bin" % tmp, "TAG": tag, "GITHUB_SHA": sha, "CALLS": str(calls),
+                   "GITHUB_REPOSITORY": "vgrippa/myflames"}
+            done = subprocess.run(["bash", "-c", script], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  universal_newlines=True)
+            recorded = [line.split("\0")[:-1] for line in calls.read_text().splitlines()] if calls.exists() else []
+            return done, recorded
+
+    def test_store_step_dispatches_store_submit_on_master_with_immediate_publishing(self):
+        sha = "46044bd6d3a4a24707f60e979cf768666ac7ce6e"
+        done, calls = self.run_store_step("v3.7.2", sha)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(calls, [
+            ["workflow", "run", "store-submit.yml", "--repo", "vgrippa/myflames", "--ref", "master",
+             "-f", "action=submit", "-f", "version=3.7.2", "-f", "commit=" + sha, "-f", "publish_mode=immediate"],
+        ])
+
+    def test_store_step_refuses_anything_but_a_final_tag_and_a_full_commit(self):
+        sha = "46044bd6d3a4a24707f60e979cf768666ac7ce6e"
+        for tag in ("v3.7.2-rc.1", "v3.7.2+build", "3.7.2", "v3.7", "v3.7.2\nX", "refs/tags/v3.7.2", ""):
+            with self.subTest(tag=tag):
+                done, calls = self.run_store_step(tag, sha)
+                self.assertEqual(done.returncode, 1)
+                self.assertEqual(calls, [])
+        for answer in ("", "46044bd6", sha.upper(), sha + "\nx", "g" * 40):
+            with self.subTest(answer=answer):
+                done, calls = self.run_store_step("v3.7.2", answer)
+                self.assertEqual(done.returncode, 1)
+                self.assertEqual(calls, [])
+
     def run_tag_step(self, tag):
         script = workflow_step(REPO / ".github/workflows/docs-sync.yml", "Release tag")
         with tempfile.TemporaryDirectory() as tmp:
