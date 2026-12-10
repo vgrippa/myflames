@@ -8907,7 +8907,19 @@ mismatched). `ShellActionOutput` (`ShellOutput.tsx`) renders a collapsible
 **MySQL Shell output** block (or **MySQL Shell output (retained tail)** when
 `shell_output_truncated` or `shell_stderr_truncated` is true, naming which
 stream(s) exceeded 1 MiB and changing **Copy** to **Copy retained tail**; last
-400 lines / 120,000 characters displayed), and for `check_clusterset`
+400 lines / 120,000 characters displayed; on Windows (`WINDOWS` in `platform.ts`),
+`expectedNoteIndex` marks the first stderr line of a completed result with one note
+under it when that line follows the expected MySQL Shell line prefix rule in "MySQL
+Shell trust and TLS" (`isExpectedShellStderrLine`, with the prefix and the 512-character
+bound exported as constants that `test/shell-output-note-unit.mjs` compares with that
+sentence) and `shell_stderr_truncated` is not true: "Expected on Windows: MySQL Shell
+could not locate the shared ProgramData folder because myflames starts it without
+SystemDrive. This does not affect the action." MySQL Shell prints that line while it
+starts, before any connection, so it is always the first stderr line; a later matching
+line is server text (an error message can carry a line break and the prefix) and gets
+no note, and `LiveShellOutput` never shows the note. The line keeps its exact text, and
+the note, a muted row without the stderr tint, is presentation only: never part of
+**Copy**, `shell_stderr` or the audit), and for `check_clusterset`
 (`clusterSetStatusFromFacts`, `ClusterSetCheckSummary`) leads with a structured
 summary of Shell's ClusterSet status, cluster roles, statuses, replication
 status and GTID consistency from the backend's validated `verification.facts`.

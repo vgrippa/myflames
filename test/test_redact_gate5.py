@@ -26,17 +26,18 @@ class _MemoryAuditStore(object):
 
 
 def _best_cpu_time(fn, text, min_sample=0.05):
-    started = time.process_time()
+    # This thread's CPU time: process CPU time also counts the suite's other threads.
+    started = time.thread_time()
     fn(text)
-    probe = time.process_time() - started
+    probe = time.thread_time() - started
     reps = max(1, int(min_sample / max(probe, 1e-4)) + 1)
     best = float("inf")
     for _ in range(2):
         while True:
-            started = time.process_time()
+            started = time.thread_time()
             for _ in range(reps):
                 fn(text)
-            elapsed = time.process_time() - started
+            elapsed = time.thread_time() - started
             if elapsed >= min_sample or reps >= 100000:
                 break
             reps = max(reps * 2, int(min_sample / max(elapsed / reps, 1e-6)) + 1)
@@ -59,8 +60,11 @@ class TestGate5Fixes(TempHome):
                 s65 = make_stmt(65536, keyword)
                 t16 = _best_cpu_time(dbops.redact, s16)
                 t65 = _best_cpu_time(dbops.redact, s65)
-                self.assertLess(t16, 0.25, "%s 16384 took %.3fs" % (keyword, t16))
-                self.assertLess(t65, 1.0, "%s 65536 took %.3fs" % (keyword, t65))
+                # Absolute bounds leave room for slower CI runners (CPU time there is
+                # about 4.5 times a developer Mac's); the ratio check below is what catches a
+                # return to quadratic work (about 16 times for 4 times the text).
+                self.assertLess(t16, 0.5, "%s 16384 took %.3fs" % (keyword, t16))
+                self.assertLess(t65, 2.0, "%s 65536 took %.3fs" % (keyword, t65))
                 self.assertLess(t65, 8.0 * max(t16, 1e-4), "%s ratio %.2fx" % (keyword, t65 / max(t16, 1e-9)))
 
     def test_g5_2_rds_secret_argument_walk_stays_linear(self):
