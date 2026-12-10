@@ -1167,6 +1167,28 @@ def _lifecycle_list(value, label):
     return value
 
 
+def _lifecycle_folders(payload):
+    """The prepare request with its local folders as full paths.
+
+    A dump's output folder, a restore's dump folder and its staging folder
+    come from a text field or Browse. A relative one ("dumps", ".\\dumps",
+    "C:dumps", "\\dumps") would resolve against the backend's own working
+    folder (the app's resources folder in the packaged Windows app), so the
+    workspace refuses it here, before the connection, the plan or any file
+    is touched (lifecycle.full_folder_path). The clone's data directory
+    belongs to the recipient server's host and has its own check.
+    """
+    from . import lifecycle as lc
+    operation = payload.get("operation")
+    if operation not in ("dump", "restore"):
+        return payload
+    out = dict(payload)
+    out["directory"] = lc.full_folder_path(payload.get("directory"), required=operation == "dump")
+    if operation == "restore" and payload.get("staging_directory"):
+        out["staging_directory"] = lc.full_folder_path(payload["staging_directory"])
+    return out
+
+
 def _lifecycle_prepare(payload, options, workspace, passwords, audit=None):
     """A lifecycle-plan-1.0 for dump, restore or clone (reads only; MySQL Shell runs its dryRun)."""
     from . import lifecycle as lc
@@ -1213,6 +1235,10 @@ def _lifecycle_start(payload, workspace):
         raise ValueError("Choose dump, restore or clone.")
     if not isinstance(plan, dict) or plan.get("operation") != operation:
         raise ValueError("Send the plan the preflight returned for this operation.")
+    request = plan.get("request") if isinstance(plan.get("request"), dict) else {}
+    if any(request.get(key) and not lc.is_full_path(request[key]) for key in ("directory", "staging_directory")):
+        # A preflight always names full paths; anything else was not one.
+        raise ValueError(lc.FULL_PATH_MESSAGE)
     statements = plan.get("commands")
     if not isinstance(statements, list) or not 0 < len(statements) <= 20 or \
             any(not isinstance(text, str) or len(text) > 200000 for text in statements):
@@ -1482,11 +1508,13 @@ def _lifecycle_response(path, payload, workspace):
     if path == "/api/lifecycle/dump-info":
         if set(payload) - {"directory"}:
             raise ValueError("Dump folder facts accept only a directory.")
-        return lc.dump_info(payload.get("directory"))
+        return lc.dump_info(lc.full_folder_path(payload.get("directory"), required=False))
     if path == "/api/lifecycle/tools" and not isinstance(payload.get("connection"), dict):
         return _dump_tool_capabilities(lc.detect_tools(check_updates=payload.get("check_updates") is True))
     if path in ("/api/lifecycle/upgrade-check", "/api/lifecycle/prepare") and payload.get("config_path") is not None:
         raise ValueError("config_path is not accepted over HTTP.")
+    if path == "/api/lifecycle/prepare":
+        payload = _lifecycle_folders(payload)
     connection = payload.get("connection")
     if connection is not None and not isinstance(connection, dict):
         raise ValueError("connection must be an object.")

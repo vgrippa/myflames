@@ -122,6 +122,24 @@ test('Windows keeps ProgramData for OpenSSH and still drops keys outside the all
   assert.equal(env.USERPROFILE, path.join('C:\\desktop', 'backend-home'));
   assert.equal(backendEnvironment('C:\\desktop', { PATH: 'C:\\x' }, 'win32', none).ProgramData, undefined);
 });
+test('Windows passes the processor architecture names Python falls back to', () => {
+  const none = { readdirSync: () => { throw new Error('missing'); }, statSync: () => { throw new Error('missing'); } };
+  const env = backendEnvironment('C:\\desktop', {
+    PATH: 'C:\\x', PROCESSOR_ARCHITECTURE: 'x86', PROCESSOR_ARCHITEW6432: 'AMD64', PROCESSOR_IDENTIFIER: 'Intel64 Family 6',
+  }, 'win32', none);
+  assert.equal(env.PROCESSOR_ARCHITECTURE, 'x86');
+  assert.equal(env.PROCESSOR_ARCHITEW6432, 'AMD64');
+  assert.equal(env.PROCESSOR_IDENTIFIER, undefined);
+  assert.equal(backendEnvironment('C:\\desktop', { PATH: 'C:\\x', PROCESSOR_ARCHITECTURE: 'ARM64' }, 'win32', none)
+    .PROCESSOR_ARCHITECTURE, 'ARM64');
+  for (const dropped of ['', 'AMD64;calc', 'AMD 64', 'AMD64\n', 'A'.repeat(17), 'C:\\x']) {
+    assert.equal(backendEnvironment('C:\\desktop', { PATH: 'C:\\x', PROCESSOR_ARCHITECTURE: dropped }, 'win32', none)
+      .PROCESSOR_ARCHITECTURE, undefined, JSON.stringify(dropped));
+  }
+  assert.equal(backendEnvironment('/desktop', { PATH: '/usr/bin', PROCESSOR_ARCHITECTURE: 'AMD64' }, 'darwin', none)
+    .PROCESSOR_ARCHITECTURE, undefined);
+});
+
 test('Windows passes ProgramData only as a local drive path', () => {
   const none = { readdirSync: () => { throw new Error('missing'); }, statSync: () => { throw new Error('missing'); } };
   const programData = value => backendEnvironment('C:\\desktop', { PATH: 'C:\\x', ProgramData: value }, 'win32', none).ProgramData;

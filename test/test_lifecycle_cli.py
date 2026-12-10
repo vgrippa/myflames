@@ -783,6 +783,99 @@ class Endpoints(Isolated):
             self.assertNotIn(secret, text)
             self.assertIn('[redacted]', text)
 
+    NOT_FULL = ('dumps', './dumps', '.\\dumps', '../dumps', 'C:dumps', '\\dumps', 'sub/dumps', '~other/dumps')
+
+    def test_prepare_refuses_a_folder_that_is_not_a_full_path_before_anything_else_happens(self):
+        """The packaged Windows app runs from its own resources folder: "dumps", "C:dumps" and "\\dumps"
+        must never resolve there. Refused before the connection, the saved password, any plan or any file."""
+        for operation in ('dump', 'restore'):
+            for key in ('directory', 'staging_directory'):
+                if operation == 'dump' and key == 'staging_directory':
+                    continue
+                for value in self.NOT_FULL + ((5, ['x']) if key == 'directory' else ()):
+                    with self.subTest(operation=operation, key=key, value=value), \
+                            mock.patch.object(lc, '_connect', side_effect=AssertionError('connected')), \
+                            mock.patch.object(lc, '_absolute', side_effect=AssertionError('touched a path')), \
+                            mock.patch.object(lc, 'prepare_dump', side_effect=AssertionError('planned')), \
+                            mock.patch.object(lc, 'prepare_restore', side_effect=AssertionError('planned')), \
+                            mock.patch.object(self.workspace.store, 'connection_with_saved_password',
+                                              side_effect=AssertionError('read the saved password')):
+                        payload = {'operation': operation, 'connection': self.connection, 'directory': 'unused'}
+                        payload[key] = value
+                        if key == 'staging_directory':
+                            payload['directory'] = os.path.join(os.path.realpath(self.tmp.name), 'backup')
+                        with self.assertRaises(ValueError) as caught:
+                            self.call('/api/lifecycle/prepare', payload)
+                        self.assertEqual(str(caught.exception), 'Choose a full folder path, for example with Browse.')
+        # A dump without a folder gets the same answer (it used to resolve to the working folder).
+        with mock.patch.object(lc, '_connect', side_effect=AssertionError('connected')):
+            for value in ('', None):
+                with self.subTest(empty=value), self.assertRaises(ValueError) as caught:
+                    self.call('/api/lifecycle/prepare', {'operation': 'dump', 'connection': self.connection,
+                                                         'directory': value})
+                self.assertEqual(str(caught.exception), lc.FULL_PATH_MESSAGE)
+
+    def test_prepare_passes_a_full_path_on_and_a_restore_without_a_folder_keeps_its_own_message(self):
+        full = os.path.join(os.path.realpath(self.tmp.name), 'dumps')
+        for operation, name in (('dump', 'prepare_dump'), ('restore', 'prepare_restore')):
+            with self.subTest(operation=operation), mock.patch.object(lc, '_connect', return_value=ReplayConnection()), \
+                    mock.patch.object(lc, name, return_value=fake_plan(operation)) as prepare:
+                self.call('/api/lifecycle/prepare', {'operation': operation, 'connection': self.connection,
+                                                     'directory': full})
+            self.assertEqual(prepare.call_args[0][2], full)
+        with mock.patch.object(lc, '_connect', return_value=ReplayConnection()):
+            with self.assertRaisesRegex(lc.Refused, 'Choose a dump folder containing myflames-manifest.json'):
+                self.call('/api/lifecycle/prepare', {'operation': 'restore', 'connection': self.connection})
+
+    def test_a_tilde_is_the_real_home_never_the_backends_isolated_one(self):
+        """The desktop backend runs with an isolated HOME (a private folder inside the app's data):
+        "~/dumps" is the person's own folder (MYFLAMES_SSH_HOME, also the default dump folder's parent)."""
+        real = os.path.join(os.path.realpath(self.tmp.name), 'real-home')
+        isolated = os.path.join(os.path.realpath(self.tmp.name), 'isolated-home')
+        with mock.patch.dict(os.environ, {'MYFLAMES_SSH_HOME': real, 'HOME': isolated, 'USERPROFILE': isolated}), \
+                mock.patch.object(lc, '_connect', return_value=ReplayConnection()), \
+                mock.patch.object(lc, 'prepare_dump', return_value=fake_plan('dump')) as prepare:
+            for typed, expected in (('~/dumps', os.path.join(real, 'dumps')), ('~', real)):
+                self.call('/api/lifecycle/prepare', {'operation': 'dump', 'connection': self.connection,
+                                                     'directory': typed})
+                self.assertEqual(prepare.call_args[0][2], expected)
+        # dump-info reads the same folder.
+        with mock.patch.dict(os.environ, {'MYFLAMES_SSH_HOME': real, 'HOME': isolated}), \
+                mock.patch.object(lc, 'dump_info', return_value={}) as info:
+            self.call('/api/lifecycle/dump-info', {'directory': '~/dumps'})
+        info.assert_called_once_with(os.path.join(real, 'dumps'))
+
+    def test_dump_info_refuses_a_folder_that_is_not_a_full_path_without_reading_anything(self):
+        for value in self.NOT_FULL:
+            with self.subTest(value=value), mock.patch.object(lc, '_absolute', side_effect=AssertionError('touched')), \
+                    mock.patch.object(lc, 'dump_info', side_effect=AssertionError('read')):
+                with self.assertRaises(ValueError) as caught:
+                    self.call('/api/lifecycle/dump-info', {'directory': value})
+                self.assertEqual(str(caught.exception), lc.FULL_PATH_MESSAGE)
+        # No folder yet (a restore picks one later): the reader's own message.
+        for payload in ({}, {'directory': ''}):
+            with self.subTest(payload=payload), self.assertRaisesRegex(lc.Refused, 'Choose a dump folder'):
+                self.call('/api/lifecycle/dump-info', payload)
+
+    def test_start_refuses_a_plan_whose_folders_are_not_full_paths(self):
+        for key in ('directory', 'staging_directory'):
+            for value in ('dumps', 'C:dumps', '\\dumps', '~/dumps'):
+                plan = dict(fake_plan(), request={key: value})
+                with self.subTest(key=key, value=value), \
+                        mock.patch.object(lc, 'restore_job', side_effect=AssertionError('started')):
+                    with self.assertRaises(ValueError) as caught:
+                        self.call('/api/lifecycle/start', {'operation': 'restore', 'plan': plan,
+                                                           'connection': self.connection, 'confirmed': True,
+                                                           'typed_target': '127.0.0.1:3306'})
+                    self.assertEqual(str(caught.exception), lc.FULL_PATH_MESSAGE)
+        self.assertEqual(self.workspace.store.audit_records(), [])
+
+    def test_the_library_keeps_resolving_a_relative_folder_against_the_working_folder(self):
+        """Only the workspace entry points demand a full path: what lifecycle functions do with
+        a relative one (a script or a test calling them) is unchanged."""
+        self.assertEqual(lc._output_path('relative-dump'),
+                         os.path.join(os.path.realpath(os.getcwd()), 'relative-dump'))
+
     def test_http_config_path_is_rejected_before_connecting(self):
         for route in ('upgrade-check', 'prepare'):
             for value in ('/etc/passwd', '/home/user/my.cnf', [], ''):
@@ -868,11 +961,13 @@ class Endpoints(Isolated):
         self.assertNotIn(PASSWORD, str(caught.exception))
 
     def test_review_restore_endpoints_forward_staging_and_typed_acknowledgement(self):
+        backup, chosen = (os.path.join(os.path.realpath(self.tmp.name), name) for name in ('backup', 'chosen'))
         with mock.patch.object(lc, '_connect', return_value=ReplayConnection()), \
                 mock.patch.object(lc, 'prepare_restore', return_value=fake_plan()) as prepare:
             self.call('/api/lifecycle/prepare', {'operation': 'restore', 'connection': self.connection,
-                                                'directory': '/backup', 'staging_directory': '/chosen'})
-        self.assertEqual(prepare.call_args[1]['staging_directory'], '/chosen')
+                                                'directory': backup, 'staging_directory': chosen})
+        self.assertEqual(prepare.call_args[0][2], backup)
+        self.assertEqual(prepare.call_args[1]['staging_directory'], chosen)
         required = 'REPLACE mysql SYSTEM TABLES ON 127.0.0.1:3306'
         with mock.patch.object(lc, 'restore_job', return_value=finished_job('restore')) as make:
             result = self.call('/api/lifecycle/start', {'operation': 'restore', 'plan': fake_plan(),

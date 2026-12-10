@@ -41,6 +41,7 @@ import contextlib
 import copy
 import hashlib
 import json
+import ntpath
 import os
 import re
 import shlex
@@ -88,6 +89,13 @@ TUNNEL_CHECK_SECONDS = 2.0
 #: has stopped, for the KILL QUERY on its session before it fails; a KILL
 #: QUERY without an answer by then counts as not confirmed.
 TUNNEL_KILL_WAIT_SECONDS = 30.0
+#: The event line when KILL QUERY on the job's session is answered with the
+#: server's own "unknown thread id" after the identity guard passed
+#: (_session_already_ended).
+SESSION_ALREADY_ENDED = "The job's session on the server had already ended, so its statement is not running."
+#: The identity guard of the job's KILL QUERY refused: the new connection
+#: reached another server, so no KILL QUERY ran (_kill_query).
+KILL_OTHER_SERVER = "The new connection reached a different server than the job's, so no KILL QUERY was sent."
 DOC = 'https://dev.mysql.com/doc/refman/8.4/en/'
 SHELL_DOC = 'https://dev.mysql.com/doc/mysql-shell/9.6/en/mysql-shell-utilities-upgrade.html'
 # Intentionally limited metadata checks; dates verified in the versioned manual.
@@ -872,6 +880,9 @@ class LifecycleConnection(MySQLConnection):
         from .connector import _charset_guard_run_failed, _wrap_non_ascii_run
         flags = list(extra_flags or [])
         wire_sql, guard_meta = _wrap_non_ascii_run(sql, extra_flags=flags) if charset_guard else (sql, None)
+        # Acknowledgements of an identity guard in the caller's own packet
+        # (dbops.target_guarded_script): kept on a failure as guard_markers.
+        packet_markers = set(dbops.target_script_markers(wire_sql))
         if guard_meta and '--skip-reconnect' not in flags:
             flags.append('--skip-reconnect')
         argv = self._build_argv('', flags, defaults_path=defaults_path)[:-2]
@@ -909,11 +920,16 @@ class LifecycleConnection(MySQLConnection):
                      if retain_partial_stdout and _server_read_error(raw)
                      else ConnectorError(message))
             error.server_error_code = code
+            if packet_markers:
+                error.guard_markers = tuple(m for m in dbops.target_guard_markers(_client_text(proc.stdout))
+                                            if m in packet_markers)
             raise error
         from .connector import _client_text
         out_text = _client_text(proc.stdout)
         if guard_meta and guard_meta['markers']:
             out_text = dbops.strip_target_guard_markers(out_text, guard_meta['markers'])
+        if packet_markers:
+            out_text = dbops.strip_target_guard_markers(out_text, packet_markers)
         return out_text
 
 
@@ -1206,6 +1222,38 @@ def _require_shell_python_mode(argv):
         raise LifecycleError('MySQL Shell lifecycle invocations must pass --py; refusing to start.')
 
 
+def _session_already_ended(exc, connection_id, packet_lines):
+    """True when *exc* is the server's own answer that no session has
+    *connection_id*, given after the identity guard of the job's KILL QUERY
+    packet passed: ERROR 1094 (ER_NO_SUCH_THREAD, "Unknown thread id: N"), which
+    the session's end explains (the tool stopped and its connection closed
+    first, or the statement finished).
+
+    KILL QUERY <id> answers 1094 only when no thread has that id (MySQL
+    sql/sql_parse.cc kill_one_thread, MariaDB sql/sql_parse.cc kill_one_thread);
+    a session the account may not end is 1095 (ER_KILL_DENIED_ERROR), a
+    different case that stays "could not be confirmed", as does any client
+    error (2000-2999), a tunnel or time-limit failure and any other text.
+    The same standard as the Query editor's Stop (editor_session._send_kill):
+    every acknowledgement of the packet's guard is among exc.guard_markers (the
+    server compared the job's own identity, so the new connection reached the
+    job's server and the 1094 is that server's), the code is dbops.error_code
+    of the diagnostic without echoed SQL, and the text names this id (the
+    message carries it in every language). Without a guarded packet
+    (*packet_lines* is None: no usable identity) nothing is acknowledged, so a
+    1094 is never taken as the session's end.
+    """
+    if packet_lines is None or not isinstance(exc, ConnectorError):
+        return False
+    markers = getattr(packet_lines, 'markers', ())
+    if not markers or not all(marker in getattr(exc, 'guard_markers', ()) for marker in markers):
+        return False
+    diagnostic = dbops.target_error_text(exc)
+    if dbops.error_code(diagnostic) != 1094:
+        return False
+    return re.search(r'(?<![0-9])%d(?![0-9])' % connection_id, diagnostic) is not None
+
+
 class LifecycleJob(object):
     """LiveJob-style owner of one operation, child process group and bounded log.
 
@@ -1244,6 +1292,9 @@ class LifecycleJob(object):
         # have run, lost Group consent cannot prove the reviewed work unsent.
         self.tool_started = False
         self.connection_id = None
+        #: {'engine', 'identity'} of the server this job's connection reached
+        #: (bind_server), which binds its KILL QUERY to that same server.
+        self.target_server = None
         self.thread = None
         self.marker = 'myflames_job_' + self.id + ':'
         self._guard_marker = None
@@ -1439,21 +1490,51 @@ class LifecycleJob(object):
         if self.cancelled.is_set():
             raise LifecycleError('Cancelled; partial files or server changes may remain. Check the target before retrying.')
 
+    def bind_server(self, server):
+        """Remember the identity of the server this job's connection reached
+        (a read_server result), so that KILL QUERY on the job's session is
+        sent only to that server (_kill_packet). A job never bound still
+        cancels, with the bare statement."""
+        try:
+            self.target_server = {'engine': server['engine'], 'identity': dict(server['identity'])}
+        except (KeyError, TypeError, ValueError):
+            pass
+
+    def _kill_packet(self, connection_id):
+        """(script, packet_lines) for KILL QUERY *connection_id*: one packet
+        whose first statement compares the server's identity with the job's
+        (dbops.target_session_guard, the guard reviewed writes use), so a new
+        connection that a router or a failover sends to another server kills
+        nothing there. (statement, None) when the identity cannot be used
+        (never bound, a missing UUID, a host name the guard cannot compare):
+        the cancel is never skipped for that."""
+        statement = TAG + 'KILL QUERY %d' % connection_id
+        server = self.target_server
+        if server:
+            try:
+                guard = dbops.target_session_guard(server['engine'], server['identity'])
+                return dbops.target_guarded_script(guard, [statement], engine=server['engine'])
+            except (ValueError, KeyError, TypeError):
+                pass
+        return statement, None
+
     def _kill_query(self, connection_id=None):
         # Only the job-owned session identified on its own stdout. Never use
         # a saved processlist id supplied by a caller. This is cancellation of
         # an already authorized operation, not an arbitrary kill endpoint.
         # Shutdown passes the id it read before stopping the tool.
-        # Returns True once KILL QUERY ran, False when it could not be
-        # confirmed, None without a session to cancel.
+        # Returns True once KILL QUERY ran or the job's own server said the
+        # session had already ended (_session_already_ended), False when it
+        # could not be confirmed or the guard found another server, None
+        # without a session to cancel.
         connection_id = connection_id or self.connection_id
         if not connection_id:
             return None
+        script, packet_lines = self._kill_packet(connection_id)
         for attempt in (1, 2):
             try:
                 with _connect(self.factory, self.connection) as conn:
-                    conn.run(TAG + 'KILL QUERY %d' % connection_id,
-                             extra_flags=list(dbops.WRITE_CLIENT_FLAGS), timeout=5)
+                    conn.run(script, extra_flags=list(dbops.WRITE_CLIENT_FLAGS), timeout=5)
                 return True
             except Exception as exc:
                 if attempt == 1 and getattr(exc, 'retired', False):
@@ -1461,7 +1542,21 @@ class LifecycleJob(object):
                     # listener check and retired it (ssh_tunnel, check (c)):
                     # the next use opens a new, checked tunnel on a new port.
                     continue
-                self.cancel_error = _safe(str(exc), self.passwords)
+                if _session_already_ended(exc, connection_id, packet_lines):
+                    # The job's own server answered that no session has this
+                    # id, so the job's statement is not running.
+                    self.emit(SESSION_ALREADY_ENDED)
+                    return True
+                refusal = dbops.target_guard_failed(exc, packet_lines) if packet_lines is not None else None
+                if refusal and refusal['outcome'] == 'identity_mismatch':
+                    # The guard refused before its acknowledgement: the server
+                    # that answered is not the job's, and the packet's
+                    # KILL QUERY did not run there.
+                    self.cancel_error = KILL_OTHER_SERVER
+                    self.emit(KILL_OTHER_SERVER)
+                    return False
+                text = dbops.target_error_text(exc) if packet_lines is not None else str(exc)
+                self.cancel_error = _safe(text.strip(), self.passwords)
                 self.emit('Server-side cancellation could not be confirmed: ' + self.cancel_error)
                 return False
 
@@ -2086,6 +2181,8 @@ def upgrade_check(conn, target_version, connection=None, tools=None, config_path
     native subset (method ``native_subset``, ``partial: true``).
     """
     server = read_server(conn, connection)
+    if job is not None:
+        job.bind_server(server)
     target = version_tuple(target_version)
     if target == (0, 0, 0):
         raise ValueError('Target version must contain major.minor.patch.')
@@ -2132,6 +2229,7 @@ def upgrade_check(conn, target_version, connection=None, tools=None, config_path
                 raise ValueError('Config path must be valid UTF-8 text (contains an undecodable character).')
             args.append('--config-path=' + resolved_config)
         runner = job or LifecycleJob('upgrade_check', lambda job: None, connection)
+        runner.bind_server(server)
         stdout, unused = _invoke(runner, dict(shell, name='mysqlsh'), connection, args, timeout=timeout)
         report.update(parse_upgrade_json(stdout))
         report.update(method='mysqlsh', partial=False, tool=dict(shell, name='mysqlsh'),
@@ -2148,6 +2246,60 @@ def upgrade_check(conn, target_version, connection=None, tools=None, config_path
             'and variables or keywords outside the short lists in myflames/lifecycle.py.',
             'Global sql_mode: ' + server['variables'].get('sql_mode', '(not read)')])
     return _report_safe(report, ((connection or {}).get('password'),), prose=True)
+
+
+#: What the workspace answers to a typed folder that is not a full path.
+FULL_PATH_MESSAGE = 'Choose a full folder path, for example with Browse.'
+
+
+def is_full_path(path, pathmod=None):
+    """True when *path* names one place whatever the backend's working folder
+    is. The packaged Windows app runs from its own ...\\app\\resources
+    folder, so ``dumps`` or ``.\\dumps`` would land there, ``C:dumps`` in the
+    current folder of drive C and ``\\dumps`` on the current drive.
+
+    Windows needs a drive or share: Python before 3.13 calls ``\\dumps``
+    absolute. *pathmod* (ntpath or posixpath) lets a test apply the other
+    system's rules.
+    """
+    pathmod = pathmod or os.path
+    if not isinstance(path, str) or not path or not pathmod.isabs(path):
+        return False
+    return pathmod is not ntpath or bool(ntpath.splitdrive(path)[0])
+
+
+def full_folder_path(path, required=True, pathmod=None, home=None):
+    """The full folder path a workspace request names, or ValueError
+    (FULL_PATH_MESSAGE) before any plan, server or file access. Only the
+    workspace calls this: the dump and restore folders are typed or filled by
+    Browse, and the folder facts read one.
+
+    A leading ``~`` (alone or before a separator) is the person's real home
+    folder (ssh_home, the one the default dump folder uses), never the
+    desktop backend's isolated HOME (a private folder inside the app's data);
+    ``~name`` is refused. An empty value is refused when *required*, else
+    returned as '' for the caller's own message (a restore without a folder).
+    """
+    pathmod = pathmod or os.path
+    if path is None or path == '':
+        if required:
+            raise ValueError(FULL_PATH_MESSAGE)
+        return ''
+    if not isinstance(path, str):
+        raise ValueError(FULL_PATH_MESSAGE)
+    if path[:1] == '~':
+        separators = pathmod.sep + (pathmod.altsep or '')
+        rest = path[1:]
+        if rest and rest[0] not in separators:
+            raise ValueError(FULL_PATH_MESSAGE)
+        if home is None:
+            from .ssh_tunnel import ssh_home
+            home = ssh_home()
+        rest = rest.lstrip(separators)
+        path = pathmod.join(home, rest) if rest else home
+    if not is_full_path(path, pathmod):
+        raise ValueError(FULL_PATH_MESSAGE)
+    return path
 
 
 def _absolute(path):
@@ -2392,6 +2544,8 @@ def prepare_dump(conn, connection, directory, schemas=None, tables=None, threads
                  job=None, options=None):
     """Build a reviewable logical dump plan; Shell dryRun runs before confirmation."""
     server = read_server(conn, connection)
+    if job is not None:
+        job.bind_server(server)
     directory = _output_path(directory)
     missing_parent = _empty_directory(directory, allow_default_parent=True)
     if isinstance(schemas, str) or isinstance(tables, str):
@@ -2454,6 +2608,7 @@ def prepare_dump(conn, connection, directory, schemas=None, tables=None, threads
         if gap:
             warnings.append(shell_version_message(tool, server['version'], gap))
         runner = job or LifecycleJob('dump_dry_run', lambda job: None, connection)
+        runner.bind_server(server)
         # Some tool versions create their output directory even for dryRun.
         # Never give an unconfirmed tool the user's requested destination.
         with tempfile.TemporaryDirectory(prefix='myflames-dry-run-') as scratch:
@@ -2808,6 +2963,7 @@ def _write_job(operation, connection, plan, rebuild, action, confirmed, typed_ta
                 identity = read_server(conn, connection)
                 if identity['identity'] != plan.get('server', {}).get('identity'):
                     refuse('Server identity changed before preflight; nothing was sent.')
+                job.bind_server(identity)
                 stack.enter_context(_RESERVATIONS.hold(job.id, _resources(plan, identity)))
                 fresh = rebuild(conn, job)
                 # A completed re-plan's Shell dry run is not the reviewed
@@ -3369,6 +3525,8 @@ def prepare_restore(conn, connection, directory, schema=None, tools=None, allow_
     Only this backend's completed, verified manifests are accepted.
     """
     server = read_server(conn, connection)
+    if job is not None:
+        job.bind_server(server)
     directory, manifest = _restore_input(directory, job)
     staging_directory = os.path.realpath(_absolute(staging_directory or tempfile.gettempdir()))
     if _has_surrogate(staging_directory):
@@ -3481,6 +3639,7 @@ def prepare_restore(conn, connection, directory, schema=None, tools=None, allow_
                                         'The dump creates its own database.'))
     if shell_dump and all(c['status'] != 'failed' for c in checks):
         runner = job or LifecycleJob('restore_dry_run', lambda job: None, connection)
+        runner.bind_server(server)
         with tempfile.TemporaryDirectory(prefix='myflames-dry-run-') as scratch:
             dry_request = dict(request, progress_file=os.path.join(scratch, 'progress.json'))
             _invoke(runner, tool, connection, ['--py'],
