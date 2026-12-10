@@ -5485,6 +5485,86 @@ class LifecycleTests(unittest.TestCase):
                 self.assertEqual(str(error), stopped + tail)
                 self.assertEqual(job.cancel_error, '' if answer is None else answer)
 
+    def test_a_cancel_between_the_tunnel_loss_and_the_marker_reports_its_kill_query_when_the_job_ends(self):
+        """The watch found the tunnel lost, the person clicked Cancel, then the tool printed its
+        marker line. One KILL QUERY goes to that session, as for any Cancel, and its failure is in
+        cancel_error when the job ends (a cancelled job does not wait for the watch's KILL QUERY)."""
+        answer = 'ERROR 1095 (HY000) at line 2: You are not owner of thread 41'
+        events, lost = [], threading.Event()
+        kill = _KillConnection(events, seconds=3.0, error=acknowledged(answer))
+        ready = self.root / ('ready-%s' % uuid.uuid4().hex)
+        go = self.root / ('go-%s' % uuid.uuid4().hex)
+        program = self.tool_script(
+            'import os, pathlib, signal, sys, time\n'
+            'signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+            'pathlib.Path(sys.argv[1]).touch()\n'
+            'go = pathlib.Path(sys.argv[2])\n'
+            'while not go.exists():\n    time.sleep(0.01)\n'
+            'sys.stdout.write(go.read_text())\nsys.stdout.flush()\ntime.sleep(30)\n')
+        job = lc.LifecycleJob('dump', lambda job: None, CONNECTION, kill)
+        job.bind_server(MYSQL_SERVER)
+        lease = _FakeLease(lambda: not lost.is_set())
+        ended = []
+
+        def run():
+            try:
+                job.process_tool([program, str(ready), str(go)], dict(os.environ), tunnel=lease)
+            except lc.LifecycleError as exc:
+                ended.append((str(exc), job.cancel_error))
+        with mock.patch.object(lc, 'TUNNEL_CHECK_SECONDS', 0.05):
+            thread = threading.Thread(target=run)
+            thread.start()
+            deadline = time.monotonic() + 10
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(ready.exists())
+            lost.set()
+            deadline = time.monotonic() + 10
+            while not job._run_tunnel_lost and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(job._run_tunnel_lost)
+            job.cancel()
+            staged = self.root / ('staged-%s' % uuid.uuid4().hex)
+            staged.write_text(marker_line(job, MYSQL_SERVER) + '\n', encoding='utf-8')
+            os.replace(str(staged), str(go))  # The tool reads the whole line at once.
+            thread.join(30)
+        self.assertFalse(thread.is_alive())
+        (error, cancel_error), = ended
+        packets = [event[1] for event in events if event[0] == 'kill']
+        self.assertEqual(len(packets), 1)
+        self.assertIn(lc.TAG + 'KILL QUERY 41', packets[0])
+        self.assertIn('@@global.server_uuid', packets[0])
+        self.assertEqual(error, 'Cancelled; partial files or server changes may remain. Check the target before '
+                                'retrying.')
+        self.assertEqual(cancel_error, answer)
+
+    def test_a_marker_read_after_the_tunnel_was_found_lost_binds_its_one_kill_query_to_an_identity(self):
+        """Lead 24's bound on the session id a marker read after the loss names: one KILL QUERY,
+        always behind an identity guard (the marker's own identity when it printed one, else the
+        server the job was bound to), never a bare statement."""
+        for session, guarded_uuid in ((None, MYSQL_SERVER['identity']['server_uuid']),
+                                      (OTHER_MYSQL, OTHER_MYSQL['identity']['server_uuid'])):
+            with self.subTest(session=session and 'other server'):
+                job, error, events, unused = self.tunnel_watch_trips(_KillConnection([]), ignore_sigterm=False,
+                                                                     server=MYSQL_SERVER, session=session,
+                                                                     marker_after_loss=True)
+                packets = [event[1] for event in events if event[0] == 'kill']
+                self.assertEqual(len(packets), 1)
+                self.assertIn(lc.TAG + 'KILL QUERY 41', packets[0])
+                self.assertIn("@@global.server_uuid <> '%s'" % guarded_uuid, packets[0])
+                self.assertLess(packets[0].index('@@global.server_uuid'), packets[0].index('KILL QUERY 41'))
+
+    def test_a_kill_query_thread_that_ended_without_a_result_is_not_a_confirmed_cancel(self):
+        """Fail closed: the lost-tunnel message says the statement may still be running unless the
+        KILL QUERY thread returned True."""
+        died = []
+        with mock.patch.object(lc.LifecycleJob, '_kill_query', side_effect=RuntimeError('unexpected')), \
+                mock.patch.object(threading, 'excepthook', side_effect=lambda args: died.append(args.exc_type)):
+            job, error, events, unused = self.tunnel_watch_trips(_KillConnection([]), ignore_sigterm=False,
+                                                                 server=MYSQL_SERVER)
+        self.assertEqual(died, [RuntimeError])
+        self.assertIn('could not be confirmed, so it may still be running', str(error))
+
     def test_a_lost_tunnel_signals_the_tool_before_it_cancels_the_statement(self):
         """SIGTERM first, so the tool opens no new connection to the
         tunnel's port, then KILL QUERY on the job's own session."""

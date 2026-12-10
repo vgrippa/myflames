@@ -1554,8 +1554,12 @@ class LifecycleJob(object):
                 # The tunnel watch found the tunnel lost before this line was
                 # read, so it had no session to cancel: cancel it now, on the
                 # watch's own terms (process_tool waits for this KILL QUERY
-                # and words its failure by its outcome).
-                tunnel_kill = self._run_tunnel_lost and self._run_kill is None
+                # and words its failure by its outcome). After a Cancel the
+                # job reports "Cancelled" without that wait, so the KILL
+                # QUERY runs below as for any Cancel: its failure is then in
+                # cancel_error when the job ends.
+                tunnel_kill = (self._run_tunnel_lost and self._run_kill is None
+                               and not self.cancelled.is_set())
                 if tunnel_kill:
                     self._run_kill = self._start_kill_query()
             if session is not None:
@@ -2141,7 +2145,9 @@ class LifecycleJob(object):
             if kill is not None:
                 thread, outcome = kill
                 thread.join(TUNNEL_KILL_WAIT_SECONDS)
-                unconfirmed = thread.is_alive() or outcome.get('sent') is False
+                # Fail closed: a KILL QUERY thread that ended without a
+                # result is not a confirmed cancel.
+                unconfirmed = thread.is_alive() or outcome.get('sent') is not True
             error = self._tunnel_closed(argv, tunnel, unconfirmed, marker_seen)
             error.marker_seen = marker_seen
             raise error
