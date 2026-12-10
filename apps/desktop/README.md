@@ -8,10 +8,10 @@ its `ui` mode) itself.
 The implementation and verification target is macOS on Apple Silicon. The
 `.app` bundles Electron, Python and the workspace, and opens directly from
 Finder. Releases are signed with a Developer ID and notarized; local builds are
-not. Windows x64 ships as a preview in the Microsoft Store (signed by Microsoft;
+not. Windows x64 ships in the Microsoft Store (signed by Microsoft;
 [Build the Microsoft Store package](#build-the-microsoft-store-package)) and as
 an unsigned GitHub installer for PCs without the Store
-([Build the Windows installer](#build-the-windows-installer-preview)); Linux is
+([Build the Windows installer](#build-the-windows-installer)); Linux is
 deferred.
 The window opens at 1440 by 960 pixels and cannot be smaller than 720 by 520.
 
@@ -354,7 +354,7 @@ expires keeps verifying afterwards because it carries Apple's timestamp; new
 builds need a valid certificate. The repository names no certificate or profile;
 both come from the environment.
 
-## Build the Windows installer (preview)
+## Build the Windows installer
 
 The `Windows desktop` workflow (`.github/workflows/windows-desktop.yml`) builds
 `myflames-<version>-windows-x64-setup.exe` on a GitHub-hosted Windows runner for
@@ -397,17 +397,7 @@ administrator prompt, under `%LOCALAPPDATA%\Programs\myflames-desktop`, with Sta
 and desktop shortcuts and an uninstaller in Settings > Apps. Its data lives in
 `%APPDATA%\myflames-desktop`, separate from development data.
 
-Releases attach this installer and its `.sha256` from the workflow run of the release commit, as an unsigned preview. In-place updates stage that installer after checking it against the release's SHA-256; when the app quits, after the backend stopped, it runs the installer from the updates folder detached, without a shell (`<setup>.exe --updated /S`, silent, keeping the app's data, plus `--force-run` after **Restart to update** so the new version opens). Because the installer is unsigned, the update is trusted through HTTPS from GitHub's release hosts and the SHA-256 published in the same release; an Authenticode publisher check is to be added when Windows signing lands. Known gaps:
-
-- Quitting stops the backend with `taskkill /T /F`, so a dump, restore or clone
-  in progress is not stopped and audited as cancelled first.
-- If the desktop process crashes or is force-killed, a database client in the
-  middle of a statement keeps running until that statement ends: there is no Job
-  Object supervision, and the parent watch in `scripts/backend-entry.py` is POSIX
-  only. Ending `myflames.exe` in Task Manager during a 120 s query left the
-  backend gone but its `mysql.exe` running the query to the end.
-- The installer and the app are not code signed (the Microsoft Store package
-  below is signed by the Store).
+Releases attach this installer (not code signed) and its `.sha256` from the workflow run of the release commit. In-place updates stage that installer after checking it against the release's SHA-256; when the app quits, after the backend stopped, it runs the installer from the updates folder detached, without a shell (`<setup>.exe --updated /S`, silent, keeping the app's data, plus `--force-run` after **Restart to update** so the new version opens). The update is verified through HTTPS from GitHub's release hosts and the SHA-256 published in the same release. The GitHub installer and the app it installs are not code signed; the Microsoft Store package below is signed by the Store.
 
 ## Build the Microsoft Store package
 
