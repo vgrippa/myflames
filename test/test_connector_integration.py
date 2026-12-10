@@ -20,6 +20,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import unittest
 import uuid
@@ -388,6 +389,183 @@ class BaseLiveServerTest(unittest.TestCase):
             # When the CLI passes --no-collect-schema, schema == {} is the
             # expected contract. Here we just verify the empty path is safe.
             advise({"full_scans": []}, schema={}, stats={}, variables={})
+
+
+    # ---- lifecycle job KILL QUERY with real clients ----------------------
+    #
+    # LifecycleJob._kill_query on a session that a real mysql client opened
+    # through the job's own tool path (lifecycle._invoke), whose marker line
+    # carries the session's server identity (_session_marker_statement).
+
+    def _lifecycle(self):
+        from myflames import lifecycle as lc
+        connection = {"host": "127.0.0.1", "port": self.port, "user": "user_native",
+                      "password": self.native_pw, "ssl_mode": "DISABLED" if self.IS_MARIADB else "REQUIRED"}
+        errors = []
+
+        class Recording(lc.LifecycleConnection):
+            """The real transport; keeps each error the KILL QUERY packet got."""
+            def run(self, *args, **kwargs):
+                try:
+                    return super(Recording, self).run(*args, **kwargs)
+                except ConnectorError as exc:
+                    errors.append(exc)
+                    raise
+        job = lc.LifecycleJob("dump", lambda job: None, connection, Recording)
+        with lc._connect(lc.LifecycleConnection, connection) as conn:
+            server = lc.read_server(conn, connection)
+        job.bind_server(server)
+        tools = lc.detect_tools()
+        name = next((n for n in ("mysql", "mariadb") if lc._tool(tools, n).get("available")), None)
+        if name is None:
+            self.fail("no usable mysql or mariadb client for the lifecycle job: %r" % (tools,))
+        # Every session the job's marker names, as the job read it.
+        job.seen = []
+        emit = job.emit
+
+        def recorded(text, stream="status"):
+            emit(text, stream)
+            connection_id, session = job._session()
+            if connection_id and (not job.seen or job.seen[-1][0] != connection_id):
+                job.seen.append((connection_id, session))
+        job.emit = recorded
+        return lc, job, server, connection, dict(lc._tool(tools, name), name=name), errors
+
+    def _start_sleep(self, lc, job, connection, tool, seconds=30):
+        """A tool session running SELECT SLEEP(seconds), started the way a
+        restore starts its client: (thread, outcome, session id, session)."""
+        outcome = {}
+
+        def run():
+            began = time.monotonic()
+            try:
+                outcome["stdout"] = lc._invoke(
+                    job, tool, connection, ["--batch", "--skip-column-names", "--unbuffered", "--skip-reconnect"],
+                    lc._session_marker_statement(job) + "SELECT SLEEP(%d);\n" % seconds)[0]
+            except Exception as exc:  # pragma: no cover - reported below
+                outcome["error"] = exc
+            outcome["seconds"] = time.monotonic() - began
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and not job.seen and thread.is_alive():
+            time.sleep(0.05)
+        if not job.seen:
+            thread.join(1)
+            self.fail("the tool printed no session marker: %r" % (outcome,))
+        connection_id, session = job.seen[-1]
+        return thread, outcome, connection_id, session
+
+    def _sleeping(self, connection_id):
+        return self._exec_root_sql(
+            "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID = %d AND INFO LIKE 'SELECT SLEEP(%%'"
+            % connection_id).strip() == "1"
+
+    def _expected_session(self, server):
+        fields = ("server_id", "hostname", "port", "version") if self.IS_MARIADB else ("server_uuid",)
+        return {"engine": server["engine"], "identity": {f: str(server["identity"][f]) for f in fields}}
+
+    def test_lifecycle_marker_line_carries_the_tool_sessions_identity(self):
+        lc, job, server, connection, tool, errors = self._lifecycle()
+        self.assertEqual(server["engine"], "mariadb" if self.IS_MARIADB else "mysql")
+        thread, outcome, connection_id, session = self._start_sleep(lc, job, connection, tool, seconds=1)
+        thread.join(30)
+        self.assertNotIn("error", outcome)
+        self.assertEqual(session, (self._expected_session(server), False))
+        self.assertEqual([e["text"] for e in job.events if e["text"] == lc.SESSION_OTHER_SERVER], [])
+
+    def test_lifecycle_kill_query_ends_a_running_tool_statement(self):
+        lc, job, server, connection, tool, errors = self._lifecycle()
+        thread, outcome, connection_id, session = self._start_sleep(lc, job, connection, tool)
+        self.assertTrue(self._sleeping(connection_id))
+        self.assertIs(job._kill_query(), True)
+        thread.join(25)
+        self.assertFalse(thread.is_alive())
+        self._assert_interrupted(outcome)
+        self.assertEqual(job.cancel_error, "")
+        self.assertFalse(self._sleeping(connection_id))
+
+    def _assert_interrupted(self, outcome):
+        """KILL QUERY ended the SLEEP early: MySQL's SLEEP returns 1, MariaDB's
+        statement fails with ERROR 1317 (Query execution was interrupted)."""
+        self.assertLess(outcome["seconds"], 25)
+        if self.IS_MARIADB:
+            self.assertIn("ERROR 1317", str(outcome.get("error")))
+        else:
+            self.assertNotIn("error", outcome)
+            self.assertEqual(outcome["stdout"].strip().splitlines()[-1], "1")  # After the marker line.
+
+    def test_lifecycle_kill_query_on_an_ended_session_says_so_only_with_its_identity(self):
+        lc, job, server, connection, tool, errors = self._lifecycle()
+        thread, outcome, connection_id, session = self._start_sleep(lc, job, connection, tool, seconds=0)
+        thread.join(30)
+        self.assertNotIn("error", outcome)
+        # Only the identity the bound job checked before it started: unconfirmed.
+        self.assertIs(job._kill_query(connection_id, (None, False)), False)
+        self.assertEqual(errors[-1].server_error_code, 1094)
+        self.assertTrue(errors[-1].guard_markers)
+        self.assertIn("Unknown thread id", job.cancel_error)
+        self.assertIn("could not be confirmed", job.events[-1]["text"])
+        # The identity the tool's own session printed: the session ended.
+        self.assertIs(job._kill_query(connection_id, session), True)
+        self.assertEqual(errors[-1].server_error_code, 1094)
+        self.assertEqual(job.cancel_error, "")
+        self.assertEqual(job.events[-1]["text"], lc.SESSION_ALREADY_ENDED)
+
+    def test_lifecycle_kill_query_on_another_servers_identity_kills_nothing(self):
+        lc, job, server, connection, tool, errors = self._lifecycle()
+        thread, outcome, connection_id, session = self._start_sleep(lc, job, connection, tool)
+        try:
+            wrong = dict(session[0]["identity"])
+            if self.IS_MARIADB:
+                wrong["server_id"] = str(int(wrong["server_id"]) + 1)
+            else:
+                wrong["server_uuid"] = str(uuid.uuid4())
+            self.assertIs(job._kill_query(connection_id, ({"engine": server["engine"], "identity": wrong}, False)),
+                          False)
+            self.assertEqual(errors[-1].server_error_code, 1242)
+            self.assertEqual(errors[-1].guard_markers, ())
+            self.assertEqual(job.cancel_error, lc.KILL_OTHER_SERVER)
+            time.sleep(1)
+            self.assertTrue(thread.is_alive())
+            self.assertTrue(self._sleeping(connection_id))
+        finally:
+            self.assertIs(job._kill_query(connection_id, session), True)
+            thread.join(25)
+        self._assert_interrupted(outcome)
+
+    def test_lifecycle_mysql_shell_marker_carries_its_main_sessions_identity(self):
+        if self.IS_MARIADB:
+            self.skipTest("MySQL Shell is offered for MySQL servers only")
+        lc, job, server, connection, tool, errors = self._lifecycle()
+        shell = lc._tool(lc.detect_tools(), "mysqlsh")
+        if not shell.get("available"):
+            self.skipTest("mysqlsh is not installed")
+        outcome = {}
+
+        def run():
+            try:
+                outcome["stdout"] = lc._invoke(job, dict(shell, name="mysqlsh"), connection, ["--py"],
+                                               lc._shell_script(job, 'session.run_sql("SELECT SLEEP(30)")'))[0]
+            except Exception as exc:  # pragma: no cover - reported below
+                outcome["error"] = exc
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline and not job.seen and thread.is_alive():
+            time.sleep(0.05)
+        self.assertTrue(job.seen, outcome)
+        connection_id, session = job.seen[-1]
+        self.assertEqual(session, (self._expected_session(server), True))
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and not self._sleeping(connection_id):
+            time.sleep(0.2)
+        self.assertTrue(self._sleeping(connection_id))
+        self.assertIs(job._kill_query(), True)
+        thread.join(30)
+        self.assertFalse(thread.is_alive())
+        self.assertIs(job._kill_query(connection_id, session), True)
+        self.assertEqual(job.events[-1]["text"], lc.SHELL_SESSION_ALREADY_ENDED)
 
 
 # ---------------------------------------------------------------------------

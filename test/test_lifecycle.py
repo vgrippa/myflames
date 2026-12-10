@@ -9,7 +9,9 @@ import copy
 import hashlib
 import io
 import json
+import ntpath
 import os
+import posixpath
 import re
 from pathlib import Path
 import shlex
@@ -103,8 +105,21 @@ class ReplayConnection(object):
     def __exit__(self, *args):
         self.closed = True
 
+    def guarded_kill(self, sql, extra_flags):
+        """The job's KILL QUERY packet (identity guard, acknowledgement, KILL): this server answers it
+        like the real one, refusing (ERROR 1242 before the acknowledgement) when the identity differs."""
+        uuid_match = re.search(r"@@global.server_uuid <> '([^']*)'", sql)
+        id_match = re.search(r'@@global.server_id <> ([0-9]+)', sql)
+        if (uuid_match and uuid_match.group(1) != self.variables.get('server_uuid')) or \
+                (id_match and id_match.group(1) != str(self.variables.get('server_id'))):
+            raise ConnectorError('ERROR 1242 (21000) at line 2: Subquery returns more than 1 row')
+        self.calls.append((sql, extra_flags))
+        return ''
+
     @evidence_options
     def run(self, sql, extra_flags=None, timeout=None):
+        if sql.startswith('DELIMITER ') and lc.TAG + 'KILL QUERY ' in sql:
+            return self.guarded_kill(sql, extra_flags)
         packet = answer_evidence(sql, extra_flags, timeout, self.run, self.variables)
         if packet is not None:
             return packet
@@ -264,7 +279,7 @@ if name == 'mysqlsh':
     compile(ast.parse(stdin), '<lifecycle-shell>', 'exec')
 record = {'name':name, 'argv':sys.argv, 'env':dict(os.environ), 'cnf':cnf,
           'cnf_mode':stat.S_IMODE(os.stat(cnf).st_mode), 'password_seen':'password=' in config,
-          'stdin_hash':hashlib.sha256(stdin.encode()).hexdigest(),
+          'stdin_hash':hashlib.sha256(stdin.encode()).hexdigest(), 'first_line':stdin.split('\n', 1)[0],
           'create_database_sql':stdin if stdin.startswith('/*myflames:lifecycle*/ CREATE DATABASE ') else None,
           'donor_secret_on_stdin':"donor''private" in stdin,
           'sql_on_argv':any('CLONE ' in arg or 'SELECT ' in arg for arg in sys.argv)}
@@ -312,7 +327,14 @@ elif name == 'mysqlsh':
 
     class Session:
         def run_sql(self, sql):
-            assert sql == 'SELECT CONNECTION_ID()', sql
+            # The session marker query (lifecycle._session_marker_query): a job
+            # bound to a MySQL server also reads @@global.server_uuid, answered
+            # from session_identity when the test wrote one.
+            assert sql in ('SELECT CONNECTION_ID()',
+                           "SELECT CONCAT(CONNECTION_ID(),':u:',HEX(@@global.server_uuid))"), sql
+            identity = root/'session_identity'
+            if 'server_uuid' in sql and identity.exists():
+                return Result(('41' + identity.read_text(encoding='utf-8'),))
             return Result((41,))
 
     class Util:
@@ -362,8 +384,9 @@ elif mode in ('restart', 'gone', 'clone_error') and 'CLONE INSTANCE' in stdin:
           file=sys.stderr, flush=True)
     sys.exit(1)
 else:
-    marker = re.search(r"SELECT CONCAT\('(myflames_job_[^']+:)',CONNECTION_ID\(\)\)",stdin)
-    if marker: print(marker.group(1)+'41',flush=True)
+    marker = re.search(r"SELECT CONCAT\('(myflames_job_[^']+:)',CONNECTION_ID\(\)",stdin)
+    identity = root/'session_identity'
+    if marker: print(marker.group(1)+'41'+(identity.read_text(encoding='utf-8') if identity.exists() else ''),flush=True)
     if mode == 'fail_after_marker':
         print('failure after marker',file=sys.stderr); sys.exit(3)
     if marker: (root/'restored').touch()
@@ -743,9 +766,832 @@ class _KillConnection(object):
     def run(self, sql, extra_flags=None, timeout=None):
         self.events.append(('kill', sql))
         time.sleep(self.seconds)
+        if callable(self.error):
+            raise self.error(sql)
         if self.error is not None:
             raise ConnectorError(self.error)
         return ''
+
+
+class FullPathTests(unittest.TestCase):
+    """The workspace's rule for a typed dump or restore folder (lifecycle.is_full_path,
+    full_folder_path), applied with Windows rules through ntpath on any system."""
+
+    WINDOWS_FULL = ('C:\\dumps', 'c:\\Users\\me\\dumps', 'C:/dumps', 'D:\\', '\\\\host\\share\\dumps',
+                    '//host/share/dumps', '\\\\?\\C:\\dumps')
+    WINDOWS_NOT_FULL = ('dumps', '.\\dumps', '..\\dumps', 'sub\\dumps', 'C:dumps', 'C:', 'c:..\\dumps',
+                        '\\dumps', '/dumps', '', 'C')
+
+    def test_windows_needs_a_drive_or_share_before_the_root(self):
+        for path in self.WINDOWS_FULL:
+            with self.subTest(path=path):
+                self.assertTrue(lc.is_full_path(path, ntpath), path)
+                self.assertEqual(lc.full_folder_path(path, pathmod=ntpath), path)
+        for path in self.WINDOWS_NOT_FULL:
+            with self.subTest(path=path):
+                self.assertFalse(lc.is_full_path(path, ntpath), path)
+                with self.assertRaises(ValueError) as caught:
+                    lc.full_folder_path(path, pathmod=ntpath)
+                self.assertEqual(str(caught.exception), 'Choose a full folder path, for example with Browse.')
+
+    def test_python_before_3_13_calls_a_rooted_path_without_a_drive_absolute_and_it_is_still_refused(self):
+        with mock.patch.object(ntpath, 'isabs', return_value=True):
+            self.assertFalse(lc.is_full_path('\\dumps', ntpath))
+            self.assertFalse(lc.is_full_path('/dumps', ntpath))
+            self.assertTrue(lc.is_full_path('C:\\dumps', ntpath))
+
+    def test_posix_needs_a_leading_slash(self):
+        for path in ('/dumps', '/a/b c/d', '/'):
+            self.assertTrue(lc.is_full_path(path, posixpath), path)
+        for path in ('dumps', './dumps', '../dumps', 'C:\\dumps', '\\dumps', '', 'a/b'):
+            with self.subTest(path=path):
+                self.assertFalse(lc.is_full_path(path, posixpath), path)
+                with self.assertRaises(ValueError):
+                    lc.full_folder_path(path, pathmod=posixpath)
+
+    def test_the_tilde_is_the_given_home_and_another_users_home_is_refused(self):
+        self.assertEqual(lc.full_folder_path('~/dumps', pathmod=posixpath, home='/Users/me'), '/Users/me/dumps')
+        self.assertEqual(lc.full_folder_path('~', pathmod=posixpath, home='/Users/me'), '/Users/me')
+        self.assertEqual(lc.full_folder_path('~/', pathmod=posixpath, home='/Users/me'), '/Users/me')
+        self.assertEqual(lc.full_folder_path('~\\dumps\\a', pathmod=ntpath, home='C:\\Users\\me'),
+                         'C:\\Users\\me\\dumps\\a')
+        self.assertEqual(lc.full_folder_path('~/dumps', pathmod=ntpath, home='C:\\Users\\me'),
+                         'C:\\Users\\me\\dumps')
+        for typed, pathmod in (('~other/dumps', posixpath), ('~other', posixpath), ('~\\dumps', posixpath),
+                               ('~other\\dumps', ntpath)):
+            with self.subTest(typed=typed), self.assertRaises(ValueError):
+                lc.full_folder_path(typed, pathmod=pathmod, home='/Users/me')
+        # A home that is itself not a full path cannot make one.
+        with self.assertRaises(ValueError):
+            lc.full_folder_path('~/dumps', pathmod=posixpath, home='relative-home')
+
+    def test_without_a_given_home_it_is_the_real_one_the_default_dump_folder_uses(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.dict(os.environ, {'MYFLAMES_SSH_HOME': os.path.realpath(folder), 'HOME': '/isolated',
+                                             'USERPROFILE': '/isolated'}):
+            self.assertEqual(lc.full_folder_path('~/dumps'), os.path.join(os.path.realpath(folder), 'dumps'))
+
+    def test_the_tilde_is_refused_without_an_absolute_real_home(self):
+        """ssh_home falls back to HOME (USERPROFILE on Windows), the desktop backend's isolated
+        home: only an absolute MYFLAMES_SSH_HOME stands for the person's own folder."""
+        isolated = os.path.realpath(tempfile.gettempdir())
+        for real in (None, '', 'relative-home', 'home/me'):
+            with self.subTest(real=real):
+                env = {'HOME': isolated, 'USERPROFILE': isolated}
+                with mock.patch.dict(os.environ, env):
+                    if real is None:
+                        os.environ.pop('MYFLAMES_SSH_HOME', None)
+                    else:
+                        os.environ['MYFLAMES_SSH_HOME'] = real
+                    for typed in ('~', '~/dumps'):
+                        with self.assertRaises(ValueError) as caught:
+                            lc.full_folder_path(typed)
+                        self.assertEqual(str(caught.exception), lc.FULL_PATH_MESSAGE)
+                    # A full path needs no home at all.
+                    self.assertEqual(lc.full_folder_path(os.path.join(isolated, 'dumps')),
+                                     os.path.join(isolated, 'dumps'))
+
+    def test_an_empty_value_is_refused_or_left_to_the_callers_own_message(self):
+        for value in ('', None):
+            with self.assertRaises(ValueError):
+                lc.full_folder_path(value)
+            self.assertEqual(lc.full_folder_path(value, required=False), '')
+        for value in (5, ['/x'], {}, b'/x', True):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                lc.full_folder_path(value, required=False)
+
+
+MYSQL_SERVER = {'engine': 'mysql', 'identity': {
+    'server_uuid': '3e8a1f0c-5b7d-11ef-9a41-0242ac110002', 'server_id': '1', 'hostname': 'db1', 'port': '3306',
+    'version': '8.4.8', 'datadir': '/var/lib/mysql/', 'socket': '/var/run/mysqld/mysqld.sock'}}
+MARIADB_SERVER = {'engine': 'mariadb', 'identity': {
+    'server_uuid': '', 'server_id': '7', 'hostname': 'maria1', 'port': '3306', 'version': '11.4.13-MariaDB-log',
+    'datadir': '/var/lib/mysql/', 'socket': ''}}
+
+
+def identity_tail(server):
+    """What the tool's own session prints after its id on the marker line for *server*, the exact
+    form lifecycle._session_marker_select asks the server for (text values as HEX)."""
+    identity = server['identity']
+    if server['engine'] == 'mariadb':
+        return ':m:%s:%s:%s:%s' % (identity['server_id'], identity['hostname'].encode().hex().upper(),
+                                   identity['port'], identity['version'].encode().hex().upper())
+    return ':u:' + identity['server_uuid'].encode().hex().upper()
+
+
+def marker_line(job, server=None, connection_id=41):
+    """The marker line the tool prints for its own session (with *server*'s identity, or the id
+    only)."""
+    return job.marker + str(connection_id) + (identity_tail(server) if server else '')
+
+
+OTHER_MYSQL = {'engine': 'mysql', 'identity': {'server_uuid': '9b0c7a52-5b7d-11ef-9a41-0242ac110003'}}
+OTHER_MARIADB = {'engine': 'mariadb', 'identity': {'server_id': '8', 'hostname': 'maria2', 'port': '3306',
+                                                    'version': '11.4.13-MariaDB-log'}}
+
+
+def acknowledged(text):
+    """A server error that came after the identity guard passed: the client printed the packet's
+    acknowledgement (its marker is private to the script it was given) before the failing KILL."""
+    def build(sql):
+        error = ConnectorError(text)
+        error.guard_markers = dbops.target_script_markers(sql)
+        return error
+    return build
+
+
+def unacknowledged(text):
+    """A server error with no acknowledgement of the guard (the guard itself failed, or none ran)."""
+    return ConnectorError(text)
+
+
+class _ScriptedKill(object):
+    """A LifecycleJob factory whose KILL QUERY connection answers one scripted
+    outcome per use: an exception to raise, a function of the SQL sent that
+    returns one (acknowledged), or None to succeed. Records every packet."""
+
+    def __init__(self, *answers):
+        self.answers, self.sent, self.flags = list(answers), [], []
+
+    def __call__(self, **options):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        pass
+
+    def run(self, sql, extra_flags=None, timeout=None):
+        self.sent.append(sql)
+        self.flags.append(list(extra_flags or []))
+        answer = self.answers.pop(0)
+        if callable(answer):
+            answer = answer(sql)
+        if answer is not None:
+            raise answer
+        return ''
+
+
+class KillQueryAnswerTests(unittest.TestCase):
+    """What the job's KILL QUERY sends and what it says when the server answers with an error
+    (lifecycle._kill_packet, _kill_query, _session_already_ended). Engine ground truth:
+    KILL QUERY <id> on an id no session has is ER_NO_SUCH_THREAD 1094 ("Unknown thread id: %lu",
+    mysql-server sql/sql_parse.cc kill_one_thread 6573, mariadb-server sql/sql_parse.cc kill_one_thread
+    9131-9136); an account that may not end the session gets ER_KILL_DENIED_ERROR 1095."""
+
+    GONE = 'ERROR 1094 (HY000) at line 2: Unknown thread id: 41'
+    MISMATCH = 'ERROR 1242 (21000) at line 2: Subquery returns more than 1 row'
+
+    def kill(self, *answers, **options):
+        """KILL QUERY 41 for a job bound to *server*, whose tool printed *session* with its
+        marker (default: the same server's identity, as a tool on the reviewed server prints it;
+        None: the id only)."""
+        server = options.get('server', MYSQL_SERVER)
+        session = options.get('session', server)
+        factory = _ScriptedKill(*answers)
+        job = lc.LifecycleJob('dump', lambda job: None, CONNECTION, factory)
+        if server is not None:
+            job.bind_server(server)
+        job._tool_shell = options.get('shell', False)
+        job.emit(marker_line(job, session if session and lc._session_identity_form(server) else None), 'stdout')
+        self.assertEqual(job.connection_id, 41)
+        sent = job._kill_query(41)
+        return job, sent, factory
+
+    def texts(self, job):
+        return [event['text'] for event in job.events]
+
+    # What is sent
+
+    def test_the_kill_goes_in_one_packet_with_the_servers_identity_guard_first(self):
+        for server, compared in ((MYSQL_SERVER, ["@@global.server_uuid <> '3e8a1f0c-5b7d-11ef-9a41-0242ac110002'"]),
+                                 (MARIADB_SERVER, ['@@global.server_id <> 7', "@@global.hostname <> 'maria1'",
+                                                   '@@global.port <> 3306'])):
+            with self.subTest(engine=server['engine']):
+                job, sent, factory = self.kill(None, server=server)
+                self.assertIs(sent, True)
+                packet, = factory.sent
+                self.assertTrue(packet.startswith('DELIMITER '), packet)
+                guard_at, kill_at = packet.index('SET @myflames_target = '), packet.index(lc.TAG + 'KILL QUERY 41')
+                self.assertLess(guard_at, packet.index("SELECT 'myflames_guard_ok_"))
+                self.assertLess(packet.index("SELECT 'myflames_guard_ok_"), kill_at)
+                for text in compared:
+                    self.assertIn(text, packet[guard_at:kill_at])
+                self.assertEqual(packet.count('KILL QUERY'), 1)
+                self.assertEqual(len(dbops.target_script_markers(packet)), 1)
+                self.assertEqual(factory.flags, [list(dbops.WRITE_CLIENT_FLAGS)])
+
+    def test_without_a_usable_identity_the_kill_is_sent_bare_and_never_skipped(self):
+        unusable = (None,
+                    dict(MYSQL_SERVER, identity=dict(MYSQL_SERVER['identity'], server_uuid='')),
+                    dict(MYSQL_SERVER, identity=dict(MYSQL_SERVER['identity'], server_uuid='not-a-uuid')),
+                    dict(MARIADB_SERVER, identity=dict(MARIADB_SERVER['identity'], hostname='my host!')),
+                    dict(MARIADB_SERVER, identity=dict(MARIADB_SERVER['identity'], server_id='')),
+                    dict(MYSQL_SERVER, engine='vitess'),
+                    {'engine': 'mysql'})
+        for server in unusable:
+            with self.subTest(server=server):
+                job, sent, factory = self.kill(None, server=server)
+                self.assertIs(sent, True)
+                self.assertEqual(factory.sent, [lc.TAG + 'KILL QUERY 41'])
+
+    def test_any_failure_to_build_the_guard_falls_back_to_the_bare_statement_and_an_unconfirmed_1094(self):
+        for target in ('target_session_guard', 'target_guarded_script'):
+            with self.subTest(failing=target), \
+                    mock.patch.object(lc.dbops, target, side_effect=RuntimeError('unexpected')):
+                job, sent, factory = self.kill(ConnectorError('ERROR 1094 (HY000) at line 1: Unknown thread id: 41'))
+                self.assertEqual(factory.sent, [lc.TAG + 'KILL QUERY 41'])
+                self.assertIs(sent, False)
+                self.assertIn('Unknown thread id', job.cancel_error)
+                self.assertNotIn(lc.SESSION_ALREADY_ENDED, self.texts(job))
+
+    def test_a_job_never_bound_to_a_server_cancels_with_the_bare_statement(self):
+        job, sent, factory = self.kill(None, server=None)
+        self.assertIs(sent, True)
+        self.assertEqual(factory.sent, [lc.TAG + 'KILL QUERY 41'])
+        self.assertIsNone(lc.LifecycleJob('dump', lambda job: None, CONNECTION).target_server)
+
+    # (c) the job's own server says the session is gone
+
+    def test_the_unknown_thread_answer_after_the_guard_passed_means_the_session_is_gone(self):
+        for server in (MYSQL_SERVER, MARIADB_SERVER):
+            with self.subTest(engine=server['engine']):
+                job, sent, factory = self.kill(acknowledged(self.GONE), server=server)
+                self.assertIs(sent, True)
+                self.assertEqual(len(factory.sent), 1)
+                self.assertEqual(job.cancel_error, '')
+                self.assertEqual(self.texts(job), ["The job's session on the server had already ended, so its "
+                                                   'statement is not running.'])
+
+    def test_the_acknowledged_answer_is_read_the_way_the_query_editor_reads_it(self):
+        """The client's own ERROR line, with or without the exited-wrapper, MariaDB's echoed packet
+        and a server in another language (the message still carries the id)."""
+        for text in (self.GONE,
+                     'ERROR 1094 (HY000) at line 2: Onbekend thread id: 41',
+                     'mysql client exited 1: ERROR 1094 (HY000) at line 2: Unknown thread id: 41',
+                     '--------------\nSET @myflames_target = (...); /*myflames:lifecycle*/ KILL QUERY 41\n'
+                     '--------------\n\nERROR 1094 (HY000) at line 2: Unknown thread id: 41'):
+            with self.subTest(text=text):
+                job, sent, unused = self.kill(acknowledged(text))
+                self.assertIs(sent, True)
+                self.assertEqual(job.cancel_error, '')
+
+    # (d) anything else
+
+    def test_the_unknown_thread_answer_without_the_guards_acknowledgement_is_not_confirmed(self):
+        """No acknowledgement, no proof that the answering server is the job's: a 1094 that the
+        packet's guard did not precede (or any 1094 sent bare) is never taken as the session's end."""
+        for text in (self.GONE, 'ERROR 1094 (HY000): Unknown thread id: 41'):
+            with self.subTest(text=text):
+                job, sent, unused = self.kill(unacknowledged(text))
+                self.assertIs(sent, False)
+                self.assertIn('Unknown thread id', job.cancel_error)
+                self.assertIn('Server-side cancellation could not be confirmed: ', self.texts(job)[-1])
+        # With only some of the packet's acknowledgements, not all of them, still not confirmed.
+        def partial(sql):
+            error = ConnectorError(self.GONE)
+            error.guard_markers = ('myflames_guard_ok_' + '0' * 32 + '_0',)
+            return error
+        job, sent, unused = self.kill(partial)
+        self.assertIs(sent, False)
+
+    def test_a_bare_kill_that_hears_the_unknown_thread_answer_is_not_confirmed(self):
+        for server in (None, dict(MYSQL_SERVER, identity=dict(MYSQL_SERVER['identity'], server_uuid=''))):
+            job, sent, factory = self.kill(ConnectorError('ERROR 1094 (HY000) at line 1: Unknown thread id: 41'),
+                                           server=server)
+            self.assertEqual(factory.sent, [lc.TAG + 'KILL QUERY 41'])
+            self.assertIs(sent, False)
+            self.assertIn('Unknown thread id', job.cancel_error)
+
+    def test_any_other_acknowledged_answer_is_still_not_confirmed(self):
+        for text in ('ERROR 1095 (HY000) at line 2: You are not owner of thread 41',   # denied: it may still run
+                     'ERROR 2013 (HY000): Lost connection to MySQL server during query',  # client error
+                     'ERROR 2006 (HY000): MySQL server has gone away',
+                     'ERROR 1045 (28000): Access denied for user',
+                     'Lifecycle control query timed out.',
+                     'ERROR 1094 (HY000) at line 2: Unknown thread id: 7',             # another session's id
+                     'ERROR 1094 (HY000) at line 2: Unknown thread id: 410',
+                     'Unknown thread id: 41'):                                         # no client error line
+            with self.subTest(text=text):
+                job, sent, unused = self.kill(acknowledged(text))
+                self.assertIs(sent, False)
+                self.assertIn(text, job.cancel_error)
+                self.assertIn('Server-side cancellation could not be confirmed: ', self.texts(job)[-1])
+
+    def test_a_tunnel_failure_that_quotes_the_error_is_not_the_servers_answer(self):
+        from myflames.ssh_tunnel import TunnelError
+        job, sent, unused = self.kill(TunnelError(self.GONE))
+        self.assertIs(sent, False)
+        self.assertIn('Unknown thread id', job.cancel_error)
+
+    def test_a_failure_text_never_carries_the_private_acknowledgement_or_the_echoed_packet(self):
+        packet_error = acknowledged('--------------\nSET @myflames_target = (SELECT 1 ...) SELECT '
+                                    "'myflames_guard_ok_" + 'a' * 32 + "_0'\n--------------\n\n"
+                                    'ERROR 2013 (HY000): Lost connection to MySQL server during query')
+        job, sent, unused = self.kill(packet_error)
+        self.assertIs(sent, False)
+        self.assertNotIn('myflames_guard_ok_', job.cancel_error)
+        self.assertNotIn('SET @myflames_target', job.cancel_error)
+        self.assertIn('Lost connection', job.cancel_error)
+
+    # (b) the new connection reached another server
+
+    def test_a_guard_that_finds_another_server_kills_nothing_and_says_so(self):
+        for server in (MYSQL_SERVER, MARIADB_SERVER):
+            with self.subTest(engine=server['engine']):
+                job, sent, factory = self.kill(unacknowledged(self.MISMATCH), server=server)
+                self.assertIs(sent, False)
+                self.assertEqual(len(factory.sent), 1)
+                self.assertEqual(job.cancel_error, "The new connection reached a different server than the job's, "
+                                                   'so no KILL QUERY was sent.')
+                self.assertEqual(self.texts(job), [job.cancel_error])
+                self.assertNotIn('could not be confirmed', ' '.join(self.texts(job)))
+
+    def test_a_1242_after_the_acknowledgement_belongs_to_the_statement_not_to_the_guard(self):
+        job, sent, unused = self.kill(acknowledged('ERROR 1242 (21000) at line 2: Subquery returns more than 1 row'))
+        self.assertIs(sent, False)
+        self.assertIn('could not be confirmed', self.texts(job)[-1])
+        self.assertNotIn('different server', job.cancel_error)
+
+    def test_a_guard_that_could_not_run_is_not_called_another_server(self):
+        job, sent, unused = self.kill(unacknowledged("ERROR 1193 (HY000) at line 2: Unknown system variable 'uuid'"))
+        self.assertIs(sent, False)
+        self.assertIn('could not be confirmed', self.texts(job)[-1])
+        self.assertNotIn('different server', job.cancel_error)
+
+    # The retire retry keeps working with the guard
+
+    def test_a_retired_tunnel_is_retried_once_with_the_same_guarded_packet(self):
+        from myflames.ssh_tunnel import TunnelError
+        def retired():
+            error = TunnelError('The SSH tunnel through bastion.example was retired.')
+            error.retired = True
+            return error
+        job, sent, factory = self.kill(retired(), acknowledged(self.GONE))
+        self.assertIs(sent, True)
+        self.assertEqual(len(factory.sent), 2)
+        self.assertEqual(factory.sent[0], factory.sent[1])
+        self.assertEqual(job.cancel_error, '')
+        job, sent, factory = self.kill(retired(), unacknowledged(self.MISMATCH))
+        self.assertIs(sent, False)
+        self.assertEqual(job.cancel_error, lc.KILL_OTHER_SERVER)
+        job, sent, factory = self.kill(retired(), None)
+        self.assertIs(sent, True)
+        # The retry stays a single one: a second refusal is the failure.
+        job, sent, factory = self.kill(retired(), retired())
+        self.assertIs(sent, False)
+        self.assertIn('was retired', job.cancel_error)
+        self.assertEqual(len(factory.sent), 2)
+
+    def test_a_cancel_by_the_person_gets_the_same_answer(self):
+        factory = _ScriptedKill(acknowledged(self.GONE))
+        job = lc.LifecycleJob('dump', lambda job: None, CONNECTION, factory)
+        job.bind_server(MYSQL_SERVER)
+        job.emit(marker_line(job, MYSQL_SERVER), 'stdout')
+        job.cancel()
+        self.assertTrue(job.cancelled.is_set())
+        self.assertEqual(job.cancel_error, '')
+        self.assertEqual([event['text'] for event in job.events], [lc.SESSION_ALREADY_ENDED])
+        self.assertIn('@@global.server_uuid', factory.sent[0])
+
+    # Where a job learns its server
+
+    def test_bind_server_keeps_only_the_engine_and_a_copy_of_the_identity(self):
+        job = lc.LifecycleJob('dump', lambda job: None, CONNECTION)
+        server = {'engine': 'mysql', 'flavor': 'oracle', 'variables': {'secret': 'x'},
+                  'identity': dict(MYSQL_SERVER['identity'])}
+        job.bind_server(server)
+        server['identity']['server_uuid'] = 'changed'
+        self.assertEqual(job.target_server, MYSQL_SERVER)
+        job.bind_server({})  # Nothing usable: keeps what it had.
+        self.assertEqual(job.target_server, MYSQL_SERVER)
+
+    def test_the_prepare_and_upgrade_reads_bind_their_job_to_the_server_they_read(self):
+        server = {'engine': 'mariadb', 'flavor': 'mariadb', 'version': '11.4.13-MariaDB-log', 'variables': {},
+                  'identity': dict(MARIADB_SERVER['identity'])}
+        with tempfile.TemporaryDirectory() as occupied:
+            Path(occupied, 'keep').write_text('x')
+            for name, call, stops in (
+                    ('upgrade_check', lambda job: lc.upgrade_check(None, 'bad', CONNECTION, job=job), ValueError),
+                    ('prepare_dump', lambda job: lc.prepare_dump(None, CONNECTION, occupied, job=job), lc.Refused),
+                    ('prepare_restore', lambda job: lc.prepare_restore(None, CONNECTION, '', job=job), lc.Refused)):
+                with self.subTest(read=name), mock.patch.object(lc, 'read_server', return_value=server):
+                    runner = lc.LifecycleJob('preflight', lambda job: None, CONNECTION)
+                    with self.assertRaises(stops):
+                        call(runner)
+                    self.assertEqual(runner.target_server, MARIADB_SERVER)
+
+
+    # The guard is bound to the tool session's own server (the identity it printed)
+
+    def test_the_kill_is_guarded_by_the_identity_the_tools_session_printed(self):
+        for bound, other, compared, absent in (
+                (MYSQL_SERVER, OTHER_MYSQL, ["@@global.server_uuid <> '9b0c7a52-5b7d-11ef-9a41-0242ac110003'"],
+                 '3e8a1f0c-5b7d-11ef-9a41-0242ac110002'),
+                (MARIADB_SERVER, OTHER_MARIADB, ['@@global.server_id <> 8', "@@global.hostname <> 'maria2'",
+                                                 '@@global.port <> 3306'], "'maria1'")):
+            with self.subTest(engine=bound['engine']):
+                job, sent, factory = self.kill(None, server=bound, session=other)
+                self.assertIs(sent, True)
+                packet, = factory.sent
+                guard = packet[packet.index('SET @myflames_target = '):packet.index(lc.TAG + 'KILL QUERY 41')]
+                for text in compared:
+                    self.assertIn(text, guard)
+                self.assertNotIn(absent, guard)
+                if bound['engine'] == 'mariadb':
+                    self.assertIn("BINARY X'%s'" % '11.4.13-MariaDB-log'.encode().hex(), guard)
+
+    def test_a_1094_after_a_guard_on_the_tool_sessions_identity_is_the_sessions_end(self):
+        for bound, other in ((MYSQL_SERVER, OTHER_MYSQL), (MARIADB_SERVER, OTHER_MARIADB)):
+            with self.subTest(engine=bound['engine']):
+                job, sent, factory = self.kill(acknowledged(self.GONE), server=bound, session=other)
+                self.assertIs(sent, True)
+                self.assertEqual(job.cancel_error, '')
+                self.assertEqual(self.texts(job), [lc.SESSION_OTHER_SERVER, lc.SESSION_ALREADY_ENDED])
+
+    def test_a_1094_with_only_the_preflight_identity_stays_unconfirmed(self):
+        """The tool printed its id only (old marker form, an identity that did not parse,
+        or a job whose server reported no identity form): the KILL keeps the guard of the
+        server checked before the job started, and its 1094 never says the session ended."""
+        for server in (MYSQL_SERVER, MARIADB_SERVER):
+            with self.subTest(engine=server['engine']):
+                job, sent, factory = self.kill(acknowledged(self.GONE), server=server, session=None)
+                self.assertIs(sent, False)
+                packet, = factory.sent
+                self.assertTrue(packet.startswith('DELIMITER '), packet)
+                self.assertIn('Unknown thread id: 41', job.cancel_error)
+                self.assertEqual(self.texts(job), ['Server-side cancellation could not be confirmed: '
+                                                   'ERROR 1094 (HY000) at line 2: Unknown thread id: 41'])
+                self.assertIsNone(job.session_server)
+        # The same when the identity after the id does not parse.
+        factory = _ScriptedKill(acknowledged(self.GONE))
+        job = lc.LifecycleJob('dump', lambda job: None, CONNECTION, factory)
+        job.bind_server(MYSQL_SERVER)
+        job.emit(job.marker + '41:u:NOT-HEX', 'stdout')
+        self.assertEqual((job.connection_id, job.session_server), (41, None))
+        self.assertIs(job._kill_query(), False)
+        self.assertIn('@@global.server_uuid <> \'3e8a1f0c-5b7d-11ef-9a41-0242ac110002\'', factory.sent[0])
+        self.assertNotIn(lc.SESSION_ALREADY_ENDED, self.texts(job))
+
+    def test_a_tool_session_on_another_server_is_said_once_and_the_job_goes_on(self):
+        for bound, other in ((MYSQL_SERVER, OTHER_MYSQL), (MARIADB_SERVER, OTHER_MARIADB)):
+            with self.subTest(engine=bound['engine']):
+                job = lc.LifecycleJob('dump', lambda job: None, CONNECTION)
+                job.bind_server(bound)
+                for unused in range(3):
+                    job.emit(marker_line(job, other), 'stdout')
+                    job._run_marker_seen = False  # Each a new tool run (process_tool resets it).
+                self.assertEqual(self.texts(job), [lc.SESSION_OTHER_SERVER])
+                self.assertEqual(job.session_server, {'engine': bound['engine'],
+                                                      'identity': {k: v for k, v in other['identity'].items()}})
+                self.assertFalse(job.cancelled.is_set())
+                self.assertEqual(job.state, 'queued')
+                # The reviewed server's own identity says nothing.
+                same = lc.LifecycleJob('dump', lambda job: None, CONNECTION)
+                same.bind_server(bound)
+                same.emit(marker_line(same, bound), 'stdout')
+                self.assertEqual(self.texts(same), [])
+                self.assertIsNotNone(same.session_server)
+        # Each MariaDB field the guard compares counts.
+        for field, value in (('server_id', '9'), ('hostname', 'maria9'), ('port', '3307'), ('version', '11.4.14-MariaDB')):
+            with self.subTest(field=field):
+                job = lc.LifecycleJob('dump', lambda job: None, CONNECTION)
+                job.bind_server(MARIADB_SERVER)
+                job.emit(marker_line(job, {'engine': 'mariadb', 'identity': dict(
+                    MARIADB_SERVER['identity'], **{field: value})}), 'stdout')
+                self.assertEqual(self.texts(job), [lc.SESSION_OTHER_SERVER])
+
+    def test_a_shell_session_that_ended_names_only_its_main_session(self):
+        job, sent, factory = self.kill(acknowledged(self.GONE), shell=True)
+        self.assertIs(sent, True)
+        self.assertEqual(self.texts(job), ["MySQL Shell's main session on the server had already ended; its other "
+                                           'sessions may still be finishing their statements.'])
+        self.assertTrue(lc.LifecycleJob('dump', lambda job: None)._tool_shell is False)
+
+    def test_the_id_is_read_only_as_the_last_number_of_the_servers_message(self):
+        for text, connection_id, ended in (
+                ('ERROR 1094 (HY000) at line 2: Unknown thread id: 41', 41, True),
+                ('ERROR 1094 (HY000) at line 2: Thread id: 41 sconosciuto', 41, True),
+                ("ERROR 1094 (HY000) at line 2: 'Id' de 'thread' 41 desconhecido", 41, True),
+                ('ERROR 1094 (HY000) at line 2: Unknown thread id: 7', 2, False),        # the line number
+                ('ERROR 1094 (HY000) at line 2: Unknown thread id: 7', 1094, False),     # the code
+                ('ERROR 1094 (HY000) at line 41: Unknown thread id: 7', 41, False),
+                ('ERROR 1094 (HY000) at line 2: Unknown thread id: 41 7', 41, False),
+                ('ERROR 1094 (HY000) at line 2: Unknown thread id: 41\nERROR 1094 at line 3: 7', 41, True),
+                ('ERROR 1094 (HY000) at line 2: Unknown thread id: 7\n41', 41, False),
+                ('ERROR 1094 (HY000) at line 2: Unknown thread id: 410', 41, False),
+                ('ERROR 1094 (HY000): Unknown thread id: 41', 41, False)):              # no client line prefix
+            with self.subTest(text=text, connection_id=connection_id):
+                script, packet_lines = dbops.target_guarded_script(
+                    dbops.target_session_guard('mysql', MYSQL_SERVER['identity']),
+                    [lc.TAG + 'KILL QUERY %d' % connection_id], engine='mysql')
+                self.assertIs(lc._session_already_ended(acknowledged(text)(script), connection_id, packet_lines),
+                              ended)
+
+    def test_cancel_error_is_cleared_when_a_later_kill_succeeds_or_finds_the_session_gone(self):
+        for second in (None, acknowledged(self.GONE)):
+            with self.subTest(second=second):
+                factory = _ScriptedKill(acknowledged('ERROR 2013 (HY000): Lost connection to MySQL server during '
+                                                     'query'), second)
+                job = lc.LifecycleJob('dump', lambda job: None, CONNECTION, factory)
+                job.bind_server(MYSQL_SERVER)
+                job.emit(marker_line(job, MYSQL_SERVER), 'stdout')
+                self.assertIs(job._kill_query(), False)
+                self.assertIn('Lost connection', job.cancel_error)
+                self.assertIs(job._kill_query(), True)
+                self.assertEqual(job.cancel_error, '')
+
+    def test_a_kill_for_another_id_than_the_marked_session_does_not_use_its_identity(self):
+        job, sent, factory = self.kill(None, server=MYSQL_SERVER, session=OTHER_MYSQL)
+        factory.answers.append(acknowledged('ERROR 1094 (HY000) at line 2: Unknown thread id: 42'))
+        self.assertIs(job._kill_query(42), False)
+        self.assertIn("'3e8a1f0c-5b7d-11ef-9a41-0242ac110002'", factory.sent[-1])
+        self.assertNotIn('9b0c7a52', factory.sent[-1])
+
+
+class SessionMarkerTests(unittest.TestCase):
+    """The tool's own session prints its id and its server's identity on its marker line
+    (lifecycle._session_marker_select); the job reads them strictly (_parse_session_marker)."""
+
+    def job(self, server=MYSQL_SERVER):
+        job = lc.LifecycleJob('dump', lambda job: None, CONNECTION)
+        if server is not None:
+            job.bind_server(server)
+        return job
+
+    def test_the_marker_asks_for_the_fields_the_identity_guard_compares_on_each_engine(self):
+        mysql, maria = self.job(MYSQL_SERVER), self.job(MARIADB_SERVER)
+        self.assertEqual(lc._session_marker_statement(mysql),
+                         lc.TAG + "SELECT CONCAT('%s',CONNECTION_ID(),':u:',HEX(@@global.server_uuid));\n"
+                         % mysql.marker)
+        self.assertEqual(lc._session_marker_statement(maria),
+                         lc.TAG + "SELECT CONCAT('%s',CONNECTION_ID(),':m:',@@global.server_id,':',"
+                         "HEX(@@global.hostname),':',@@global.port,':',HEX(@@global.version));\n" % maria.marker)
+        self.assertEqual(lc._session_marker_query(mysql),
+                         "SELECT CONCAT(CONNECTION_ID(),':u:',HEX(@@global.server_uuid))")
+        # Every compared field is in the guard the same identity builds.
+        guard = dbops.target_session_guard('mariadb', OTHER_MARIADB['identity'])[0]
+        for field in ('server_id', 'hostname', 'port', 'version'):
+            self.assertIn('@@global.' + field, guard)
+            self.assertIn('@@global.' + field, lc._session_marker_statement(maria))
+        # No bound server, or one that reported no valid UUID (such as Readyset): the id only, so
+        # the marker never names a variable that server may lack.
+        for server in (None, dict(MYSQL_SERVER, identity=dict(MYSQL_SERVER['identity'], server_uuid='')),
+                       dict(MYSQL_SERVER, engine='vitess')):
+            with self.subTest(server=server):
+                job = self.job(server)
+                self.assertEqual(lc._session_marker_statement(job),
+                                 lc.TAG + "SELECT CONCAT('%s',CONNECTION_ID());\n" % job.marker)
+                # Exactly the text ProxySQL answers itself: the KILL QUERY is then the bare
+                # statement, which ProxySQL also handles itself (both name its frontend session).
+                self.assertEqual(lc._session_marker_query(job), 'SELECT CONNECTION_ID()')
+                self.assertIn('session.run_sql("SELECT CONNECTION_ID()")', lc._shell_script(job, 'pass'))
+        # With an identity form, never that text: the id must be the server session's, as the
+        # guarded KILL QUERY packet (forwarded to a server) needs.
+        for server in (MYSQL_SERVER, MARIADB_SERVER):
+            self.assertNotEqual(lc._session_marker_query(self.job(server)).upper(), 'SELECT CONNECTION_ID()')
+            self.assertNotIn('SELECT CONNECTION_ID()', lc._shell_script(self.job(server), 'pass').upper())
+
+    def test_a_good_marker_line_gives_the_id_and_the_identity(self):
+        for server in (MYSQL_SERVER, MARIADB_SERVER, OTHER_MYSQL, OTHER_MARIADB):
+            with self.subTest(server=server):
+                job = self.job({'engine': server['engine'], 'identity': dict(server['identity'])})
+                job.emit(marker_line(job, server, 9876543210), 'stdout')
+                self.assertEqual(job.connection_id, 9876543210)
+                fields = ('server_uuid',) if server['engine'] == 'mysql' else ('server_id', 'hostname', 'port',
+                                                                                'version')
+                self.assertEqual(job.session_server, {'engine': server['engine'],
+                                                      'identity': {f: server['identity'][f] for f in fields}})
+                self.assertEqual(list(job.events), [])
+        # The id only (old form, or a job not bound) still names the session.
+        job = self.job(None)
+        job.emit(job.marker + '41', 'stdout')
+        self.assertEqual((job.connection_id, job.session_server), (41, None))
+        job = self.job()
+        job.emit(marker_line(job, MARIADB_SERVER), 'stdout')  # Another engine's form.
+        self.assertEqual((job.connection_id, job.session_server), (41, None))
+
+    def test_a_malformed_identity_keeps_the_id_and_binds_nothing(self):
+        uuid_hex = MYSQL_SERVER['identity']['server_uuid'].encode().hex().upper()
+        maria = ':m:7:%s:3306:%s' % ('maria1'.encode().hex().upper(), '11.4.13-MariaDB-log'.encode().hex().upper())
+        cases = [(MYSQL_SERVER, tail) for tail in (
+            ':u:' + uuid_hex.lower(),                       # lowercase hex is not the exact form
+            ':u:' + uuid_hex[:-1],                          # odd length
+            ':u:' + 'not-a-uuid'.encode().hex().upper(),   # not a UUID
+            ':u:',                                          # nothing after the form
+            ':u:' + uuid_hex + ':x',                        # anything after it
+            ':x:' + uuid_hex,                               # unknown form
+            ':u:' + 'FF' * 36,                              # not UTF-8
+            ':' + uuid_hex,
+            ':u: ' + uuid_hex)]
+        cases += [(MARIADB_SERVER, tail) for tail in (
+            maria.replace(':7:', ':-7:'),
+            maria.replace(':7:', ':12345678901:'),          # server_id longer than 10 digits
+            maria.replace(':3306:', ':123456:'),
+            maria.replace(':3306:', ':99999:'),             # a port the guard refuses
+            maria + ':x',                                   # anything after a valid identity
+            maria + ':',
+            ':u:' + uuid_hex,                               # the MySQL form on a MariaDB job
+            maria.replace('6D61726961', '6D61722069'),      # host name "mar i1": the guard cannot compare it
+            ':m:7:%s:3306' % 'maria1'.encode().hex().upper(),  # version missing
+            ':m:7:%s:3306:%s' % ('maria1'.encode().hex().upper(), ('9' * 65).encode().hex().upper()))]
+        for server, tail in cases:
+            with self.subTest(engine=server['engine'], tail=tail):
+                job = self.job(server)
+                job.emit(job.marker + '41' + tail, 'stdout')
+                self.assertEqual((job.connection_id, job.session_server), (41, None))
+                self.assertEqual(list(job.events), [])
+
+    def test_only_the_first_marker_line_of_a_run_counts(self):
+        """A second row of the marker query, or a value a server split into lines, is consumed and
+        changes nothing: not the id, not the identity, no event. A new tool run reads its own."""
+        for second in (lambda job: marker_line(job, OTHER_MYSQL, 99),   # another id and server
+                       lambda job: job.marker + '99',                    # an id without identity
+                       lambda job: marker_line(job, MYSQL_SERVER, 41)):  # the same line again
+            job = self.job()
+            job.emit(marker_line(job, MYSQL_SERVER), 'stdout')
+            first = job._session()
+            with self.subTest(second=second(job)):
+                job.emit(second(job), 'stdout')
+                self.assertEqual(job._session(), first)
+                self.assertEqual(first[0], 41)
+                self.assertEqual(first[1][0]['identity']['server_uuid'], MYSQL_SERVER['identity']['server_uuid'])
+                self.assertEqual(list(job.events), [])
+        job._run_marker_seen = False  # As process_tool does when the next tool starts.
+        job.emit(marker_line(job, OTHER_MYSQL, 99), 'stdout')
+        self.assertEqual(job._session()[0], 99)
+        self.assertEqual(self.texts(job), [lc.SESSION_OTHER_SERVER])
+
+    def test_many_marker_lines_stay_fast_and_bounded(self):
+        job = self.job()
+        lines = [marker_line(job, {'engine': 'mysql', 'identity': {'server_uuid': str(uuid.UUID(int=n))}}, n + 1)
+                 for n in range(20000)]
+        started = time.monotonic()
+        for line in lines:
+            job.emit(line, 'stdout')
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(job.connection_id, 1)
+        self.assertEqual(self.texts(job), [lc.SESSION_OTHER_SERVER])
+        self.assertEqual(job._noted_server, {'server_uuid': str(uuid.UUID(int=0))})
+        self.assertFalse(hasattr(job, '_noted_servers'))
+
+    def test_many_marker_lines_from_a_real_tool_run_keep_the_first(self):
+        with tempfile.TemporaryDirectory() as folder:
+            tool = Path(folder, 'many-markers')
+            tool.write_text('#!' + sys.executable + '\n'
+                            'import sys\nmarker, first, other = sys.argv[1:4]\n'
+                            'print(marker + "41" + first)\n'
+                            'for n in range(20000):\n    print(marker + str(n + 100) + other)\n', encoding='utf-8')
+            tool.chmod(0o700)
+            job = self.job()
+            started = time.monotonic()
+            job.process_tool([str(tool), job.marker, identity_tail(MYSQL_SERVER), identity_tail(OTHER_MYSQL)],
+                             dict(os.environ))
+            self.assertLess(time.monotonic() - started, 30)
+            self.assertEqual(list(job.events), [])
+            self.assertTrue(job._run_marker_seen)
+
+    def test_a_marker_line_on_stderr_is_not_the_session_marker(self):
+        job = self.job()
+        job.emit(marker_line(job, MYSQL_SERVER), 'stderr')
+        self.assertEqual(job._session(), (None, (None, False)))
+        self.assertFalse(job._run_marker_seen)
+        # The stdout line that follows is still the run's first marker line.
+        job.emit(marker_line(job, MYSQL_SERVER, 7), 'stdout')
+        self.assertEqual(job._session()[0], 7)
+
+    def test_an_identity_is_read_only_in_the_form_the_job_asked_for(self):
+        """A job whose server reported no valid UUID asks for no identity: a line carrying one
+        is read for its id only, and its KILL QUERY stays bare (a 1094 unconfirmed)."""
+        no_uuid = dict(MYSQL_SERVER, identity=dict(MYSQL_SERVER['identity'], server_uuid=''))
+        for server, line in ((no_uuid, lambda job: marker_line(job, MYSQL_SERVER)),
+                             (MARIADB_SERVER, lambda job: marker_line(job, MYSQL_SERVER)),
+                             (MYSQL_SERVER, lambda job: marker_line(job, MARIADB_SERVER))):
+            with self.subTest(server=server['engine'], line=line(self.job(None))[-20:]):
+                factory = _ScriptedKill(ConnectorError('ERROR 1094 (HY000) at line 1: Unknown thread id: 41'))
+                job = lc.LifecycleJob('dump', lambda job: None, CONNECTION, factory)
+                job.bind_server(server)
+                job.emit(line(job), 'stdout')
+                self.assertEqual(job._session(), (41, (None, False)))
+                self.assertIs(job._kill_query(), False)
+                if server is no_uuid:
+                    self.assertEqual(factory.sent, [lc.TAG + 'KILL QUERY 41'])
+
+    def test_an_oversized_identity_is_not_read(self):
+        long_host = 'h' * 255
+        server = {'engine': 'mariadb', 'identity': dict(MARIADB_SERVER['identity'], hostname=long_host)}
+        job = self.job(server)
+        job.emit(marker_line(job, server), 'stdout')  # The longest real identity is read...
+        self.assertEqual(job.session_server['identity']['hostname'], long_host)
+        job = self.job(MARIADB_SERVER)
+        job.emit(job.marker + '41:m:7:' + '41' * 400 + ':3306:3131', 'stdout')
+        self.assertEqual((job.connection_id, job.session_server), (41, None))
+        self.assertEqual(list(job.events), [])
+
+    def test_server_text_can_never_add_a_second_marker_or_an_event(self):
+        job = self.job(MARIADB_SERVER)
+        # A host name the guard accepts may hold marker-like text: it stays a value, never a line.
+        injected = {'engine': 'mariadb', 'identity': dict(MARIADB_SERVER['identity'],
+                                                          hostname=job.marker.rstrip(':') + ':99')}
+        job.emit(marker_line(job, injected), 'stdout')
+        self.assertEqual(job.connection_id, 41)
+        self.assertEqual(job.session_server['identity']['hostname'], job.marker + '99')
+        self.assertEqual(self.texts(job), [lc.SESSION_OTHER_SERVER])
+        # Raw text in place of the hex (a server that ignores HEX) is refused, and the line is
+        # never logged.
+        for tail in (':u:' + job.marker + '99', ':m:7:' + job.marker + '99:3306:31', ':u:\x1b[31m',
+                     '\u2028' + job.marker + '99'):
+            with self.subTest(tail=tail):
+                job = self.job()
+                job.emit(job.marker + '41' + tail, 'stdout')
+                self.assertEqual(job.connection_id, 41 if tail.startswith(':') else None)
+                self.assertIsNone(job.session_server)
+                self.assertEqual(list(job.events), [])
+        # A line that starts with the marker but has no id is consumed, not logged.
+        job = self.job()
+        job.emit(job.marker + 'x41', 'stdout')
+        self.assertIsNone(job.connection_id)
+        self.assertEqual(list(job.events), [])
+        # MySQL Shell prints the value on one line whatever the server sent.
+        script = lc._shell_script(job, 'pass')
+        output = io.StringIO()
+        session = types.SimpleNamespace(run_sql=lambda sql: types.SimpleNamespace(
+            fetch_one=lambda: ('41\n' + job.marker + '99\r' + job.marker + '98',)))
+        with mock.patch('sys.stdout', output):
+            exec(compile(script, '<lifecycle-shell>', 'exec'), {'session': session})
+        self.assertEqual(output.getvalue().count('\n'), 1)
+        self.assertNotIn('\r', output.getvalue())
+        job.emit(output.getvalue().rstrip('\n'), 'stdout')
+        self.assertIsNone(job.connection_id)
+
+    def texts(self, job):
+        return [event['text'] for event in job.events]
+
+    def test_the_shell_script_prints_the_bound_servers_identity_in_the_exact_form(self):
+        for server in (MYSQL_SERVER, OTHER_MYSQL):
+            with self.subTest(server=server):
+                job = self.job(MYSQL_SERVER)
+                script = lc._shell_script(job, 'pass')
+                queries, output = [], io.StringIO()
+                session = types.SimpleNamespace(run_sql=lambda sql: queries.append(sql) or types.SimpleNamespace(
+                    fetch_one=lambda: ('41' + identity_tail(server),)))
+                with mock.patch('sys.stdout', output):
+                    exec(compile(script, '<lifecycle-shell>', 'exec'), {'session': session})
+                self.assertEqual(queries, ["SELECT CONCAT(CONNECTION_ID(),':u:',HEX(@@global.server_uuid))"])
+                job.emit(output.getvalue().rstrip('\n'), 'stdout')
+                self.assertEqual(job.session_server['identity']['server_uuid'], server['identity']['server_uuid'])
+
+
+class LifecycleConnectionGuardTests(unittest.TestCase):
+    """LifecycleConnection.run keeps the acknowledgements of a guarded packet it was given on a
+    failure (what dbops.target_guard_failed and _session_already_ended read), with a fake client."""
+
+    def run_packet(self, stdout, stderr, code):
+        script = ('import re, sys\n'
+                  'sql = sys.stdin.buffer.read().decode()\n'
+                  'marker = re.search(r"SELECT \'(myflames_guard_ok_[0-9a-f]{32}_0)\'", sql).group(1)\n'
+                  'sys.stdout.write(%s)\n'
+                  'sys.stderr.write(%s)\n'
+                  'sys.exit(%d)\n' % (stdout, stderr, code))
+        job = lc.LifecycleJob('dump', lambda job: None, CONNECTION)
+        job.bind_server(MYSQL_SERVER)
+        packet, packet_lines, confirms = job._kill_packet(41, MYSQL_SERVER)
+        self.assertIs(confirms, True)
+        real_popen = lc.subprocess.Popen
+        with mock.patch.object(lc.subprocess, 'Popen',
+                               side_effect=lambda argv, **kw: real_popen([sys.executable, '-c', script] + argv[1:], **kw)), \
+                lc.LifecycleConnection(host='localhost', binary='mysql') as conn:
+            try:
+                return conn.run(packet, extra_flags=list(dbops.WRITE_CLIENT_FLAGS), timeout=10), None, packet_lines
+            except ConnectorError as exc:
+                return None, exc, packet_lines
+
+    def test_an_error_after_the_acknowledgement_carries_it(self):
+        output, error, packet_lines = self.run_packet(
+            'marker + "\\n"', '"ERROR 1094 (HY000) at line 2: Unknown thread id: 41"', 1)
+        self.assertEqual(error.guard_markers, packet_lines.markers)
+        self.assertEqual(error.server_error_code, 1094)
+        self.assertTrue(lc._session_already_ended(error, 41, packet_lines))
+        self.assertIsNone(dbops.target_guard_failed(error, packet_lines))
+
+    def test_an_error_before_the_acknowledgement_carries_none_and_is_a_guard_refusal(self):
+        output, error, packet_lines = self.run_packet(
+            '""', '"ERROR 1242 (21000) at line 2: Subquery returns more than 1 row"', 1)
+        self.assertEqual(error.guard_markers, ())
+        self.assertFalse(lc._session_already_ended(error, 41, packet_lines))
+        self.assertEqual(dbops.target_guard_failed(error, packet_lines)['outcome'], 'identity_mismatch')
+
+    def test_a_marker_the_script_did_not_contain_is_not_an_acknowledgement(self):
+        output, error, packet_lines = self.run_packet(
+            '"myflames_guard_ok_" + "b" * 32 + "_0\\n"', '"ERROR 1094 (HY000) at line 2: Unknown thread id: 41"', 1)
+        self.assertEqual(error.guard_markers, ())
+        self.assertFalse(lc._session_already_ended(error, 41, packet_lines))
+
+    def test_a_success_returns_no_acknowledgement_rows(self):
+        output, error, packet_lines = self.run_packet('marker + "\\n"', '""', 0)
+        self.assertIsNone(error)
+        self.assertEqual(output, '')
 
 
 @unittest.skipIf(os.name == 'nt', 'POSIX executable fixtures; Windows trust tested separately')
@@ -2102,6 +2948,120 @@ class LifecycleTests(unittest.TestCase):
         self.assert_secret_transport(self.calls()[-1])
         self.assertIn('--binary-mode', self.calls()[-1]['argv'])
         self.assertNotIn('-e', self.calls()[-1]['argv'])
+
+    def test_each_marker_site_asks_for_the_identity_and_binds_the_session_to_it(self):
+        """Every site that prints the job's session marker asks the tool's own session for its
+        server's identity in the same line, in the form for the job's engine, and the job reads
+        the answer (a session on another server is said once): MySQL Shell's dump, load and their
+        dryRuns (MySQL only: Shell is not offered for MariaDB), the SQL client's restore on MySQL
+        and MariaDB, and the clone (MySQL only)."""
+        shell_query = 'session.run_sql("SELECT CONCAT(CONNECTION_ID(),\':u:\',HEX(@@global.server_uuid))")'
+
+        def events(result):
+            return [event['text'] for event in result['events']].count(lc.SESSION_OTHER_SERVER)
+
+        def statement(line, server):
+            return re.fullmatch(re.escape(lc.TAG) + r"SELECT CONCAT\('myflames_job_[0-9a-f]{32}:',"
+                                + re.escape(lc._session_marker_select(server)) + r'\);', line)
+        (self.bin / 'session_identity').write_text(identity_tail(OTHER_MYSQL))
+        # MySQL Shell: dump and its dryRun, then load and its dryRun.
+        self.output = str(self.root / 'marker-shell')
+        plan, result = self.make_dump(shell=True)
+        self.assertEqual(events(result), 1)
+        target = self.target()
+        plan = lc.prepare_restore(target, CONNECTION, self.output, tools=self.tools)
+        with mock.patch.object(lc, 'detect_tools', return_value=self.tools):
+            result = lc.restore_job(CONNECTION, plan, True, plan['target'], self.audit(),
+                                    factory=lambda **kw: target, start=False).run()
+        self.assertEqual(result['state'], 'done', result)
+        self.assertEqual(events(result), 1)
+        shell_lines = [call['first_line'] for call in self.calls() if call['name'] == 'mysqlsh']
+        self.assertGreaterEqual(len(shell_lines), 4)
+        for line in shell_lines:
+            self.assertIn(shell_query, line)
+        # The SQL client's restore, on both engines; the reviewed server's own identity says nothing.
+        for engine in ('mysql', 'mariadb'):
+            self.output = str(self.root / ('marker-' + engine))
+            self.make_dump(engine)
+            tools = self.native_tools(engine)
+            target = ReplayConnection(server_variables(engine, identity='recipient'), catalog=[],
+                                      restored_marker=str(self.bin / 'restored'))
+            bound = {'engine': engine, 'identity': lc.read_server(target, CONNECTION)['identity']}
+            other = OTHER_MYSQL if engine == 'mysql' else OTHER_MARIADB
+            for session, said in ((other, 1), (bound, 0)):
+                with self.subTest(engine=engine, said=said):
+                    (self.bin / 'session_identity').write_text(identity_tail(session))
+                    if (self.bin / 'restored').exists():
+                        (self.bin / 'restored').unlink()  # The target is empty again.
+                    plan = lc.prepare_restore(target, CONNECTION, self.output, tools=tools)
+                    with mock.patch.object(lc, 'detect_tools', return_value=tools):
+                        result = lc.restore_job(CONNECTION, plan, True, plan['target'], self.audit(),
+                                                factory=lambda **kw: target, start=False).run()
+                    self.assertEqual(result['state'], 'done', result)
+                    self.assertTrue(statement(self.calls()[-1]['first_line'], bound), self.calls()[-1]['first_line'])
+                    self.assertEqual(events(result), said)
+        # The clone, on the recipient.
+        (self.bin / 'session_identity').write_text(identity_tail(OTHER_MYSQL))
+        result = self.run_clone()
+        self.assertEqual(result['state'], 'done', result)
+        recipient = {'engine': 'mysql', 'identity': lc.read_server(self.target(), CONNECTION)['identity']}
+        self.assertTrue(statement(self.calls()[-1]['first_line'], recipient), self.calls()[-1]['first_line'])
+        self.assertEqual(events(result), 1)
+
+    def test_the_session_marker_records_which_tool_printed_it_until_the_tool_ends(self):
+        """MySQL Shell's marker names its main session only (session_shell), a SQL client's names
+        its one session; both are forgotten once the tool has ended."""
+        (self.bin / 'session_identity').write_text(identity_tail(MYSQL_SERVER))
+        for name, args, script in (('mysqlsh', ['--py'], lambda job: lc._shell_script(job, 'pass')),
+                                   ('mysql', ['--batch'], lambda job: lc._session_marker_statement(job) + 'SELECT 1;\n')):
+            with self.subTest(tool=name):
+                job = lc.LifecycleJob('dump', lambda job: None, CONNECTION)
+                job.bind_server(MYSQL_SERVER)
+                seen, emit = [], job.emit
+
+                def recorded(text, stream='status', job=job, emit=emit, seen=seen):
+                    emit(text, stream)
+                    if job._session()[0]:
+                        seen.append(job._session())
+                job.emit = recorded
+                lc._invoke(job, dict(lc._tool(self.tools, name), name=name), CONNECTION, args, script(job))
+                self.assertEqual(seen[0], (41, ({'engine': 'mysql', 'identity': {
+                    'server_uuid': MYSQL_SERVER['identity']['server_uuid']}}, name == 'mysqlsh')))
+                self.assertEqual(job._session(), (None, (None, False)))
+
+    def test_a_lost_tunnel_for_mysql_shell_names_only_its_main_session(self):
+        """KILL QUERY reaches only the main session MySQL Shell's marker names, not its worker
+        sessions: the message never says the job's statements stopped (single-session tools keep
+        the plain wording)."""
+        stopped = ('The SSH tunnel through bastion.example could no longer be used while the job ran, so myflames '
+                   'stopped %s. Nothing more was sent through the tunnel.')
+        lease = _FakeLease(lambda: False)
+        cases = (
+            ('mysqlsh', 'dump', None, False, True,
+             " MySQL Shell's other sessions on the server may still be finishing their statements. "
+             'Check the server before trying again.'),
+            ('mysqlsh', 'dump', None, True, True,
+             " Cancelling the statement of MySQL Shell's main session on the server could not be confirmed, so it "
+             'may still be running, and its other sessions may still be finishing their statements. Check the '
+             'server before trying again.'),
+            ('mysqlsh', 'restore', 'Part of the dump may be loaded.', False, True,
+             " MySQL Shell's other sessions on the server may still be finishing their statements. The server may "
+             'hold a partial restore: check it before trying again.'),
+            # A Shell run without a session marker (the upgrade check, a
+            # dryRun) sent no KILL QUERY: the plain wording.
+            ('mysqlsh', 'upgrade', None, False, False, ' Try again.'),
+            ('mysqlsh', 'restore', None, False, False, ' Try again.'),
+            ('mysql', 'restore', None, False, True, ' Try again.'),
+            ('mysql', 'restore', None, True, True,
+             " Cancelling the job's statement on the server could not be confirmed, so it may still be running. "
+             'Check the server before trying again.'))
+        for program, operation, started, unconfirmed, marker_seen, tail in cases:
+            with self.subTest(program=program, operation=operation, unconfirmed=unconfirmed, marker_seen=marker_seen):
+                job = lc.LifecycleJob(operation, lambda job: None, CONNECTION)
+                job.restore_started_state = started
+                error = job._tunnel_closed(['/opt/tools/' + program], lease, unconfirmed, marker_seen)
+                name = 'MySQL Shell' if program == 'mysqlsh' else program
+                self.assertEqual(str(error), stopped % name + tail)
 
     def test_picked_restore_creates_missing_database_with_reviewed_charset_first(self):
         manifest = self.make_picked_dump()
@@ -4241,6 +5201,16 @@ class LifecycleTests(unittest.TestCase):
         no_id = mock.Mock()
         lc.LifecycleJob('clone', lambda j: None, CONNECTION, factory=no_id).cancel()
         no_id.assert_not_called()
+        # A job bound to its server sends the same session's KILL behind the identity guard.
+        bound = ReplayConnection()
+        job = lc.LifecycleJob('clone', lambda j: None, CONNECTION, factory=lambda **kw: bound)
+        job.bind_server(lc.read_server(bound, CONNECTION))
+        job.connection_id = 412
+        job.cancel()
+        packet, flags = bound.calls[-1]
+        self.assertTrue(packet.startswith('DELIMITER '))
+        self.assertLess(packet.index('@@global.server_uuid'), packet.index(lc.TAG + 'KILL QUERY 412'))
+        self.assertEqual(flags, list(dbops.WRITE_CLIENT_FLAGS))
 
     def test_short_password_does_not_corrupt_manifest_hashes_or_schema_ids(self):
         connection = dict(CONNECTION, password='a')
@@ -4379,7 +5349,8 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(len(tunnels.specs), 1)
         # The job's own statement was cancelled, and nothing was sent after it.
         statements = [sql for sql, unused in target.calls]
-        self.assertEqual(statements[-1], lc.TAG + 'KILL QUERY 41')
+        self.assertIn(lc.TAG + 'KILL QUERY 41', statements[-1])
+        self.assertIn("@@global.server_uuid <> '%s'" % target.variables['server_uuid'], statements[-1])  # Bound.
         self.assertEqual([call['name'] for call in self.calls()].count('mysql'), 1)
         self.assertFalse(any('Verifying' in event['text'] for event in result['events']))
         self.assertFalse(job.thread.is_alive())
@@ -4421,10 +5392,13 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(stdout.strip(), 'done')
         self.assertGreater(lease.checks, 0)
 
-    def tunnel_watch_trips(self, kill, ignore_sigterm, operation='dump'):
+    def tunnel_watch_trips(self, kill, ignore_sigterm, operation='dump', server=None, session='bound',
+                           marker_after_loss=False):
         """Run a tool through a lease that stops being alive once the tool
-        runs (session 41 known), KILL QUERY going to *kill*. Returns (job,
-        error text, events, seconds from SIGTERM to SIGKILL or None).
+        runs (session 41 known, from a marker line with *session*'s identity:
+        by default the bound *server*'s, None for the id only), KILL QUERY
+        going to *kill*. Returns (job, error text, events, seconds from
+        SIGTERM to SIGKILL or None).
         events: ('signal', sig) to the tool's group, ('start kill',) when
         the watch starts KILL QUERY, and the kill connection's own."""
         ready = self.root / ('ready-%s' % uuid.uuid4().hex)
@@ -4434,6 +5408,8 @@ class LifecycleTests(unittest.TestCase):
             'pathlib.Path(sys.argv[1]).touch()\ntime.sleep(30)\n')
         events, lost = kill.events, threading.Event()
         job = lc.LifecycleJob(operation, lambda job: None, CONNECTION, kill)
+        if server is not None:
+            job.bind_server(server)  # As _write_job does once the reviewed identity matched.
         lease = _FakeLease(lambda: not lost.is_set())
         start_kill = job._start_kill_query
 
@@ -4466,13 +5442,48 @@ class LifecycleTests(unittest.TestCase):
             while not ready.exists() and time.monotonic() < deadline:
                 time.sleep(0.01)
             self.assertTrue(ready.exists())
-            job.connection_id = 41  # As after the job's marker line.
-            lost.set()
+            line = marker_line(job, server if session == 'bound' else session)
+            if marker_after_loss:
+                # The watch finds the tunnel lost before the marker line is read: it has no
+                # session to cancel yet.
+                lost.set()
+                deadline = time.monotonic() + 10
+                while not job._run_tunnel_lost and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(job._run_tunnel_lost)
+                self.assertEqual([e for e in events if e[0] == 'kill'], [])  # No KILL QUERY yet.
+                job.emit(line, 'stdout')
+            else:
+                job.emit(line, 'stdout')
+                self.assertEqual(job.connection_id, 41)
+                lost.set()
             thread.join(30)
         self.assertFalse(thread.is_alive())
         error, = errors
         kill_after = sent[9] - sent[signal.SIGTERM] if 9 in sent else None
         return job, error, events, kill_after
+
+    def test_a_marker_read_after_the_tunnel_was_found_lost_still_cancels_and_words_the_failure_by_it(self):
+        """The watch found the tunnel lost before the tool's marker line was read (no session id
+        yet): the marker handler sends the KILL QUERY, and the job waits for it and says
+        "could not be confirmed" only when it failed."""
+        stopped = ('The SSH tunnel through bastion.example could no longer be used while the job ran, so myflames '
+                   'stopped test-tool. Nothing more was sent through the tunnel. ')
+        for answer, tail in (
+                (None, 'Try again.'),
+                ('ERROR 1095 (HY000) at line 2: You are not owner of thread 41',
+                 "Cancelling the job's statement on the server could not be confirmed, so it may still be running. "
+                 'Check the server before trying again.')):
+            with self.subTest(answer=answer):
+                kill = _KillConnection([], error=acknowledged(answer) if answer else None)
+                job, error, events, unused = self.tunnel_watch_trips(kill, ignore_sigterm=True, server=MYSQL_SERVER,
+                                                                     marker_after_loss=True)
+                packets = [event[1] for event in events if event[0] == 'kill']
+                self.assertEqual(len(packets), 1)
+                self.assertIn(lc.TAG + 'KILL QUERY 41', packets[0])
+                self.assertIn('@@global.server_uuid', packets[0])
+                self.assertEqual(str(error), stopped + tail)
+                self.assertEqual(job.cancel_error, '' if answer is None else answer)
 
     def test_a_lost_tunnel_signals_the_tool_before_it_cancels_the_statement(self):
         """SIGTERM first, so the tool opens no new connection to the
@@ -4514,6 +5525,72 @@ class LifecycleTests(unittest.TestCase):
                                                                  ignore_sigterm=False, operation='restore')
         self.assertIsNone(job.restore_started_state)
         self.assertEqual(str(error), expected + 'Check the server before trying again.')
+
+    def test_a_lost_tunnel_whose_session_the_jobs_own_server_says_is_gone_does_not_say_it_may_still_run(self):
+        """The lab case: the tool had already stopped, the server answered the job's KILL QUERY
+        with ERROR 1094 (no such session), after the identity guard of the packet passed."""
+        gone = _KillConnection([], error=acknowledged('ERROR 1094 (HY000) at line 2: Unknown thread id: 41'))
+        job, error, events, unused = self.tunnel_watch_trips(gone, ignore_sigterm=False, server=MYSQL_SERVER)
+        packet, = [event[1] for event in events if event[0] == 'kill']
+        self.assertIn('@@global.server_uuid', packet)
+        self.assertIn(lc.TAG + 'KILL QUERY 41', packet)
+        self.assertEqual(str(error), 'The SSH tunnel through bastion.example could no longer be used while the job '
+                                     'ran, so myflames stopped test-tool. Nothing more was sent through the tunnel. '
+                                     'Try again.')
+        self.assertNotIn('may still be running', str(error))
+        self.assertEqual(job.cancel_error, '')
+        self.assertIn(lc.SESSION_ALREADY_ENDED, [event['text'] for event in job.events])
+        # A restore whose load began keeps its own partial-state sentence.
+        gone = _KillConnection([], error=acknowledged('ERROR 1094 (HY000) at line 2: Unknown thread id: 41'))
+        job, error, unused, unused = self.tunnel_watch_trips(gone, ignore_sigterm=False, operation='restore',
+                                                             server=MYSQL_SERVER)
+        self.assertNotIn('may still be running', str(error))
+
+    def test_a_lost_tunnel_whose_kill_query_reached_another_server_says_the_statement_may_still_run(self):
+        other = _KillConnection([], error=unacknowledged('ERROR 1242 (21000) at line 2: Subquery returns more than 1 row'))
+        job, error, unused, unused = self.tunnel_watch_trips(other, ignore_sigterm=False, server=MYSQL_SERVER)
+        self.assertIn("Cancelling the job's statement on the server could not be confirmed, so it may still be "
+                      'running. Check the server before trying again.', str(error))
+        self.assertEqual(job.cancel_error, lc.KILL_OTHER_SERVER)
+        self.assertIn(lc.KILL_OTHER_SERVER, [event['text'] for event in job.events])
+
+    def test_a_lost_tunnel_with_no_usable_identity_cancels_bare_and_a_1094_stays_unconfirmed(self):
+        gone = _KillConnection([], error='ERROR 1094 (HY000) at line 1: Unknown thread id: 41')
+        job, error, events, unused = self.tunnel_watch_trips(gone, ignore_sigterm=False)  # Never bound.
+        self.assertIn(('kill', lc.TAG + 'KILL QUERY 41'), events)
+        self.assertIn('so it may still be running. Check the server before trying again.', str(error))
+        self.assertIn('Unknown thread id', job.cancel_error)
+
+    def test_a_lost_tunnel_with_a_denied_or_lost_kill_query_still_says_the_statement_may_still_run(self):
+        for answer in ('ERROR 1095 (HY000) at line 2: You are not owner of thread 41',
+                       'ERROR 2013 (HY000): Lost connection to MySQL server during query'):
+            with self.subTest(answer=answer):
+                job, error, unused, unused = self.tunnel_watch_trips(
+                    _KillConnection([], error=acknowledged(answer)), ignore_sigterm=False, server=MYSQL_SERVER)
+                self.assertIn("Cancelling the job's statement on the server could not be confirmed, so it may "
+                              'still be running. Check the server before trying again.', str(error))
+                self.assertIn(answer, job.cancel_error)
+
+    def test_a_write_job_binds_the_server_its_reviewed_identity_matched_before_it_re_plans(self):
+        plan = {'operation': 'dump', 'schema_version': 'lifecycle-plan-1.0', 'target': 'x', 'commands': ['c'],
+                'server': lc.read_server(self.conn, CONNECTION), 'tool': {}, 'binding': 'b', 'request': {}}
+        seen = []
+
+        def rebuild(conn, job):
+            seen.append(job.target_server)
+            raise lc.Refused('stop after the identity check')
+        job = lc._write_job('dump', CONNECTION, plan, rebuild, lambda job, conn, fresh: None, True, 'x',
+                            self.audit('dump'), factory=lambda **kw: self.conn, start=False)
+        self.assertEqual(job.run()['state'], 'refused')
+        self.assertEqual(seen, [{'engine': plan['server']['engine'], 'identity': plan['server']['identity']}])
+        # A changed identity refuses first and binds nothing.
+        other = dict(plan, server=dict(plan['server'], identity=dict(plan['server']['identity'], hostname='other')))
+        seen[:] = []
+        job = lc._write_job('dump', CONNECTION, other, rebuild, lambda job, conn, fresh: None, True, 'x',
+                            self.audit('dump'), factory=lambda **kw: self.conn, start=False)
+        self.assertEqual(job.run()['state'], 'refused')
+        self.assertEqual(seen, [])
+        self.assertIsNone(job.target_server)
 
     def test_a_lost_tunnel_says_partial_restore_only_once_the_load_began(self):
         """A restore's preflight runs MySQL Shell's dryRun in the same job:
@@ -4780,7 +5857,7 @@ class LifecycleTests(unittest.TestCase):
             self.assertEqual(job.connection_id, 41)
             self.assertEqual(job.snapshot()['events'], [])
             job.cancel()
-            self.assertTrue(any(sql == lc.TAG + 'KILL QUERY 41' for sql, flags in conn.calls))
+            self.assertTrue(any(lc.TAG + 'KILL QUERY 41' in sql for sql, flags in conn.calls))
             job.emit('secret=' + password)
             self.assertNotIn('secret=' + password, job.snapshot()['events'][-1]['text'])
 
@@ -5004,7 +6081,7 @@ class LifecycleTests(unittest.TestCase):
     def test_closing_workspace_mid_restore_stops_tool_and_its_server_session(self):
         target = self.close_workspace_during('restore')
         # Read before the tool stopped, so the server-side statement is cancelled too.
-        self.assertTrue(any(sql == lc.TAG + 'KILL QUERY 41' for sql, unused in target.calls))
+        self.assertTrue(any(lc.TAG + 'KILL QUERY 41' in sql for sql, unused in target.calls))
 
     @unittest.skipUnless(os.name == 'posix', 'tool process groups are POSIX')
     def test_tool_groups_file_is_private_and_lists_only_live_groups(self):

@@ -178,6 +178,16 @@ function backendEnvironment(dataDirectory, inherited = process.env, platform = p
     if (key === 'ProgramData' && platform === 'win32' && !localDrivePath(inherited[key])) continue;
     env[key] = inherited[key];
   }
+  // PROCESSOR_ARCHITECTURE and PROCESSOR_ARCHITEW6432: Python's
+  // platform.machine() on Windows asks WMI first and falls back to these.
+  // Without them one failed WMI query leaves the machine blank for the whole
+  // backend (platform caches it), and Get MySQL Shell is not offered
+  // (managed_shell.host_platform). Only a short architecture name is passed.
+  if (platform === 'win32') {
+    for (const key of ['PROCESSOR_ARCHITECTURE', 'PROCESSOR_ARCHITEW6432']) {
+      if (typeof inherited[key] === 'string' && /^[A-Za-z0-9_]{1,16}$/.test(inherited[key])) env[key] = inherited[key];
+    }
+  }
   // The bundled client is searched last, after PATH and every installed
   // client folder below, so an installed client always wins. The backend also
   // gets the folder by name: it prefers an installed mariadb found anywhere on
