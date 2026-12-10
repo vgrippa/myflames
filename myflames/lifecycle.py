@@ -1845,7 +1845,7 @@ class LifecycleJob(object):
                 self.thread.join()
         return self.snapshot()
 
-    def _tunnel_closed(self, argv, tunnel, unconfirmed=False):
+    def _tunnel_closed(self, argv, tunnel, unconfirmed=False, marker_seen=False):
         """The failure of a tool stopped because its SSH tunnel lease is no
         longer alive (see process_tool). *unconfirmed*: the KILL QUERY on the
         job's session failed or did not answer in time."""
@@ -1860,8 +1860,10 @@ class LifecycleJob(object):
         message = ('The SSH tunnel through %s could no longer be used while the job ran, so myflames stopped %s. '
                    'Nothing more was sent through the tunnel.' % (host, name))
         # MySQL Shell runs its work on sessions of its own besides the main
-        # session its marker names, the only one KILL QUERY reaches.
-        shell = name == 'MySQL Shell'
+        # session its marker names, the only one KILL QUERY reaches. A Shell
+        # run that printed no marker (the upgrade check) sent no KILL QUERY
+        # and keeps the plain wording.
+        shell = name == 'MySQL Shell' and marker_seen
         if unconfirmed and shell:
             message += (" Cancelling the statement of MySQL Shell's main session on the server could not be "
                         'confirmed, so it may still be running, and its other sessions may still be finishing '
@@ -2085,7 +2087,7 @@ class LifecycleJob(object):
                 thread, outcome = kill
                 thread.join(TUNNEL_KILL_WAIT_SECONDS)
                 unconfirmed = thread.is_alive() or outcome.get('sent') is False
-            error = self._tunnel_closed(argv, tunnel, unconfirmed)
+            error = self._tunnel_closed(argv, tunnel, unconfirmed, marker_seen)
             error.marker_seen = marker_seen
             raise error
         from .connector import _client_text

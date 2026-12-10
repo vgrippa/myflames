@@ -2954,25 +2954,29 @@ class LifecycleTests(unittest.TestCase):
                    'stopped %s. Nothing more was sent through the tunnel.')
         lease = _FakeLease(lambda: False)
         cases = (
-            ('mysqlsh', 'dump', None, False,
+            ('mysqlsh', 'dump', None, False, True,
              " MySQL Shell's other sessions on the server may still be finishing their statements. "
              'Check the server before trying again.'),
-            ('mysqlsh', 'dump', None, True,
+            ('mysqlsh', 'dump', None, True, True,
              " Cancelling the statement of MySQL Shell's main session on the server could not be confirmed, so it "
              'may still be running, and its other sessions may still be finishing their statements. Check the '
              'server before trying again.'),
-            ('mysqlsh', 'restore', 'Part of the dump may be loaded.', False,
+            ('mysqlsh', 'restore', 'Part of the dump may be loaded.', False, True,
              " MySQL Shell's other sessions on the server may still be finishing their statements. The server may "
              'hold a partial restore: check it before trying again.'),
-            ('mysql', 'restore', None, False, ' Try again.'),
-            ('mysql', 'restore', None, True,
+            # A Shell run without a session marker (the upgrade check, a
+            # dryRun) sent no KILL QUERY: the plain wording.
+            ('mysqlsh', 'upgrade', None, False, False, ' Try again.'),
+            ('mysqlsh', 'restore', None, False, False, ' Try again.'),
+            ('mysql', 'restore', None, False, True, ' Try again.'),
+            ('mysql', 'restore', None, True, True,
              " Cancelling the job's statement on the server could not be confirmed, so it may still be running. "
              'Check the server before trying again.'))
-        for program, operation, started, unconfirmed, tail in cases:
-            with self.subTest(program=program, operation=operation, unconfirmed=unconfirmed):
+        for program, operation, started, unconfirmed, marker_seen, tail in cases:
+            with self.subTest(program=program, operation=operation, unconfirmed=unconfirmed, marker_seen=marker_seen):
                 job = lc.LifecycleJob(operation, lambda job: None, CONNECTION)
                 job.restore_started_state = started
-                error = job._tunnel_closed(['/opt/tools/' + program], lease, unconfirmed)
+                error = job._tunnel_closed(['/opt/tools/' + program], lease, unconfirmed, marker_seen)
                 name = 'MySQL Shell' if program == 'mysqlsh' else program
                 self.assertEqual(str(error), stopped % name + tail)
 
