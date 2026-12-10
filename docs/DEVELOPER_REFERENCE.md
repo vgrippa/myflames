@@ -1941,11 +1941,16 @@ so the client secret stays in reviewed stdlib code.
   release, tag, version, package download or WACK report is involved. The
   listing is loaded and validated first, then bound to `<commit>` exactly as
   in `submit`, all before `--out` is created and before any Store request.
-  `--dry-run` writes `<out>/plan.json` (`kind: "listing-only"`, `commit`,
-  `publish_mode`, the `listing` object and `submission_changes` with the
-  listing fields and images, `applicationPackages`, `releaseNotes` and
-  `notesForCertification` marked `unchanged`) without Store secrets or
-  requests. A real run reads the credentials, `GET`s the application and
+  With `--release-notes-version X.Y.Z` (else exit 2 when not `X.Y.Z`),
+  `docs/release-notes/X.Y.Z.md` is read at `<commit>` with the same length
+  cap and formatting as `submit` and becomes `releaseNotes` (What's new); a
+  missing page refuses. The workflow passes its `version` input as this
+  option for `action=listing`. `--dry-run` writes `<out>/plan.json`
+  (`kind: "listing-only"`, `commit`, `publish_mode`, the `listing` object,
+  `release_notes` and `release_notes_chars` when the option is given, and
+  `submission_changes` with the listing fields and images, `releaseNotes` as
+  set or `unchanged`, and `applicationPackages` and `notesForCertification`
+  marked `unchanged`) without Store secrets or requests. A real run reads the credentials, `GET`s the application and
   refuses when a submission is pending
   (`a pending submission <id> exists in Partner Center; finish or delete it there before a listing-only submission`;
   there is no replace option), requires the last published submission with an

@@ -321,6 +321,11 @@ class FakeGitHub:
                 ]
                 return subprocess.CompletedProcess(["gh", *args], 0, stdout=json.dumps({"workflow_runs": runs}), stderr="")
             if endpoint == "repos/vgrippa/myflames/contents/docs/release-notes/%s.md?ref=%s" % (self.version, self.commit):
+                if self.release_notes_md is None:
+                    return subprocess.CompletedProcess(
+                        ["gh", *args], 1, stdout=json.dumps({"message": "Not Found", "status": "404"}),
+                        stderr="gh: Not Found (HTTP 404)",
+                    )
                 content = _b64_content(self.release_notes_md)
                 return subprocess.CompletedProcess(["gh", *args], 0, stdout=json.dumps(content), stderr="")
             if endpoint == "repos/vgrippa/myflames/contents/apps/desktop/store/notes-for-certification.txt?ref=%s" % self.commit:
@@ -3187,6 +3192,43 @@ class ListingOnlySubmissionTest(StoreSubmitTestBase):
                 self.assertNotIn("release_notes", plan)
                 self.assertNotIn("package", plan)
 
+    def test_release_notes_version_sets_whats_new_from_the_page_at_the_commit(self):
+        gh = FakeGitHub(release_notes_md="# myflames 3.7.1 (2026-12-09)\n\nmyflames 3.7.1 is available for Windows x64.\n")
+        out_dir = os.path.join(self.parent, "plan-notes")
+        code, stdout, stderr, _ = self.run_cli(LISTING_ARGS + ["--out", out_dir, "--dry-run", "--release-notes-version", VERSION],
+                                               env={}, gh=gh, transport=FakeStoreTransport())
+        self.assertEqual(code, 0, stderr)
+        endpoints = [call[1] for call in gh.calls]
+        self.assertTrue(any("docs/release-notes/%s.md" % VERSION in e and COMMIT in e for e in endpoints), endpoints)
+        plan = json.loads(Path(out_dir, "plan.json").read_text(encoding="utf-8"))
+        self.assertIn("available for Windows x64", plan["release_notes"])
+        self.assertEqual(plan["release_notes_chars"], len(plan["release_notes"]))
+        self.assertEqual(plan["submission_changes"]["listings.en-us.baseListing.releaseNotes"], plan["release_notes"])
+
+        gh = FakeGitHub(release_notes_md="# myflames 3.7.1 (2026-12-09)\n\nmyflames 3.7.1 is available for Windows x64.\n")
+        store = FakeStoreTransport(last_published_version="9.9.9.0")
+        code, stdout, stderr, _ = self.run_cli(LISTING_ARGS + ["--out", self.out_dir, "--release-notes-version", VERSION],
+                                               gh=gh, transport=store)
+        self.assertEqual(code, 0, stderr)
+        put = store.put_submission_body
+        self.assertIn("available for Windows x64", put["listings"]["en-us"]["baseListing"]["releaseNotes"])
+        copied = _base_submission(sub_id="200", pkg_version="9.9.9.0")
+        self.assertEqual(put["applicationPackages"], copied["applicationPackages"])
+        self.assertEqual(put["notesForCertification"], "Previous notes")
+
+    def test_release_notes_version_must_be_a_version_and_its_page_must_exist(self):
+        code, stdout, stderr, _ = self.run_cli(LISTING_ARGS + ["--out", self.out_dir, "--release-notes-version", "3.7"],
+                                               env={}, gh=FakeGitHub(), transport=FakeStoreTransport())
+        self.assertEqual(code, 2)
+        self.assertIn("--release-notes-version must match X.Y.Z", stderr)
+        gh = FakeGitHub(release_notes_md=None)
+        store = FakeStoreTransport()
+        code, stdout, stderr, _ = self.run_cli(LISTING_ARGS + ["--out", self.out_dir, "--release-notes-version", VERSION],
+                                               env={}, gh=gh, transport=store)
+        self.assertEqual(code, 1)
+        self.assertEqual(store.requests, [])
+        self.assertIn("docs/release-notes/%s.md" % VERSION, stderr)
+
     def test_submission_changes_only_the_listing_and_uploads_only_its_images(self):
         gh = FakeGitHub()
         store = FakeStoreTransport(last_published_version="9.9.9.0")
@@ -3452,7 +3494,8 @@ class StoreSubmitWorkflowInvariantsTest(unittest.TestCase):
 
     def test_listing_action_runs_the_listing_subcommand(self):
         listing = ["-I", "scripts/store_submit.py", "listing", "--commit", COMMIT,
-                   "--out", "$RUNNER_TEMP/store-out", "--publish-mode", "immediate"]
+                   "--out", "$RUNNER_TEMP/store-out", "--publish-mode", "immediate",
+                   "--release-notes-version", VERSION]
         done, argv = self._run_store_step("rehearse", "listing", "immediate")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(argv, listing + ["--dry-run"])
