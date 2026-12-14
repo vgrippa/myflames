@@ -756,6 +756,43 @@ def _read_files_from(path, root):
     return changed
 
 
+_GIT_END_OF_OPTIONS = None
+
+
+def _git_supports_end_of_options():
+    """Return True when the installed git supports --end-of-options (>= 2.24)."""
+    global _GIT_END_OF_OPTIONS
+    if _GIT_END_OF_OPTIONS is not None:
+        return _GIT_END_OF_OPTIONS
+    try:
+        proc = subprocess.run(
+            ["git", "--version"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+        )
+    except OSError:
+        return False
+    if proc.returncode != 0:
+        return False
+    match = re.search(r"(\d+)\.(\d+)", proc.stdout or "")
+    supported = bool(match and (int(match.group(1)), int(match.group(2))) >= (2, 24))
+    _GIT_END_OF_OPTIONS = supported
+    return supported
+
+
+def _validate_base_rev(base_rev):
+    """Reject empty or option-like --base revisions (leading '-' risks option injection)."""
+    if base_rev is None:
+        return None
+    rev = str(base_rev)
+    if not rev or rev.startswith("-"):
+        raise UsageError(
+            "invalid --base revision %r: must not be empty or start with '-'" % rev
+        )
+    return rev
+
+
 def _run_git(root, git_args):
     """Run a git command in *root*, returning (returncode, stdout, stderr)."""
     try:
@@ -789,10 +826,15 @@ def _try_git_default_base(root):
         return None
     if proc.returncode != 0 or proc.stdout.strip() != "true":
         return None
+    use_eoo = _git_supports_end_of_options()
     for candidate in ("origin/master", "master", "origin/main", "main"):
+        merge_cmd = ["git", "merge-base"]
+        if use_eoo:
+            merge_cmd.append("--end-of-options")
+        merge_cmd.extend(["HEAD", candidate])
         try:
             proc = subprocess.run(
-                ["git", "merge-base", "HEAD", candidate],
+                merge_cmd,
                 cwd=str(root),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -809,9 +851,13 @@ def _git_show_bytes(root, base_rev, relpath):
     """Return bytes of *relpath* at *base_rev* via `git show`, or None on any failure."""
     if not base_rev or str(base_rev).startswith("-"):
         return None
+    cmd = ["git", "show"]
+    if _git_supports_end_of_options():
+        cmd.append("--end-of-options")
+    cmd.append("%s:%s" % (base_rev, relpath))
     try:
         proc = subprocess.run(
-            ["git", "show", "%s:%s" % (base_rev, relpath)],
+            cmd,
             cwd=str(root),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -835,17 +881,25 @@ def _parse_nul_paths(output, root):
 
 def _git_changed_files(root, explicit_base):
     """Collect changed files from git, returning (base_rev, sorted_changed_paths)."""
+    if explicit_base is not None:
+        explicit_base = _validate_base_rev(explicit_base)
+
     rc, out, err = _run_git(root, ["rev-parse", "--is-inside-work-tree"])
     if rc != 0 or out.strip() != "true":
         detail = err.strip() or "not a git work tree"
         raise UsageError("git cannot inspect %s: %s" % (root, detail))
 
+    use_eoo = _git_supports_end_of_options()
     if explicit_base is not None:
         base_rev = explicit_base
     else:
         base_rev = None
         for candidate in ("origin/master", "master", "origin/main", "main"):
-            rc, out, _ = _run_git(root, ["merge-base", "HEAD", candidate])
+            merge_args = ["merge-base"]
+            if use_eoo:
+                merge_args.append("--end-of-options")
+            merge_args.extend(["HEAD", candidate])
+            rc, out, _ = _run_git(root, merge_args)
             if rc == 0 and out.strip():
                 base_rev = out.strip()
                 break
@@ -855,9 +909,14 @@ def _git_changed_files(root, explicit_base):
                 "pass --base or --files-from"
             )
 
+    diff_base_query = ["diff", "--name-only", "--no-renames", "-z"]
+    if use_eoo:
+        diff_base_query.append("--end-of-options")
+    diff_base_query.append("%s...HEAD" % base_rev)
+
     changed = set()
     git_queries = (
-        ["diff", "--name-only", "--no-renames", "-z", "%s...HEAD" % base_rev],
+        diff_base_query,
         ["diff", "--name-only", "--no-renames", "-z", "--cached"],
         ["diff", "--name-only", "--no-renames", "-z"],
         ["ls-files", "--others", "--exclude-standard", "-z"],
@@ -939,6 +998,8 @@ def select_affected(
         "direct_tests_by_helper": None,
         "rev_helper_imports": None,
         "tests_by_helper": {},
+        "rev_test_imports": None,
+        "test_importers": {},
         "ws_src_scan_files": None,
         "ws_bundle_specs": {},
         "myflames_py_files": None,
@@ -1077,28 +1138,24 @@ def select_affected(
             lazy["test_helpers"] = _discover_test_helpers(root_path)
         return lazy["test_helpers"]
 
+    def build_rev_imports(files, by_name):
+        rev = {}
+        if by_name:
+            for src_rel in files:
+                imported = _extract_test_helper_imports(
+                    read_text_cached(src_rel), src_rel, by_name
+                )
+                for dep in sorted(imported):
+                    rev.setdefault(dep, []).append(src_rel)
+        return rev
+
     def ensure_test_helper_graph():
         if lazy["direct_tests_by_helper"] is not None:
             return
         helpers = get_test_helpers()
         helper_by_name = dict((Path(h).stem, h) for h in helpers)
-        direct_by_helper = {}
-        rev_helpers = {}
-        if helper_by_name:
-            for t in all_tests:
-                imported = _extract_test_helper_imports(
-                    read_text_cached(t), t, helper_by_name
-                )
-                for h in sorted(imported):
-                    direct_by_helper.setdefault(h, []).append(t)
-            for h in helpers:
-                imported = _extract_test_helper_imports(
-                    read_text_cached(h), h, helper_by_name
-                )
-                for dep in sorted(imported):
-                    rev_helpers.setdefault(dep, []).append(h)
-        lazy["direct_tests_by_helper"] = direct_by_helper
-        lazy["rev_helper_imports"] = rev_helpers
+        lazy["direct_tests_by_helper"] = build_rev_imports(all_tests, helper_by_name)
+        lazy["rev_helper_imports"] = build_rev_imports(helpers, helper_by_name)
 
     def get_tests_importing_helper(helper_rel):
         cache = lazy["tests_by_helper"]
@@ -1120,6 +1177,33 @@ def select_affected(
                         queue.append((importer_helper, (importer_helper,) + chain))
             cache[helper_rel] = sorted(test_chains.items())
         return cache[helper_rel]
+
+    def ensure_test_test_graph():
+        if lazy["rev_test_imports"] is not None:
+            return
+        test_by_name = dict((Path(t).stem, t) for t in all_tests)
+        for ch in changed:
+            if _is_python_test_path(ch):
+                test_by_name.setdefault(Path(ch).stem, ch)
+        lazy["rev_test_imports"] = build_rev_imports(all_tests, test_by_name)
+
+    def get_test_importers(test_rel):
+        cache = lazy["test_importers"]
+        if test_rel not in cache:
+            ensure_test_test_graph()
+            rev_tests = lazy["rev_test_imports"]
+            visited = {test_rel}
+            queue = deque([(test_rel, (test_rel,))])
+            chains = {}
+            while queue:
+                cur_test, chain = queue.popleft()
+                for importer in rev_tests.get(cur_test, ()):
+                    if importer not in visited:
+                        visited.add(importer)
+                        chains[importer] = chain
+                        queue.append((importer, (importer,) + chain))
+            cache[test_rel] = sorted(chains.items())
+        return cache[test_rel]
 
     def get_ws_src_scan_files():
         if lazy["ws_src_scan_files"] is None:
@@ -1310,6 +1394,28 @@ def select_affected(
                     for t in get_tests(l_owner):
                         _add_reason(python_reasons, t, launch_reason)
 
+    def apply_no_record_fallback(
+        relpath,
+        source_relpath=None,
+        include_python=True,
+        include_suites=True,
+        selected_for_f=None,
+    ):
+        no_rec_reason = fmt_reason(relpath, "no impact record", source_relpath)
+        if include_python:
+            for t in all_tests:
+                if t not in recorded_python_tests:
+                    _add_reason(python_reasons, t, no_rec_reason)
+                    if selected_for_f is not None:
+                        selected_for_f.add(t)
+        if include_suites:
+            for s in all_suite_entries:
+                if s not in recorded_suites:
+                    add_suite_entry(s, no_rec_reason)
+            for ls in all_live_entries:
+                if ls not in recorded_suites:
+                    add_suite_entry(ls, no_rec_reason)
+
     def apply_owner_rule(relpath, owner_name, source_relpath=None):
         nonlocal rule5_narrowed
         mod = mmap.modules[owner_name]
@@ -1361,11 +1467,12 @@ def select_affected(
 
                 apply_launchers(relpath, source_relpath, selected_for_f=selected_for_f)
 
-                no_rec_reason = fmt_reason(relpath, "no impact record", source_relpath)
-                for t in all_tests:
-                    if t not in recorded_python_tests:
-                        _add_reason(python_reasons, t, no_rec_reason)
-                        selected_for_f.add(t)
+                apply_no_record_fallback(
+                    relpath,
+                    source_relpath,
+                    include_suites=False,
+                    selected_for_f=selected_for_f,
+                )
 
                 mod_reason = fmt_reason(
                     relpath, "%s/%s" % (layer, owner_name), source_relpath
@@ -1401,12 +1508,9 @@ def select_affected(
                                 if s not in exec_suites:
                                     add_suite_entry(s, mod_imp_suite_reason)
 
-                    for s in all_suite_entries:
-                        if s not in recorded_suites:
-                            add_suite_entry(s, no_rec_reason)
-                    for ls in all_live_entries:
-                        if ls not in recorded_suites:
-                            add_suite_entry(ls, no_rec_reason)
+                    apply_no_record_fallback(
+                        relpath, source_relpath, include_python=False
+                    )
                 return
 
             if layer == "shell":
@@ -1478,6 +1582,8 @@ def select_affected(
                     for s in suites_imported.get(relpath, ()):
                         if s not in exec_suites:
                             add_suite_entry(s, mod_imp_reason)
+
+                apply_no_record_fallback(relpath, source_relpath)
 
             apply_launchers(relpath, source_relpath)
 
@@ -1649,10 +1755,12 @@ def select_affected(
             _add_unique(full_suites_reasons, reason)
             continue
 
-        # Rule 3: test/test_*.py -> that test (if it still exists)
+        # Rule 3: test/test_*.py -> that test (if it still exists) and transitive importers
         if _is_python_test_path(relpath):
             if relpath in all_tests_set:
                 _add_reason(python_reasons, relpath, "%s (changed test)" % relpath)
+            for importer, chain in get_test_importers(relpath):
+                _add_reason(python_reasons, importer, "imports %s" % " -> ".join(chain))
             continue
 
         # Rule 4: apps/workspace/test/*
@@ -1973,6 +2081,7 @@ def main(argv=None):
     notes = []
     try:
         suite_manifest = _load_suite_manifest(root)
+        _validate_base_rev(args.base)
 
         if args.files_from is not None:
             files_from_path = _resolve_input_path(args.files_from, root, prefer_cwd=True)

@@ -14214,7 +14214,10 @@ never add entries to `scripts/module_baseline.json` by hand.
 default it takes the union of `git diff --name-only --no-renames <base>...HEAD`,
 staged changes (`--cached`), unstaged changes and untracked non-ignored files,
 where `--base REV` defaults to `git merge-base HEAD origin/master` (falling back
-to `master`, `origin/main`, `main`). `--files-from FILE` reads changed paths
+to `master`, `origin/main`, `main`). `--base` refuses empty values and values
+starting with `-` with exit 2; git commands taking a revision pass
+`--end-of-options` when the installed git supports it (2.24 or newer).
+`--files-from FILE` reads changed paths
 from a file (one per line, `#` comments ignored) instead of running git.
 
 Other options: `--map PATH` (alternate `modules.json`), `--impact PATH`
@@ -14269,7 +14272,11 @@ Rules evaluated in order per changed file:
 
 1. `rules.no_tests`: selects no tests.
 2. `rules.full_run`: selects every Python test and every suite.
-3. Changed `test/test_*.py`: selects that test module itself.
+3. Changed `test/test_*.py`: selects that test module itself (when present) and
+   every `test/test_*.py` module that transitively imports it (cycle-safe
+   static scan using the same `import`/`from` and `importlib` literal rules as
+   `test/_*.py` helpers), with reason `imports <changed test module>` (naming
+   the `->` chain for indirect importers).
 4. File under `apps/workspace/test/`: selects its `suite` or `live` entry in
    `scripts/workspace-suites.json`; `helper`, `fixture`, `generator` and
    unlisted entries select every suite.
@@ -14320,9 +14327,12 @@ Rules evaluated in order per changed file:
      its front-end files, the tests and suites from the launcher rule (for
      `myflames/` files) and, when an impact map is loaded, the tests and suites
      selected by the file's impact record (using the function-body vs
-     module-level classification for `.py` files) plus direct one-hop importers
+     module-level classification for `.py` files), direct one-hop importers
      (`core`/`platform` importer tests for Python; `feature` importer `tests`
-     and `suites`). For a `feature` front-end (`workspace`) file, direct
+     and `suites`), and (for `myflames/` files) every Python test missing from
+     the map's `python` records and every `suite` or `live` entry missing from
+     its `suites` records (`no impact record`, including `dropped` labels,
+     keeping `live` entries out of `--suites-out`). For a `feature` front-end (`workspace`) file, direct
      one-hop importer files in non-`feature` modules (`core`, `platform`
      including `kit`, or `shell`) also select every suite that references
      (`suite_references`) or bundles that importer file (reason `imported by
@@ -14358,13 +14368,14 @@ or running, and writes an empty receipt accepted by
 `scripts/run_tests_parallel.py`, `--only-from`, `--result-json` and
 `--impact-out` require parallel mode (not `JOBS=1`). Locally,
 `scripts/check_fast.sh [FILE...]` selects Python tests via
-`scripts/affected.py` (`--python-out` and `--json-out`, using
-`local/test_impact.json` when present) and executes them with
-`./run-tests.sh --only-from`, exporting `MYFLAMES_CHECK_FAST_ACTIVE=1` and
-`MYFLAMES_LIVE_DOCKER=0` (unless `MYFLAMES_LIVE_DOCKER` is already set by the
-caller); when `affected.py` reports a full Python
-selection, it runs only the name-matched modules and prints a `NOTE` pointing
-to `./run-tests.sh`.
+`scripts/affected.py` (`--python-out` and `--json-out`, controlled by
+`MYFLAMES_CHECK_FAST_IMPACT`: unset uses `local/test_impact.json` when present,
+`none` disables the impact map, and any other value is passed as `--impact`)
+and executes them with `./run-tests.sh --only-from`, exporting
+`MYFLAMES_CHECK_FAST_ACTIVE=1` and `MYFLAMES_LIVE_DOCKER=0` (unless
+`MYFLAMES_LIVE_DOCKER` is already set by the caller); when `affected.py`
+reports a full Python selection, it runs only the name-matched modules and
+prints a `NOTE` pointing to `./run-tests.sh`.
 
 #### Impact map
 
@@ -14437,9 +14448,11 @@ receipts), pull requests run `./.github/actions/selection` and
 `shadow_misses.py` summarizes in `$GITHUB_STEP_SUMMARY` any failing Python test
 module or failed/timed-out workspace suite that the selection would have left
 out and emits `::warning title=Selection miss::<name>` annotations (`--strict`
-exits 1 on misses). Each `run_errors` entry in Python results is treated as a
+exits 1 on misses). Printed and annotated names and error strings (including
+`run_errors`) are sanitized to strip line breaks and `::` and neutralize `##[`
+markers (`# #[`). Each `run_errors` entry in Python results is treated as a
 miss when `full_python` is false (reported as `run-level failure: <text>` in
-the summary and as one sanitized `::warning title=Selection miss::` annotation),
+the summary and as one `::warning title=Selection miss::` annotation),
 and printed as a plain `run-level failure: <text>` failure line otherwise.
 
 Selection becomes the pull-request default only after 20 consecutive pull

@@ -20,7 +20,8 @@ Public API (scripts/modules.json format version 1):
 - workspace_imports(root, errors=None) -> dict[file, set[file]]
 - test_imports(root, errors=None) -> dict[test_file, set[file]]: for each
   test/test_*.py, the files under myflames/ it imports directly, transitively
-  through test/_*.py helpers, or targets via mock.patch / patch / patch.dict.
+  through test/_*.py helpers or sibling test/test_*.py modules, or targets via
+  mock.patch / patch / patch.dict.
 - suite_references(root, errors=None) -> dict[suite_name, set[file]]: for each
   apps/workspace/test/*.mjs, the files under apps/workspace/src/ it refers to
   via relative imports, literal src/... / ../src/... strings, or multi-literal
@@ -893,13 +894,79 @@ def _extract_patch_targets(tree, py_files):
     return targets
 
 
+def _is_importlib_call(func, importlib_aliases, importlib_util_aliases, importlib_fn_aliases):
+    """Return True when *func* calls a known importlib loader function."""
+    if isinstance(func, ast.Name):
+        return func.id in importlib_fn_aliases
+    if isinstance(func, ast.Attribute):
+        if isinstance(func.value, ast.Name):
+            if func.value.id in importlib_aliases and func.attr == "import_module":
+                return True
+            if func.value.id in importlib_util_aliases and func.attr == "spec_from_file_location":
+                return True
+        elif isinstance(func.value, ast.Attribute):
+            if (
+                isinstance(func.value.value, ast.Name)
+                and func.value.value.id in importlib_aliases
+                and func.value.attr == "util"
+                and func.attr == "spec_from_file_location"
+            ):
+                return True
+    return False
+
+
+def _match_test_module_literal(value, helper_by_name):
+    """Match a literal string in an importlib call against known test/ modules."""
+    if not value:
+        return None
+    if value in helper_by_name:
+        return helper_by_name[value]
+    if value.startswith("test."):
+        name = value[5:]
+        if name in helper_by_name:
+            return helper_by_name[name]
+    norm = value.replace("\\", "/")
+    if norm.endswith(".py"):
+        if "/" not in norm:
+            stem = norm[:-3]
+            if stem in helper_by_name:
+                return helper_by_name[stem]
+        else:
+            parts = norm.split("/")
+            if len(parts) >= 2 and parts[-2] == "test":
+                stem = parts[-1][:-3]
+                if stem in helper_by_name:
+                    return helper_by_name[stem]
+    return None
+
+
 def _extract_test_helper_imports(tree, helper_by_name, relpath):
-    """Extract repo-relative test/_*.py helpers imported by a file in test/."""
+    """Extract repo-relative test/ modules imported by a file in test/.
+
+    Handles static import/from statements and importlib.import_module /
+    importlib.util.spec_from_file_location calls with literal module names
+    or paths matching *helper_by_name*.
+    """
     helpers = set()
+    importlib_aliases = set()
+    importlib_util_aliases = set()
+    importlib_fn_aliases = set()
+
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                parts = alias.name.split(".")
+                mod = alias.name
+                if mod == "importlib":
+                    importlib_aliases.add(alias.asname or "importlib")
+                elif mod == "importlib.util":
+                    if alias.asname:
+                        importlib_util_aliases.add(alias.asname)
+                    else:
+                        importlib_aliases.add("importlib")
+                elif mod.startswith("importlib.") and not alias.asname:
+                    importlib_aliases.add("importlib")
+
+                parts = mod.split(".")
                 name = None
                 if len(parts) == 1:
                     name = parts[0]
@@ -913,6 +980,19 @@ def _extract_test_helper_imports(tree, helper_by_name, relpath):
             if node.level == 0:
                 if not node.module:
                     continue
+                if node.module == "importlib":
+                    for alias in node.names:
+                        if alias.name == "util":
+                            importlib_util_aliases.add(alias.asname or "util")
+                        elif alias.name == "import_module":
+                            importlib_fn_aliases.add(alias.asname or "import_module")
+                elif node.module == "importlib.util":
+                    for alias in node.names:
+                        if alias.name == "spec_from_file_location":
+                            importlib_fn_aliases.add(
+                                alias.asname or "spec_from_file_location"
+                            )
+
                 parts = node.module.split(".")
                 if len(parts) == 1 and parts[0] in helper_by_name:
                     target = helper_by_name[parts[0]]
@@ -941,6 +1021,23 @@ def _extract_test_helper_imports(tree, helper_by_name, relpath):
                             target = helper_by_name[alias.name]
                             if target != relpath:
                                 helpers.add(target)
+
+    if importlib_aliases or importlib_util_aliases or importlib_fn_aliases:
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            if not _is_importlib_call(
+                node.func, importlib_aliases, importlib_util_aliases, importlib_fn_aliases
+            ):
+                continue
+            arg_nodes = list(node.args) + [kw.value for kw in node.keywords]
+            for arg in arg_nodes:
+                for sub in ast.walk(arg):
+                    if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                        target = _match_test_module_literal(sub.value, helper_by_name)
+                        if target is not None and target != relpath:
+                            helpers.add(target)
+
     return helpers
 
 
@@ -948,53 +1045,52 @@ def test_imports(root, errors=None):
     """Extract myflames/ Python imports for every test/test_*.py file.
 
     Includes direct absolute myflames imports, transitive imports through
-    test/_*.py helper modules (cycle-safe, function-level imports included),
-    and dotted myflames.* string targets of mock.patch / patch / patch.dict.
+    test/_*.py helper modules and sibling test/test_*.py modules (cycle-safe,
+    function-level imports included), and dotted myflames.* string targets of
+    mock.patch / patch / patch.dict.
     Returns dict[test_relpath, set[myflames_relpath]].
     """
     root_path = Path(root).resolve()
     test_list = discover_test_files(root_path)
     helper_list = discover_test_helper_files(root_path)
-    helper_by_name = dict((Path(rel).stem, rel) for rel in helper_list)
+    local_by_name = dict((Path(rel).stem, rel) for rel in helper_list)
+    for rel in test_list:
+        local_by_name[Path(rel).stem] = rel
     py_files = set(discover_python_files(root_path))
 
-    helper_cache = {}
+    module_cache = {}
 
-    def get_helper_info(helper_rel):
-        if helper_rel in helper_cache:
-            return helper_cache[helper_rel]
-        tree = _parse_py_file(root_path / helper_rel, helper_rel, errors)
+    def get_module_info(mod_rel):
+        if mod_rel in module_cache:
+            return module_cache[mod_rel]
+        tree = _parse_py_file(root_path / mod_rel, mod_rel, errors)
         if tree is None:
             info = (set(), set())
         else:
-            direct = _extract_py_imports(tree, py_files, helper_rel, None)
+            direct = _extract_py_imports(tree, py_files, mod_rel, None)
             direct.update(_extract_patch_targets(tree, py_files))
-            nested = _extract_test_helper_imports(tree, helper_by_name, helper_rel)
+            nested = _extract_test_helper_imports(tree, local_by_name, mod_rel)
             info = (direct, nested)
-        helper_cache[helper_rel] = info
+        module_cache[mod_rel] = info
         return info
 
     result = {}
 
     for relpath in test_list:
-        tree = _parse_py_file(root_path / relpath, relpath, errors)
-        if tree is None:
-            result[relpath] = set()
-            continue
-        targets = _extract_py_imports(tree, py_files, relpath, None)
-        targets.update(_extract_patch_targets(tree, py_files))
+        direct, nested = get_module_info(relpath)
+        targets = set(direct)
 
-        visited_helpers = set()
-        queue = deque(_extract_test_helper_imports(tree, helper_by_name, relpath))
+        visited = {relpath}
+        queue = deque(nested)
         while queue:
-            helper_rel = queue.popleft()
-            if helper_rel in visited_helpers:
+            dep_rel = queue.popleft()
+            if dep_rel in visited:
                 continue
-            visited_helpers.add(helper_rel)
-            h_myflames, h_helpers = get_helper_info(helper_rel)
-            targets.update(h_myflames)
-            for nxt in h_helpers:
-                if nxt not in visited_helpers:
+            visited.add(dep_rel)
+            dep_myflames, dep_nested = get_module_info(dep_rel)
+            targets.update(dep_myflames)
+            for nxt in dep_nested:
+                if nxt not in visited:
                     queue.append(nxt)
 
         result[relpath] = targets

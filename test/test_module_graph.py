@@ -1557,6 +1557,149 @@ class TestReviewFixesAndSelectionAPIs(SyntheticRepoTestCase):
         )
         self.assertEqual(imp["test/test_similar_only.py"], set())
 
+    def test_test_imports_sibling_test_modules_chain_cycle_patch_and_strings(self):
+        self.write("myflames/__init__.py", "VERSION = '1'\n")
+        self.write("myflames/x.py", "X = 1\n")
+        self.write("myflames/y.py", "Y = 1\n")
+        self.write("myflames/z.py", "def f():\n    return 1\n")
+        self.write("myflames/ca.py", "CA = 1\n")
+        self.write("myflames/cb.py", "CB = 1\n")
+
+        # Direct sibling import (import test_x, from test_x import ..., from test.test_x import ...).
+        self.write(
+            "test/test_direct_b.py",
+            "import unittest\nimport myflames.x\nHELPER = myflames.x.X\n",
+        )
+        self.write(
+            "test/test_direct_a.py",
+            "import unittest\nimport test_direct_b\n",
+        )
+        self.write(
+            "test/test_direct_from_a.py",
+            "import unittest\nfrom test_direct_b import HELPER\n",
+        )
+        self.write(
+            "test/test_direct_pkg_a.py",
+            "import unittest\nfrom test.test_direct_b import HELPER\n",
+        )
+
+        # Chain: A -> B -> C -> myflames.y (including function-level import).
+        self.write(
+            "test/test_chain_c.py",
+            "import unittest\nfrom myflames import y\nVAL = y.Y\n",
+        )
+        self.write(
+            "test/test_chain_b.py",
+            "import unittest\ndef get_val():\n    from test import test_chain_c\n    return test_chain_c.VAL\n",
+        )
+        self.write(
+            "test/test_chain_a.py",
+            "import unittest\nfrom test_chain_b import get_val\n",
+        )
+
+        # Cycle: A <-> B (plus self-import) terminates and both get each other's imports.
+        self.write(
+            "test/test_cyc_a.py",
+            "import unittest\n"
+            "import test_cyc_a\n"
+            "from test_cyc_b import B_VAL\n"
+            "import myflames.ca\n"
+            "A_VAL = (myflames.ca.CA, B_VAL)\n",
+        )
+        self.write(
+            "test/test_cyc_b.py",
+            "import unittest\n"
+            "from test.test_cyc_a import A_VAL\n"
+            "from myflames import cb\n"
+            "B_VAL = (cb.CB, A_VAL)\n",
+        )
+
+        # mock.patch('myflames.z.f') inside sibling test B counts for A.
+        self.write(
+            "test/test_patch_b.py",
+            "import unittest\n"
+            "from unittest import mock\n"
+            "def run_patched():\n"
+            "    with mock.patch('myflames.z.f', return_value=2):\n"
+            "        return 2\n",
+        )
+        self.write(
+            "test/test_patch_a.py",
+            "import unittest\nfrom test_patch_b import run_patched\n",
+        )
+
+        # Plain string mentions of test_direct_b (outside importlib calls) do not count.
+        self.write(
+            "test/test_string_only.py",
+            "import importlib\n"
+            "import unittest\n"
+            "from unittest import mock\n"
+            "# import test_direct_b\n"
+            "NAME = 'test_direct_b'\n"
+            "PATH = 'test/test_direct_b.py'\n"
+            "mock.patch('test_direct_b.HELPER')\n"
+            "importlib.import_module('unrelated_mod')\n",
+        )
+
+        imp = module_map.test_imports(self.root)
+        self.assertEqual(imp["test/test_direct_a.py"], {"myflames/x.py"})
+        self.assertEqual(imp["test/test_direct_from_a.py"], {"myflames/x.py"})
+        self.assertEqual(imp["test/test_direct_pkg_a.py"], {"myflames/x.py"})
+        self.assertEqual(imp["test/test_chain_a.py"], {"myflames/y.py"})
+        self.assertEqual(imp["test/test_chain_b.py"], {"myflames/y.py"})
+        self.assertEqual(imp["test/test_chain_c.py"], {"myflames/y.py"})
+        self.assertEqual(imp["test/test_cyc_a.py"], {"myflames/ca.py", "myflames/cb.py"})
+        self.assertEqual(imp["test/test_cyc_b.py"], {"myflames/ca.py", "myflames/cb.py"})
+        self.assertEqual(imp["test/test_patch_a.py"], {"myflames/z.py"})
+        self.assertEqual(imp["test/test_string_only.py"], set())
+
+    def test_test_imports_sibling_importlib_and_mixed_helper_chain(self):
+        self.write("myflames/__init__.py", "VERSION = '1'\n")
+        self.write("myflames/x.py", "X = 1\n")
+        self.write(
+            "test/test_target.py",
+            "import unittest\nfrom myflames import x\n",
+        )
+        self.write(
+            "test/test_imp_mod.py",
+            "import importlib\nimport unittest\nMOD = importlib.import_module('test_target')\n",
+        )
+        self.write(
+            "test/test_imp_pkg.py",
+            "from importlib import import_module as im\nimport unittest\nMOD = im('test.test_target')\n",
+        )
+        self.write(
+            "test/test_imp_spec.py",
+            "import importlib.util\n"
+            "from pathlib import Path\n"
+            "import unittest\n"
+            "SPEC = importlib.util.spec_from_file_location('t', str(Path(__file__).parent / 'test_target.py'))\n",
+        )
+        self.write(
+            "test/_bridge.py",
+            "from test_target import x\n",
+        )
+        self.write(
+            "test/test_via_helper.py",
+            "import unittest\nimport _bridge\n",
+        )
+        self.write("test/test_broken.py", "def bad(:\n")
+        self.write(
+            "test/test_imports_broken.py",
+            "import unittest\nimport test_broken\n",
+        )
+
+        errors = []
+        imp = module_map.test_imports(self.root, errors=errors)
+        self.assertEqual(imp["test/test_imp_mod.py"], {"myflames/x.py"})
+        self.assertEqual(imp["test/test_imp_pkg.py"], {"myflames/x.py"})
+        self.assertEqual(imp["test/test_imp_spec.py"], {"myflames/x.py"})
+        self.assertEqual(imp["test/test_via_helper.py"], {"myflames/x.py"})
+        self.assertEqual(imp["test/test_broken.py"], set())
+        self.assertEqual(imp["test/test_imports_broken.py"], set())
+        self.assertEqual(len(errors), 1)
+        self.assertIn("test/test_broken.py", errors[0])
+
     def test_suite_references_path_join_and_resolve(self):
         self.write("apps/workspace/src/x-config.json", "{}\n")
         self.write("apps/workspace/src/charts/bar.ts", "export const bar = 1;\n")
