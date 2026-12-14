@@ -2010,6 +2010,7 @@
       "tests": [
         "test/test_affected.py",
         "test/test_check_fast.py",
+        "test/test_impact.py",
         "test/test_module_graph.py",
         "test/test_run_tests_parallel.py",
         "test/test_shadow_misses.py"

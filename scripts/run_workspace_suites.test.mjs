@@ -724,6 +724,76 @@ test('--only rejects every non-suite and unknown file, and runs only named suite
   assert.deepEqual(await fs.readdir(logDirectory(result)), ['pass.mjs.log']);
 });
 
+test('--only-from selects suites like --only, combines with --shard and rejects bad input', async (t) => {
+  const fake = await fixture(t, { 'a.mjs': {}, 'b.mjs': {}, 'c.mjs': {}, 'd.mjs': {},
+    'helper.mjs': { kind: 'helper' }, 'live.mjs': { kind: 'live' } });
+  await fs.writeFile(path.join(fake.scripts, 'workspace_suite_durations.json'),
+    JSON.stringify({ 'a.mjs': 100, 'b.mjs': 80, 'c.mjs': 50, 'd.mjs': 30 }));
+  const list = path.join(fake.root, 'selection.txt');
+  await fs.writeFile(list, '# chosen\n\n  a.mjs  \nc.mjs\nd.mjs\n');
+  assert.deepEqual(listed(await run(fake, ['--list', '--only-from', list])), ['a.mjs', 'c.mjs', 'd.mjs']);
+  // Shards balance over the selected suites only.
+  const shards = [];
+  for (const index of [1, 2]) shards.push(listed(await run(fake, ['--list', '--only-from', list, '--shard', `${index}/2`])));
+  assert.deepEqual(shards, [['a.mjs'], ['c.mjs', 'd.mjs']]);
+  const ran = await run(fake, ['--only-from', list]);
+  assert.equal(ran.code, 0, ran.output);
+  assert.match(ran.stdout, /3\/3 ran/);
+  assert.deepEqual((await fs.readdir(logDirectory(ran))).sort(), ['a.mjs.log', 'c.mjs.log', 'd.mjs.log']);
+  // Unknown, non-suite and duplicate names, a missing file and --only together are usage errors.
+  for (const body of ['missing.mjs\n', 'helper.mjs\n', 'live.mjs\n', 'a.mjs\na.mjs\n']) {
+    await fs.writeFile(list, body);
+    const result = await run(fake, ['--only-from', list]);
+    assert.equal(result.code, 2, result.output);
+    assert.doesNotMatch(result.stdout, /Workspace suite logs/);
+  }
+  assert.equal((await run(fake, ['--only-from', path.join(fake.root, 'absent.txt')])).code, 2);
+  await fs.writeFile(list, 'a.mjs\n');
+  const both = await run(fake, ['--only-from', list, '--only', 'a.mjs']);
+  assert.equal(both.code, 2, both.output);
+  assert.match(both.output, /mutually exclusive/);
+  assert.equal((await run(fake, ['--only-from', list, '--kind', 'live'])).code, 2);
+});
+
+test('an empty --only-from selection exits 0 without building or running', async (t) => {
+  const fake = await fixture(t, { 'a.mjs': {} });
+  const list = path.join(fake.root, 'selection.txt');
+  await fs.writeFile(list, '# nothing\n\n');
+  await executable(fake, 'npm', `process.exitCode = 9;`);
+  const result = await run(fake, ['--only-from', list], { build: true });
+  assert.equal(result.code, 0, result.output);
+  assert.match(result.stdout, /0 suites selected/);
+  assert.doesNotMatch(result.stdout, /Workspace suite logs/);
+});
+
+test('--impact-out hands each suite its label, the hook path and the output folder, and only then', async (t) => {
+  const source = `
+import fs from 'node:fs';
+import path from 'node:path';
+const name = path.basename(new URL(import.meta.url).pathname);
+fs.writeFileSync(path.resolve('../../' + name + '.json'), JSON.stringify(process.env));
+`;
+  const fake = await fixture(t, { 'one.mjs': { source }, 'two.mjs': { source } });
+  fake.env.PYTHONPATH = '/user/path';
+  const impact = path.join(fake.root, 'impact-dir');
+  const read = async (file) => JSON.parse(await fs.readFile(path.join(fake.root, `${file}.json`), 'utf8'));
+  const plain = await run(fake, ['--jobs', '2']);
+  assert.equal(plain.code, 0, plain.output);
+  for (const file of ['one.mjs', 'two.mjs']) {
+    const env = await read(file);
+    for (const key of ['MYFLAMES_IMPACT_OUT', 'MYFLAMES_IMPACT_LABEL', 'PYTHONPATH']) assert.equal(env[key], undefined);
+  }
+  const result = await run(fake, ['--jobs', '2', '--impact-out', impact]);
+  assert.equal(result.code, 0, result.output);
+  for (const file of ['one.mjs', 'two.mjs']) {
+    const env = await read(file);
+    assert.equal(env.MYFLAMES_IMPACT_OUT, impact);
+    assert.equal(env.MYFLAMES_IMPACT_LABEL, file);
+    assert.equal(env.PYTHONPATH, `${path.join(fake.root, 'scripts', 'impact')}${path.delimiter}/user/path`);
+  }
+  assert.ok((await fs.stat(impact)).isDirectory());
+});
+
 test('a failed or timed-out build is nonzero, runs no suites, and reports its log', async (t) => {
   const fake = await fixture(t, { 'pass.mjs': { source: 'console.log("MUST_NOT_RUN");' } });
   await executable(fake, 'npm', 'console.error("BUILD_FAILURE_TAIL"); process.exitCode = 9;');

@@ -14,6 +14,7 @@ import json
 import math
 import os
 from pathlib import Path
+import posixpath
 import re
 import signal
 import subprocess
@@ -237,9 +238,11 @@ def inventory(start_dir, destination):
                    "unsupported": unsupported}, handle)
 
 
-def isolated_environment(home):
+def isolated_environment(home, extra=None):
     env = os.environ.copy()
     env.update(HOME=home, USERPROFILE=home, MYFLAMES_SECRET_BACKEND="vault")
+    if extra:
+        env.update(extra)
     return env
 
 
@@ -308,7 +311,7 @@ def kill_group(process):
 
 
 class Job(object):
-    def __init__(self, name, command, structured=False):
+    def __init__(self, name, command, structured=False, extra_env=None):
         self.name = name
         self.home = tempfile.TemporaryDirectory(prefix="myflames-test-")
         self.result_path = None
@@ -324,7 +327,7 @@ class Job(object):
             "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
         try:
             self.process = subprocess.Popen(
-                command, env=isolated_environment(self.home.name),
+                command, env=isolated_environment(self.home.name, extra_env),
                 stdout=self.output, stderr=subprocess.STDOUT, **options)
         except BaseException:
             self.output.close()
@@ -369,9 +372,10 @@ def run_jobs(tasks, jobs, timeout, started, total=None):
                               if not serial_busy or task[0] not in SERIAL_MODULES), None)
                 if index is None:
                     break
-                name, command, structured = pending.pop(index)
+                task = pending.pop(index)
+                name, command, structured = task[:3]
                 try:
-                    active.append(Job(name, command, structured))
+                    active.append(Job(name, command, structured, task[3] if len(task) > 3 else None))
                 except OSError as exc:
                     finished.append({"name": name, "output": str(exc), "returncode": -1,
                                      "seconds": 0.0, "timed_out": False,
@@ -614,6 +618,64 @@ def inventory_report(modules, results):
     return bool(problems)
 
 
+IMPACT_DIR = Path(__file__).resolve().parent / "impact"
+
+
+def module_label(start_dir, module):
+    """The repository-style path of a discovered module, for example test/test_x.py."""
+    relative = module["name"].replace(".", "/") + ".py"
+    return posixpath.join(Path(start_dir).as_posix(), relative)
+
+
+def normalize_label(text):
+    text = text.strip().replace("\\", "/")
+    return posixpath.normpath(text) if text else text
+
+
+def read_selection(path):
+    """One test path per line; blank lines and # comments are ignored."""
+    with open(path, encoding="utf-8") as handle:
+        lines = [line.strip() for line in handle]
+    return [normalize_label(line) for line in lines if line and not line.startswith("#")]
+
+
+def impact_environment(impact_out, label):
+    pythonpath = str(IMPACT_DIR)
+    if os.environ.get("PYTHONPATH"):
+        pythonpath += os.pathsep + os.environ["PYTHONPATH"]
+    return {"MYFLAMES_IMPACT_OUT": impact_out, "MYFLAMES_IMPACT_LABEL": label,
+            "PYTHONPATH": pythonpath}
+
+
+def module_status(result):
+    counts = result["counts"]
+    if result["timed_out"]:
+        return "timeout"
+    if result["crashed"]:
+        return "error"
+    if counts["failures"] or counts["unexpected successes"]:
+        return "failed"
+    if counts["errors"]:
+        return "error"
+    return "ok" if result["returncode"] == 0 else "failed"
+
+
+def write_result_json(path, exit_status, results, labels):
+    modules = {}
+    for result in results:
+        counts = result["counts"]
+        modules[labels.get(result["name"], result["name"])] = {
+            "status": module_status(result), "tests": result["tests"],
+            "failures": counts["failures"], "errors": counts["errors"],
+            "skipped": counts["skipped"], "seconds": round(result["seconds"], 3)}
+    temporary = path + ".part"
+    with open(temporary, "w", encoding="utf-8") as handle:
+        json.dump({"version": 1, "exit": exit_status, "modules": dict(sorted(modules.items()))},
+                  handle, indent=2)
+        handle.write("\n")
+    os.replace(temporary, path)
+
+
 def positive_int(value):
     number = int(value)
     if number < 1:
@@ -639,6 +701,15 @@ def main(argv=None):
                         help="recorded module seconds for longest-first scheduling (default: scripts/test_durations.json)")
     parser.add_argument("--durations-out", help="write measured module seconds as JSON (suite seconds with JOBS=1)")
     parser.add_argument("--skip-allowlist", help="one full-match regular expression per line; # comments allowed")
+    parser.add_argument("--only-from", metavar="FILE",
+                        help="run only the test modules listed in FILE, one path per line "
+                             "(for example test/test_x.py); blank lines and # comments ignored; "
+                             "needs parallel mode")
+    parser.add_argument("--result-json", metavar="PATH",
+                        help="write per-module results as JSON, even when tests fail; needs parallel mode")
+    parser.add_argument("--impact-out", metavar="DIR",
+                        help="record the myflames/ files each module executes into DIR "
+                             "(Python 3.12+; see scripts/impact_map.py); needs parallel mode")
     parser.add_argument("--_inventory-out", help=argparse.SUPPRESS)
     parser.add_argument("--_child", nargs=2, metavar=("START_DIR", "PATTERN"), help=argparse.SUPPRESS)
     parser.add_argument("--_child-top", help=argparse.SUPPRESS)
@@ -654,6 +725,31 @@ def main(argv=None):
         inventory(args.start_dir, args._inventory_out)
         return 0
     started = time.monotonic()
+    if args.jobs == 1 and (args.only_from or args.result_json or args.impact_out):
+        print("--only-from, --result-json and --impact-out need parallel mode (JOBS above 1); "
+              "JOBS=1 runs one plain unittest process", file=sys.stderr)
+        return 2
+    selection = None
+    if args.only_from:
+        try:
+            selection = read_selection(args.only_from)
+        except (OSError, UnicodeDecodeError) as exc:
+            print("Cannot read --only-from file: %s" % exc, file=sys.stderr)
+            return 2
+        if not selection:
+            print("0 test modules selected")
+            if args.result_json:
+                try:
+                    write_result_json(args.result_json, 0, [], {})
+                except OSError as exc:
+                    print("Cannot write --result-json: %s" % exc, file=sys.stderr)
+                    return 1
+            return 0
+    impact_out = None
+    if args.impact_out:
+        impact_out = os.path.abspath(args.impact_out)
+        os.makedirs(impact_out, exist_ok=True)
+    labels = {}
     try:
         allowlist = load_allowlist(args.skip_allowlist)
         discovered = None
@@ -676,7 +772,20 @@ def main(argv=None):
                     discovered = json.load(handle)
             if discovered["unsupported"]:
                 raise ValueError("cannot isolate package-level tests: %s; use JOBS=1" % ", ".join(discovered["unsupported"]))
-            tasks = [(module["name"], child_command(args.start_dir, module), True)
+            labels = {module["name"]: module_label(args.start_dir, module)
+                      for module in discovered["modules"]}
+            if selection is not None:
+                known = set(labels.values())
+                unknown = [item for item in selection if item not in known]
+                if unknown:
+                    print("Unknown test module in --only-from: %s" % ", ".join(unknown), file=sys.stderr)
+                    return 2
+                chosen = set(selection)
+                discovered["modules"] = [module for module in discovered["modules"]
+                                         if labels[module["name"]] in chosen]
+                print("%d test modules selected" % len(discovered["modules"]))
+            tasks = [(module["name"], child_command(args.start_dir, module), True,
+                      impact_environment(impact_out, labels[module["name"]]) if impact_out else None)
                      for module in schedule(discovered["modules"], args.durations)]
         results = [parse_result(result) for result in run_jobs(tasks, args.jobs, args.timeout, started)]
         if args.durations_out:
@@ -732,6 +841,11 @@ def main(argv=None):
         "crashes", "timeouts", "inventory mismatches", "unexpected skips") if summary[key]]
     print("Ran %d tests in %.3fs" % (tests, time.monotonic() - started))
     print("\n%s%s" % ("FAILED" if failed else "OK", " (%s)" % ", ".join(fields) if fields else ""))
+    if args.result_json:
+        try:
+            write_result_json(args.result_json, 1 if failed else 0, results, labels)
+        except OSError as exc:
+            print("Cannot write --result-json: %s" % exc, file=sys.stderr)
     return 1 if failed else 0
 
 

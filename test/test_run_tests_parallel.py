@@ -568,6 +568,118 @@ class ParallelRunnerTests(unittest.TestCase):
                        "Workspace npm dependencies are needed to bundle the actual TypeScript helper"):
             self.assertTrue(any(pattern.fullmatch(reason) for pattern in patterns), reason)
 
+    def label(self, name):
+        return (self.tests / (name + ".py")).as_posix()
+
+    def selection(self, *lines):
+        path = self.root / "selection.txt"
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return str(path)
+
+    def test_only_from_runs_just_the_selected_module(self):
+        self.passing_module("test_one")
+        self.module("test_two", '''
+            import unittest
+            class Cases(unittest.TestCase):
+                def test_two(self):
+                    self.fail('UNSELECTED MODULE RAN')
+        ''')
+        code, output = self.run_runner("--only-from", self.selection(
+            "# the passing one", "", self.label("test_one")))
+        self.assertEqual(code, 0, output)
+        self.assertIn("1 test modules selected", output)
+        self.assertIn("Inventory: discovered 1 tests in 1 modules; ran 1 tests", output)
+        self.assertNotIn("UNSELECTED MODULE RAN", output)
+
+    def test_only_from_unknown_path_is_a_usage_error(self):
+        self.passing_module("test_one")
+        code, output = self.run_runner("--only-from", self.selection(
+            self.label("test_one"), self.label("test_missing")))
+        self.assertEqual(code, 2, output)
+        self.assertIn("test_missing", output)
+        code, output = self.run_runner("--only-from", str(self.root / "absent.txt"))
+        self.assertEqual(code, 2, output)
+
+    def test_only_from_empty_selection_selects_nothing(self):
+        self.module("test_two", "raise RuntimeError('MUST NOT BE IMPORTED')\n")
+        result = self.root / "result.json"
+        code, output = self.run_runner("--only-from", self.selection("# nothing"),
+                                       "--result-json", str(result))
+        self.assertEqual(code, 0, output)
+        self.assertIn("0 test modules selected", output)
+        self.assertNotIn("MUST NOT BE IMPORTED", output)
+        self.assertEqual(json.loads(result.read_text(encoding="utf-8")),
+                         {"version": 1, "exit": 0, "modules": {}})
+
+    def test_new_flags_need_parallel_mode(self):
+        self.passing_module("test_one")
+        for flags in (["--only-from", self.selection(self.label("test_one"))],
+                      ["--impact-out", str(self.root / "impact")],
+                      ["--result-json", str(self.root / "r.json")]):
+            code, output = self.run_runner(*flags, JOBS="1")
+            self.assertEqual(code, 2, output)
+            self.assertIn("parallel mode", output)
+
+    def test_only_from_does_not_report_unselected_allowlisted_skips(self):
+        self.passing_module("test_one")
+        self.module("test_skippy", '''
+            import unittest
+            class Cases(unittest.TestCase):
+                @unittest.skip("Windows only thing")
+                def test_skipped(self):
+                    pass
+        ''')
+        allow = self.root / "allow.txt"
+        allow.write_text("^Windows only thing$\n", encoding="utf-8")
+        code, output = self.run_runner("--only-from", self.selection(self.label("test_one")),
+                                       "--skip-allowlist", str(allow), MYFLAMES_SKIP_BUDGET="1")
+        self.assertEqual(code, 0, output)
+        self.assertNotIn("Unexpected skips", output)
+        self.assertNotIn("Windows only thing", output)
+
+    def test_result_json_has_one_passing_and_one_failing_module(self):
+        self.passing_module("test_good")
+        self.module("test_bad", '''
+            import unittest
+            class Cases(unittest.TestCase):
+                def test_bad(self):
+                    self.fail('intentional')
+                @unittest.skip("no")
+                def test_skipped(self):
+                    pass
+        ''')
+        result = self.root / "result.json"
+        code, output = self.run_runner("--result-json", str(result))
+        self.assertEqual(code, 1, output)
+        data = json.loads(result.read_text(encoding="utf-8"))
+        self.assertEqual(data["version"], 1)
+        self.assertEqual(data["exit"], 1)
+        good = data["modules"][self.label("test_good")]
+        bad = data["modules"][self.label("test_bad")]
+        self.assertEqual(
+            {key: good[key] for key in ("status", "tests", "failures", "errors", "skipped")},
+            {"status": "ok", "tests": 1, "failures": 0, "errors": 0, "skipped": 0})
+        self.assertEqual(
+            {key: bad[key] for key in ("status", "tests", "failures", "errors", "skipped")},
+            {"status": "failed", "tests": 2, "failures": 1, "errors": 0, "skipped": 1})
+        self.assertIsInstance(good["seconds"], float)
+
+    @unittest.skipIf(sys.version_info < (3, 12), "the impact hook needs sys.monitoring (3.12+)")
+    def test_impact_out_labels_records_with_the_test_path(self):
+        self.module("test_touch", '''
+            import unittest
+            class Cases(unittest.TestCase):
+                def test_touch(self):
+                    import myflames.parser
+        ''')
+        impact = self.root / "impact"
+        code, output = self.run_runner("--impact-out", str(impact))
+        self.assertEqual(code, 0, output)
+        prefix = self.label("test_touch").replace("/", "__") + "~"
+        records = [item for item in impact.iterdir() if item.name.startswith(prefix)]
+        self.assertEqual(len(records), 1, [item.name for item in impact.iterdir()])
+        self.assertIn("myflames/parser.py", records[0].read_text(encoding="utf-8").splitlines())
+
 
 if __name__ == "__main__":
     unittest.main()
