@@ -1,12 +1,12 @@
-"""Record which myflames/ source files a Python process executes.
+"""Record which myflames/ source files a Python process imports or executes.
 
 Put this folder on PYTHONPATH and set MYFLAMES_IMPACT_OUT (a directory) and
 MYFLAMES_IMPACT_LABEL (for example test/test_x.py). Each process then appends
-one repository-relative path per line to
-<dir>/<label with / replaced by __>~<pid>.txt when a function, method, lambda
-or generator expression in that file starts (module and class bodies executed
-at import time are ignored). Needs Python 3.12+ (sys.monitoring); anywhere
-else, or without the variables, it does nothing. It never raises.
+version 2 lines ("e <path>" for function code objects with CO_NEWLOCALS;
+"i <path>" for module and class bodies without CO_NEWLOCALS), at most once per
+kind per process, to <dir>/<label with / replaced by __>~<pid>.txt. Needs
+Python 3.12+ (sys.monitoring); anywhere else, or without the variables, it
+does nothing. It never raises.
 """
 import os
 import stat
@@ -40,13 +40,13 @@ def _install():
         ch if ch in _ALLOWED_LABEL_CHARS else "_"
         for ch in label.replace("/", "__")
     )
-    state = {"pid": None, "handle": None, "seen": set()}
+    state = {"pid": None, "handle": None, "e": set(), "i": set()}
     disable = monitoring.DISABLE
 
     def stop():
         monitoring.set_events(tool, 0)
 
-    def record(path):
+    def record(kind, path):
         pid = os.getpid()
         if state["pid"] != pid:
             os.makedirs(out, exist_ok=True)
@@ -66,24 +66,25 @@ def _install():
                 raise
             state["handle"] = handle
             state["pid"] = pid
-            state["seen"] = set()
+            state["e"] = set()
+            state["i"] = set()
+        seen = state[kind]
         for prefix in prefixes:
             if path.startswith(prefix):
                 rel = "myflames/" + path[len(prefix):].replace(os.sep, "/")
-                if rel not in state["seen"]:
-                    state["seen"].add(rel)
-                    state["handle"].write(rel + "\n")
+                if rel not in seen:
+                    seen.add(rel)
+                    state["handle"].write("%s %s\n" % (kind, rel))
                 return
 
     def on_start(code, offset):
         try:
-            if code.co_flags & _CO_NEWLOCALS:
-                path = code.co_filename
-                if "myflames" in path:
-                    if not path.startswith(prefixes) and (".." in path or not os.path.isabs(path)):
-                        path = os.path.normpath(os.path.abspath(path))
-                    if path.startswith(prefixes):
-                        record(path)
+            path = code.co_filename
+            if "myflames" in path:
+                if not path.startswith(prefixes) and (".." in path or not os.path.isabs(path)):
+                    path = os.path.normpath(os.path.abspath(path))
+                if path.startswith(prefixes):
+                    record("e" if (code.co_flags & _CO_NEWLOCALS) else "i", path)
         except Exception:
             try:
                 stop()

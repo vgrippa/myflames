@@ -64,7 +64,10 @@ class HookTests(unittest.TestCase):
         files = self.records()
         self.assertEqual(len(files), 1, files)
         self.assertRegex(files[0].name, r"^test__test_demo\.py~\d+\.txt$")
-        self.assertEqual(files[0].read_text(encoding="utf-8").splitlines(), ["myflames/inside.py"])
+        self.assertEqual(
+            files[0].read_text(encoding="utf-8").splitlines(),
+            ["i myflames/inside.py", "e myflames/inside.py"],
+        )
 
     @unittest.skipUnless(MODERN, "needs sys.monitoring (Python 3.12+)")
     def test_each_file_is_recorded_once_per_process(self):
@@ -76,7 +79,7 @@ class HookTests(unittest.TestCase):
             importlib.reload(inside)
         """)
         lines = self.records()[0].read_text(encoding="utf-8").splitlines()
-        self.assertEqual(lines, ["myflames/inside.py"])
+        self.assertEqual(lines, ["i myflames/inside.py", "e myflames/inside.py"])
 
     @unittest.skipUnless(MODERN, "needs sys.monitoring (Python 3.12+)")
     def test_dotdot_and_relative_import_paths_are_normalized(self):
@@ -87,7 +90,10 @@ class HookTests(unittest.TestCase):
             import myflames.inside as inside
             inside.f()
         """)
-        self.assertEqual(self.records()[0].read_text(encoding="utf-8").splitlines(), ["myflames/inside.py"])
+        self.assertEqual(
+            self.records()[0].read_text(encoding="utf-8").splitlines(),
+            ["i myflames/inside.py", "e myflames/inside.py"],
+        )
 
     def test_no_op_without_the_environment(self):
         code = "import myflames.inside as inside; inside.f()"
@@ -98,7 +104,7 @@ class HookTests(unittest.TestCase):
         self.assertFalse(self.out.exists())
 
     @unittest.skipUnless(MODERN, "needs sys.monitoring (Python 3.12+)")
-    def test_import_only_records_nothing_and_calling_function_records_it(self):
+    def test_import_only_records_i_and_calling_function_records_e(self):
         (self.repo / "myflames" / "imported_only.py").write_text(
             "VALUE = 42\n"
             "class Box:\n"
@@ -109,16 +115,22 @@ class HookTests(unittest.TestCase):
             "    return VALUE\n",
             encoding="utf-8",
         )
-        # Importing a module (executing module and class bodies) records nothing.
+        # Reading a module-level constant and class attribute records only i.
         self.run_python("""
             import myflames.imported_only as imported_only
             assert imported_only.VALUE == 42
             assert imported_only.Box.TAG == 'box'
         """)
-        self.assertEqual(self.records(), [])
+        files = self.records()
+        self.assertEqual(len(files), 1, files)
+        self.assertEqual(
+            files[0].read_text(encoding="utf-8").splitlines(),
+            ["i myflames/imported_only.py"],
+        )
 
-        # Calling a function in inside.py while only importing imported_only.py
-        # records only inside.py.
+        # Calling a function in inside.py while only reading constants from
+        # imported_only.py records i for both and e only for inside.py.
+        self.out = Path(self.temporary.name) / "out_mixed"
         self.run_python("""
             import myflames.imported_only as imported_only
             import myflames.inside as inside
@@ -127,9 +139,16 @@ class HookTests(unittest.TestCase):
         """)
         files = self.records()
         self.assertEqual(len(files), 1, files)
-        self.assertEqual(files[0].read_text(encoding="utf-8").splitlines(), ["myflames/inside.py"])
+        self.assertEqual(
+            set(files[0].read_text(encoding="utf-8").splitlines()),
+            {
+                "i myflames/imported_only.py",
+                "i myflames/inside.py",
+                "e myflames/inside.py",
+            },
+        )
 
-        # Calling a function in imported_only.py records it.
+        # Calling a function in imported_only.py records both i and e for it.
         self.out = Path(self.temporary.name) / "out_called"
         self.run_python("""
             import myflames.imported_only as imported_only
@@ -139,7 +158,30 @@ class HookTests(unittest.TestCase):
         self.assertEqual(len(files), 1, files)
         self.assertEqual(
             files[0].read_text(encoding="utf-8").splitlines(),
-            ["myflames/imported_only.py"],
+            ["i myflames/imported_only.py", "e myflames/imported_only.py"],
+        )
+
+    @unittest.skipUnless(MODERN, "needs sys.monitoring (Python 3.12+)")
+    def test_class_body_alone_records_i(self):
+        class_file = self.repo / "myflames" / "class_only.py"
+        class_file.write_text("class Box:\n    TAG = 'box'\n", encoding="utf-8")
+        self.run_python("""
+            import types
+            path = %r
+            mod_code = compile(open(path, encoding="utf-8").read(), path, "exec")
+            cls_code = next(
+                c for c in mod_code.co_consts
+                if isinstance(c, types.CodeType) and c.co_name == "Box"
+            )
+            ns = {}
+            exec(cls_code, ns)
+            assert ns["TAG"] == "box"
+        """ % str(class_file))
+        files = self.records()
+        self.assertEqual(len(files), 1, files)
+        self.assertEqual(
+            files[0].read_text(encoding="utf-8").splitlines(),
+            ["i myflames/class_only.py"],
         )
 
     @unittest.skipUnless(MODERN and hasattr(os, "fork"), "needs sys.monitoring and fork")
@@ -161,8 +203,14 @@ class HookTests(unittest.TestCase):
         """)
         files = self.records()
         self.assertEqual(len(files), 2, files)
-        contents = sorted(path.read_text(encoding="utf-8").strip() for path in files)
-        self.assertEqual(contents, ["myflames/child_only.py", "myflames/inside.py"])
+        contents = sorted(path.read_text(encoding="utf-8").splitlines() for path in files)
+        self.assertEqual(
+            contents,
+            [
+                ["i myflames/child_only.py", "e myflames/child_only.py"],
+                ["i myflames/inside.py", "e myflames/inside.py"],
+            ],
+        )
 
     @unittest.skipUnless(MODERN and os.name != "nt", "needs sys.monitoring and POSIX symlinks")
     def test_refuses_symlink_at_record_path(self):
@@ -252,7 +300,10 @@ class HookTests(unittest.TestCase):
         record_file = files[0]
         self.assertEqual(record_file.resolve().parent, self.out.resolve())
         self.assertRegex(record_file.name, r"^\.\.__escape_dir_sub~\d+\.txt$")
-        self.assertEqual(record_file.read_text(encoding="utf-8").splitlines(), ["myflames/inside.py"])
+        self.assertEqual(
+            record_file.read_text(encoding="utf-8").splitlines(),
+            ["i myflames/inside.py", "e myflames/inside.py"],
+        )
         after_parent = set(os.listdir(str(self.out.parent)))
         self.assertEqual(after_parent - before_parent, {self.out.name})
         if os.name != "nt":
@@ -266,14 +317,17 @@ class MapTests(unittest.TestCase):
         self.directory = Path(self.temporary.name)
 
     def write(self, name, text):
-        (self.directory / name).write_text(text, encoding="utf-8")
+        path = self.directory / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
 
-    def test_build_merges_labels_and_skips_bad_files(self):
-        self.write("test__test_a.py~100.txt", "myflames/a.py\nmyflames/b.py\n")
-        self.write("test__test_a.py~101.txt", "myflames/b.py\nmyflames/c.py\n")
-        self.write("locks.mjs~200.txt", "myflames/locks.py\n")
+    def test_build_merges_v2_and_v1_records_without_result_flags(self):
+        self.write("test__test_a.py~100.txt", "i myflames/a.py\ne myflames/a.py\ni myflames/b.py\n")
+        self.write("test__test_a.py~101.txt", "i myflames/b.py\ne myflames/c.py\n")
+        self.write("test__test_v1.py~102.txt", "myflames/legacy.py\n")
+        self.write("locks.mjs~200.txt", "i myflames/locks.py\ne myflames/locks.py\n")
         self.write("test__test_empty.py~300.txt", "")
-        self.write("notalabel~400.txt", "myflames/x.py\n")
+        self.write("notalabel~400.txt", "e myflames/x.py\n")
         (self.directory / "test__test_bad.py~500.txt").write_bytes(b"\xff\xfe\x00bad\n")
         output = self.directory / "map.json"
         process = subprocess.run(
@@ -281,19 +335,142 @@ class MapTests(unittest.TestCase):
              "--commit", "abc123"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
         self.assertEqual(process.returncode, 0, process.stderr.decode())
         data = json.loads(output.read_text(encoding="utf-8"))
-        self.assertEqual(data["version"], 1)
+        self.assertEqual(data["version"], 2)
         self.assertEqual(data["commit"], "abc123")
         self.assertRegex(data["generated"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
-        self.assertEqual(data["python"], {"test/test_a.py": ["myflames/a.py", "myflames/b.py", "myflames/c.py"]})
-        self.assertEqual(data["suites"], {"locks.mjs": ["myflames/locks.py"]})
+        self.assertEqual(data["python"], {
+            "test/test_a.py": {
+                "executed": ["myflames/a.py", "myflames/c.py"],
+                "imported": ["myflames/a.py", "myflames/b.py"],
+            },
+            "test/test_empty.py": {"executed": [], "imported": []},
+            "test/test_v1.py": {"executed": ["myflames/legacy.py"], "imported": []},
+        })
+        self.assertEqual(data["suites"], {
+            "locks.mjs": {"executed": ["myflames/locks.py"], "imported": ["myflames/locks.py"]},
+        })
+        self.assertEqual(data["dropped"], {"python": [], "suites": []})
         warnings = process.stderr.decode()
-        self.assertIn("test__test_empty.py~300.txt", warnings)
+        self.assertIn("results not checked", warnings)
         self.assertIn("test__test_bad.py~500.txt", warnings)
         self.assertIn("notalabel", warnings)
 
-    def test_commit_defaults_to_null_and_missing_directory_is_a_usage_error(self):
+    def test_python_results_keeps_passing_and_drops_failed_timeout_and_missing(self):
+        traces = self.directory / "traces"
+        traces.mkdir()
+        self.write("traces/python/test__test_ok.py~1.txt", "i myflames/a.py\ne myflames/a.py\n")
+        self.write("traces/python/test__test_empty_ok.py~2.txt", "")
+        self.write("traces/python/test__test_fail.py~3.txt", "e myflames/b.py\n")
+        self.write("traces/python/test__test_timeout.py~4.txt", "i myflames/c.py\n")
+        self.write("traces/python/test__test_error.py~5.txt", "e myflames/d.py\n")
+        self.write("traces/python/test__test_missing.py~6.txt", "e myflames/e.py\n")
+        results_path = self.directory / "python-results.json"
+        results_path.write_text(json.dumps({
+            "version": 1,
+            "exit": 1,
+            "modules": {
+                "test/test_ok.py": {"status": "ok", "tests": 2, "failures": 0, "errors": 0, "skipped": 0, "seconds": 0.1},
+                "test/test_empty_ok.py": {"status": "ok", "tests": 1, "failures": 0, "errors": 0, "skipped": 0, "seconds": 0.1},
+                "test/test_fail.py": {"status": "failed", "tests": 1, "failures": 1, "errors": 0, "skipped": 0, "seconds": 0.1},
+                "test/test_timeout.py": {"status": "timeout", "tests": 0, "failures": 0, "errors": 0, "skipped": 0, "seconds": 900.0},
+                "test/test_error.py": {"status": "error", "tests": 1, "failures": 0, "errors": 1, "skipped": 0, "seconds": 0.1},
+            },
+        }), encoding="utf-8")
+        output = self.directory / "map.json"
+        process = subprocess.run(
+            [sys.executable, str(MAP), "build", str(traces), "-o", str(output),
+             "--python-results", str(results_path)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+        self.assertEqual(process.returncode, 0, process.stderr.decode())
+        data = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(data["version"], 2)
+        self.assertEqual(data["python"], {
+            "test/test_empty_ok.py": {"executed": [], "imported": []},
+            "test/test_ok.py": {"executed": ["myflames/a.py"], "imported": ["myflames/a.py"]},
+        })
+        self.assertEqual(data["suites"], {})
+        self.assertEqual(data["dropped"], {
+            "python": ["test/test_error.py", "test/test_fail.py", "test/test_missing.py", "test/test_timeout.py"],
+            "suites": [],
+        })
+        stderr = process.stderr.decode()
+        for name in ("test/test_error.py", "test/test_fail.py", "test/test_missing.py", "test/test_timeout.py"):
+            self.assertIn(name, stderr)
+
+    def test_suite_receipts_keeps_passed_and_flaky_and_drops_failed_timeout_and_missing(self):
+        traces = self.directory / "traces"
+        receipts = self.directory / "receipts"
+        traces.mkdir()
+        receipts.mkdir()
+        self.write("traces/suites-1/ok.mjs~1.txt", "i myflames/a.py\ne myflames/a.py\n")
+        self.write("traces/suites-1/flaky.mjs~2.txt", "i myflames/b.py\n")
+        self.write("traces/suites-1/fail.mjs~3.txt", "e myflames/c.py\n")
+        self.write("traces/suites-2/qpass.mjs~4.txt", "e myflames/d.py\n")
+        self.write("traces/suites-2/qfail.mjs~5.txt", "e myflames/e.py\n")
+        self.write("traces/suites-2/timeout.mjs~6.txt", "e myflames/f.py\n")
+        self.write("traces/suites-2/empty_ok.mjs~7.txt", "")
+        self.write("traces/suites-2/missing.mjs~8.txt", "e myflames/g.py\n")
+        (receipts / "shard-1.json").write_text(json.dumps({
+            "exit_status": 1,
+            "suites": [
+                {"file": "ok.mjs", "seconds": 1.0, "status": "passed", "attempts": 1},
+                {"file": "flaky.mjs", "seconds": 2.0, "status": "flaky", "attempts": 2},
+                {"file": "fail.mjs", "seconds": 1.0, "status": "failed", "attempts": 2},
+            ],
+        }), encoding="utf-8")
+        (receipts / "shard-2.json").write_text(json.dumps({
+            "exit_status": 1,
+            "suites": [
+                {"file": "qpass.mjs", "seconds": 1.0, "status": "quarantined-passed", "attempts": 1},
+                {"file": "qfail.mjs", "seconds": 1.0, "status": "quarantined-failed", "attempts": 1},
+                {"file": "timeout.mjs", "seconds": 5.0, "status": "timed_out", "attempts": 1},
+                {"file": "empty_ok.mjs", "seconds": 0.5, "status": "passed", "attempts": 1},
+            ],
+        }), encoding="utf-8")
+        (receipts / "shard-3.json").write_text(json.dumps({
+            "exit_status": 0,
+            "suites": [],
+        }), encoding="utf-8")
+        output = self.directory / "map.json"
+        process = subprocess.run(
+            [sys.executable, str(MAP), "build", str(traces), "-o", str(output),
+             "--suite-receipts", str(receipts)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+        self.assertEqual(process.returncode, 0, process.stderr.decode())
+        data = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(data["version"], 2)
+        self.assertEqual(data["suites"], {
+            "empty_ok.mjs": {"executed": [], "imported": []},
+            "flaky.mjs": {"executed": [], "imported": ["myflames/b.py"]},
+            "ok.mjs": {"executed": ["myflames/a.py"], "imported": ["myflames/a.py"]},
+            "qpass.mjs": {"executed": ["myflames/d.py"], "imported": []},
+        })
+        self.assertEqual(data["dropped"], {
+            "python": [],
+            "suites": ["fail.mjs", "missing.mjs", "qfail.mjs", "timeout.mjs"],
+        })
+        stderr = process.stderr.decode()
+        for name in ("fail.mjs", "missing.mjs", "qfail.mjs", "timeout.mjs"):
+            self.assertIn(name, stderr)
+
+    def test_commit_defaults_to_null_and_invalid_inputs_are_usage_errors(self):
         self.write("test__test_a.py~1.txt", "myflames/a.py\n")
         self.assertIsNone(impact_map.build(str(self.directory))["commit"])
+        for extra in (
+            ["--python-results", str(self.directory / "missing.json")],
+            ["--suite-receipts", str(self.directory / "missing-dir")],
+        ):
+            process = subprocess.run(
+                [sys.executable, str(MAP), "build", str(self.directory), "-o", str(self.directory / "o.json"), *extra],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+            self.assertEqual(process.returncode, 2)
+        empty_receipts = self.directory / "empty-receipts"
+        empty_receipts.mkdir()
+        process = subprocess.run(
+            [sys.executable, str(MAP), "build", str(self.directory), "-o", str(self.directory / "o.json"),
+             "--suite-receipts", str(empty_receipts)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+        self.assertEqual(process.returncode, 2)
         process = subprocess.run(
             [sys.executable, str(MAP), "build", str(self.directory / "nope"), "-o", str(self.directory / "o.json")],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)

@@ -13567,13 +13567,16 @@ Pass runner flags after npm's `--`, for example
   selects distinct `suite` entries before sharding, rejects other kinds or
   unknown names, and cannot be combined with `--kind live`. `--only-from FILE`
   reads distinct `suite` file names from a file (one per line, `#` comments
-  ignored; mutually exclusive with `--only` and `--kind live`), and
-  `--impact-out DIR` records the `myflames/` files each suite executes
+  ignored; mutually exclusive with `--only` and `--kind live`; an empty
+  selection, including an empty shard, prints `0 suites selected`, exits 0
+  without building or running, and writes an empty receipt accepted by
+  `scripts/check_workspace_receipts.mjs` when `--receipt` is passed), and
+  `--impact-out DIR` records the `myflames/` files each suite imports or executes
   ([Module map and test selection](#module-map-and-test-selection)).
 - `--list` validates the inventory and prints selected file names in their
   execution order, then exits 0 without building, running, or writing
-  artifacts. An execution with an empty selection, including an empty
-  shard, exits 2.
+  artifacts. Without `--only-from`, an execution with an empty selection,
+  including an empty shard, exits 2.
 - `--log-dir PATH` chooses the parent of a fresh run directory. Without it,
   a temporary run directory is created. Its path prints at the start;
   `build.log` and `<file>.log` retain complete stdout/stderr. Retries retain
@@ -14247,7 +14250,10 @@ test modules (`0 test modules selected` and exit 0 when empty) and
 `--result-json PATH` writes per-module results JSON;
 `scripts/run_workspace_suites.mjs --only-from FILE` selects distinct `suite`
 entries (mutually exclusive with `--only` and `--kind live`, still running the
-full `apps/workspace/test/` inventory check first). In
+full `apps/workspace/test/` inventory check first; an empty selection,
+including an empty shard, prints `0 suites selected`, exits 0 without building
+or running, and writes an empty receipt accepted by
+`scripts/check_workspace_receipts.mjs` when `--receipt` is passed). In
 `scripts/run_tests_parallel.py`, `--only-from`, `--result-json` and
 `--impact-out` require parallel mode (not `JOBS=1`). Locally,
 `scripts/check_fast.sh [FILE...]` selects Python tests via
@@ -14260,27 +14266,45 @@ to `./run-tests.sh`.
 #### Impact map
 
 `scripts/impact/sitecustomize.py` records which `myflames/` source files a
-Python process executes functions from. When `scripts/impact` is on
+Python process imports or executes functions from. When `scripts/impact` is on
 `PYTHONPATH` with `MYFLAMES_IMPACT_OUT` (output directory) and
 `MYFLAMES_IMPACT_LABEL` (such as `test/test_x.py` or `locks.mjs`), it installs
 a `sys.monitoring` `PY_START` hook (Python 3.12+; no-op below 3.12 or when the
-variables are unset; never raises) and appends one repository-relative
-`myflames/` path per line to `<dir>/<label with / replaced by __>~<pid>.txt`.
+variables are unset; never raises) and appends version 2 lines to
+`<dir>/<label with / replaced by __>~<pid>.txt`: `e <path>` when a function
+code object (`co_flags & CO_NEWLOCALS`) starts and `i <path>` when a module
+or class body (without `CO_NEWLOCALS`) starts, at most once per kind per
+process.
 
 Both `./run-tests.sh --impact-out DIR` (`scripts/run_tests_parallel.py`) and
 `scripts/run_workspace_suites.mjs --impact-out DIR` configure those variables
 per test module and per workspace suite (reaching backend processes started by
-the suites). `python3 scripts/impact_map.py build DIR -o FILE [--commit SHA]`
-merges the per-process trace files into a version-1 JSON map (`commit`,
-`generated`, `python` for `test/` labels, `suites` for `.mjs` labels).
+the suites). `python3 scripts/impact_map.py build DIR -o FILE [--commit SHA]
+[--python-results FILE] [--suite-receipts DIR]` recursively merges the
+per-process trace files into a version-2 JSON map (`version`, `commit`,
+`generated`, `python` for `test/` labels, `suites` for `.mjs` labels, and
+`dropped` with `python` and `suites` lists). Each kept label maps to
+`{"executed": [...], "imported": [...]}` with sorted, unique paths; version-1
+record lines without a kind letter still merge as `e`, and empty record files
+for a passing label produce empty lists. When `--python-results` (the JSON from
+`run_tests_parallel.py --result-json`) or `--suite-receipts` (a directory of
+one or more receipt JSON files from `run_workspace_suites.mjs --receipt`) is
+given, only passing labels (`status: "ok"` for Python; `passed`, `flaky` or
+`quarantined-passed` with no failing entry for suites) stay in `python` or
+`suites`, while failed, timed-out or missing labels move to `dropped` with a
+stderr note and no map entry; without those flags, every traced label is kept
+and a stderr note states that results were not checked.
 
 The nightly `.github/workflows/impact.yml` workflow (`master`, cron `41 2 * * *`
-and `workflow_dispatch`) runs `./run-tests.sh --impact-out local/impact/python`
+and `workflow_dispatch`) runs
+`./run-tests.sh --impact-out local/impact/python --result-json local/impact/python-results.json`
 and all six workspace suite shards with
-`--jobs 1 --retries 1 --shard "$SHARD/6" --impact-out`, builds
-`local/test_impact.json` with `scripts/impact_map.py build`, builds
-`local/module-report.json` with `scripts/module_graph.py report --json` and
-publishes the `test-impact` and `module-report` artifacts. The composite action
+`--jobs 1 --retries 1 --shard "$SHARD/6" --impact-out ... --receipt ...`,
+passes `--python-results` and `--suite-receipts` to `scripts/impact_map.py build`
+to build `local/test_impact.json` (a shard that uploads nothing has no labels
+in the map), builds `local/module-report.json` with
+`scripts/module_graph.py report --json` and publishes the `test-impact` and
+`module-report` artifacts. The composite action
 `.github/actions/selection/action.yml` downloads the newest `test-impact`
 artifact from a successful `impact.yml` run on `master` (falling back to static
 selection with a note when unavailable) and runs `scripts/affected.py` with

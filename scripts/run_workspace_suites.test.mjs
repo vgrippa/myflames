@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
+import { checkReceipts } from './check_workspace_receipts.mjs';
 import { referencesPrivatePath } from './run_workspace_suites.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -755,15 +756,43 @@ test('--only-from selects suites like --only, combines with --shard and rejects 
   assert.equal((await run(fake, ['--only-from', list, '--kind', 'live'])).code, 2);
 });
 
-test('an empty --only-from selection exits 0 without building or running', async (t) => {
-  const fake = await fixture(t, { 'a.mjs': {} });
+test('an empty --only-from selection or empty shard exits 0 without building or running and writes an empty receipt', async (t) => {
+  const fake = await fixture(t, { 'a.mjs': {}, 'b.mjs': {} });
+  await fakeGit(fake);
   const list = path.join(fake.root, 'selection.txt');
   await fs.writeFile(list, '# nothing\n\n');
   await executable(fake, 'npm', `process.exitCode = 9;`);
-  const result = await run(fake, ['--only-from', list], { build: true });
-  assert.equal(result.code, 0, result.output);
-  assert.match(result.stdout, /0 suites selected/);
-  assert.doesNotMatch(result.stdout, /Workspace suite logs/);
+  for (const extra of [[], ['--shard', '1/6']]) {
+    const receiptPath = path.join(fake.root, `empty-${extra.length}.json`);
+    const result = await run(fake, ['--only-from', list, '--receipt', receiptPath, ...extra], { build: true });
+    assert.equal(result.code, 0, result.output);
+    assert.match(result.stdout, /0 suites selected/);
+    assert.doesNotMatch(result.stdout, /Workspace suite logs/);
+    const receipt = JSON.parse(await fs.readFile(receiptPath, 'utf8'));
+    assert.equal(receipt.exit_status, 0);
+    assert.equal(receipt.commit, SHA);
+    assert.deepEqual(receipt.suites, []);
+    assert.deepEqual(receipt.counts, { passed: 0, flaky: 0, failed: 0, timed_out: 0,
+      quarantined_failed: 0, quarantined_passed: 0 });
+  }
+  await fs.writeFile(list, 'a.mjs\n');
+  const emptyShardReceipt = path.join(fake.root, 'shard-2.json');
+  const emptyShard = await run(fake, ['--only-from', list, '--shard', '2/6', '--receipt', emptyShardReceipt], { build: true });
+  assert.equal(emptyShard.code, 0, emptyShard.output);
+  assert.match(emptyShard.stdout, /0 suites selected/);
+  assert.doesNotMatch(emptyShard.stdout, /Workspace suite logs/);
+  const emptyReceipt = JSON.parse(await fs.readFile(emptyShardReceipt, 'utf8'));
+  assert.equal(emptyReceipt.exit_status, 0);
+  assert.equal(emptyReceipt.commit, SHA);
+  assert.deepEqual(emptyReceipt.suites, []);
+  const shardOneReceipt = path.join(fake.root, 'shard-1.json');
+  const shardOne = await run(fake, ['--only-from', list, '--shard', '1/6', '--receipt', shardOneReceipt]);
+  assert.equal(shardOne.code, 0, shardOne.output);
+  const manifest = { version: 1, entries: { 'a.mjs': { kind: 'suite' } } };
+  assert.equal(checkReceipts(manifest, [
+    JSON.parse(await fs.readFile(shardOneReceipt, 'utf8')),
+    emptyReceipt, emptyReceipt, emptyReceipt, emptyReceipt, emptyReceipt,
+  ], SHA), 1);
 });
 
 test('--impact-out hands each suite its label, the hook path and the output folder, and only then', async (t) => {
@@ -862,6 +891,9 @@ test('invalid flags, invalid manifest/durations, and empty runs cannot pass', as
   const empty = await run(fake, ['--shard', '2/2']);
   assert.equal(empty.code, 2, empty.output);
   assert.match(empty.stderr, /No suites selected/);
+  const emptyOnly = await run(fake, ['--only', 'pass.mjs', '--shard', '2/2']);
+  assert.equal(emptyOnly.code, 2, emptyOnly.output);
+  assert.match(emptyOnly.stderr, /No suites selected/);
   assert.equal((await run(fake, ['--kind', 'live'])).code, 2);
   const durations = path.join(fake.scripts, 'workspace_suite_durations.json');
   for (const invalid of ['[]', '{"pass.mjs":true}', '{"pass.mjs":-1}', '{"pass.mjs":1e999}', '{']) {

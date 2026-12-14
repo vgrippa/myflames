@@ -31,7 +31,7 @@ jobs:
           MYFLAMES_SKIP_BUDGET: "1"
         run: |
           mkdir -p local/impact/python
-          ./run-tests.sh --impact-out local/impact/python
+          ./run-tests.sh --impact-out local/impact/python --result-json local/impact/python-results.json
       - name: Report Python test outcome
         if: always()
         env:
@@ -47,7 +47,9 @@ jobs:
         if: always()
         with:
           name: impact-python
-          path: local/impact/python
+          path: |
+            local/impact/python
+            local/impact/python-results.json
           retention-days: 7
           if-no-files-found: warn
 
@@ -95,8 +97,10 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
         run: |
-          mkdir -p "$GITHUB_WORKSPACE/local/impact/suites-$SHARD"
-          npm run test:suites -- --jobs 1 --retries 1 --shard "$SHARD/6" --impact-out "$GITHUB_WORKSPACE/local/impact/suites-$SHARD"
+          mkdir -p "$GITHUB_WORKSPACE/local/impact/suites-$SHARD" "$GITHUB_WORKSPACE/local/impact/receipts"
+          npm run test:suites -- --jobs 1 --retries 1 --shard "$SHARD/6" \
+            --impact-out "$GITHUB_WORKSPACE/local/impact/suites-$SHARD" \
+            --receipt "$GITHUB_WORKSPACE/local/impact/receipts/shard-$SHARD.json"
       - name: Report workspace suites outcome
         if: always()
         env:
@@ -113,7 +117,9 @@ jobs:
         if: always()
         with:
           name: impact-suites-${{ matrix.shard }}
-          path: local/impact/suites-${{ matrix.shard }}
+          path: |
+            local/impact/suites-${{ matrix.shard }}
+            local/impact/receipts/shard-${{ matrix.shard }}.json
           retention-days: 7
           if-no-files-found: warn
 
@@ -137,8 +143,13 @@ jobs:
           merge-multiple: true
       - name: Build impact map and module report
         run: |
-          mkdir -p local/impact
-          python3 scripts/impact_map.py build local/impact -o local/test_impact.json --commit "$GITHUB_SHA"
+          mkdir -p local/impact local/impact/receipts
+          for f in local/impact/shard-*.json; do
+            if [ -e "$f" ]; then mv "$f" local/impact/receipts/; fi
+          done
+          python3 scripts/impact_map.py build local/impact -o local/test_impact.json --commit "$GITHUB_SHA" \
+            --python-results local/impact/python-results.json \
+            --suite-receipts local/impact/receipts
           python3 scripts/module_graph.py report --json > local/module-report.json
       - name: Summarize impact map
         run: |
@@ -148,12 +159,16 @@ jobs:
               data = json.load(handle)
           py_count = len(data.get("python", {}))
           suite_count = len(data.get("suites", {}))
+          dropped = data.get("dropped", {})
+          dropped_py = len(dropped.get("python", []))
+          dropped_suites = len(dropped.get("suites", []))
           commit = data.get("commit") or "unknown"
           print("### Impact map")
           print("")
           print("- Commit: `%s`" % commit)
           print("- Python test modules: %d" % py_count)
           print("- Workspace suites: %d" % suite_count)
+          print("- Dropped: %d python, %d suites" % (dropped_py, dropped_suites))
           PY
       - uses: actions/upload-artifact@v7
         name: Upload impact map

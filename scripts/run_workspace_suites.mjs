@@ -547,7 +547,8 @@ async function execute(options, state) {
     for (const suite of suites) console.log(suite.file);
     return 0;
   }
-  if (!suites.length && options.fromFile && !options.shard) {
+  if (!suites.length && options.fromFile) {
+    if (options.receipt) state.provenance = sourceProvenance(options.root);
     console.log('0 suites selected');
     return 0;
   }
