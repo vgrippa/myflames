@@ -1361,6 +1361,258 @@ class TestReviewFixesAndSelectionAPIs(SyntheticRepoTestCase):
         with self.assertRaises(KeyError):
             module_map.importer_modules(mmap, py_imp, "no_such_module")
 
+    def test_source_discovery_git_ignores_build_output_and_keeps_untracked(self):
+        self.build_clean_repo()
+        self.write(
+            ".gitignore",
+            "/myflames/ui_assets/index.html\n"
+            "/myflames/ui_assets/assets/\n"
+            "myflames/ignored_gen.js\n",
+        )
+        proc = subprocess.run(
+            ["git", "init"],
+            cwd=str(self.root),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        proc = subprocess.run(
+            ["git", "add", ".gitignore", "myflames", "apps/workspace/src"],
+            cwd=str(self.root),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        # Ignored build output and a new untracked source file in each tree.
+        self.write("myflames/ui_assets/index.html", "<!doctype html>\n")
+        self.write("myflames/ui_assets/assets/main-abc123.js", "console.log(1);\n")
+        self.write("myflames/ignored_gen.js", "console.log(2);\n")
+        self.write("myflames/new_untracked.py", "NEW = 1\n")
+        self.write("apps/workspace/src/new_untracked.ts", "export const n = 1;\n")
+
+        discovered = module_map.discover_source_files(self.root)
+        self.assertIn("myflames/new_untracked.py", discovered)
+        self.assertIn("apps/workspace/src/new_untracked.ts", discovered)
+        self.assertNotIn("myflames/ui_assets/index.html", discovered)
+        self.assertNotIn("myflames/ui_assets/assets/main-abc123.js", discovered)
+        self.assertNotIn("myflames/ignored_gen.js", discovered)
+
+        # module_graph check flags only the untracked unmapped file, never ignored build files.
+        code, _, err = self.run_cli("check")
+        self.assertEqual(code, 1)
+        self.assertIn("unmapped source file: myflames/new_untracked.py", err)
+        self.assertNotIn("ui_assets", err)
+        self.assertNotIn("ignored_gen.js", err)
+
+        # Mapping the untracked file makes check pass with build output still on disk.
+        raw = json.loads((self.root / "scripts/modules.json").read_text(encoding="utf-8"))
+        raw["modules"]["core"]["python"].append("myflames/new_untracked.py")
+        self.write_json("scripts/modules.json", raw)
+        code, out, err = self.run_cli("check")
+        self.assertEqual(code, 0, err)
+        self.assertIn("module map: OK", out)
+
+    def test_source_discovery_no_git_fallback_skips_build_output(self):
+        self.build_clean_repo()
+        self.write("myflames/ui_assets/index.html", "<!doctype html>\n")
+        self.write("myflames/ui_assets/assets/app-123.js", "console.log(1);\n")
+        self.write("myflames/ui_assets/assets/nested/chunk.css", "body{}\n")
+        self.write("myflames/__pycache__/core_a.cpython-314.pyc", "pyc")
+        self.write("myflames/stale.pyc", "pyc")
+
+        discovered = module_map.discover_source_files(self.root)
+        self.assertNotIn("myflames/ui_assets/index.html", discovered)
+        self.assertNotIn("myflames/ui_assets/assets/app-123.js", discovered)
+        self.assertNotIn("myflames/ui_assets/assets/nested/chunk.css", discovered)
+        self.assertNotIn("myflames/__pycache__/core_a.cpython-314.pyc", discovered)
+        self.assertNotIn("myflames/stale.pyc", discovered)
+
+        code, out, err = self.run_cli("check")
+        self.assertEqual(code, 0, err)
+        self.assertIn("module map: OK", out)
+
+        # A non-build file under myflames/ui_assets/ is still discovered and flagged if unmapped.
+        self.write("myflames/ui_assets/custom.txt", "hello\n")
+        code, _, err = self.run_cli("check")
+        self.assertEqual(code, 1)
+        self.assertIn("unmapped source file: myflames/ui_assets/custom.txt", err)
+
+    def test_test_imports_transitive_helpers_cycles_and_mock_patch(self):
+        self.write("myflames/__init__.py", "VERSION = '1'\n")
+        self.write("myflames/x.py", "X = 1\n")
+        self.write("myflames/y.py", "Y = 1\n")
+        self.write("myflames/ca.py", "CA = 1\n")
+        self.write("myflames/cb.py", "CB = 1\n")
+        self.write("myflames/pkg/__init__.py", "PKG_CONST = 1\n")
+        self.write("myflames/pkg/mod.py", "attr = 1\nTABLE = {}\n")
+        self.write("myflames/a.py", "fn = 1\n")
+        self.write("myflames/b.py", "D = {}\n")
+        self.write("myflames/c.py", "fn = 1\n")
+        self.write("myflames/d.py", "fn = 1\n")
+        self.write("myflames/e.py", "fn = 1\n")
+        self.write("myflames/f.py", "fn = 1\n")
+
+        # Transitive helper chain with function-level import and patch inside helper.
+        self.write(
+            "test/_helper_b.py",
+            "from unittest import mock\n"
+            "def load():\n"
+            "    import myflames.x\n"
+            "    with mock.patch('myflames.y.Y', 2):\n"
+            "        return myflames.x.X\n",
+        )
+        self.write(
+            "test/_helper_a.py",
+            "def call():\n"
+            "    from _helper_b import load\n"
+            "    return load()\n",
+        )
+        self.write(
+            "test/test_chain.py",
+            "import unittest\n"
+            "from _helper_a import call\n",
+        )
+
+        # Helper cycle (A -> B -> A and self-import) must terminate and collect both sides.
+        self.write(
+            "test/_cyc_a.py",
+            "from _cyc_b import b_fn\n"
+            "def a_fn():\n"
+            "    from _cyc_a import a_fn as self_ref\n"
+            "    from myflames import ca\n"
+            "    return (b_fn, self_ref, ca)\n",
+        )
+        self.write(
+            "test/_cyc_b.py",
+            "from test._cyc_a import a_fn\n"
+            "def b_fn():\n"
+            "    from myflames import cb\n"
+            "    return (a_fn, cb)\n",
+        )
+        self.write(
+            "test/test_cycle.py",
+            "import unittest\n"
+            "import _cyc_a\n",
+        )
+
+        # Patch targets: mock.patch, patch, patch.dict, aliases, decorators, kwargs, and non-matches.
+        self.write(
+            "test/test_patches.py",
+            "\n".join([
+                "import unittest",
+                "import unittest as ut",
+                "import unittest.mock as um",
+                "from unittest import mock",
+                "from unittest.mock import patch",
+                "from unittest.mock import patch as p_alias",
+                "",
+                "@mock.patch('myflames.e.fn')",
+                "def fn(obj):",
+                "    mock.patch('myflames.pkg.mod.attr')",
+                "    patch('myflames.pkg.PKG_CONST')",
+                "    patch.dict('myflames.pkg.mod.TABLE', {'k': 1})",
+                "    p_alias(target='myflames.a.fn')",
+                "    p_alias.dict(in_dict='myflames.b.D', values={})",
+                "    um.patch('myflames.c.fn')",
+                "    ut.mock.patch('myflames.d.fn')",
+                "    mock.patch.object(obj, 'myflames.f.fn')",
+                "    mock.patch('myflames_x.y')",
+                "    mock.patch('notmyflames.x')",
+                "    patch('other.myflames.x')",
+            ]) + "\n",
+        )
+
+        # Non-matching similar strings alone produce an empty set.
+        self.write(
+            "test/test_similar_only.py",
+            "from unittest import mock\n"
+            "mock.patch('myflames_x.y')\n"
+            "mock.patch('notmyflames.x')\n"
+            "mock.patch('myflames.')\n",
+        )
+
+        imp = module_map.test_imports(self.root)
+        self.assertEqual(
+            imp["test/test_chain.py"],
+            {"myflames/x.py", "myflames/y.py"},
+        )
+        self.assertEqual(
+            imp["test/test_cycle.py"],
+            {"myflames/ca.py", "myflames/cb.py"},
+        )
+        self.assertEqual(
+            imp["test/test_patches.py"],
+            {
+                "myflames/pkg/mod.py",
+                "myflames/pkg/__init__.py",
+                "myflames/a.py",
+                "myflames/b.py",
+                "myflames/c.py",
+                "myflames/d.py",
+                "myflames/e.py",
+            },
+        )
+        self.assertEqual(imp["test/test_similar_only.py"], set())
+
+    def test_suite_references_path_join_and_resolve(self):
+        self.write("apps/workspace/src/x-config.json", "{}\n")
+        self.write("apps/workspace/src/charts/bar.ts", "export const bar = 1;\n")
+        self.write("apps/workspace/src/sub/index.ts", "export const idx = 1;\n")
+        self.write("apps/workspace/src/rel.ts", "export const r = 1;\n")
+
+        self.write(
+            "apps/workspace/test/mermaid.mjs",
+            "\n".join([
+                "import path from 'node:path';",
+                "const cfg = path.join(root, 'src', 'x-config.json');",
+                "const nested = path.join(getDir(a, b), 'extra', 'src', 'charts', 'bar.ts');",
+                "const rel = path.resolve(here, '..', 'src', 'rel');",
+                "console.log(cfg, nested, rel);",
+            ]) + "\n",
+        )
+        self.write(
+            "apps/workspace/test/named-path.mjs",
+            "\n".join([
+                "import { join, resolve as pathResolve } from 'node:path';",
+                "import p from 'path';",
+                "const a = join(root, 'apps', 'workspace', 'src', 'x-config.json');",
+                "const b = pathResolve(root, 'src', 'sub');",
+                "const c = p.join(root, 'src', 'charts', 'bar.ts');",
+                "console.log(a, b, c);",
+            ]) + "\n",
+        )
+        self.write(
+            "apps/workspace/test/non-path-join.mjs",
+            "\n".join([
+                "// Bare resolve/join not imported from node:path or path must not match.",
+                "const p = new Promise(resolve => resolve('src', 'x-config.json'));",
+                "const s = ['src', 'x-config.json'].join('/');",
+                "console.log(p, s);",
+            ]) + "\n",
+        )
+
+        refs = module_map.suite_references(self.root)
+        self.assertEqual(
+            refs["mermaid.mjs"],
+            {
+                "apps/workspace/src/x-config.json",
+                "apps/workspace/src/charts/bar.ts",
+                "apps/workspace/src/rel.ts",
+            },
+        )
+        self.assertEqual(
+            refs["named-path.mjs"],
+            {
+                "apps/workspace/src/x-config.json",
+                "apps/workspace/src/sub/index.ts",
+                "apps/workspace/src/charts/bar.ts",
+            },
+        )
+        self.assertEqual(refs["non-path-join.mjs"], set())
+
 
 if __name__ == "__main__":
     unittest.main()

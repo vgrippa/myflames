@@ -56,8 +56,9 @@ def _all_imports(root, parse_errors):
 
 def _build_report_data(root, mmap, all_imp, read_errors=None):
     """Compute the structured report dictionary for `report` and `report --json`."""
-    py_files = module_map.discover_myflames_files(root)
-    all_ws_files = module_map.discover_all_workspace_files(root)
+    source_files = module_map.discover_source_files(root)
+    py_files = [p for p in source_files if p.startswith("myflames/")]
+    all_ws_files = [p for p in source_files if p.startswith("apps/workspace/src/")]
     script_files = module_map.discover_script_files(root)
 
     counts = {}
@@ -293,10 +294,7 @@ def cmd_check(args, root, map_path, baseline_path):
 
     if mmap is not None:
         # Unmapped source files under myflames/** and apps/workspace/src/**.
-        source_files = []
-        source_files.extend(module_map.discover_myflames_files(root))
-        source_files.extend(module_map.discover_workspace_source_files(root))
-        for rel in sorted(source_files):
+        for rel in module_map.discover_source_files(root):
             if mmap.owner(rel) is None:
                 problems.append("unmapped source file: %s" % rel)
 

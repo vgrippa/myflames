@@ -13,15 +13,18 @@ Public API (scripts/modules.json format version 1):
 - ModuleMap: .modules (ordered dict name -> Module), .full_run, .no_tests,
   .reference, .owner(relpath), .matches(relpath, globs), .tests_for(module),
   .suites_for(module).
+- discover_source_files(root) -> list[file]: source files under myflames/ and
+  apps/workspace/src/ (via git ls-files in a git work tree, or directory walk
+  skipping __pycache__, *.pyc and workspace build output under myflames/ui_assets/).
 - python_imports(root, errors=None) -> dict[file, set[file]]
 - workspace_imports(root, errors=None) -> dict[file, set[file]]
 - test_imports(root, errors=None) -> dict[test_file, set[file]]: for each
-  test/test_*.py, the files under myflames/ it imports directly (absolute
-  myflames... imports only).
+  test/test_*.py, the files under myflames/ it imports directly, transitively
+  through test/_*.py helpers, or targets via mock.patch / patch / patch.dict.
 - suite_references(root, errors=None) -> dict[suite_name, set[file]]: for each
   apps/workspace/test/*.mjs, the files under apps/workspace/src/ it refers to
-  via relative imports or literal src/... / ../src/... strings. Keyed by suite
-  file name (e.g. 'locks.mjs').
+  via relative imports, literal src/... / ../src/... strings, or multi-literal
+  path.join/path.resolve calls. Keyed by suite file name (e.g. 'locks.mjs').
 - violations(mmap, imports) -> list[Violation] (str(v) is the baseline line)
 - dependents(mmap, module) -> list[str] (transitive feature dependents)
 - importer_modules(mmap, imports, module) -> set[str]: modules (other than
@@ -38,6 +41,7 @@ import os
 from pathlib import Path, PurePosixPath
 import posixpath
 import re
+import subprocess
 
 LAYERS = ("core", "platform", "feature", "shell", "tooling")
 LAYER_ORDER = dict((name, idx) for idx, name in enumerate(LAYERS))
@@ -49,6 +53,9 @@ SUITES_MANIFEST_RELPATH = "scripts/workspace-suites.json"
 WORKSPACE_IMPORT_SCAN_EXTS = frozenset((".ts", ".tsx", ".js", ".mjs"))
 SUITE_KINDS = frozenset(("suite", "live"))
 SKIP_DIRS = frozenset(("__pycache__", "node_modules", ".git"))
+_FALLBACK_SKIP_EXACT = frozenset(("myflames/ui_assets/index.html",))
+_FALLBACK_SKIP_PREFIXES = ("myflames/ui_assets/assets/",)
+_FALLBACK_SKIP_REL_DIRS = ("myflames/ui_assets/assets",)
 
 Module = namedtuple(
     "Module",
@@ -119,16 +126,25 @@ def _read_json_file(path, label):
         raise MapReadError(["invalid JSON in %s: %s" % (label, exc)])
 
 
-def _walk_files(root, subdir):
+def _walk_files(root, subdir, skip_rel_dirs=()):
     """Yield sorted repo-relative POSIX paths for all files under root/subdir."""
     root_path = Path(root)
     base = root_path / subdir
     if not base.is_dir():
         return []
+    skip_rel = set(skip_rel_dirs)
     found = []
     for dirpath, dirnames, filenames in os.walk(str(base)):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
         rel_dir = Path(dirpath).relative_to(root_path).as_posix()
+        kept_dirs = []
+        for d in sorted(dirnames):
+            if d in SKIP_DIRS:
+                continue
+            child_rel = d if rel_dir == "." else (rel_dir + "/" + d)
+            if child_rel in skip_rel:
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
         for fname in sorted(filenames):
             if rel_dir == ".":
                 found.append(fname)
@@ -138,25 +154,116 @@ def _walk_files(root, subdir):
     return found
 
 
+def _is_fallback_build_output(relpath):
+    """Return True when *relpath* is workspace build output under myflames/ui_assets/."""
+    if relpath in _FALLBACK_SKIP_EXACT:
+        return True
+    for prefix in _FALLBACK_SKIP_PREFIXES:
+        if relpath.startswith(prefix):
+            return True
+    return False
+
+
+def _git_ls_source_files(root):
+    """Return sorted source files via git ls-files, or None if not a git work tree."""
+    resolved_root = Path(root).resolve()
+    if not (resolved_root / ".git").exists():
+        return None
+    env = None
+    if any(k in os.environ for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")):
+        env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
+        }
+    try:
+        top = subprocess.run(
+            ["git", "-C", str(resolved_root), "rev-parse", "--show-toplevel"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+            env=env,
+        )
+    except OSError:
+        return None
+    if top.returncode != 0:
+        return None
+    top_text = top.stdout.strip()
+    if not top_text:
+        return None
+    try:
+        if Path(top_text).resolve() != resolved_root:
+            return None
+    except OSError:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                "git", "-C", str(resolved_root),
+                "ls-files", "-z", "--cached", "--others", "--exclude-standard",
+                "--", "myflames", "apps/workspace/src",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+    except OSError:
+        return None
+    if proc.returncode != 0:
+        return None
+    found = []
+    for raw in proc.stdout.split(b"\x00"):
+        if not raw:
+            continue
+        rel = _norm_relpath(raw.decode("utf-8", "surrogateescape"))
+        if not rel or rel.endswith(".pyc") or os.path.basename(rel) == ".DS_Store":
+            continue
+        if "__pycache__" in rel.split("/"):
+            continue
+        if (resolved_root / rel).is_file():
+            found.append(rel)
+    return sorted(set(found))
+
+
+def discover_source_files(root):
+    """Sorted repo-relative POSIX paths of source files under myflames/ and apps/workspace/src/.
+
+    When *root* is a git work tree and git works, enumerates tracked and
+    untracked non-ignored files with ``git ls-files`` so gitignored build
+    output is excluded. Otherwise walks the directories and skips
+    ``__pycache__``, ``*.pyc``, ``.DS_Store``, ``myflames/ui_assets/index.html``
+    and ``myflames/ui_assets/assets/``.
+    """
+    git_files = _git_ls_source_files(root)
+    if git_files is not None:
+        return git_files
+    found = []
+    for rel in _walk_files(root, "myflames", skip_rel_dirs=_FALLBACK_SKIP_REL_DIRS):
+        if rel.endswith(".pyc") or os.path.basename(rel) == ".DS_Store":
+            continue
+        if _is_fallback_build_output(rel):
+            continue
+        found.append(rel)
+    for rel in _walk_files(root, "apps/workspace/src"):
+        if os.path.basename(rel) == ".DS_Store":
+            continue
+        found.append(rel)
+    found.sort()
+    return found
+
+
 def discover_myflames_files(root):
-    """Sorted repo-relative POSIX paths of all files under myflames/ (skip __pycache__, *.pyc)."""
-    return [
-        p for p in _walk_files(root, "myflames")
-        if not p.endswith(".pyc") and os.path.basename(p) != ".DS_Store"
-    ]
+    """Sorted repo-relative POSIX paths of source files under myflames/."""
+    return [p for p in discover_source_files(root) if p.startswith("myflames/")]
 
 
 def discover_python_files(root):
     """Sorted repo-relative POSIX paths of all myflames/**/*.py files."""
-    return [p for p in _walk_files(root, "myflames") if p.endswith(".py")]
+    return [p for p in discover_myflames_files(root) if p.endswith(".py")]
 
 
 def discover_all_workspace_files(root):
-    """Sorted repo-relative POSIX paths of all files under apps/workspace/src (skip .DS_Store)."""
-    return [
-        p for p in _walk_files(root, "apps/workspace/src")
-        if os.path.basename(p) != ".DS_Store"
-    ]
+    """Sorted repo-relative POSIX paths of source files under apps/workspace/src/."""
+    return [p for p in discover_source_files(root) if p.startswith("apps/workspace/src/")]
 
 
 def discover_workspace_source_files(root):
@@ -193,6 +300,22 @@ def discover_test_files(root):
     found = []
     for entry in sorted(test_dir.iterdir(), key=lambda p: p.name):
         if entry.is_file() and fnmatch.fnmatchcase(entry.name, "test_*.py"):
+            found.append("test/" + entry.name)
+    return found
+
+
+def discover_test_helper_files(root):
+    """Sorted repo-relative POSIX paths of all test/_*.py helper modules."""
+    test_dir = Path(root) / "test"
+    if not test_dir.is_dir():
+        return []
+    found = []
+    for entry in sorted(test_dir.iterdir(), key=lambda p: p.name):
+        if (
+            entry.is_file()
+            and entry.name != "__init__.py"
+            and fnmatch.fnmatchcase(entry.name, "_*.py")
+        ):
             found.append("test/" + entry.name)
     return found
 
@@ -466,8 +589,7 @@ def load_unchecked(root, path=None):
 
     # Validate unique ownership across python, workspace and scripts files on disk.
     ownership_candidates = []
-    ownership_candidates.extend(discover_myflames_files(root_path))
-    ownership_candidates.extend(discover_all_workspace_files(root_path))
+    ownership_candidates.extend(discover_source_files(root_path))
     ownership_candidates.extend(discover_script_files(root_path))
     seen_files = set()
     for relpath in sorted(ownership_candidates):
@@ -611,15 +733,247 @@ def python_imports(root, errors=None):
     return result
 
 
-def test_imports(root, errors=None):
-    """Extract direct myflames/ Python imports for every test/test_*.py file.
+def _dotted_name(node):
+    """Return dotted attribute parts for a Name/Attribute chain, or None."""
+    parts = []
+    cur = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+        parts.reverse()
+        return tuple(parts)
+    return None
 
-    Returns dict[test_relpath, set[myflames_relpath]]. Test files are treated
-    as outside the myflames package, so only absolute myflames... imports count.
+
+def _collect_patch_aliases(tree):
+    """Collect local aliases for unittest, unittest.mock, patch and patch.dict."""
+    unittest_names = {"unittest"}
+    mock_names = {"mock"}
+    patch_names = {"patch"}
+    patch_dict_names = set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "unittest":
+                    unittest_names.add(alias.asname or "unittest")
+                elif alias.name == "unittest.mock":
+                    if alias.asname:
+                        mock_names.add(alias.asname)
+                    else:
+                        unittest_names.add("unittest")
+        elif isinstance(node, ast.ImportFrom):
+            if node.level != 0 or not node.module:
+                continue
+            if node.module == "unittest":
+                for alias in node.names:
+                    if alias.name == "mock":
+                        mock_names.add(alias.asname or "mock")
+            elif node.module == "unittest.mock":
+                for alias in node.names:
+                    if alias.name == "patch":
+                        patch_names.add(alias.asname or "patch")
+                    elif alias.name == "*":
+                        patch_names.add("patch")
+
+    changed = True
+    while changed:
+        changed = False
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Assign):
+                continue
+            rhs = _dotted_name(node.value)
+            if rhs is None:
+                continue
+            target_set = None
+            if len(rhs) == 1:
+                if rhs[0] in patch_dict_names:
+                    target_set = patch_dict_names
+                elif rhs[0] in patch_names:
+                    target_set = patch_names
+                elif rhs[0] in mock_names:
+                    target_set = mock_names
+                elif rhs[0] in unittest_names:
+                    target_set = unittest_names
+            elif len(rhs) == 2:
+                if rhs[0] in unittest_names and rhs[1] == "mock":
+                    target_set = mock_names
+                elif rhs[0] in mock_names and rhs[1] == "patch":
+                    target_set = patch_names
+                elif rhs[0] in patch_names and rhs[1] == "dict":
+                    target_set = patch_dict_names
+            elif len(rhs) == 3:
+                if rhs[0] in unittest_names and rhs[1] == "mock" and rhs[2] == "patch":
+                    target_set = patch_names
+                elif rhs[0] in mock_names and rhs[1] == "patch" and rhs[2] == "dict":
+                    target_set = patch_dict_names
+            elif (
+                len(rhs) == 4
+                and rhs[0] in unittest_names
+                and rhs[1:] == ("mock", "patch", "dict")
+            ):
+                target_set = patch_dict_names
+            if target_set is not None:
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name) and tgt.id not in target_set:
+                        target_set.add(tgt.id)
+                        changed = True
+
+    return unittest_names, mock_names, patch_names, patch_dict_names
+
+
+def _resolve_patch_target(target_str, py_files):
+    """Resolve a dotted 'myflames.*' patch target to the longest matching file."""
+    if not isinstance(target_str, str) or not target_str.startswith("myflames."):
+        return None
+    parts = target_str.split(".")
+    if len(parts) < 2 or not all(part.isidentifier() for part in parts):
+        return None
+    for end in range(len(parts), 0, -1):
+        resolved = _resolve_py_module(tuple(parts[:end]), py_files)
+        if resolved:
+            return resolved
+    return None
+
+
+def _extract_patch_targets(tree, py_files):
+    """Extract myflames/ files targeted by mock.patch, patch and patch.dict calls."""
+    unittest_names, mock_names, patch_names, patch_dict_names = _collect_patch_aliases(tree)
+    targets = set()
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        chain = _dotted_name(node.func)
+        if chain is None:
+            continue
+        kind = None
+        if len(chain) == 1:
+            if chain[0] in patch_names:
+                kind = "patch"
+            elif chain[0] in patch_dict_names:
+                kind = "patch.dict"
+        elif len(chain) == 2:
+            if chain[0] in mock_names and chain[1] == "patch":
+                kind = "patch"
+            elif chain[0] in patch_names and chain[1] == "dict":
+                kind = "patch.dict"
+        elif len(chain) == 3:
+            if chain[0] in unittest_names and chain[1] == "mock" and chain[2] == "patch":
+                kind = "patch"
+            elif chain[0] in mock_names and chain[1] == "patch" and chain[2] == "dict":
+                kind = "patch.dict"
+        elif (
+            len(chain) == 4
+            and chain[0] in unittest_names
+            and chain[1:] == ("mock", "patch", "dict")
+        ):
+            kind = "patch.dict"
+
+        if kind is None:
+            continue
+
+        arg_node = None
+        if node.args:
+            arg_node = node.args[0]
+        else:
+            kw_name = "in_dict" if kind == "patch.dict" else "target"
+            for kw in node.keywords:
+                if kw.arg == kw_name:
+                    arg_node = kw.value
+                    break
+
+        if isinstance(arg_node, ast.Constant) and isinstance(arg_node.value, str):
+            resolved = _resolve_patch_target(arg_node.value, py_files)
+            if resolved:
+                targets.add(resolved)
+
+    return targets
+
+
+def _extract_test_helper_imports(tree, helper_by_name, relpath):
+    """Extract repo-relative test/_*.py helpers imported by a file in test/."""
+    helpers = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                parts = alias.name.split(".")
+                name = None
+                if len(parts) == 1:
+                    name = parts[0]
+                elif len(parts) == 2 and parts[0] == "test":
+                    name = parts[1]
+                if name in helper_by_name:
+                    target = helper_by_name[name]
+                    if target != relpath:
+                        helpers.add(target)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level == 0:
+                if not node.module:
+                    continue
+                parts = node.module.split(".")
+                if len(parts) == 1 and parts[0] in helper_by_name:
+                    target = helper_by_name[parts[0]]
+                    if target != relpath:
+                        helpers.add(target)
+                elif len(parts) == 2 and parts[0] == "test" and parts[1] in helper_by_name:
+                    target = helper_by_name[parts[1]]
+                    if target != relpath:
+                        helpers.add(target)
+                elif len(parts) == 1 and parts[0] == "test":
+                    for alias in node.names:
+                        if alias.name in helper_by_name:
+                            target = helper_by_name[alias.name]
+                            if target != relpath:
+                                helpers.add(target)
+            elif node.level == 1:
+                if node.module:
+                    parts = node.module.split(".")
+                    if len(parts) == 1 and parts[0] in helper_by_name:
+                        target = helper_by_name[parts[0]]
+                        if target != relpath:
+                            helpers.add(target)
+                else:
+                    for alias in node.names:
+                        if alias.name in helper_by_name:
+                            target = helper_by_name[alias.name]
+                            if target != relpath:
+                                helpers.add(target)
+    return helpers
+
+
+def test_imports(root, errors=None):
+    """Extract myflames/ Python imports for every test/test_*.py file.
+
+    Includes direct absolute myflames imports, transitive imports through
+    test/_*.py helper modules (cycle-safe, function-level imports included),
+    and dotted myflames.* string targets of mock.patch / patch / patch.dict.
+    Returns dict[test_relpath, set[myflames_relpath]].
     """
     root_path = Path(root).resolve()
     test_list = discover_test_files(root_path)
+    helper_list = discover_test_helper_files(root_path)
+    helper_by_name = dict((Path(rel).stem, rel) for rel in helper_list)
     py_files = set(discover_python_files(root_path))
+
+    helper_cache = {}
+
+    def get_helper_info(helper_rel):
+        if helper_rel in helper_cache:
+            return helper_cache[helper_rel]
+        tree = _parse_py_file(root_path / helper_rel, helper_rel, errors)
+        if tree is None:
+            info = (set(), set())
+        else:
+            direct = _extract_py_imports(tree, py_files, helper_rel, None)
+            direct.update(_extract_patch_targets(tree, py_files))
+            nested = _extract_test_helper_imports(tree, helper_by_name, helper_rel)
+            info = (direct, nested)
+        helper_cache[helper_rel] = info
+        return info
+
     result = {}
 
     for relpath in test_list:
@@ -627,7 +981,23 @@ def test_imports(root, errors=None):
         if tree is None:
             result[relpath] = set()
             continue
-        result[relpath] = _extract_py_imports(tree, py_files, relpath, None)
+        targets = _extract_py_imports(tree, py_files, relpath, None)
+        targets.update(_extract_patch_targets(tree, py_files))
+
+        visited_helpers = set()
+        queue = deque(_extract_test_helper_imports(tree, helper_by_name, relpath))
+        while queue:
+            helper_rel = queue.popleft()
+            if helper_rel in visited_helpers:
+                continue
+            visited_helpers.add(helper_rel)
+            h_myflames, h_helpers = get_helper_info(helper_rel)
+            targets.update(h_myflames)
+            for nxt in h_helpers:
+                if nxt not in visited_helpers:
+                    queue.append(nxt)
+
+        result[relpath] = targets
 
     return result
 
@@ -697,6 +1067,16 @@ _TS_META_GLOB_ARRAY_RE = re.compile(
 
 _SUITE_SRC_LITERAL_RE = re.compile(
     r"(['\"`])((?:(?:\.\.?|apps/workspace)?/)?src/([^'\"`\n\\]+))\1"
+)
+
+_SUITE_SRC_PATH_RE = re.compile(
+    r"^(?:(?:\.\.?|apps/workspace)?/)?src/([^'\"`\n\\]+)$"
+)
+
+_JS_PATH_IMPORT_RE = re.compile(
+    r"(?<![.\w$])\bimport\s+"
+    r"(?:(\*\s+as\s+[\w$]+)|(\{[^}]*\})|([\w$]+)(?:\s*,\s*(?:(\*\s+as\s+[\w$]+)|(\{[^}]*\})))?)"
+    r"\s+from\s*(['\"])(?:node:)?path\6"
 )
 
 _TS_INDEX_SUFFIXES = ("/index.ts", "/index.tsx")
@@ -889,12 +1269,196 @@ def workspace_imports(root, errors=None):
     return result
 
 
+def _extract_path_bindings(cleaned):
+    """Extract path object names and imported join/resolve function names from JS/TS."""
+    obj_names = {"path"}
+    fn_names = set()
+
+    def parse_named(block):
+        inner = block.strip()
+        if inner.startswith("{") and inner.endswith("}"):
+            inner = inner[1:-1]
+        for raw_item in inner.split(","):
+            item = raw_item.strip()
+            if not item:
+                continue
+            m = re.match(r"^([\w$]+)(?:\s+as\s+([\w$]+))?$", item)
+            if m and m.group(1) in ("join", "resolve"):
+                fn_names.add(m.group(2) or m.group(1))
+
+    def parse_ns(clause):
+        m = re.match(r"^\*\s+as\s+([\w$]+)$", clause.strip())
+        if m:
+            obj_names.add(m.group(1))
+
+    for match in _JS_PATH_IMPORT_RE.finditer(cleaned):
+        ns1, named1, default_id, ns2, named2 = match.groups()[:5]
+        if ns1:
+            parse_ns(ns1)
+        if named1:
+            parse_named(named1)
+        if default_id:
+            obj_names.add(default_id)
+        if ns2:
+            parse_ns(ns2)
+        if named2:
+            parse_named(named2)
+
+    return obj_names, fn_names
+
+
+def _parse_js_call_args(source, open_paren):
+    """Split top-level arguments of a JS call starting at source[open_paren] == '('."""
+    n = len(source)
+    i = open_paren + 1
+    arg_start = i
+    args = []
+    depth = 0
+    in_quote = None
+    tpl_brace_stack = []
+
+    while i < n:
+        ch = source[i]
+        if in_quote is not None:
+            if ch == "\\":
+                i += 2
+                continue
+            if in_quote == "`" and ch == "$" and i + 1 < n and source[i + 1] == "{":
+                tpl_brace_stack.append(depth)
+                depth += 1
+                in_quote = None
+                i += 2
+                continue
+            if ch == in_quote:
+                in_quote = None
+            i += 1
+            continue
+
+        if ch in ("'", '"', "`"):
+            in_quote = ch
+            i += 1
+            continue
+        if ch in ("(", "[", "{"):
+            depth += 1
+            i += 1
+            continue
+        if ch == "}":
+            if tpl_brace_stack and depth - 1 == tpl_brace_stack[-1]:
+                tpl_brace_stack.pop()
+                depth -= 1
+                in_quote = "`"
+                i += 1
+                continue
+            if depth > 0:
+                depth -= 1
+            i += 1
+            continue
+        if ch in (")", "]"):
+            if depth == 0:
+                if ch == ")":
+                    args.append(source[arg_start:i])
+                    return args
+                return []
+            depth -= 1
+            i += 1
+            continue
+        if ch == "," and depth == 0:
+            args.append(source[arg_start:i])
+            arg_start = i + 1
+            i += 1
+            continue
+        i += 1
+    return []
+
+
+def _extract_js_string_literal(raw_arg):
+    """Return the string value when *raw_arg* is a single static JS string literal, else None."""
+    s = raw_arg.strip()
+    if len(s) < 2 or s[0] not in ("'", '"', "`") or s[-1] != s[0]:
+        return None
+    quote = s[0]
+    inner = s[1:-1]
+    out = []
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch == "\n" or ch == "\r":
+            return None
+        if ch == "\\":
+            if i + 1 >= n:
+                return None
+            nxt = inner[i + 1]
+            if nxt in ("'", '"', "`", "\\", "/"):
+                out.append(nxt)
+            else:
+                out.append(ch)
+                out.append(nxt)
+            i += 2
+            continue
+        if ch == quote:
+            return None
+        if quote == "`" and ch == "$" and i + 1 < n and inner[i + 1] == "{":
+            return None
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _extract_suite_path_join_candidates(text, cleaned=None):
+    """Extract joined paths and trailing suffixes from path.join / path.resolve calls."""
+    if cleaned is None:
+        cleaned = _strip_ts_comments(text)
+    obj_names, fn_names = _extract_path_bindings(cleaned)
+    patterns = []
+    if obj_names:
+        obj_alt = "|".join(re.escape(name) for name in sorted(obj_names, key=len, reverse=True))
+        patterns.append(r"(?<![.\w$])(?:%s)\s*\.\s*(?:join|resolve)\s*\(" % obj_alt)
+    if fn_names:
+        fn_alt = "|".join(re.escape(name) for name in sorted(fn_names, key=len, reverse=True))
+        patterns.append(r"(?<![.\w$])(?:%s)\s*\(" % fn_alt)
+    if not patterns:
+        return []
+    call_re = re.compile("|".join(patterns))
+
+    candidates = []
+    seen = set()
+
+    def add_candidate(val):
+        if val and val not in seen:
+            seen.add(val)
+            candidates.append(val)
+
+    for source in (cleaned, text):
+        for match in call_re.finditer(source):
+            raw_args = _parse_js_call_args(source, match.end() - 1)
+            literals = []
+            for raw_arg in raw_args:
+                val = _extract_js_string_literal(raw_arg)
+                if val is not None:
+                    literals.append(val)
+            if len(literals) < 2:
+                continue
+            joined = re.sub(r"/+", "/", "/".join(literals))
+            add_candidate(joined)
+            trimmed = joined.lstrip("/")
+            if trimmed and trimmed != joined:
+                add_candidate(trimmed)
+            parts = trimmed.split("/") if trimmed else []
+            for idx in range(1, len(parts)):
+                suffix = "/".join(parts[idx:])
+                if suffix:
+                    add_candidate(suffix)
+    return candidates
+
+
 def suite_references(root, errors=None):
     """Extract apps/workspace/src/ files referenced by each apps/workspace/test/*.mjs.
 
-    Checks relative import specs resolving into apps/workspace/src/ plus literal
+    Checks relative import specs resolving into apps/workspace/src/, literal
     strings of the form src/<path> or ../src/<path> (as well as ./src/, /src/
-    and apps/workspace/src/) resolving to existing workspace source files.
+    and apps/workspace/src/), and multi-literal path.join/path.resolve calls
+    resolving to existing workspace source files.
     Returns dict[suite_name, set[relpath]] keyed by suite file name.
     """
     root_path = Path(root).resolve()
@@ -925,6 +1489,15 @@ def suite_references(root, errors=None):
             target = _resolve_src_subpath(match.group(3), ws_files)
             if target:
                 targets.add(target)
+        for candidate in _extract_suite_path_join_candidates(text, cleaned=cleaned):
+            target = _resolve_ts_spec(relpath, candidate, ws_files)
+            if target:
+                targets.add(target)
+            src_match = _SUITE_SRC_PATH_RE.match(candidate)
+            if src_match:
+                target = _resolve_src_subpath(src_match.group(1), ws_files)
+                if target:
+                    targets.add(target)
 
     return result
 

@@ -14166,6 +14166,16 @@ any subcommand:
   type-only imports (`import type ... from`), re-exports (`export ... from`),
   side-effect imports (`import '...'`), dynamic `import('...')` and literal or
   array `import.meta.glob(...)`.
+- Source discovery under `myflames/` and `apps/workspace/src/` uses `git
+  ls-files --cached --others --exclude-standard` in a git work tree so
+  gitignored build output is excluded while untracked source files are
+  checked; outside a git work tree, the walk skips `__pycache__`, `*.pyc`,
+  `myflames/ui_assets/index.html` and `myflames/ui_assets/assets/`.
+- Test import scanning (`test_imports`) includes transitive imports through
+  `test/_*.py` helpers (cycle-safe, including function-level imports) and
+  `myflames.*` string targets passed to `mock.patch`, `patch` or `patch.dict`;
+  `suite_references` also resolves multi-literal `path.join` and
+  `path.resolve` calls.
 - A violation is a `(importer, imported, kind)` edge formatted as
   `<importer> -> <imported> [<kind>]`, with `kind` set to `layer` or
   `undeclared`. Existing violations are recorded in
