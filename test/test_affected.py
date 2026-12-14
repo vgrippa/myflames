@@ -402,8 +402,9 @@ class AffectedGitSelectionTests(_RepoMixin, unittest.TestCase):
         self.assertIn("no impact map", out_static)
 
         # With an empty python section in the impact map: every test lacks an
-        # impact record so all Python tests are still selected (not narrowed),
-        # while suites come from impact records only.
+        # impact record so all Python tests are still selected (not narrowed);
+        # recorded unrelated suites (feat-c.mjs) are excluded while unrecorded
+        # suites are kept with reason 'no impact record'.
         impact_path = self.out_dir / "impact.json"
         impact_path.write_text(
             json.dumps(
@@ -429,7 +430,13 @@ class AffectedGitSelectionTests(_RepoMixin, unittest.TestCase):
         self.assertFalse(data_impact["narrowed"])
         self.assertFalse(data_impact["full_suites"])
         self.assertEqual([e["test"] for e in data_impact["python"]], ALL_TESTS)
-        self.assertEqual([e["suite"] for e in data_impact["suites"]], ["feat-b.mjs"])
+        self.assertEqual(
+            [e["suite"] for e in data_impact["suites"]],
+            ["feat-a.mjs", "feat-b.mjs", "feat-other.mjs", "shell.mjs", "tooling.mjs"],
+        )
+        by_suite = dict((e["suite"], e["reasons"]) for e in data_impact["suites"])
+        self.assertTrue(any("executed myflames/core_util.py" in r for r in by_suite["feat-b.mjs"]))
+        self.assertTrue(any("no impact record" in r for r in by_suite["feat-a.mjs"]))
         self.assertEqual(data_impact["live_suites"], ["feat-a-live.mjs"])
         self.assertEqual(data_impact["notes"], [])
 
@@ -450,7 +457,13 @@ class AffectedGitSelectionTests(_RepoMixin, unittest.TestCase):
                     "generated": "2026-12-14T16:00:00Z",
                     "python": {},
                     "suites": {
+                        "feat-a.mjs": [],
+                        "feat-b.mjs": [],
+                        "feat-c.mjs": [],
+                        "feat-other.mjs": [],
                         "shell.mjs": ["myflames/plat_conn.py"],
+                        "tooling.mjs": [],
+                        "feat-a-live.mjs": [],
                     },
                 }
             ),
@@ -852,6 +865,338 @@ class AffectedGitSelectionTests(_RepoMixin, unittest.TestCase):
         self.assertEqual(py_out.read_text(encoding="utf-8").splitlines(), ALL_TESTS)
         self.assertEqual(suites_out.read_text(encoding="utf-8").splitlines(), ALL_SUITES)
 
+    def _v2_all_recorded_impact(self, py_overrides=None, suite_overrides=None, dropped=None):
+        py = dict((t, {"executed": [], "imported": []}) for t in ALL_TESTS)
+        if py_overrides:
+            py.update(py_overrides)
+        suites = dict((s, {"executed": [], "imported": []}) for s in ALL_SUITES + ALL_LIVE_SUITES)
+        if suite_overrides:
+            suites.update(suite_overrides)
+        payload = {
+            "version": 2,
+            "commit": "abc123",
+            "generated": "2026-12-14T16:00:00Z",
+            "python": py,
+            "suites": suites,
+        }
+        if dropped is not None:
+            payload["dropped"] = dropped
+        path = self.out_dir / "impact_v2.json"
+        path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        return path
+
+    def test_v2_impact_constants_vs_function_body_change_in_core_and_feature(self):
+        # Establish base commit with a constant and a function in core_util.py and feat_a.py.
+        self.write(
+            "myflames/core_util.py",
+            "PRODUCT_NAMES = {'mysql': 'MySQL'}\n\n"
+            "def label(kind):\n"
+            '    """Return label."""\n'
+            "    return PRODUCT_NAMES.get(kind, kind)\n",
+        )
+        self.write(
+            "myflames/feat_a.py",
+            "A_CONST = 1\n\n"
+            "def run_a(x):\n"
+            "    return x + A_CONST\n",
+        )
+        self.commit_all("seed functions and constants")
+        self.git("branch", "-f", "master", "HEAD")
+
+        impact_path = self._v2_all_recorded_impact(
+            py_overrides={
+                "test/test_feat_a.py": {
+                    "executed": ["myflames/core_util.py"],
+                    "imported": ["myflames/core_util.py"],
+                },
+                "test/test_feat_b.py": {
+                    "executed": [],
+                    "imported": ["myflames/core_util.py"],
+                },
+                "test/test_feat_other.py": {
+                    "executed": [],
+                    "imported": ["myflames/feat_a.py"],
+                },
+            },
+            suite_overrides={
+                "feat-a.mjs": {
+                    "executed": ["myflames/core_util.py"],
+                    "imported": ["myflames/core_util.py"],
+                },
+                "feat-b.mjs": {
+                    "executed": [],
+                    "imported": ["myflames/core_util.py"],
+                },
+                "feat-other.mjs": {
+                    "executed": [],
+                    "imported": ["myflames/feat_a.py"],
+                },
+            },
+        )
+
+        # 1) Function-body-only edit (including function docstring) in core_util.py:
+        #    selects executed test/suite, does NOT select imported-only test/suite.
+        self.write(
+            "myflames/core_util.py",
+            "PRODUCT_NAMES = {'mysql': 'MySQL'}\n\n"
+            "def label(kind):\n"
+            '    """Return display label."""\n'
+            "    name = PRODUCT_NAMES.get(kind)\n"
+            "    return name or kind\n",
+        )
+        rc, data_fn, _, err = self.run_json("--impact", str(impact_path))
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(data_fn["full_python"])
+        self.assertTrue(data_fn["narrowed"])
+        self.assertEqual(
+            [e["test"] for e in data_fn["python"]],
+            ["test/test_core.py", "test/test_feat_a.py"],
+        )
+        self.assertEqual([e["suite"] for e in data_fn["suites"]], ["feat-a.mjs"])
+        by_test = dict((e["test"], e["reasons"]) for e in data_fn["python"])
+        self.assertIn("executed myflames/core_util.py", by_test["test/test_feat_a.py"])
+        self.assertNotIn("test/test_feat_b.py", by_test)
+
+        # --files-from uses default merge-base (and explicit --base) in a git repo too.
+        files_list = self.out_dir / "changed_core.txt"
+        files_list.write_text("myflames/core_util.py\n", encoding="utf-8")
+        rc, data_ff, _, err = self.run_json(
+            "--files-from", str(files_list), "--impact", str(impact_path)
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(
+            [e["test"] for e in data_ff["python"]],
+            ["test/test_core.py", "test/test_feat_a.py"],
+        )
+        rc, data_ff_base, _, err = self.run_json(
+            "--files-from", str(files_list), "--base", "master", "--impact", str(impact_path)
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(
+            [e["test"] for e in data_ff_base["python"]],
+            ["test/test_core.py", "test/test_feat_a.py"],
+        )
+
+        # 2) Constants-only edit in core_util.py: selects BOTH executed and imported-only.
+        self.write(
+            "myflames/core_util.py",
+            "PRODUCT_NAMES = {'mysql': 'MySQL', 'mariadb': 'MariaDB'}\n\n"
+            "def label(kind):\n"
+            '    """Return label."""\n'
+            "    return PRODUCT_NAMES.get(kind, kind)\n",
+        )
+        rc, data_const, _, err = self.run_json("--impact", str(impact_path))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(
+            [e["test"] for e in data_const["python"]],
+            ["test/test_core.py", "test/test_feat_a.py", "test/test_feat_b.py"],
+        )
+        self.assertEqual(
+            [e["suite"] for e in data_const["suites"]],
+            ["feat-a.mjs", "feat-b.mjs"],
+        )
+        by_test = dict((e["test"], e["reasons"]) for e in data_const["python"])
+        self.assertIn("executed myflames/core_util.py", by_test["test/test_feat_a.py"])
+        self.assertIn(
+            "imported myflames/core_util.py (module-level change)",
+            by_test["test/test_feat_b.py"],
+        )
+        by_suite = dict((e["suite"], e["reasons"]) for e in data_const["suites"])
+        self.assertIn("executed myflames/core_util.py", by_suite["feat-a.mjs"])
+        self.assertIn(
+            "imported myflames/core_util.py (module-level change)",
+            by_suite["feat-b.mjs"],
+        )
+
+        # 3) Feature file impact reasons also follow function-body vs module-level classification.
+        self.git("checkout", "--", "myflames/core_util.py")
+        self.write(
+            "myflames/feat_a.py",
+            "A_CONST = 1\n\n"
+            "def run_a(x):\n"
+            "    return (x * 3) + A_CONST\n",
+        )
+        rc, data_feat_fn, _, err = self.run_json("--impact", str(impact_path))
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("test/test_feat_other.py", [e["test"] for e in data_feat_fn["python"]])
+        self.assertNotIn("feat-other.mjs", [e["suite"] for e in data_feat_fn["suites"]])
+
+        self.write(
+            "myflames/feat_a.py",
+            "A_CONST = 99\n\n"
+            "def run_a(x):\n"
+            "    return x + A_CONST\n",
+        )
+        rc, data_feat_const, _, err = self.run_json("--impact", str(impact_path))
+        self.assertEqual(rc, 0, err)
+        by_test = dict((e["test"], e["reasons"]) for e in data_feat_const["python"])
+        self.assertIn(
+            "impact: imported myflames/feat_a.py (module-level change)",
+            by_test["test/test_feat_other.py"],
+        )
+        by_suite = dict((e["suite"], e["reasons"]) for e in data_feat_const["suites"])
+        self.assertIn(
+            "impact: imported myflames/feat_a.py (module-level change)",
+            by_suite["feat-other.mjs"],
+        )
+
+    def test_skeleton_classifier_variants_new_file_and_unknown_base(self):
+        base = (
+            "CONST = 1\n\n"
+            "def dec(val):\n"
+            "    return lambda fn: fn\n\n"
+            "@dec(1)\n"
+            "def fn(a: int = 10, *, k: str = 'x') -> int:\n"
+            '    """Old docstring."""\n'
+            "    def nested(y):\n"
+            "        return y + 1\n"
+            "    return nested(a)\n\n"
+            "class Box:\n"
+            "    ATTR = 'a'\n\n"
+            "    def method(self, x):\n"
+            "        return x + 1\n\n"
+            "    async def amethod(self, x):\n"
+            "        return x + 2\n"
+        )
+
+        # Function-body changes: method body, async method body, nested function body, function docstring.
+        fn_body_edit = base.replace(
+            '"""Old docstring."""\n    def nested(y):\n        return y + 1\n    return nested(a)',
+            '"""New docstring."""\n    def nested(y):\n        return y * 10\n    return nested(a) + 5',
+        ).replace(
+            "return x + 1", "return x * 2"
+        ).replace(
+            "return x + 2", "return x * 3"
+        )
+        self.assertEqual(affected.classify_py_change(base, fn_body_edit), "function-body")
+
+        # Module-level changes: decorator, default arg, kw-only default, annotation, class attribute, module constant.
+        self.assertEqual(
+            affected.classify_py_change(base, base.replace("@dec(1)", "@dec(2)")),
+            "module-level",
+        )
+        self.assertEqual(
+            affected.classify_py_change(base, base.replace("a: int = 10", "a: int = 20")),
+            "module-level",
+        )
+        self.assertEqual(
+            affected.classify_py_change(base, base.replace("k: str = 'x'", "k: str = 'y'")),
+            "module-level",
+        )
+        self.assertEqual(
+            affected.classify_py_change(base, base.replace("-> int:", "-> str:")),
+            "module-level",
+        )
+        self.assertEqual(
+            affected.classify_py_change(base, base.replace("ATTR = 'a'", "ATTR = 'b'")),
+            "module-level",
+        )
+        self.assertEqual(
+            affected.classify_py_change(base, base.replace("CONST = 1", "CONST = 2")),
+            "module-level",
+        )
+        # New file, deleted file, syntax error -> module-level.
+        self.assertEqual(affected.classify_py_change(None, base), "module-level")
+        self.assertEqual(affected.classify_py_change(base, None), "module-level")
+        self.assertEqual(affected.classify_py_change(base, "def broken(\n"), "module-level")
+
+        # End-to-end: new core file not at base -> module-level (selects imported-only test).
+        mod_map = _default_modules_map()
+        mod_map["modules"]["core"]["python"].append("myflames/core_new.py")
+        self.write_json("scripts/modules.json", mod_map)
+        self.commit_all("register core_new in map")
+        self.git("branch", "-f", "master", "HEAD")
+
+        self.write("myflames/core_new.py", "def f():\n    return 1\n")
+        impact_path = self._v2_all_recorded_impact(
+            py_overrides={
+                "test/test_feat_b.py": {
+                    "executed": [],
+                    "imported": ["myflames/core_new.py", "myflames/core_util.py"],
+                },
+            }
+        )
+        rc, data_new, _, err = self.run_json("--impact", str(impact_path))
+        self.assertEqual(rc, 0, err)
+        by_test = dict((e["test"], e["reasons"]) for e in data_new["python"])
+        self.assertIn("test/test_feat_b.py", by_test)
+        self.assertIn(
+            "imported myflames/core_new.py (module-level change)",
+            by_test["test/test_feat_b.py"],
+        )
+
+        # End-to-end: unknown base (--files-from with bogus --base, or missing git)
+        # classifies as module-level without failing the run.
+        self.write("myflames/core_util.py", "VALUE = 1\ndef helper():\n    return 1\n")
+        self.commit_all("seed helper")
+        self.git("branch", "-f", "master", "HEAD")
+        self.write("myflames/core_util.py", "VALUE = 1\ndef helper():\n    return 2\n")
+        files_list = self.out_dir / "unknown_base.txt"
+        files_list.write_text("myflames/core_util.py\n", encoding="utf-8")
+
+        rc, data_bad_base, _, err = self.run_json(
+            "--files-from", str(files_list),
+            "--base", "nonexistent-ref-000",
+            "--impact", str(impact_path),
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertIn("test/test_feat_b.py", [e["test"] for e in data_bad_base["python"]])
+
+        with mock.patch.object(affected.subprocess, "run", side_effect=FileNotFoundError("no git")):
+            rc, data_nogit, _, err = self.run_json(
+                "--files-from", str(files_list),
+                "--impact", str(impact_path),
+            )
+        self.assertEqual(rc, 0, err)
+        self.assertIn("test/test_feat_b.py", [e["test"] for e in data_nogit["python"]])
+
+    def test_imported_module_file_launcher_catches_function_body_edit_under_v2_map(self):
+        # Mirrors myflames/ssh_tunnel.py launching myflames/ssh_watchdog.py with python -I
+        # via `from . import ssh_watchdog; getattr(ssh_watchdog, '__file__', None)`.
+        self.write("myflames/core_util.py", "ARG = '--wd'\ndef main():\n    return 0\n")
+        self.write(
+            "myflames/plat_conn.py",
+            '"""Starts core_util.py via python -I."""\n'
+            "from . import core_util\n"
+            "def start():\n"
+            "    script = getattr(core_util, '__file__', None)\n"
+            "    return ['python', '-I', script]\n",
+        )
+        self.commit_all("watchdog launcher pattern")
+        self.git("branch", "-f", "master", "HEAD")
+
+        # Function-body-only edit to core_util.py; test_feat_other executed plat_conn.py
+        # and only imported core_util.py (because child ran with python -I).
+        self.write("myflames/core_util.py", "ARG = '--wd'\ndef main():\n    return 1\n")
+        impact_path = self._v2_all_recorded_impact(
+            py_overrides={
+                "test/test_feat_other.py": {
+                    "executed": ["myflames/plat_conn.py"],
+                    "imported": ["myflames/plat_conn.py", "myflames/core_util.py"],
+                },
+            },
+            suite_overrides={
+                "feat-other.mjs": {
+                    "executed": ["myflames/plat_conn.py"],
+                    "imported": ["myflames/plat_conn.py"],
+                },
+            },
+        )
+        rc, data, _, err = self.run_json("--impact", str(impact_path))
+        self.assertEqual(rc, 0, err)
+        by_test = dict((e["test"], e["reasons"]) for e in data["python"])
+        self.assertIn("test/test_feat_other.py", by_test)
+        self.assertIn(
+            "myflames/plat_conn.py launches or reads myflames/core_util.py",
+            by_test["test/test_feat_other.py"],
+        )
+        by_suite = dict((e["suite"], e["reasons"]) for e in data["suites"])
+        self.assertIn("feat-other.mjs", by_suite)
+        self.assertIn(
+            "myflames/plat_conn.py launches or reads myflames/core_util.py",
+            by_suite["feat-other.mjs"],
+        )
+
 
 class AffectedStaticAndErrorTests(_RepoMixin, unittest.TestCase):
     """Tests that do not require git (--files-from, --estimate, invalid maps)."""
@@ -978,7 +1323,91 @@ class AffectedStaticAndErrorTests(_RepoMixin, unittest.TestCase):
             "--impact", str(bad_impact),
         )
         self.assertEqual(rc, 2)
-        self.assertIn("version must be 1", err)
+        self.assertIn("version must be 1 or 2", err)
+
+    def test_impact_map_v1_and_v2_load_and_v3_rejected(self):
+        v1_path = self.out_dir / "v1.json"
+        v1_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "python": {"test/test_feat_a.py": ["myflames/core_util.py"]},
+                    "suites": {"feat-a.mjs": ["myflames/core_util.py"]},
+                }
+            ),
+            encoding="utf-8",
+        )
+        v1 = affected._load_impact_map(v1_path)
+        self.assertEqual(v1.python_executed, {"myflames/core_util.py": ["test/test_feat_a.py"]})
+        self.assertEqual(v1.python_imported, {"myflames/core_util.py": ["test/test_feat_a.py"]})
+        self.assertEqual(v1.suites_executed, {"myflames/core_util.py": ["feat-a.mjs"]})
+        self.assertEqual(v1.suites_imported, {"myflames/core_util.py": ["feat-a.mjs"]})
+        self.assertEqual(v1.recorded_python, frozenset(["test/test_feat_a.py"]))
+        self.assertEqual(v1.recorded_suites, frozenset(["feat-a.mjs"]))
+
+        v2_path = self.out_dir / "v2.json"
+        v2_path.write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "python": {
+                        "test/test_feat_a.py": {
+                            "executed": ["myflames/core_util.py"],
+                            "imported": ["myflames/core_util.py", "myflames/plat_conn.py"],
+                        },
+                        "test/test_core.py": {"executed": [], "imported": []},
+                    },
+                    "suites": {
+                        "feat-a.mjs": {
+                            "executed": [],
+                            "imported": ["myflames/core_util.py"],
+                        },
+                    },
+                    "dropped": {"python": ["test/test_feat_b.py"], "suites": ["feat-b.mjs"]},
+                }
+            ),
+            encoding="utf-8",
+        )
+        v2 = affected._load_impact_map(v2_path)
+        self.assertEqual(v2.python_executed, {"myflames/core_util.py": ["test/test_feat_a.py"]})
+        self.assertEqual(
+            v2.python_imported,
+            {
+                "myflames/core_util.py": ["test/test_feat_a.py"],
+                "myflames/plat_conn.py": ["test/test_feat_a.py"],
+            },
+        )
+        self.assertEqual(v2.suites_executed, {})
+        self.assertEqual(v2.suites_imported, {"myflames/core_util.py": ["feat-a.mjs"]})
+        self.assertEqual(
+            v2.recorded_python, frozenset(["test/test_feat_a.py", "test/test_core.py"])
+        )
+        self.assertEqual(v2.recorded_suites, frozenset(["feat-a.mjs"]))
+
+        v3_path = self.out_dir / "v3.json"
+        v3_path.write_text(
+            json.dumps({"version": 3, "python": {}, "suites": {}}), encoding="utf-8"
+        )
+        with self.assertRaises(affected.UsageError) as ctx:
+            affected._load_impact_map(v3_path)
+        self.assertIn("version must be 1 or 2", str(ctx.exception))
+
+        files_list = self.out_dir / "v3_files.txt"
+        files_list.write_text("myflames/core_util.py\n", encoding="utf-8")
+        rc, _, err = self.run_affected(
+            "--files-from", str(files_list), "--impact", str(v3_path)
+        )
+        self.assertEqual(rc, 2)
+        self.assertIn("version must be 1 or 2", err)
+
+        # Malformed v2 entry (list instead of {executed, imported}) is also rejected.
+        bad_v2 = self.out_dir / "bad_v2.json"
+        bad_v2.write_text(
+            json.dumps({"version": 2, "python": {"test/test_a.py": ["myflames/a.py"]}, "suites": {}}),
+            encoding="utf-8",
+        )
+        with self.assertRaises(affected.UsageError):
+            affected._load_impact_map(bad_v2)
 
     def test_subprocess_cli_exit_2_on_invalid_map(self):
         self.write("scripts/modules.json", "{not valid json\n")
@@ -1506,6 +1935,11 @@ class AffectedReferenceAndImportRulesTests(_RepoMixin, unittest.TestCase):
                     "suites": {
                         "feat-a.mjs": ["myflames/core_util.py"],
                         "feat-b.mjs": ["myflames/plat_conn.py"],
+                        "feat-c.mjs": ["myflames/feat_c.py"],
+                        "feat-other.mjs": ["myflames/feat_other.py"],
+                        "shell.mjs": ["myflames/shell_ui.py"],
+                        "tooling.mjs": [],
+                        "feat-a-live.mjs": ["myflames/feat_a.py"],
                     },
                 },
                 indent=2,
@@ -1574,6 +2008,277 @@ class AffectedReferenceAndImportRulesTests(_RepoMixin, unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertTrue(data_both["full_python"])
         self.assertFalse(data_both["narrowed"])
+
+    def test_narrowed_platform_selects_no_record_suites_and_excludes_recorded_unrelated(self):
+        impact_path = self.out_dir / "v2_suites.json"
+        impact_path.write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "commit": "abc123",
+                    "generated": "2026-12-14T16:00:00Z",
+                    "python": dict(
+                        (t, {"executed": [], "imported": []}) for t in ALL_TESTS
+                    ),
+                    "suites": {
+                        "feat-a.mjs": {
+                            "executed": ["myflames/plat_conn.py"],
+                            "imported": ["myflames/plat_conn.py"],
+                        },
+                        "feat-b.mjs": {
+                            "executed": ["myflames/feat_b.py"],
+                            "imported": ["myflames/feat_b.py"],
+                        },
+                        "feat-c.mjs": {"executed": [], "imported": []},
+                        "shell.mjs": {"executed": ["myflames/shell_ui.py"], "imported": []},
+                        "tooling.mjs": {"executed": [], "imported": []},
+                        # feat-other.mjs (suite) and feat-a-live.mjs (live) have NO record.
+                    },
+                    "dropped": {"python": [], "suites": ["feat-other.mjs", "feat-a-live.mjs"]},
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        suites_out = self.out_dir / "narrow_suites.txt"
+        rc, data, _, err = self._run_for_files(
+            ["myflames/plat_conn.py"],
+            "--impact", str(impact_path),
+            "--suites-out", str(suites_out),
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(data["full_suites"])
+        self.assertEqual(
+            [e["suite"] for e in data["suites"]],
+            ["feat-a.mjs", "feat-other.mjs"],
+        )
+        self.assertEqual(
+            suites_out.read_text(encoding="utf-8").splitlines(),
+            ["feat-a.mjs", "feat-other.mjs"],
+        )
+        by_suite = dict((e["suite"], e["reasons"]) for e in data["suites"])
+        self.assertIn("myflames/plat_conn.py (no impact record)", by_suite["feat-other.mjs"])
+        self.assertEqual(data["live_suites"], ["feat-a-live.mjs"])
+
+        # Once feat-a-live.mjs is recorded as unrelated, it is no longer selected.
+        recorded_live = json.loads(impact_path.read_text(encoding="utf-8"))
+        recorded_live["suites"]["feat-a-live.mjs"] = {"executed": [], "imported": []}
+        impact_path.write_text(json.dumps(recorded_live, indent=2) + "\n", encoding="utf-8")
+        rc, data2, _, err = self._run_for_files(
+            ["myflames/plat_conn.py"], "--impact", str(impact_path)
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(data2["live_suites"], [])
+
+    def test_launcher_rule_with_map_without_map_non_py_and_boundaries(self):
+        # Add myflames/io.py (feature feat-a) and myflames/lock.json (platform non-.py).
+        def add_files(mod_map):
+            mod_map["modules"]["feat-a"]["python"].append("myflames/io.py")
+            mod_map["modules"]["platform"]["python"].append("myflames/lock.json")
+
+        self._enable_reference_rules(mutate_map=add_files)
+        self.write("myflames/io.py", "IO = 1\n")
+        self.write("myflames/lock.json", '{"version": 1}\n')
+        # plat_conn.py names core_util.py and lock.json in code strings.
+        self.write(
+            "myflames/plat_conn.py",
+            "WATCHDOG = 'core_util.py'\nLOCK = 'lock.json'\n",
+        )
+        # feat_other.py names myflames.feat_a as a dotted module string,
+        # and mentions audio.py, myflames.io.extra, and io.py only in a docstring (non-matches for io.py).
+        self.write(
+            "myflames/feat_other.py",
+            '"""Mentions io.py in a docstring only."""\n'
+            "SUB = 'python -m myflames.feat_a'\n"
+            "AUDIO = 'audio.py'\n"
+            "OTHER_MOD = 'myflames.io.extra'\n",
+        )
+        self.write("test/test_kit.py", "import unittest\nimport myflames.feat_other\n")
+
+        impact_path = self.out_dir / "launcher_v2.json"
+        impact_path.write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "python": dict(
+                        list((t, {"executed": [], "imported": []}) for t in ALL_TESTS)
+                        + [
+                            (
+                                "test/test_feat_other.py",
+                                {
+                                    "executed": ["myflames/plat_conn.py"],
+                                    "imported": ["myflames/plat_conn.py"],
+                                },
+                            ),
+                            (
+                                "test/test_shell.py",
+                                {
+                                    "executed": [],
+                                    "imported": ["myflames/plat_conn.py"],
+                                },
+                            ),
+                        ]
+                    ),
+                    "suites": dict(
+                        list((s, {"executed": [], "imported": []}) for s in ALL_SUITES + ALL_LIVE_SUITES)
+                        + [
+                            (
+                                "feat-other.mjs",
+                                {
+                                    "executed": ["myflames/plat_conn.py"],
+                                    "imported": ["myflames/plat_conn.py"],
+                                },
+                            ),
+                        ]
+                    ),
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        # 1) With a map: core_util.py launched by plat_conn.py selects tests/suites having plat_conn.py
+        #    in executed OR imported.
+        rc, data_core, _, err = self._run_for_files(
+            ["myflames/core_util.py"], "--impact", str(impact_path)
+        )
+        self.assertEqual(rc, 0, err)
+        by_test = dict((e["test"], e["reasons"]) for e in data_core["python"])
+        self.assertEqual(
+            sorted(by_test),
+            ["test/test_core.py", "test/test_feat_other.py", "test/test_shell.py"],
+        )
+        for t in ("test/test_feat_other.py", "test/test_shell.py"):
+            self.assertIn(
+                "myflames/plat_conn.py launches or reads myflames/core_util.py",
+                by_test[t],
+            )
+        by_suite = dict((e["suite"], e["reasons"]) for e in data_core["suites"])
+        self.assertEqual(sorted(by_suite), ["feat-other.mjs"])
+        self.assertIn(
+            "myflames/plat_conn.py launches or reads myflames/core_util.py",
+            by_suite["feat-other.mjs"],
+        )
+
+        # 2) Non-.py platform file (myflames/lock.json) with a map: launcher + declared tests + no-record fallback.
+        rc, data_lock, _, err = self._run_for_files(
+            ["myflames/lock.json"], "--impact", str(impact_path)
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(data_lock["full_python"])
+        self.assertTrue(data_lock["narrowed"])
+        self.assertFalse(data_lock["full_suites"])
+        by_test = dict((e["test"], e["reasons"]) for e in data_lock["python"])
+        self.assertEqual(
+            sorted(by_test),
+            ["test/test_feat_other.py", "test/test_platform.py", "test/test_shell.py"],
+        )
+        self.assertIn(
+            "myflames/plat_conn.py launches or reads myflames/lock.json",
+            by_test["test/test_feat_other.py"],
+        )
+        self.assertEqual([e["suite"] for e in data_lock["suites"]], ["feat-other.mjs"])
+
+        # 3) Without a map: dotted module name ('myflames.feat_a' in feat_other.py) selects
+        #    tests importing L (test_kit.py) and L's module tests (test_feat_other.py).
+        rc, data_nomap, _, err = self._run_for_files(["myflames/feat_a.py"])
+        self.assertEqual(rc, 0, err)
+        by_test = dict((e["test"], e["reasons"]) for e in data_nomap["python"])
+        for t in ("test/test_feat_other.py", "test/test_kit.py"):
+            self.assertIn(
+                "myflames/feat_other.py launches or reads myflames/feat_a.py",
+                by_test[t],
+            )
+
+        # 4) Boundary non-match: io.py must NOT match 'audio.py', 'myflames.io.extra', or docstring 'io.py'.
+        rc, data_io, _, err = self._run_for_files(["myflames/io.py"])
+        self.assertEqual(rc, 0, err)
+        selected_io = [e["test"] for e in data_io["python"]]
+        self.assertNotIn("test/test_feat_other.py", selected_io)
+        self.assertNotIn("test/test_kit.py", selected_io)
+
+    def test_static_transitive_importers_and_shell_stop(self):
+        # Feature A (feat-a) imported by platform P (plat_conn.py, via function-level import)
+        # imported by feature B (feat-other); test_kit imports only feat_other.
+        # Shell S (shell_ui.py) also imports feat_a, and feature feat-behind-shell imports shell_ui.py.
+        def add_behind_shell(mod_map):
+            mod_map["modules"]["feat-behind-shell"] = {
+                "layer": "feature",
+                "description": "Feature behind shell",
+                "depends": [],
+                "python": ["myflames/feat_behind_shell.py"],
+                "workspace": [],
+                "scripts": [],
+                "tests": ["test/test_behind_shell.py"],
+                "suites": ["behind-shell.mjs"],
+            }
+
+        def add_manifest(manifest):
+            manifest["entries"]["behind-shell.mjs"] = {"kind": "suite"}
+
+        self._enable_reference_rules(mutate_map=add_behind_shell, mutate_manifest=add_manifest)
+        self.write("myflames/feat_behind_shell.py", "import myflames.shell_ui\nX = 1\n")
+        self.write("test/test_behind_shell.py", "import unittest\nimport myflames.feat_behind_shell\n")
+        self.write("apps/workspace/test/behind-shell.mjs", "// suite\n")
+
+        self.write(
+            "myflames/plat_conn.py",
+            "def connect():\n"
+            "    from . import feat_a\n"
+            "    return feat_a.A\n",
+        )
+        self.write("myflames/feat_other.py", "from . import plat_conn\nOTHER = 1\n")
+        self.write("test/test_kit.py", "import unittest\nimport myflames.feat_other\n")
+        self.write("myflames/shell_ui.py", "from . import feat_a\nUI = feat_a.A\n")
+        self.write("test/test_shell.py", "import unittest\nimport myflames.shell_ui\n")
+
+        # Static mode (no impact map): follows feat_a <- plat_conn <- feat_other transitively,
+        # selects test_kit (imports feat_other) and feat-other's declared test/suite,
+        # names first hop myflames/plat_conn.py, and stops at shell_ui.py.
+        rc, data_static, _, err = self._run_for_files(["myflames/feat_a.py"])
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(data_static["full_python"])
+        self.assertFalse(data_static["full_suites"])
+        by_test = dict((e["test"], e["reasons"]) for e in data_static["python"])
+        by_suite = dict((e["suite"], e["reasons"]) for e in data_static["suites"])
+
+        self.assertIn("test/test_kit.py", by_test)
+        self.assertIn("test/test_feat_other.py", by_test)
+        self.assertIn("feat-other.mjs", by_suite)
+        self.assertTrue(
+            any("myflames/plat_conn.py" in r for r in by_test["test/test_kit.py"]),
+            by_test["test/test_kit.py"],
+        )
+        self.assertTrue(
+            any("myflames/plat_conn.py" in r for r in by_test["test/test_feat_other.py"]),
+            by_test["test/test_feat_other.py"],
+        )
+        self.assertTrue(
+            any("myflames/plat_conn.py" in r for r in by_suite["feat-other.mjs"]),
+            by_suite["feat-other.mjs"],
+        )
+        # Expansion stops at shell_ui.py: neither shell nor feat-behind-shell is selected.
+        self.assertNotIn("test/test_shell.py", by_test)
+        self.assertNotIn("test/test_behind_shell.py", by_test)
+        self.assertNotIn("shell.mjs", by_suite)
+        self.assertNotIn("behind-shell.mjs", by_suite)
+
+        # With an impact map loaded, keep one-hop importer rule (do not expand past plat_conn).
+        empty_v2 = self.out_dir / "empty_v2.json"
+        empty_v2.write_text(
+            json.dumps({"version": 2, "python": {}, "suites": {}}), encoding="utf-8"
+        )
+        rc, data_map, _, err = self._run_for_files(
+            ["myflames/feat_a.py"], "--impact", str(empty_v2)
+        )
+        self.assertEqual(rc, 0, err)
+        map_tests = [e["test"] for e in data_map["python"]]
+        map_suites = [e["suite"] for e in data_map["suites"]]
+        self.assertNotIn("test/test_kit.py", map_tests)
+        self.assertNotIn("test/test_feat_other.py", map_tests)
+        self.assertNotIn("feat-other.mjs", map_suites)
 
     def test_lazy_graph_computation_skipped_for_docs_changes(self):
         self._enable_reference_rules()

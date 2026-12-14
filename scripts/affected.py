@@ -24,6 +24,7 @@ Stdlib only, Python 3.7+.
 import argparse
 import ast
 import bisect
+from collections import deque, namedtuple
 import fnmatch
 import json
 import os
@@ -54,6 +55,19 @@ _DOCSTRING_OWNERS = (
 
 class UsageError(Exception):
     """Raised on CLI usage, git, or input file errors (exit 2)."""
+
+
+ImpactMap = namedtuple(
+    "ImpactMap",
+    (
+        "python_executed",
+        "python_imported",
+        "suites_executed",
+        "suites_imported",
+        "recorded_python",
+        "recorded_suites",
+    ),
+)
 
 
 def _norm_relpath(relpath, root=None):
@@ -187,6 +201,159 @@ def _extract_py_code_strings(source, filename):
         if val is not None:
             strings.append(val)
     return strings
+
+
+def _ast_attr_chain(node):
+    """Return tuple of identifier names for a Name or nested Attribute, else None."""
+    parts = []
+    cur = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+        parts.reverse()
+        return tuple(parts)
+    return None
+
+
+def _extract_py_module_file_refs(source, filename, py_files_set):
+    """Return set of myflames/**/*.py files imported by *source* whose __file__ is read."""
+    if not source or not py_files_set:
+        return frozenset()
+    try:
+        tree = ast.parse(source, filename=filename)
+    except (SyntaxError, ValueError):
+        return frozenset()
+
+    pkg_parts = module_map._py_package_parts(filename)
+    name_to_target = {}
+    chain_to_target = {}
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                parts = tuple(alias.name.split("."))
+                target = module_map._resolve_py_module(parts, py_files_set)
+                if target and target != filename:
+                    if alias.asname:
+                        name_to_target[alias.asname] = target
+                    else:
+                        chain_to_target[parts] = target
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > 0:
+                up = node.level - 1
+                if up >= len(pkg_parts):
+                    continue
+                base = pkg_parts[:len(pkg_parts) - up]
+                if node.module:
+                    base = base + tuple(node.module.split("."))
+            else:
+                if not node.module:
+                    continue
+                base = tuple(node.module.split("."))
+                if base[0] != "myflames":
+                    continue
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                target = module_map._resolve_py_module(base + (alias.name,), py_files_set)
+                if target and target != filename:
+                    name_to_target[alias.asname or alias.name] = target
+
+    if not name_to_target and not chain_to_target:
+        return frozenset()
+
+    found = set()
+    for node in ast.walk(tree):
+        expr = None
+        if isinstance(node, ast.Attribute) and node.attr == "__file__":
+            expr = node.value
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+            and len(node.args) >= 2
+            and _ast_str_value(node.args[1]) == "__file__"
+        ):
+            expr = node.args[0]
+        if expr is None:
+            continue
+        chain = _ast_attr_chain(expr)
+        if not chain:
+            continue
+        if chain in chain_to_target:
+            found.add(chain_to_target[chain])
+        elif len(chain) == 1 and chain[0] in name_to_target:
+            found.add(name_to_target[chain[0]])
+
+    return frozenset(found)
+
+
+def _launcher_token_re(relpath):
+    """Compile boundary-matched regex for F's basename and (for .py) dotted module name."""
+    base = PurePosixPath(relpath).name
+    tokens = [base] if base else []
+    if relpath.endswith(".py"):
+        if base == "__init__.py":
+            if relpath != "myflames/__init__.py" and relpath.endswith("/__init__.py"):
+                dotted = relpath[:-len("/__init__.py")].replace("/", ".")
+                if dotted and dotted not in tokens:
+                    tokens.append(dotted)
+        else:
+            dotted = relpath[:-3].replace("/", ".")
+            if dotted and dotted not in tokens:
+                tokens.append(dotted)
+    if not tokens:
+        return None
+    return re.compile(
+        r"(?<![A-Za-z0-9_.-])(?:"
+        + "|".join(re.escape(tok) for tok in tokens)
+        + r")(?![A-Za-z0-9_.-])"
+    )
+
+
+class _Skeletonizer(ast.NodeTransformer):
+    """Replace the body of every FunctionDef and AsyncFunctionDef with a single Pass."""
+
+    def _replace_body(self, node):
+        node.body = [ast.Pass()]
+        return node
+
+    def visit_FunctionDef(self, node):
+        return self._replace_body(node)
+
+    def visit_AsyncFunctionDef(self, node):
+        return self._replace_body(node)
+
+
+def _py_skeleton(source, filename="<unknown>"):
+    """Return canonical AST dump of *source* with all function bodies replaced by Pass."""
+    if source is None:
+        return None
+    try:
+        tree = ast.parse(source, filename=filename)
+    except (SyntaxError, ValueError, UnicodeDecodeError):
+        return None
+    _Skeletonizer().visit(tree)
+    return ast.dump(tree, include_attributes=False)
+
+
+def classify_py_change(base_source, current_source, filename="<unknown>"):
+    """Classify a Python file edit as 'function-body' or 'module-level'.
+
+    Returns 'function-body' only when both base and current sources exist, parse,
+    and have identical skeletons; otherwise returns 'module-level'.
+    """
+    if base_source is None or current_source is None:
+        return "module-level"
+    base_skel = _py_skeleton(base_source, filename=filename)
+    if base_skel is None:
+        return "module-level"
+    curr_skel = _py_skeleton(current_source, filename=filename)
+    if curr_skel is None:
+        return "module-level"
+    return "function-body" if base_skel == curr_skel else "module-level"
 
 
 def _is_importlib_call(func, importlib_aliases, importlib_util_aliases, importlib_fn_aliases):
@@ -496,13 +663,88 @@ def _load_suite_manifest(root):
     return result
 
 
-def _load_impact_map(impact_path):
-    """Load and validate an impact map JSON file.
+def _parse_impact_section(raw_section, section_name, version, impact_path, normalize_label):
+    """Parse 'python' or 'suites' section of an impact map (version 1 or 2).
 
-    Returns (python_by_src, suites_by_src, recorded_python_tests) where the
-    first two map repo-relative source paths to sorted lists of test paths or
-    suite names, and the third is the frozenset of normalized test paths that
-    have an entry in 'python'.
+    Returns (executed_by_src, imported_by_src, recorded_labels).
+    """
+    executed_by_src = {}
+    imported_by_src = {}
+    recorded = set()
+
+    for label, entry in raw_section.items():
+        if not isinstance(label, str):
+            raise UsageError(
+                "impact map %s: invalid %r entry for %r"
+                % (impact_path, section_name, label)
+            )
+        norm_label = _norm_relpath(label) if normalize_label else label
+
+        if version == 1:
+            if not isinstance(entry, list):
+                raise UsageError(
+                    "impact map %s: invalid %r entry for %r"
+                    % (impact_path, section_name, label)
+                )
+            if norm_label:
+                recorded.add(norm_label)
+            for src in entry:
+                if not isinstance(src, str):
+                    raise UsageError(
+                        "impact map %s: non-string source path under %s[%r]"
+                        % (impact_path, section_name, label)
+                    )
+                norm_src = _norm_relpath(src)
+                if norm_src and norm_label:
+                    executed_by_src.setdefault(norm_src, set()).add(norm_label)
+                    imported_by_src.setdefault(norm_src, set()).add(norm_label)
+        else:
+            if not isinstance(entry, dict):
+                raise UsageError(
+                    "impact map %s: invalid %r entry for %r"
+                    % (impact_path, section_name, label)
+                )
+            raw_exec = entry.get("executed")
+            raw_imp = entry.get("imported")
+            if not isinstance(raw_exec, list) or not isinstance(raw_imp, list):
+                raise UsageError(
+                    "impact map %s: invalid %r entry for %r"
+                    % (impact_path, section_name, label)
+                )
+            if norm_label:
+                recorded.add(norm_label)
+            for src in raw_exec:
+                if not isinstance(src, str):
+                    raise UsageError(
+                        "impact map %s: non-string source path under %s[%r].executed"
+                        % (impact_path, section_name, label)
+                    )
+                norm_src = _norm_relpath(src)
+                if norm_src and norm_label:
+                    executed_by_src.setdefault(norm_src, set()).add(norm_label)
+            for src in raw_imp:
+                if not isinstance(src, str):
+                    raise UsageError(
+                        "impact map %s: non-string source path under %s[%r].imported"
+                        % (impact_path, section_name, label)
+                    )
+                norm_src = _norm_relpath(src)
+                if norm_src and norm_label:
+                    imported_by_src.setdefault(norm_src, set()).add(norm_label)
+
+    return (
+        dict((src, sorted(items)) for src, items in executed_by_src.items()),
+        dict((src, sorted(items)) for src, items in imported_by_src.items()),
+        frozenset(recorded),
+    )
+
+
+def _load_impact_map(impact_path):
+    """Load and validate an impact map JSON file (version 1 or 2).
+
+    Returns an ImpactMap(python_executed, python_imported, suites_executed,
+    suites_imported, recorded_python, recorded_suites). Version 1 lists count
+    as both executed and imported.
     """
     try:
         text = Path(impact_path).read_text(encoding="utf-8")
@@ -516,8 +758,10 @@ def _load_impact_map(impact_path):
     if not isinstance(data, dict):
         raise UsageError("impact map %s: root JSON value must be an object" % impact_path)
     version = data.get("version")
-    if type(version) is not int or version != 1:
-        raise UsageError("impact map %s: version must be 1, got %r" % (impact_path, version))
+    if type(version) is not int or version not in (1, 2):
+        raise UsageError(
+            "impact map %s: version must be 1 or 2, got %r" % (impact_path, version)
+        )
 
     raw_python = data.get("python")
     raw_suites = data.get("suites")
@@ -526,40 +770,20 @@ def _load_impact_map(impact_path):
     if not isinstance(raw_suites, dict):
         raise UsageError("impact map %s: 'suites' must be an object" % impact_path)
 
-    python_by_src = {}
-    recorded_python_tests = set()
-    for test_path, sources in raw_python.items():
-        if not isinstance(test_path, str) or not isinstance(sources, list):
-            raise UsageError("impact map %s: invalid 'python' entry for %r" % (impact_path, test_path))
-        norm_test = _norm_relpath(test_path)
-        if norm_test:
-            recorded_python_tests.add(norm_test)
-        for src in sources:
-            if not isinstance(src, str):
-                raise UsageError(
-                    "impact map %s: non-string source path under python[%r]" % (impact_path, test_path)
-                )
-            norm_src = _norm_relpath(src)
-            if norm_src:
-                python_by_src.setdefault(norm_src, set()).add(norm_test)
+    py_exec, py_imp, recorded_py = _parse_impact_section(
+        raw_python, "python", version, impact_path, normalize_label=True
+    )
+    suites_exec, suites_imp, recorded_suites = _parse_impact_section(
+        raw_suites, "suites", version, impact_path, normalize_label=False
+    )
 
-    suites_by_src = {}
-    for suite_name, sources in raw_suites.items():
-        if not isinstance(suite_name, str) or not isinstance(sources, list):
-            raise UsageError("impact map %s: invalid 'suites' entry for %r" % (impact_path, suite_name))
-        for src in sources:
-            if not isinstance(src, str):
-                raise UsageError(
-                    "impact map %s: non-string source path under suites[%r]" % (impact_path, suite_name)
-                )
-            norm_src = _norm_relpath(src)
-            if norm_src:
-                suites_by_src.setdefault(norm_src, set()).add(suite_name)
-
-    return (
-        dict((src, sorted(items)) for src, items in python_by_src.items()),
-        dict((src, sorted(items)) for src, items in suites_by_src.items()),
-        frozenset(recorded_python_tests),
+    return ImpactMap(
+        python_executed=py_exec,
+        python_imported=py_imp,
+        suites_executed=suites_exec,
+        suites_imported=suites_imp,
+        recorded_python=recorded_py,
+        recorded_suites=recorded_suites,
     )
 
 
@@ -651,6 +875,58 @@ def _run_git(root, git_args):
     return proc.returncode, proc.stdout, proc.stderr
 
 
+def _try_git_default_base(root):
+    """Best-effort merge-base of HEAD with origin/master/master/origin/main/main.
+
+    Returns None whenever git is missing, *root* is not a git work tree, or no
+    default base exists. Never raises.
+    """
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--is-inside-work-tree"],
+            cwd=str(root),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+        )
+    except OSError:
+        return None
+    if proc.returncode != 0 or proc.stdout.strip() != "true":
+        return None
+    for candidate in ("origin/master", "master", "origin/main", "main"):
+        try:
+            proc = subprocess.run(
+                ["git", "merge-base", "HEAD", candidate],
+                cwd=str(root),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+            )
+        except OSError:
+            return None
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    return None
+
+
+def _git_show_bytes(root, base_rev, relpath):
+    """Return bytes of *relpath* at *base_rev* via `git show`, or None on any failure."""
+    if not base_rev or str(base_rev).startswith("-"):
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "show", "%s:%s" % (base_rev, relpath)],
+            cwd=str(root),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except OSError:
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
 def _parse_nul_paths(output, root):
     """Split NUL-delimited git output into normalized repo-relative paths."""
     paths = []
@@ -720,11 +996,13 @@ def select_affected(
     suite_manifest,
     impact=None,
     notes=None,
+    base_rev=None,
 ):
     """Compute affected Python tests, browser suites and live suites for *changed*.
 
-    *impact* is None (static selection) or a tuple
-    (python_by_src, suites_by_src[, recorded_python_tests]).
+    *impact* is None (static selection) or an ImpactMap (or legacy 2/3-tuple).
+    *base_rev* is the git revision used to classify changed .py files when
+    *impact* is loaded (resolved lazily via default merge-base when None).
     Returns a dict with keys: full_python, full_suites, narrowed, python,
     suites, live_suites, live_reasons, notes.
     """
@@ -753,6 +1031,7 @@ def select_affected(
     dependents_cache = {}
     lazy = {
         "python_imports": None,
+        "rev_python_imports": None,
         "workspace_imports": None,
         "test_imports_by_file": None,
         "test_imports_by_mod": None,
@@ -764,7 +1043,13 @@ def select_affected(
         "ws_src_scan_files": None,
         "ws_bundle_specs": {},
         "myflames_py_files": None,
+        "myflames_py_files_set": None,
         "py_code_strings": {},
+        "py_module_file_refs": {},
+        "launchers": {},
+        "py_change_kind": {},
+        "diff_base_resolved": False,
+        "diff_base": None,
         "file_texts": {},
     }
 
@@ -900,14 +1185,100 @@ def select_affected(
 
     def get_myflames_py_files():
         if lazy["myflames_py_files"] is None:
-            lazy["myflames_py_files"] = module_map.discover_python_files(root_path)
+            files = module_map.discover_python_files(root_path)
+            lazy["myflames_py_files"] = files
+            lazy["myflames_py_files_set"] = frozenset(files)
         return lazy["myflames_py_files"]
+
+    def get_myflames_py_files_set():
+        get_myflames_py_files()
+        return lazy["myflames_py_files_set"]
+
+    def get_rev_python_imports():
+        if lazy["rev_python_imports"] is None:
+            rev = {}
+            for importer_file, targets in get_python_imports().items():
+                for target in targets:
+                    rev.setdefault(target, []).append(importer_file)
+            for importers in rev.values():
+                importers.sort()
+            lazy["rev_python_imports"] = rev
+        return lazy["rev_python_imports"]
 
     def get_py_code_strings(mf_rel):
         str_cache = lazy["py_code_strings"]
         if mf_rel not in str_cache:
             str_cache[mf_rel] = _extract_py_code_strings(read_text_cached(mf_rel), mf_rel)
         return str_cache[mf_rel]
+
+    def get_py_module_file_refs(mf_rel):
+        ref_cache = lazy["py_module_file_refs"]
+        if mf_rel not in ref_cache:
+            ref_cache[mf_rel] = _extract_py_module_file_refs(
+                read_text_cached(mf_rel), mf_rel, get_myflames_py_files_set()
+            )
+        return ref_cache[mf_rel]
+
+    def get_launchers_for(relpath):
+        cache = lazy["launchers"]
+        if relpath not in cache:
+            if not relpath.startswith("myflames/"):
+                cache[relpath] = ()
+            else:
+                pat = _launcher_token_re(relpath)
+                is_py_target = relpath.endswith(".py")
+                found = []
+                for mf_rel in get_myflames_py_files():
+                    if mf_rel == relpath:
+                        continue
+                    raw_text = read_text_cached(mf_rel)
+                    matched = False
+                    if (
+                        pat is not None
+                        and pat.search(raw_text) is not None
+                        and any(
+                            pat.search(literal) for literal in get_py_code_strings(mf_rel)
+                        )
+                    ):
+                        matched = True
+                    elif (
+                        is_py_target
+                        and "__file__" in raw_text
+                        and relpath in get_py_module_file_refs(mf_rel)
+                    ):
+                        matched = True
+                    if matched:
+                        found.append(mf_rel)
+                cache[relpath] = tuple(found)
+        return cache[relpath]
+
+    def get_diff_base():
+        if not lazy["diff_base_resolved"]:
+            lazy["diff_base_resolved"] = True
+            if base_rev is not None:
+                lazy["diff_base"] = base_rev
+            else:
+                lazy["diff_base"] = _try_git_default_base(root_path)
+        return lazy["diff_base"]
+
+    def classify_change(relpath, source_relpath=None):
+        if source_relpath is not None or not relpath.endswith(".py"):
+            return "module-level"
+        cache = lazy["py_change_kind"]
+        if relpath not in cache:
+            diff_base = get_diff_base()
+            if diff_base is None:
+                cache[relpath] = "module-level"
+            else:
+                base_bytes = _git_show_bytes(root_path, diff_base, relpath)
+                try:
+                    curr_bytes = (root_path / relpath).read_bytes()
+                except OSError:
+                    curr_bytes = None
+                cache[relpath] = classify_py_change(
+                    base_bytes, curr_bytes, filename=relpath
+                )
+        return cache[relpath]
 
     def add_suite_entry(entry_name, reason):
         kind = suite_manifest.get(entry_name)
@@ -916,19 +1287,36 @@ def select_affected(
         elif kind == "live":
             _add_reason(live_reasons, entry_name, reason)
 
-    if impact is not None:
-        python_by_src = impact[0]
-        suites_by_src = impact[1]
-        if len(impact) >= 3:
-            recorded_python_tests = set(impact[2])
+    has_impact = impact is not None
+    if has_impact:
+        if isinstance(impact, ImpactMap) or len(impact) == 6:
+            python_executed = impact[0]
+            python_imported = impact[1]
+            suites_executed = impact[2]
+            suites_imported = impact[3]
+            recorded_python_tests = set(impact[4])
+            recorded_suites = set(impact[5])
         else:
-            recorded_python_tests = set()
-            for tests in python_by_src.values():
-                recorded_python_tests.update(tests)
+            python_executed = impact[0]
+            python_imported = impact[0]
+            suites_executed = impact[1]
+            suites_imported = impact[1]
+            if len(impact) >= 3:
+                recorded_python_tests = set(impact[2])
+            else:
+                recorded_python_tests = set()
+                for tests in python_executed.values():
+                    recorded_python_tests.update(tests)
+            recorded_suites = set()
+            for suites in suites_executed.values():
+                recorded_suites.update(suites)
     else:
-        python_by_src = None
-        suites_by_src = None
+        python_executed = None
+        python_imported = None
+        suites_executed = None
+        suites_imported = None
         recorded_python_tests = None
+        recorded_suites = None
 
     def fmt_reason(target_relpath, detail, source_relpath=None):
         if source_relpath is None:
@@ -939,6 +1327,35 @@ def select_affected(
         if source_relpath is None:
             return text
         return "%s (read by %s; %s)" % (source_relpath, target_relpath, text)
+
+    def apply_launchers(relpath, source_relpath=None, selected_for_f=None):
+        for launcher in get_launchers_for(relpath):
+            launch_reason = fmt_direct_reason(
+                relpath, "%s launches or reads %s" % (launcher, relpath), source_relpath
+            )
+            if has_impact:
+                launcher_tests = sorted(
+                    set(python_executed.get(launcher, ()))
+                    | set(python_imported.get(launcher, ()))
+                )
+                for t in launcher_tests:
+                    if t in all_tests_set:
+                        _add_reason(python_reasons, t, launch_reason)
+                        if selected_for_f is not None:
+                            selected_for_f.add(t)
+                launcher_suites = sorted(
+                    set(suites_executed.get(launcher, ()))
+                    | set(suites_imported.get(launcher, ()))
+                )
+                for s in launcher_suites:
+                    add_suite_entry(s, launch_reason)
+            else:
+                for t in get_tests_importing_file(launcher):
+                    _add_reason(python_reasons, t, launch_reason)
+                l_owner = get_owner(launcher)
+                if l_owner is not None:
+                    for t in get_tests(l_owner):
+                        _add_reason(python_reasons, t, launch_reason)
 
     def apply_owner_rule(relpath, owner_name, source_relpath=None):
         nonlocal rule5_narrowed
@@ -956,29 +1373,46 @@ def select_affected(
             return
 
         if layer in ("core", "platform", "shell") and is_python:
-            if python_by_src is not None:
+            if has_impact:
                 selected_for_f = set()
+                is_py_file = relpath.endswith(".py")
+                change_kind = classify_change(relpath, source_relpath) if is_py_file else None
 
-                exec_reason = fmt_direct_reason(
-                    relpath, "executed %s" % relpath, source_relpath
-                )
-                for t in python_by_src.get(relpath, ()):
-                    if t in all_tests_set:
-                        _add_reason(python_reasons, t, exec_reason)
+                if is_py_file:
+                    exec_reason = fmt_direct_reason(
+                        relpath, "executed %s" % relpath, source_relpath
+                    )
+                    exec_tests = set()
+                    for t in python_executed.get(relpath, ()):
+                        if t in all_tests_set:
+                            _add_reason(python_reasons, t, exec_reason)
+                            selected_for_f.add(t)
+                            exec_tests.add(t)
+                    if change_kind == "module-level":
+                        mod_imp_reason = fmt_direct_reason(
+                            relpath,
+                            "imported %s (module-level change)" % relpath,
+                            source_relpath,
+                        )
+                        for t in python_imported.get(relpath, ()):
+                            if t in all_tests_set and t not in exec_tests:
+                                _add_reason(python_reasons, t, mod_imp_reason)
+                                selected_for_f.add(t)
+
+                    imp_reason = fmt_direct_reason(
+                        relpath, "imports %s" % relpath, source_relpath
+                    )
+                    for t in get_tests_importing_file(relpath):
+                        _add_reason(python_reasons, t, imp_reason)
                         selected_for_f.add(t)
+
+                apply_launchers(relpath, source_relpath, selected_for_f=selected_for_f)
 
                 no_rec_reason = fmt_reason(relpath, "no impact record", source_relpath)
                 for t in all_tests:
                     if t not in recorded_python_tests:
                         _add_reason(python_reasons, t, no_rec_reason)
                         selected_for_f.add(t)
-
-                imp_reason = fmt_direct_reason(
-                    relpath, "imports %s" % relpath, source_relpath
-                )
-                for t in get_tests_importing_file(relpath):
-                    _add_reason(python_reasons, t, imp_reason)
-                    selected_for_f.add(t)
 
                 mod_reason = fmt_reason(
                     relpath, "%s/%s" % (layer, owner_name), source_relpath
@@ -996,11 +1430,30 @@ def select_affected(
                         fmt_reason(relpath, "shell/%s" % owner_name, source_relpath),
                     )
                 else:
-                    impact_suite_reason = fmt_reason(
-                        relpath, "impact of %s/%s" % (layer, owner_name), source_relpath
-                    )
-                    for s in suites_by_src.get(relpath, ()):
-                        add_suite_entry(s, impact_suite_reason)
+                    if is_py_file:
+                        exec_suite_reason = fmt_direct_reason(
+                            relpath, "executed %s" % relpath, source_relpath
+                        )
+                        exec_suites = set()
+                        for s in suites_executed.get(relpath, ()):
+                            add_suite_entry(s, exec_suite_reason)
+                            exec_suites.add(s)
+                        if change_kind == "module-level":
+                            mod_imp_suite_reason = fmt_direct_reason(
+                                relpath,
+                                "imported %s (module-level change)" % relpath,
+                                source_relpath,
+                            )
+                            for s in suites_imported.get(relpath, ()):
+                                if s not in exec_suites:
+                                    add_suite_entry(s, mod_imp_suite_reason)
+
+                    for s in all_suite_entries:
+                        if s not in recorded_suites:
+                            add_suite_entry(s, no_rec_reason)
+                    for ls in all_live_entries:
+                        if ls not in recorded_suites:
+                            add_suite_entry(ls, no_rec_reason)
                 return
 
             if layer == "shell":
@@ -1046,15 +1499,34 @@ def select_affected(
                 for s in get_suites(dep_name):
                     add_suite_entry(s, dep_reason)
 
-            if python_by_src is not None:
-                impact_reason = fmt_reason(relpath, "impact", source_relpath)
-                for t in python_by_src.get(relpath, ()):
+            if has_impact:
+                change_kind = classify_change(relpath, source_relpath)
+                exec_reason = fmt_direct_reason(
+                    relpath, "impact: executed %s" % relpath, source_relpath
+                )
+                exec_tests = set()
+                for t in python_executed.get(relpath, ()):
                     if t in all_tests_set:
-                        _add_reason(python_reasons, t, impact_reason)
-            if suites_by_src is not None:
-                impact_reason = fmt_reason(relpath, "impact", source_relpath)
-                for s in suites_by_src.get(relpath, ()):
-                    add_suite_entry(s, impact_reason)
+                        _add_reason(python_reasons, t, exec_reason)
+                        exec_tests.add(t)
+                exec_suites = set()
+                for s in suites_executed.get(relpath, ()):
+                    add_suite_entry(s, exec_reason)
+                    exec_suites.add(s)
+                if change_kind == "module-level":
+                    mod_imp_reason = fmt_direct_reason(
+                        relpath,
+                        "impact: imported %s (module-level change)" % relpath,
+                        source_relpath,
+                    )
+                    for t in python_imported.get(relpath, ()):
+                        if t in all_tests_set and t not in exec_tests:
+                            _add_reason(python_reasons, t, mod_imp_reason)
+                    for s in suites_imported.get(relpath, ()):
+                        if s not in exec_suites:
+                            add_suite_entry(s, mod_imp_reason)
+
+            apply_launchers(relpath, source_relpath)
 
             for t, imp_file in get_tests_importing_module(owner_name):
                 if imp_file == relpath:
@@ -1067,28 +1539,94 @@ def select_affected(
                     )
                 _add_reason(python_reasons, t, imp_reason)
 
-            for imp_mod, imp_files in sorted(get_py_importer_files(owner_name).items()):
-                imp_layer = mmap.modules[imp_mod].layer
-                if imp_layer == "shell":
-                    continue
-                if imp_layer in ("core", "platform"):
-                    for imp_file in imp_files:
-                        imp_file_reason = fmt_reason(
+            if has_impact:
+                for imp_mod, imp_files in sorted(get_py_importer_files(owner_name).items()):
+                    imp_layer = mmap.modules[imp_mod].layer
+                    if imp_layer == "shell":
+                        continue
+                    if imp_layer in ("core", "platform"):
+                        for imp_file in imp_files:
+                            imp_file_reason = fmt_reason(
+                                relpath,
+                                "imports %s, which imports %s" % (imp_file, owner_name),
+                                source_relpath,
+                            )
+                            for t in get_tests_importing_file(imp_file):
+                                _add_reason(python_reasons, t, imp_file_reason)
+                        continue
+                    if imp_layer == "feature":
+                        imp_mod_reason = fmt_reason(
+                            relpath, "imports %s via %s" % (owner_name, imp_mod), source_relpath
+                        )
+                        for t in get_tests(imp_mod):
+                            _add_reason(python_reasons, t, imp_mod_reason)
+                        for s in get_suites(imp_mod):
+                            add_suite_entry(s, imp_mod_reason)
+            else:
+                seeds = set()
+                if relpath.endswith(".py"):
+                    seeds.add(relpath)
+                for mf_rel in get_myflames_py_files():
+                    if get_owner(mf_rel) == owner_name:
+                        seeds.add(mf_rel)
+                rev_imports = get_rev_python_imports()
+                visited = dict((s, None) for s in seeds)
+                queue = deque(sorted(seeds))
+                while queue:
+                    cur = queue.popleft()
+                    for imp_file in rev_imports.get(cur, ()):
+                        if imp_file in visited:
+                            continue
+                        imp_owner = get_owner(imp_file)
+                        if imp_owner is not None and mmap.modules[imp_owner].layer == "shell":
+                            continue
+                        first_hop = imp_file if cur in seeds else visited[cur]
+                        visited[imp_file] = first_hop
+                        queue.append(imp_file)
+
+                for closure_file in sorted(visited):
+                    if closure_file in seeds:
+                        continue
+                    first_hop = visited[closure_file]
+                    if closure_file == first_hop:
+                        t_reason = fmt_reason(
                             relpath,
-                            "imports %s, which imports %s" % (imp_file, owner_name),
+                            "imports %s, which imports %s" % (closure_file, owner_name),
                             source_relpath,
                         )
-                        for t in get_tests_importing_file(imp_file):
-                            _add_reason(python_reasons, t, imp_file_reason)
-                    continue
-                if imp_layer == "feature":
-                    imp_mod_reason = fmt_reason(
-                        relpath, "imports %s via %s" % (owner_name, imp_mod), source_relpath
-                    )
-                    for t in get_tests(imp_mod):
-                        _add_reason(python_reasons, t, imp_mod_reason)
-                    for s in get_suites(imp_mod):
-                        add_suite_entry(s, imp_mod_reason)
+                    else:
+                        t_reason = fmt_reason(
+                            relpath,
+                            "imports %s, which transitively imports %s via %s"
+                            % (closure_file, owner_name, first_hop),
+                            source_relpath,
+                        )
+                    for t in get_tests_importing_file(closure_file):
+                        _add_reason(python_reasons, t, t_reason)
+
+                    imp_mod = get_owner(closure_file)
+                    if (
+                        imp_mod is not None
+                        and imp_mod != owner_name
+                        and mmap.modules[imp_mod].layer == "feature"
+                    ):
+                        if closure_file == first_hop:
+                            m_reason = fmt_reason(
+                                relpath,
+                                "imports %s via %s (%s)" % (owner_name, imp_mod, first_hop),
+                                source_relpath,
+                            )
+                        else:
+                            m_reason = fmt_reason(
+                                relpath,
+                                "imports %s via %s (through %s)"
+                                % (owner_name, imp_mod, first_hop),
+                                source_relpath,
+                            )
+                        for t in get_tests(imp_mod):
+                            _add_reason(python_reasons, t, m_reason)
+                        for s in get_suites(imp_mod):
+                            add_suite_entry(s, m_reason)
             return
 
         if layer == "feature" and is_workspace:
@@ -1475,9 +2013,11 @@ def main(argv=None):
         if args.files_from is not None:
             files_from_path = _resolve_input_path(args.files_from, root, prefer_cwd=True)
             base_rev = None
+            diff_base = args.base
             changed = _read_files_from(files_from_path, root)
         else:
             base_rev, changed = _git_changed_files(root, args.base)
+            diff_base = base_rev
 
         impact = None
         if args.impact_path is None:
@@ -1496,6 +2036,7 @@ def main(argv=None):
             suite_manifest=suite_manifest,
             impact=impact,
             notes=notes,
+            base_rev=diff_base,
         )
 
         selected_python = [entry["test"] for entry in result["python"]]
