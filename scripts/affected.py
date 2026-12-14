@@ -360,119 +360,6 @@ def classify_py_change(base_source, current_source, filename="<unknown>"):
     return "function-body" if base_skel == curr_skel else "module-level"
 
 
-def _is_importlib_call(func, importlib_aliases, importlib_util_aliases, importlib_fn_aliases):
-    """Return True when *func* calls a known importlib loader function."""
-    if isinstance(func, ast.Name):
-        return func.id in importlib_fn_aliases
-    if isinstance(func, ast.Attribute):
-        if isinstance(func.value, ast.Name):
-            if func.value.id in importlib_aliases and func.attr == "import_module":
-                return True
-            if func.value.id in importlib_util_aliases and func.attr == "spec_from_file_location":
-                return True
-        elif isinstance(func.value, ast.Attribute):
-            if (
-                isinstance(func.value.value, ast.Name)
-                and func.value.value.id in importlib_aliases
-                and func.value.attr == "util"
-                and func.attr == "spec_from_file_location"
-            ):
-                return True
-    return False
-
-
-def _match_helper_literal(value, helper_by_name):
-    """Match a literal string in an importlib call against known test/_*.py helpers."""
-    if not value:
-        return None
-    if value in helper_by_name:
-        return helper_by_name[value]
-    if value.startswith("test."):
-        name = value[5:]
-        if name in helper_by_name:
-            return helper_by_name[name]
-    norm = value.replace("\\", "/")
-    if norm.endswith(".py"):
-        if "/" not in norm:
-            stem = norm[:-3]
-            if stem in helper_by_name:
-                return helper_by_name[stem]
-        else:
-            parts = norm.split("/")
-            if len(parts) >= 2 and parts[-2] == "test":
-                stem = parts[-1][:-3]
-                if stem in helper_by_name:
-                    return helper_by_name[stem]
-    return None
-
-
-def _extract_test_helper_imports(source, filename, helper_by_name):
-    """Return set of test/_*.py helper paths imported by a Python file in test/.
-
-    Reuses module_map._extract_test_helper_imports for static imports and adds
-    importlib.import_module / importlib.util.spec_from_file_location calls.
-    """
-    if not source or not helper_by_name:
-        return set()
-    try:
-        tree = ast.parse(source, filename=filename)
-    except (SyntaxError, ValueError):
-        return set()
-
-    found = set(module_map._extract_test_helper_imports(tree, helper_by_name, filename))
-    importlib_aliases = set()
-    importlib_util_aliases = set()
-    importlib_fn_aliases = set()
-
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                mod = alias.name
-                if mod == "importlib":
-                    importlib_aliases.add(alias.asname or "importlib")
-                elif mod == "importlib.util":
-                    if alias.asname:
-                        importlib_util_aliases.add(alias.asname)
-                    else:
-                        importlib_aliases.add("importlib")
-                elif mod.startswith("importlib.") and not alias.asname:
-                    importlib_aliases.add("importlib")
-        elif isinstance(node, ast.ImportFrom) and node.level == 0:
-            mod = node.module or ""
-            if mod == "importlib":
-                for alias in node.names:
-                    if alias.name == "util":
-                        importlib_util_aliases.add(alias.asname or "util")
-                    elif alias.name == "import_module":
-                        importlib_fn_aliases.add(alias.asname or "import_module")
-            elif mod == "importlib.util":
-                for alias in node.names:
-                    if alias.name == "spec_from_file_location":
-                        importlib_fn_aliases.add(
-                            alias.asname or "spec_from_file_location"
-                        )
-
-    if importlib_aliases or importlib_util_aliases or importlib_fn_aliases:
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
-                continue
-            if not _is_importlib_call(
-                node.func, importlib_aliases, importlib_util_aliases, importlib_fn_aliases
-            ):
-                continue
-            arg_nodes = list(node.args) + [kw.value for kw in node.keywords]
-            for arg in arg_nodes:
-                for sub in ast.walk(arg):
-                    val = _ast_str_value(sub)
-                    if val is None:
-                        continue
-                    helper_rel = _match_helper_literal(val, helper_by_name)
-                    if helper_rel is not None and helper_rel != filename:
-                        found.add(helper_rel)
-
-    return found
-
-
 def _extract_ts_bundle_specs(text):
     """Extract (import_specs, glob_specs) from TS/JS source.
 
@@ -1142,8 +1029,15 @@ def select_affected(
         rev = {}
         if by_name:
             for src_rel in files:
-                imported = _extract_test_helper_imports(
-                    read_text_cached(src_rel), src_rel, by_name
+                source = read_text_cached(src_rel)
+                if not source:
+                    continue
+                try:
+                    tree = ast.parse(source, filename=src_rel)
+                except (SyntaxError, ValueError):
+                    continue
+                imported = module_map._extract_test_helper_imports(
+                    tree, by_name, src_rel
                 )
                 for dep in sorted(imported):
                     rev.setdefault(dep, []).append(src_rel)
@@ -1181,11 +1075,16 @@ def select_affected(
     def ensure_test_test_graph():
         if lazy["rev_test_imports"] is not None:
             return
-        test_by_name = dict((Path(t).stem, t) for t in all_tests)
+        helpers = get_test_helpers()
+        node_by_name = dict((Path(h).stem, h) for h in helpers)
+        for t in all_tests:
+            node_by_name[Path(t).stem] = t
         for ch in changed:
             if _is_python_test_path(ch):
-                test_by_name.setdefault(Path(ch).stem, ch)
-        lazy["rev_test_imports"] = build_rev_imports(all_tests, test_by_name)
+                node_by_name.setdefault(Path(ch).stem, ch)
+        lazy["rev_test_imports"] = build_rev_imports(
+            all_tests + helpers, node_by_name
+        )
 
     def get_test_importers(test_rel):
         cache = lazy["test_importers"]
@@ -1196,11 +1095,12 @@ def select_affected(
             queue = deque([(test_rel, (test_rel,))])
             chains = {}
             while queue:
-                cur_test, chain = queue.popleft()
-                for importer in rev_tests.get(cur_test, ()):
+                cur_node, chain = queue.popleft()
+                for importer in rev_tests.get(cur_node, ()):
                     if importer not in visited:
                         visited.add(importer)
-                        chains[importer] = chain
+                        if importer in all_tests_set:
+                            chains[importer] = chain
                         queue.append((importer, (importer,) + chain))
             cache[test_rel] = sorted(chains.items())
         return cache[test_rel]
@@ -1710,6 +1610,8 @@ def select_affected(
             ref_reason = fmt_direct_reason(relpath, "refers to %s" % relpath, source_relpath)
             for s in get_suites_referencing(relpath):
                 add_suite_entry(s, ref_reason)
+            for s in get_suites_bundling(relpath):
+                add_suite_entry(s, ref_reason)
 
             seeds = {relpath}
             for ws_rel in get_ws_all_files():
@@ -1735,6 +1637,19 @@ def select_affected(
                     queue.append(imp_file)
 
             for closure_file in sorted(visited):
+                if closure_file != relpath:
+                    for s in sorted(
+                        set(get_suites_referencing(closure_file))
+                        | set(get_suites_bundling(closure_file))
+                    ):
+                        add_suite_entry(
+                            s,
+                            fmt_reason(
+                                relpath,
+                                "referenced by %s through %s" % (s, closure_file),
+                                source_relpath,
+                            ),
+                        )
                 if closure_file in seeds:
                     continue
                 first_hop = visited[closure_file]

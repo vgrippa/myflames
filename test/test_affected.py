@@ -719,15 +719,26 @@ class AffectedGitSelectionTests(_RepoMixin, unittest.TestCase):
         )
         stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
 
+        def run_check_fast(*args, impact=None):
+            env = dict(os.environ)
+            env.pop("MYFLAMES_CHECK_FAST_ACTIVE", None)
+            env.pop("MYFLAMES_LIVE_DOCKER", None)
+            if impact is None:
+                env.pop("MYFLAMES_CHECK_FAST_IMPACT", None)
+            else:
+                env["MYFLAMES_CHECK_FAST_IMPACT"] = impact
+            return subprocess.run(
+                ["/bin/sh", "scripts/check_fast.sh"] + list(args),
+                cwd=str(self.root),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                universal_newlines=True,
+                timeout=60,
+            )
+
         # 1) Explicit file arguments -> --files-from path.
-        proc = subprocess.run(
-            ["/bin/sh", "scripts/check_fast.sh", "myflames/feat_b.py"],
-            cwd=str(self.root),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            universal_newlines=True,
-            timeout=60,
-        )
+        proc = run_check_fast("myflames/feat_b.py", impact="none")
         self.assertEqual(proc.returncode, 0, proc.stdout)
         self.assertIn("python-tests selection: 2 modules (partial)", proc.stdout)
         self.assertIn("PASS python-tests (2 modules)", proc.stdout)
@@ -750,14 +761,7 @@ class AffectedGitSelectionTests(_RepoMixin, unittest.TestCase):
                 "suites": dict((s, []) for s in ALL_SUITES + ALL_LIVE_SUITES),
             },
         )
-        proc = subprocess.run(
-            ["/bin/sh", "scripts/check_fast.sh", "myflames/feat_b.py"],
-            cwd=str(self.root),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            universal_newlines=True,
-            timeout=60,
-        )
+        proc = run_check_fast("myflames/feat_b.py")
         self.assertEqual(proc.returncode, 0, proc.stdout)
         self.assertIn("python-tests selection: 3 modules (partial)", proc.stdout)
         self.assertIn("PASS python-tests (3 modules)", proc.stdout)
@@ -768,14 +772,7 @@ class AffectedGitSelectionTests(_RepoMixin, unittest.TestCase):
 
         # 3) Docs-only argument selects 0 tests and never calls run-tests.sh.
         recorded.unlink()
-        proc = subprocess.run(
-            ["/bin/sh", "scripts/check_fast.sh", "docs/guide.md"],
-            cwd=str(self.root),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            universal_newlines=True,
-            timeout=60,
-        )
+        proc = run_check_fast("docs/guide.md", impact="none")
         self.assertEqual(proc.returncode, 0, proc.stdout)
         self.assertIn("python-tests selection: 0 modules (partial)", proc.stdout)
         self.assertIn("PASS python-tests (no test modules to run)", proc.stdout)
@@ -786,14 +783,7 @@ class AffectedGitSelectionTests(_RepoMixin, unittest.TestCase):
         self.commit_all("add harness scripts to base")
         self.git("branch", "-f", "master", "HEAD")
         self.write("myflames/feat_b.py", "B = 999\n")
-        proc = subprocess.run(
-            ["/bin/sh", "scripts/check_fast.sh"],
-            cwd=str(self.root),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            universal_newlines=True,
-            timeout=60,
-        )
+        proc = run_check_fast(impact="none")
         self.assertEqual(proc.returncode, 0, proc.stdout)
         self.assertIn("python-tests selection: 2 modules (partial)", proc.stdout)
         self.assertIn("PASS python-tests (2 modules)", proc.stdout)
@@ -805,14 +795,7 @@ class AffectedGitSelectionTests(_RepoMixin, unittest.TestCase):
         # 5) A full selection prints '(full)' and a NOTE, and runs only the
         #    name-matched modules (none for pyproject.toml), never the suite.
         recorded.unlink()
-        proc = subprocess.run(
-            ["/bin/sh", "scripts/check_fast.sh", "pyproject.toml"],
-            cwd=str(self.root),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            universal_newlines=True,
-            timeout=60,
-        )
+        proc = run_check_fast("pyproject.toml", impact="none")
         self.assertEqual(proc.returncode, 0, proc.stdout)
         self.assertIn(
             "python-tests selection: %d modules (full)" % len(ALL_TESTS),
@@ -2673,6 +2656,153 @@ class AffectedReferenceAndImportRulesTests(_RepoMixin, unittest.TestCase):
             by_suite["config.mjs"],
         )
 
+    def test_real_ops_api_workspace_closure_selects_duration_text_suite(self):
+        files_list = self.out_dir / "opsapi_changed.txt"
+        files_list.write_text("apps/workspace/src/opsApi.ts\n", encoding="utf-8")
+        json_out = self.out_dir / "opsapi_report.json"
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = affected.main(
+                [
+                    "--root", str(REPO),
+                    "--files-from", str(files_list),
+                    "--json-out", str(json_out),
+                ]
+            )
+        self.assertEqual(rc, 0, err.getvalue())
+        data = json.loads(json_out.read_text(encoding="utf-8"))
+        self.assertFalse(data["full_python"])
+        self.assertFalse(data["full_suites"])
+        self.assertEqual(data["python"], [])
+        by_suite = dict((e["suite"], e["reasons"]) for e in data["suites"])
+        self.assertIn("duration-text.mjs", by_suite)
+        self.assertIn(
+            "apps/workspace/src/opsApi.ts (referenced by duration-text.mjs through apps/workspace/src/OpsShared.tsx)",
+            by_suite["duration-text.mjs"],
+        )
+        self.assertIn(
+            "apps/workspace/src/opsApi.ts (referenced by duration-text.mjs through apps/workspace/src/ReplicationTopology.tsx)",
+            by_suite["duration-text.mjs"],
+        )
+
+    def test_feature_workspace_closure_selects_suites_referencing_or_bundling_seeds_and_closure(self):
+        def add_modules(mod_map):
+            mod_map["modules"]["feat-a"]["workspace"].append(
+                "apps/workspace/src/FeatASeed.tsx"
+            )
+            mod_map["modules"]["feat-other"]["workspace"].append(
+                "apps/workspace/src/FeatOtherView.tsx"
+            )
+            mod_map["modules"]["kit"]["suites"].extend(
+                [
+                    "kit-direct-bundle.mjs",
+                    "kit-seed-ref.mjs",
+                    "kit-seed-bundle.mjs",
+                    "kit-closure-ref.mjs",
+                    "kit-closure-bundle.mjs",
+                    "kit-unrelated.mjs",
+                ]
+            )
+
+        def add_manifest(manifest):
+            for name in (
+                "kit-direct-bundle.mjs",
+                "kit-seed-ref.mjs",
+                "kit-seed-bundle.mjs",
+                "kit-closure-ref.mjs",
+                "kit-closure-bundle.mjs",
+                "kit-unrelated.mjs",
+            ):
+                manifest["entries"][name] = {"kind": "suite"}
+
+        self._enable_reference_rules(mutate_map=add_modules, mutate_manifest=add_manifest)
+        self.write(
+            "apps/workspace/src/FeatASeed.tsx",
+            "export const FeatASeed = () => null;\n",
+        )
+        self.write(
+            "apps/workspace/src/FeatOtherView.tsx",
+            "import { FeatAView } from './FeatAView';\nexport const FeatOtherView = FeatAView;\n",
+        )
+        self.write(
+            "apps/workspace/test/kit-direct-bundle.mjs",
+            "import { FeatAView } from '../src/FeatAView';\nexport const x = FeatAView;\n",
+        )
+        self.write(
+            "apps/workspace/test/kit-seed-ref.mjs",
+            "const target = 'src/FeatASeed.tsx';\n",
+        )
+        self.write(
+            "apps/workspace/test/kit-seed-bundle.mjs",
+            "const re = /\\/*/;\n"
+            "import { FeatASeed } from '../src/FeatASeed';\n"
+            "/* end */\n"
+            "export const s = [re, FeatASeed];\n",
+        )
+        self.write(
+            "apps/workspace/test/kit-closure-ref.mjs",
+            "import path from 'node:path';\n"
+            "const target = path.join(here, '../src/FeatOtherView.tsx');\n",
+        )
+        self.write(
+            "apps/workspace/test/kit-closure-bundle.mjs",
+            "export const mods = import.meta.glob('../src/FeatOtherView.*');\n",
+        )
+        self.write("apps/workspace/test/kit-unrelated.mjs", "// unrelated kit suite\n")
+
+        rc, data, _, err = self._run_for_files(["apps/workspace/src/FeatAView.tsx"])
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(data["full_python"])
+        self.assertFalse(data["full_suites"])
+        self.assertEqual(data["python"], [])
+        by_suite = dict((e["suite"], e["reasons"]) for e in data["suites"])
+        for suite_name in (
+            "kit-direct-bundle.mjs",
+            "kit-seed-ref.mjs",
+            "kit-seed-bundle.mjs",
+            "kit-closure-ref.mjs",
+            "kit-closure-bundle.mjs",
+        ):
+            self.assertIn(suite_name, by_suite)
+        self.assertNotIn("kit-unrelated.mjs", by_suite)
+        self.assertIn("refers to apps/workspace/src/FeatAView.tsx", by_suite["kit-direct-bundle.mjs"])
+        self.assertIn(
+            "apps/workspace/src/FeatAView.tsx (referenced by kit-seed-ref.mjs through apps/workspace/src/FeatASeed.tsx)",
+            by_suite["kit-seed-ref.mjs"],
+        )
+        self.assertIn(
+            "apps/workspace/src/FeatAView.tsx (referenced by kit-seed-bundle.mjs through apps/workspace/src/FeatASeed.tsx)",
+            by_suite["kit-seed-bundle.mjs"],
+        )
+        self.assertIn(
+            "apps/workspace/src/FeatAView.tsx (referenced by kit-closure-ref.mjs through apps/workspace/src/FeatOtherView.tsx)",
+            by_suite["kit-closure-ref.mjs"],
+        )
+        self.assertIn(
+            "apps/workspace/src/FeatAView.tsx (referenced by kit-closure-bundle.mjs through apps/workspace/src/FeatOtherView.tsx)",
+            by_suite["kit-closure-bundle.mjs"],
+        )
+
+        # Verify bundle-spec fallback selects bundling suites even without suite_references.
+        with mock.patch.object(affected.module_map, "suite_references", return_value={}):
+            rc, data_bundle, _, err = self._run_for_files(["apps/workspace/src/FeatAView.tsx"])
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(data_bundle["full_suites"])
+        bundle_suites = dict((e["suite"], e["reasons"]) for e in data_bundle["suites"])
+        self.assertIn("kit-direct-bundle.mjs", bundle_suites)
+        self.assertIn("kit-seed-bundle.mjs", bundle_suites)
+        self.assertIn("kit-closure-bundle.mjs", bundle_suites)
+        self.assertIn("refers to apps/workspace/src/FeatAView.tsx", bundle_suites["kit-direct-bundle.mjs"])
+        self.assertIn(
+            "apps/workspace/src/FeatAView.tsx (referenced by kit-seed-bundle.mjs through apps/workspace/src/FeatASeed.tsx)",
+            bundle_suites["kit-seed-bundle.mjs"],
+        )
+        self.assertIn(
+            "apps/workspace/src/FeatAView.tsx (referenced by kit-closure-bundle.mjs through apps/workspace/src/FeatOtherView.tsx)",
+            bundle_suites["kit-closure-bundle.mjs"],
+        )
+
     def test_kit_workspace_lists_suite_references_reason_in_full_suites(self):
         self.write(
             "apps/workspace/test/feat-other.mjs",
@@ -3032,6 +3162,68 @@ class AffectedReferenceAndImportRulesTests(_RepoMixin, unittest.TestCase):
         self.assertIn(
             "imports test/test_kit.py -> test/test_feat_c.py -> test/test_feat_a.py",
             by_test["test/test_platform.py"],
+        )
+
+    def test_changed_test_selects_importers_through_helpers_and_handles_cycles(self):
+        # A = test/test_feat_a.py; helper _h imports A; helper _h2 <-> _h cycle;
+        # test B (test_feat_b) imports _h; test C (test_feat_c) imports _h2;
+        # test D (test_feat_other) imports test_feat_b.
+        self.write("test/test_feat_a.py", "import unittest\nBASE = 1\n")
+        self.write("test/_h.py", "from test_feat_a import BASE\nimport _h2\n")
+        self.write("test/_h2.py", "import _h\nVAL = 2\n")
+        self.write("test/test_feat_b.py", "import unittest\nimport _h\n")
+        self.write("test/test_feat_c.py", "import unittest\nfrom _h2 import VAL\n")
+        self.write("test/test_feat_other.py", "import unittest\nimport test_feat_b\n")
+
+        rc, data, _, err = self._run_for_files(["test/test_feat_a.py"])
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(data["full_python"])
+        self.assertFalse(data["full_suites"])
+        self.assertEqual(data["suites"], [])
+        by_test = dict((e["test"], e["reasons"]) for e in data["python"])
+        self.assertEqual(
+            sorted(by_test),
+            [
+                "test/test_feat_a.py",
+                "test/test_feat_b.py",
+                "test/test_feat_c.py",
+                "test/test_feat_other.py",
+            ],
+        )
+        self.assertNotIn("test/_h.py", by_test)
+        self.assertNotIn("test/_h2.py", by_test)
+        self.assertIn("imports test/_h.py -> test/test_feat_a.py", by_test["test/test_feat_b.py"])
+        self.assertIn(
+            "imports test/_h2.py -> test/_h.py -> test/test_feat_a.py",
+            by_test["test/test_feat_c.py"],
+        )
+        self.assertIn(
+            "imports test/test_feat_b.py -> test/_h.py -> test/test_feat_a.py",
+            by_test["test/test_feat_other.py"],
+        )
+
+    def test_real_accounts_test_selects_all_grant_coverage_through_helper(self):
+        files_list = self.out_dir / "accounts_changed.txt"
+        files_list.write_text("test/test_accounts.py\n", encoding="utf-8")
+        json_out = self.out_dir / "accounts_report.json"
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = affected.main(
+                [
+                    "--root", str(REPO),
+                    "--files-from", str(files_list),
+                    "--json-out", str(json_out),
+                ]
+            )
+        self.assertEqual(rc, 0, err.getvalue())
+        data = json.loads(json_out.read_text(encoding="utf-8"))
+        self.assertFalse(data["full_python"])
+        by_test = dict((e["test"], e["reasons"]) for e in data["python"])
+        self.assertIn("test/test_all_grant_coverage.py", by_test)
+        self.assertIn(
+            "imports test/_all_grant_cases.py -> test/test_accounts.py",
+            by_test["test/test_all_grant_coverage.py"],
         )
 
     def test_launcher_rule_with_map_without_map_non_py_and_boundaries(self):

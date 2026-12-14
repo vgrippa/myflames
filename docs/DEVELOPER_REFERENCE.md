@@ -14173,8 +14173,10 @@ any subcommand:
   checked; outside a git work tree, the walk skips `__pycache__`, `*.pyc`,
   `myflames/ui_assets/index.html` and `myflames/ui_assets/assets/`.
 - Test import scanning (`test_imports`) includes transitive imports through
-  `test/_*.py` helpers (cycle-safe, including function-level imports) and
-  `myflames.*` string targets passed to `mock.patch`, `patch` or `patch.dict`;
+  `test/_*.py` helpers and sibling `test/test_*.py` modules (cycle-safe,
+  including function-level imports and literal `importlib.import_module` or
+  `importlib.util.spec_from_file_location` loads) and `myflames.*` string
+  targets passed to `mock.patch`, `patch` or `patch.dict`;
   `suite_references` also resolves multi-literal `path.join` and
   `path.resolve` calls.
 - A violation is a `(importer, imported, kind)` edge formatted as
@@ -14274,10 +14276,11 @@ Rules evaluated in order per changed file:
 1. `rules.no_tests`: selects no tests.
 2. `rules.full_run`: selects every Python test and every suite.
 3. Changed `test/test_*.py`: selects that test module itself (when present) and
-   every `test/test_*.py` module that transitively imports it (cycle-safe
-   static scan using the same `import`/`from` and `importlib` literal rules as
-   `test/_*.py` helpers), with reason `imports <changed test module>` (naming
-   the `->` chain for indirect importers).
+   every `test/test_*.py` module that transitively imports it directly or
+   through `test/_*.py` helpers (cycle-safe static scan using the same
+   `import`/`from` and `importlib` literal rules; helpers are walked through
+   without being selected), with reason `imports <changed test module>` (naming
+   the `->` chain for indirect importers, including any helpers in the path).
 4. File under `apps/workspace/test/`: selects its `suite` or `live` entry in
    `scripts/workspace-suites.json`; `helper`, `fixture`, `generator` and
    unlisted entries select every suite.
@@ -14288,9 +14291,9 @@ Rules evaluated in order per changed file:
      selects every test or suite whose text contains a token
      (`<file> (read by <path>)`).
    - `test/_*.py` helpers: when a helper's text contains a token, follows
-     helper-to-helper imports transitively (cycle-safe, reusing
-     `module_map._extract_test_helper_imports` plus `importlib` dynamic loads)
-     and selects every Python test importing any helper in the chain
+     helper-to-helper imports transitively (cycle-safe, via
+     `module_map._extract_test_helper_imports`, including `importlib` literal
+     loads) and selects every Python test importing any helper in the chain
      (`uses <helper chain>, which names <file>`).
    - Workspace bundle sources (`apps/workspace/src/**/*.{ts,tsx,js,mjs}`):
      extracts relative import, re-export, side-effect import, dynamic
@@ -14338,11 +14341,15 @@ Rules evaluated in order per changed file:
      reverse `workspace_imports` transitively across `feature` files
      (cycle-safe, never entering `shell` or other non-`feature` files),
      selecting the declared `suites` of every `feature` module reached (with
-     reasons naming the chain's first hop); non-`feature` importer files (`core`,
-     `platform` including `kit`, or `shell`) of any file in that closure select
-     every suite that references (`suite_references`) or bundles that importer
-     file (reason `imported by <importer file>`), one hop only, without adding
-     the importer module's whole suite list or triggering full suites. In
+     reasons naming the chain's first hop) and every suite (regardless of owning
+     module) that references (`suite_references`) or bundles any file in the
+     closure (including the changed module's other workspace seed files, reason
+     `referenced by <suite> through <file>`); non-`feature` importer files
+     (`core`, `platform` including `kit`, or `shell`) of any file in that
+     closure select every suite that references (`suite_references`) or bundles
+     that importer file (reason `imported by <importer file>`), one hop only,
+     without adding the importer module's whole suite list or triggering full
+     suites. In
      static mode (no impact map loaded), a `feature` file under `myflames/`
      replaces the one-hop Python importer step with the transitive closure over
      `python_imports` (function-level imports included), never entering or
