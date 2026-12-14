@@ -14342,10 +14342,13 @@ test modules (`0 test modules selected` and exit 0 when empty) and
 `--result-json PATH` writes per-module results JSON (`version`, `exit`,
 `modules`, and `run_errors`), exiting 1 if writing `--result-json` fails.
 Modules that own unexpected skips when `MYFLAMES_SKIP_BUDGET=1` is set receive
-`status` `"failed"` with `"reason": "unexpected skips"`; run-level failures that
-belong to no module (such as inventory mismatches, runner or `--durations-out`
-write errors, or any other non-zero exit while every module is `"ok"`) are
-recorded in `run_errors`.
+`status` `"failed"` with `"reason": "unexpected skips"`, and modules with an
+inventory mismatch receive `status` `"failed"` with `"reason": "inventory mismatch"`
+(joined with `"; "` when both apply; crashed or timed-out modules keep
+`"error"` or `"timeout"`). Inventory mismatches also remain in `run_errors`
+alongside run-level failures that belong to no module (such as runner or
+`--durations-out` write errors, or any other non-zero exit while every module
+is `"ok"`).
 `scripts/run_workspace_suites.mjs --only-from FILE` selects distinct `suite`
 entries (mutually exclusive with `--only` and `--kind live`, still running the
 full `apps/workspace/test/` inventory check first; an empty selection,
@@ -14397,10 +14400,12 @@ record lines without a kind letter still merge as `e`, and empty record files
 for a passing label produce empty lists. When `--python-results` (the JSON from
 `run_tests_parallel.py --result-json`) or `--suite-receipts` (a directory of
 one or more receipt JSON files from `run_workspace_suites.mjs --receipt`) is
-given, only passing labels (`status: "ok"` for Python; `passed`, `flaky` or
+given, only passing labels (`status: "ok"` for Python, excluding any label named
+by an `inventory mismatch: <label>` entry in `run_errors`; `passed`, `flaky` or
 `quarantined-passed` with no failing entry for suites) stay in `python` or
-`suites`, while failed, timed-out or missing labels move to `dropped` with a
-stderr note and no map entry; without those flags, every traced label is kept
+`suites`, while failed, timed-out, inventory-mismatched or missing labels move
+to `dropped` with a stderr note and no map entry; without those flags, every
+traced label is kept
 and a stderr note states that results were not checked.
 
 The nightly `.github/workflows/impact.yml` workflow (`master`, cron `41 2 * * *`

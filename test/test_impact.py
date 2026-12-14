@@ -468,6 +468,52 @@ class MapTests(unittest.TestCase):
         for name in ("test/test_error.py", "test/test_fail.py", "test/test_missing.py", "test/test_timeout.py"):
             self.assertIn(name, stderr)
 
+    def test_python_results_drops_inventory_mismatch_and_run_errors_labels(self):
+        traces = self.directory / "traces_mismatch"
+        traces.mkdir()
+        self.write("traces_mismatch/test__test_ok.py~1.txt", "e myflames/a.py\n")
+        self.write("traces_mismatch/test__test_mismatched_failed.py~2.txt", "e myflames/b.py\n")
+        self.write("traces_mismatch/test__test_mismatched_run_error.py~3.txt", "e myflames/c.py\n")
+        self.write("traces_mismatch/test__test_mismatched_legacy_name.py~4.txt", "e myflames/d.py\n")
+        results_path = self.directory / "mismatch-python-results.json"
+        results_path.write_text(json.dumps({
+            "version": 1,
+            "exit": 1,
+            "modules": {
+                "test/test_ok.py": {
+                    "status": "ok", "tests": 1, "failures": 0, "errors": 0, "skipped": 0, "seconds": 0.1,
+                },
+                "test/test_mismatched_failed.py": {
+                    "status": "failed", "reason": "inventory mismatch",
+                    "tests": 1, "failures": 0, "errors": 0, "skipped": 0, "seconds": 0.1,
+                },
+                "test/test_mismatched_run_error.py": {
+                    "status": "ok", "tests": 1, "failures": 0, "errors": 0, "skipped": 0, "seconds": 0.1,
+                },
+                "test/test_mismatched_legacy_name.py": {
+                    "status": "ok", "tests": 1, "failures": 0, "errors": 0, "skipped": 0, "seconds": 0.1,
+                },
+            },
+            "run_errors": [
+                "inventory mismatch: test/test_mismatched_run_error.py: inventory discovered 3, worker discovered 1",
+                "inventory mismatch: test_mismatched_legacy_name did not report a discovery count",
+                "Test runner error: unrelated",
+                123,
+            ],
+        }), encoding="utf-8")
+        data = impact_map.build(str(traces), python_results=str(results_path))
+        self.assertEqual(data["python"], {
+            "test/test_ok.py": {"executed": ["myflames/a.py"], "imported": []},
+        })
+        self.assertEqual(data["dropped"], {
+            "python": [
+                "test/test_mismatched_failed.py",
+                "test/test_mismatched_legacy_name.py",
+                "test/test_mismatched_run_error.py",
+            ],
+            "suites": [],
+        })
+
     def test_suite_receipts_keeps_passed_and_flaky_and_drops_failed_timeout_and_missing(self):
         traces = self.directory / "traces"
         receipts = self.directory / "receipts"

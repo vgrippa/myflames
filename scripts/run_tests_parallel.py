@@ -568,15 +568,20 @@ def child_command(start_dir, module):
     return command
 
 
-def inventory_report(modules, results):
+def inventory_report(modules, results, labels=None):
     """Compare each module's inventory count with what its worker discovered and ran."""
     by_name = {}
     for result in results:
         by_name.setdefault(result["name"], []).append(result)
     problems = []
     unowned_problems = []
+    mismatched = set()
     notes = []
     discovered = ran = fixture_skips = 0
+
+    def label_for(name):
+        return labels.get(name, name) if labels else name
+
     for module in modules:
         name = module["name"]
         expected = module["count"]
@@ -586,6 +591,7 @@ def inventory_report(modules, results):
             problem = "%s ran %d times (expected exactly once)" % (name, len(runs))
             problems.append(problem)
             unowned_problems.append(problem)
+            mismatched.add(label_for(name))
             continue
         result = runs[0]
         child_count = result.get("discovered")
@@ -596,12 +602,14 @@ def inventory_report(modules, results):
             problems.append(problem)
             if not (result["crashed"] or result["timed_out"]):
                 unowned_problems.append(problem)
+            mismatched.add(label_for(name))
             continue
         if child_count != expected:
             problem = "%s: inventory discovered %d, worker discovered %d" % (
                 name, expected, child_count)
             problems.append(problem)
             unowned_problems.append(problem)
+            mismatched.add(label_for(name))
             continue
         fixture_skips += fixture
         missing = child_count - result["tests"] - fixture
@@ -610,6 +618,7 @@ def inventory_report(modules, results):
                       "fixture skip explains them" % (name, missing)
             problems.append(problem)
             unowned_problems.append(problem)
+            mismatched.add(label_for(name))
         elif fixture:
             notes.append("  %s: discovered %d; ran %d; %d not run because a class or "
                          "module fixture skipped" % (name, child_count, result["tests"], fixture))
@@ -617,6 +626,7 @@ def inventory_report(modules, results):
         problem = "%s ran but is not in the inventory" % name
         problems.append(problem)
         unowned_problems.append(problem)
+        mismatched.add(label_for(name))
     if notes:
         print("\nInventory per module:")
         for line in notes:
@@ -628,7 +638,7 @@ def inventory_report(modules, results):
         print("INVENTORY MISMATCH:")
         for problem in problems:
             print("  " + problem)
-    return bool(problems), unowned_problems
+    return bool(problems), unowned_problems, mismatched
 
 
 IMPACT_DIR = Path(__file__).resolve().parent / "impact"
@@ -673,24 +683,35 @@ def module_status(result):
     return "ok" if result["returncode"] == 0 else "failed"
 
 
-def write_result_json(path, exit_status, results, labels, unexpected_modules=None, run_errors=None):
+def write_result_json(path, exit_status, results, labels, unexpected_modules=None,
+                      run_errors=None, mismatched_modules=None):
     if not path:
         raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
     unexpected_modules = unexpected_modules or set()
+    mismatched_modules = mismatched_modules or set()
     modules = {}
     for result in results:
         counts = result["counts"]
         status = module_status(result)
+        label = labels.get(result["name"], result["name"])
         entry = {
             "status": status, "tests": result["tests"],
             "failures": counts["failures"], "errors": counts["errors"],
             "skipped": counts["skipped"], "seconds": round(result["seconds"], 3)}
-        if result["name"] in unexpected_modules:
-            if status == "ok":
+        reasons = []
+        if result["name"] in unexpected_modules or label in unexpected_modules:
+            if entry["status"] == "ok":
                 entry["status"] = "failed"
             if entry["status"] == "failed":
-                entry["reason"] = "unexpected skips"
-        modules[labels.get(result["name"], result["name"])] = entry
+                reasons.append("unexpected skips")
+        if result["name"] in mismatched_modules or label in mismatched_modules:
+            if entry["status"] == "ok":
+                entry["status"] = "failed"
+            if entry["status"] == "failed":
+                reasons.append("inventory mismatch")
+        if reasons:
+            entry["reason"] = "; ".join(reasons)
+        modules[label] = entry
     errors = list(run_errors or ())
     if exit_status != 0 and not errors and all(entry["status"] == "ok" for entry in modules.values()):
         errors.append("run exited with status %d while all modules passed" % exit_status)
@@ -880,8 +901,9 @@ def main(argv=None):
         for module, test_id, reason in unexpected:
             print("  %s: %s: %s" % (module, test_id, json.dumps(reason, ensure_ascii=True)))
     tests = sum(result["tests"] for result in results)
-    mismatch, unowned_inventory = (
-        inventory_report(discovered["modules"], results) if discovered is not None else (False, [])
+    mismatch, unowned_inventory, mismatched_modules = (
+        inventory_report(discovered["modules"], results, labels)
+        if discovered is not None else (False, [], set())
     )
     skip_budget = os.environ.get("MYFLAMES_SKIP_BUDGET") == "1"
     unexpected_modules = {skip[0] for skip in unexpected} if skip_budget else set()
@@ -901,7 +923,9 @@ def main(argv=None):
     if args.result_json is not None:
         try:
             write_result_json(args.result_json, 1 if failed else 0, results, labels,
-                              unexpected_modules=unexpected_modules, run_errors=run_errors)
+                              unexpected_modules=unexpected_modules,
+                              run_errors=run_errors,
+                              mismatched_modules=mismatched_modules)
         except OSError as exc:
             print("Cannot write --result-json: %s" % exc, file=sys.stderr)
             return 1

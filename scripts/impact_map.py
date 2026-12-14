@@ -22,6 +22,7 @@ import time
 
 PASSING_SUITE_STATUSES = frozenset(("passed", "flaky", "quarantined-passed"))
 _LABEL_HEADER = "# label "
+_INVENTORY_MISMATCH_PREFIX = "inventory mismatch: "
 
 
 class InputError(Exception):
@@ -67,6 +68,20 @@ def load_passing_python(path):
             raise InputError("missing or invalid 'status' for %s in python results (%s)" % (name, path))
         if status == "ok":
             passing.add(name)
+    run_errors = data.get("run_errors")
+    if isinstance(run_errors, list):
+        for entry in run_errors:
+            if not isinstance(entry, str) or not entry.startswith(_INVENTORY_MISMATCH_PREFIX):
+                continue
+            rest = entry[len(_INVENTORY_MISMATCH_PREFIX):].lstrip()
+            if not rest:
+                continue
+            label = rest.split(None, 1)[0].rstrip(":")
+            if not label:
+                continue
+            passing.discard(label)
+            if not label.startswith("test/") and not label.endswith(".py"):
+                passing.discard("test/" + label.replace(".", "/") + ".py")
     return passing
 
 
