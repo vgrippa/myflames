@@ -369,6 +369,87 @@ class TestShadowMisses(unittest.TestCase):
         )
         self.assertNotIn("::error::", out)
 
+    def test_run_errors_are_misses_on_partial_selection_only(self):
+        partial_sel = _write_json(self.tmp / "partial.json", self._base_selection(estimate=None))
+        full_sel = _write_json(
+            self.tmp / "full.json",
+            self._base_selection(full_python=True, python=[], estimate=None),
+        )
+        py = _write_json(
+            self.tmp / "py-results.json",
+            {
+                "version": 1,
+                "exit": 1,
+                "modules": {
+                    "test/test_locks.py": {
+                        "status": "ok",
+                        "tests": 4,
+                        "failures": 0,
+                        "errors": 0,
+                        "skipped": 0,
+                        "seconds": 5.0,
+                    }
+                },
+                "run_errors": [
+                    "inventory mismatch: test_x\n::error::spoof"
+                ],
+            },
+        )
+
+        code, out, err = _run_cli(
+            [
+                "--selection",
+                str(partial_sel),
+                "--python-results",
+                str(py),
+                "--github-annotations",
+                "--strict",
+            ]
+        )
+        self.assertEqual(code, 1, err)
+        self.assertIn("| Python | 1 | 1 | 1 | 1 |", out)
+        self.assertIn("**Selection misses (1):**", out)
+        self.assertIn("- `run-level failure: inventory mismatch: test_xerrorspoof`", out)
+        self.assertIn(
+            "::warning title=Selection miss::run-level failure: inventory mismatch: test_xerrorspoof",
+            out,
+        )
+        self.assertNotIn("::error::", out)
+
+        code_full, out_full, err_full = _run_cli(
+            [
+                "--selection",
+                str(full_sel),
+                "--python-results",
+                str(py),
+                "--github-annotations",
+                "--strict",
+            ]
+        )
+        self.assertEqual(code_full, 0, err_full)
+        self.assertIn("| Python | full | 1 | 1 | 0 |", out_full)
+        self.assertIn("No selection misses.", out_full)
+        self.assertIn(
+            "run-level failure: inventory mismatch: test_xerrorspoof",
+            out_full,
+        )
+        self.assertNotIn("::warning", out_full)
+
+    def test_invalid_run_errors_exits_two(self):
+        sel = _write_json(self.tmp / "selection.json", self._base_selection())
+        py = _write_json(
+            self.tmp / "bad-run-errors.json",
+            {
+                "version": 1,
+                "exit": 1,
+                "modules": {},
+                "run_errors": [123],
+            },
+        )
+        code, _, err = _run_cli(["--selection", str(sel), "--python-results", str(py)])
+        self.assertEqual(code, 2)
+        self.assertIn("run_errors", err)
+
 
 if __name__ == "__main__":
     unittest.main()

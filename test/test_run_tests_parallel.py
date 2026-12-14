@@ -609,7 +609,7 @@ class ParallelRunnerTests(unittest.TestCase):
         self.assertIn("0 test modules selected", output)
         self.assertNotIn("MUST NOT BE IMPORTED", output)
         self.assertEqual(json.loads(result.read_text(encoding="utf-8")),
-                         {"version": 1, "exit": 0, "modules": {}})
+                         {"version": 1, "exit": 0, "modules": {}, "run_errors": []})
 
     def test_new_flags_need_parallel_mode(self):
         self.passing_module("test_one")
@@ -678,7 +678,117 @@ class ParallelRunnerTests(unittest.TestCase):
         prefix = self.label("test_touch").replace("/", "__") + "~"
         records = [item for item in impact.iterdir() if item.name.startswith(prefix)]
         self.assertEqual(len(records), 1, [item.name for item in impact.iterdir()])
-        self.assertIn("myflames/parser.py", records[0].read_text(encoding="utf-8").splitlines())
+        lines = records[0].read_text(encoding="utf-8").splitlines()
+        self.assertIn("e myflames/parser.py", lines)
+        self.assertIn("i myflames/parser.py", lines)
+
+    def test_empty_only_from_is_a_usage_error(self):
+        self.module("test_never", "raise RuntimeError('MUST NOT RUN')\n")
+        code, output = self.run_runner("--only-from", "")
+        self.assertEqual(code, 2, output)
+        self.assertEqual(len(output.splitlines()), 1, output)
+        self.assertIn("Cannot read --only-from file", output)
+        for flags in (["--only-from", ""], ["--result-json", ""], ["--impact-out", ""]):
+            code, output = self.run_runner(*flags, JOBS="1")
+            self.assertEqual(code, 2, output)
+            self.assertIn("parallel mode", output)
+
+    def test_unwritable_result_json_exits_one_on_every_path(self):
+        self.passing_module("test_good")
+        bad_result = str(self.root)  # Existing directory cannot be replaced as a file.
+        code, output = self.run_runner("--result-json", bad_result)
+        self.assertEqual(code, 1, output)
+        self.assertIn("Cannot write --result-json", output)
+
+        code_empty, output_empty = self.run_runner(
+            "--only-from", self.selection("# empty"), "--result-json", bad_result
+        )
+        self.assertEqual(code_empty, 1, output_empty)
+        self.assertIn("Cannot write --result-json", output_empty)
+
+    def test_result_json_records_unexpected_skips_on_owning_module(self):
+        self.passing_module("test_clean")
+        self.module("test_skippy", '''
+            import unittest
+            class Cases(unittest.TestCase):
+                @unittest.skip('allowed reason')
+                def test_allowed(self): pass
+                @unittest.skip('unexpected reason')
+                def test_unexpected(self): pass
+        ''')
+        allow = self.root / "allow.txt"
+        allow.write_text("allowed reason\n", encoding="utf-8")
+        result = self.root / "result.json"
+
+        code, output = self.run_runner(
+            "--skip-allowlist", str(allow), "--result-json", str(result), MYFLAMES_SKIP_BUDGET="1"
+        )
+        self.assertEqual(code, 1, output)
+        data = json.loads(result.read_text(encoding="utf-8"))
+        self.assertEqual(data["exit"], 1)
+        self.assertEqual(data["run_errors"], [])
+        self.assertEqual(data["modules"][self.label("test_clean")]["status"], "ok")
+        self.assertNotIn("reason", data["modules"][self.label("test_clean")])
+        skippy = data["modules"][self.label("test_skippy")]
+        self.assertEqual(skippy["status"], "failed")
+        self.assertEqual(skippy["reason"], "unexpected skips")
+
+        code_off, output_off = self.run_runner(
+            "--skip-allowlist", str(allow), "--result-json", str(result), MYFLAMES_SKIP_BUDGET="0"
+        )
+        self.assertEqual(code_off, 0, output_off)
+        data_off = json.loads(result.read_text(encoding="utf-8"))
+        self.assertEqual(data_off["modules"][self.label("test_skippy")]["status"], "ok")
+        self.assertNotIn("reason", data_off["modules"][self.label("test_skippy")])
+
+    def test_result_json_records_run_errors_for_inventory_and_write_failures(self):
+        self.module("test_inventory", '''
+            import unittest
+            class Cases(unittest.TestCase):
+                def test_one(self): pass
+                def test_two(self): pass
+            def load_tests(loader, tests, pattern):
+                if pattern == 'test_*.py':
+                    return tests
+                return unittest.TestSuite([Cases('test_one')])
+        ''')
+        result = self.root / "inv-result.json"
+        code, output = self.run_runner("--result-json", str(result))
+        self.assertEqual(code, 1, output)
+        data = json.loads(result.read_text(encoding="utf-8"))
+        self.assertEqual(data["exit"], 1)
+        self.assertEqual(data["modules"][self.label("test_inventory")]["status"], "ok")
+        self.assertEqual(len(data["run_errors"]), 1)
+        self.assertIn("inventory mismatch:", data["run_errors"][0])
+        self.assertIn("inventory discovered 2, worker discovered 1", data["run_errors"][0])
+
+        # A failure to write --durations-out after passing modules also lands in run_errors.
+        durations_dir = self.root / "durations_is_dir"
+        durations_dir.mkdir()
+        write_result = self.root / "write-result.json"
+        self.passing_module("test_pass_only")
+        code2, output2 = self.run_runner(
+            "--only-from", self.selection(self.label("test_pass_only")),
+            "--durations-out", str(durations_dir),
+            "--result-json", str(write_result),
+        )
+        self.assertEqual(code2, 1, output2)
+        data2 = json.loads(write_result.read_text(encoding="utf-8"))
+        self.assertEqual(data2["exit"], 1)
+        self.assertEqual(data2["modules"][self.label("test_pass_only")]["status"], "ok")
+        self.assertTrue(any("Test runner error:" in err for err in data2["run_errors"]), data2)
+
+        # Fallback safeguard in write_result_json when exit is non-zero and all modules are ok.
+        fallback_path = self.root / "fallback.json"
+        runner.write_result_json(
+            str(fallback_path), 1,
+            [{"name": "test_pass_only", "tests": 1, "timed_out": False, "crashed": False,
+              "returncode": 0, "seconds": 0.1,
+              "counts": {"failures": 0, "errors": 0, "skipped": 0, "unexpected successes": 0}}],
+            {"test_pass_only": "test/test_pass_only.py"},
+        )
+        fallback = json.loads(fallback_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(fallback["run_errors"]), 1)
 
 
 if __name__ == "__main__":

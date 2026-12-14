@@ -12,7 +12,8 @@
 #   python-tests        selects test modules via scripts/affected.py (using
 #                       local/test_impact.json when present) and runs them
 #                       with ./run-tests.sh --only-from (exporting
-#                       MYFLAMES_CHECK_FAST_ACTIVE=1). When full_python is
+#                       MYFLAMES_CHECK_FAST_ACTIVE=1 and MYFLAMES_LIVE_DOCKER=0
+#                       unless already set). When full_python is
 #                       true, runs only name-matched modules (test/test_<m>.py
 #                       for changed myflames/<m>.py and changed test/test_*.py
 #                       that exist), prints a NOTE pointing to ./run-tests.sh,
@@ -185,7 +186,7 @@ print(reason)
       if [ "$py_full" = "true" ]; then
         printf '%s\n' "NOTE python-tests: the change reaches the full Python suite ($py_reason); run ./run-tests.sh before handback"
         if [ -s "$tmp/name-matched" ]; then
-          if MYFLAMES_CHECK_FAST_ACTIVE=1 ./run-tests.sh --only-from "$tmp/name-matched"; then
+          if MYFLAMES_CHECK_FAST_ACTIVE=1 MYFLAMES_LIVE_DOCKER="${MYFLAMES_LIVE_DOCKER:-0}" ./run-tests.sh --only-from "$tmp/name-matched"; then
             echo "PASS python-tests ($matched_count name-matched modules)"
           else
             echo "FAIL python-tests"
@@ -195,7 +196,7 @@ print(reason)
           echo "SKIP python-tests (no name-matched modules)"
         fi
       elif [ -s "$tmp/selected" ]; then
-        if MYFLAMES_CHECK_FAST_ACTIVE=1 ./run-tests.sh --only-from "$tmp/selected"; then
+        if MYFLAMES_CHECK_FAST_ACTIVE=1 MYFLAMES_LIVE_DOCKER="${MYFLAMES_LIVE_DOCKER:-0}" ./run-tests.sh --only-from "$tmp/selected"; then
           echo "PASS python-tests ($py_count modules)"
         else
           echo "FAIL python-tests"

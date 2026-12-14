@@ -14247,7 +14247,13 @@ Rules evaluated in order per changed file:
 Runner flags for selected execution: `./run-tests.sh --only-from FILE` (and
 `scripts/run_tests_parallel.py --only-from FILE`) runs only the listed Python
 test modules (`0 test modules selected` and exit 0 when empty) and
-`--result-json PATH` writes per-module results JSON;
+`--result-json PATH` writes per-module results JSON (`version`, `exit`,
+`modules`, and `run_errors`), exiting 1 if writing `--result-json` fails.
+Modules that own unexpected skips when `MYFLAMES_SKIP_BUDGET=1` is set receive
+`status` `"failed"` with `"reason": "unexpected skips"`; run-level failures that
+belong to no module (such as inventory mismatches, runner or `--durations-out`
+write errors, or any other non-zero exit while every module is `"ok"`) are
+recorded in `run_errors`.
 `scripts/run_workspace_suites.mjs --only-from FILE` selects distinct `suite`
 entries (mutually exclusive with `--only` and `--kind live`, still running the
 full `apps/workspace/test/` inventory check first; an empty selection,
@@ -14259,7 +14265,9 @@ or running, and writes an empty receipt accepted by
 `scripts/check_fast.sh [FILE...]` selects Python tests via
 `scripts/affected.py` (`--python-out` and `--json-out`, using
 `local/test_impact.json` when present) and executes them with
-`./run-tests.sh --only-from`; when `affected.py` reports a full Python
+`./run-tests.sh --only-from`, exporting `MYFLAMES_CHECK_FAST_ACTIVE=1` and
+`MYFLAMES_LIVE_DOCKER=0` (unless `MYFLAMES_LIVE_DOCKER` is already set by the
+caller); when `affected.py` reports a full Python
 selection, it runs only the name-matched modules and prints a `NOTE` pointing
 to `./run-tests.sh`.
 
@@ -14324,7 +14332,10 @@ receipts), pull requests run `./.github/actions/selection` and
 `shadow_misses.py` summarizes in `$GITHUB_STEP_SUMMARY` any failing Python test
 module or failed/timed-out workspace suite that the selection would have left
 out and emits `::warning title=Selection miss::<name>` annotations (`--strict`
-exits 1 on misses).
+exits 1 on misses). Each `run_errors` entry in Python results is treated as a
+miss when `full_python` is false (reported as `run-level failure: <text>` in
+the summary and as one sanitized `::warning title=Selection miss::` annotation),
+and printed as a plain `run-level failure: <text>` failure line otherwise.
 
 Selection becomes the pull-request default only after 20 consecutive pull
 requests with no selection miss; pushes to `master`, nightly runs and releases

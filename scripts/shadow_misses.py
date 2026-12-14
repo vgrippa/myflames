@@ -129,11 +129,20 @@ def load_python_results(path: Path) -> Dict[str, Any]:
         if sec is not None:
             recorded_seconds += sec
 
+    raw_run_errors = data.get("run_errors")
+    if raw_run_errors is None:
+        run_errors: List[str] = []
+    elif isinstance(raw_run_errors, list) and all(isinstance(item, str) for item in raw_run_errors):
+        run_errors = list(raw_run_errors)
+    else:
+        raise InputError("Expected list of strings for 'run_errors' in python results (%s)" % path)
+
     failed.sort()
     return {
         "ran": len(modules),
         "failed": failed,
         "recorded_seconds": recorded_seconds,
+        "run_errors": run_errors,
     }
 
 
@@ -184,6 +193,8 @@ def compute_misses(
     if py_results is not None and not selection["full_python"]:
         selected = selection["python"]
         py_misses = [name for name in py_results["failed"] if name not in selected]
+        for err in py_results.get("run_errors", []):
+            py_misses.append("run-level failure: %s" % err)
 
     suite_misses: List[str] = []
     if suite_results is not None and not selection["full_suites"]:
@@ -223,10 +234,11 @@ def render_report(
 
     if py_results is not None:
         selected_label = "full" if selection["full_python"] else str(len(selection["python"]))
+        py_failed_count = len(py_results["failed"]) + len(py_results.get("run_errors", []))
         row = "| Python | %s | %d | %d | %d |" % (
             selected_label,
             py_results["ran"],
-            len(py_results["failed"]),
+            py_failed_count,
             len(py_misses),
         )
         if has_estimate:
@@ -261,6 +273,11 @@ def render_report(
             lines.append("- %s" % _sanitize_markdown_code(name))
     else:
         lines.append("No selection misses.")
+
+    if py_results is not None and selection["full_python"] and py_results.get("run_errors"):
+        lines.append("")
+        for err in py_results["run_errors"]:
+            lines.append("run-level failure: %s" % sanitize_name(err))
 
     return "\n".join(lines)
 
