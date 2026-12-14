@@ -8,10 +8,17 @@
 # changed against `git merge-base HEAD origin/master` plus staged, unstaged
 # and untracked files are checked. With neither, print usage and exit 2.
 #
-# Steps (each prints one PASS/FAIL line, details on the lines above it):
+# Steps (each prints one PASS/FAIL/SKIP line, details on the lines above it):
 #   python-tests        selects test modules via scripts/affected.py (using
 #                       local/test_impact.json when present) and runs them
-#                       with ./run-tests.sh --only-from.
+#                       with ./run-tests.sh --only-from (exporting
+#                       MYFLAMES_CHECK_FAST_ACTIVE=1). When full_python is
+#                       true, runs only name-matched modules (test/test_<m>.py
+#                       for changed myflames/<m>.py and changed test/test_*.py
+#                       that exist), prints a NOTE pointing to ./run-tests.sh,
+#                       and skips when none match. When
+#                       MYFLAMES_CHECK_FAST_ACTIVE is already set, skips
+#                       python-tests to prevent nested recursion.
 #   typescript          tsc --noEmit -p . in apps/workspace when anything
 #                       under apps/workspace/src or apps/workspace/test
 #                       changed (skipped with a message when node_modules
@@ -89,7 +96,7 @@ trap 'rm -rf "$tmp"' EXIT
 
 # --- python-tests --------------------------------------------------------
 run_affected() {
-  set -- scripts/affected.py --python-out "$tmp/selected" --github-output "$tmp/affected-gh"
+  set -- scripts/affected.py --python-out "$tmp/selected" --github-output "$tmp/affected-gh" --json-out "$tmp/affected.json"
   if [ "$has_args" -eq 1 ]; then
     set -- "$@" --files-from "$tmp/files-from"
   fi
@@ -99,7 +106,9 @@ run_affected() {
   python3 "$@" > "$tmp/affected-out" 2> "$tmp/affected-err"
 }
 
-if command -v python3 >/dev/null 2>&1; then
+if [ -n "${MYFLAMES_CHECK_FAST_ACTIVE:-}" ]; then
+  echo "SKIP python-tests (nested check_fast run)"
+elif command -v python3 >/dev/null 2>&1; then
   if [ "$has_args" -eq 1 ]; then
     : > "$tmp/files-from"
     for f in "$@"; do
@@ -115,29 +124,89 @@ if command -v python3 >/dev/null 2>&1; then
   fi
   : > "$tmp/affected-gh"
   if run_affected; then
-    py_count=0
-    py_full="false"
-    while IFS='=' read -r k v; do
-      case "$k" in
-        python_count) py_count=$v ;;
-        full_python) py_full=$v ;;
-      esac
-    done < "$tmp/affected-gh"
-    if [ "$py_full" = "true" ]; then
-      py_scope="full"
-    else
-      py_scope="partial"
-    fi
-    echo "python-tests selection: $py_count modules ($py_scope)"
-    if [ -s "$tmp/selected" ]; then
-      if ./run-tests.sh --only-from "$tmp/selected"; then
-        echo "PASS python-tests ($py_count modules)"
+    if python3 -I -c '
+import json, os, sys
+
+with open(sys.argv[1], encoding="utf-8") as fh:
+    data = json.load(fh)
+root = sys.argv[2]
+out_path = sys.argv[3]
+full_python = bool(data.get("full_python"))
+py_items = data.get("python") or []
+reason = "full selection"
+if py_items:
+    reasons = py_items[0].get("reasons") or []
+    if reasons and reasons[0]:
+        reason = str(reasons[0]).replace("\r", " ").replace("\n", " ")
+matched = []
+if full_python:
+    seen = set()
+    for raw in data.get("changed") or []:
+        if not isinstance(raw, str):
+            continue
+        rel = raw.replace("\\", "/")
+        while rel.startswith("./"):
+            rel = rel[2:]
+        cand = None
+        if rel.startswith("myflames/") and rel.endswith(".py") and "/" not in rel[9:]:
+            mod = rel[9:-3]
+            if mod:
+                cand = "test/test_" + mod + ".py"
+        elif rel.startswith("test/test_") and rel.endswith(".py") and "/" not in rel[5:]:
+            cand = rel
+        if cand and cand not in seen and os.path.isfile(os.path.join(root, cand)):
+            seen.add(cand)
+            matched.append(cand)
+    matched.sort()
+with open(out_path, "w", encoding="utf-8") as out:
+    if matched:
+        out.write("\n".join(matched) + "\n")
+print("true" if full_python else "false")
+print(len(py_items))
+print(len(matched))
+print(reason)
+' "$tmp/affected.json" "$ROOT" "$tmp/name-matched" > "$tmp/py-meta"; then
+      py_full="false"
+      py_count=0
+      matched_count=0
+      py_reason="full selection"
+      {
+        IFS= read -r py_full
+        IFS= read -r py_count
+        IFS= read -r matched_count
+        IFS= read -r py_reason
+      } < "$tmp/py-meta"
+      if [ "$py_full" = "true" ]; then
+        py_scope="full"
       else
-        echo "FAIL python-tests"
-        mark_failed python-tests
+        py_scope="partial"
+      fi
+      echo "python-tests selection: $py_count modules ($py_scope)"
+      if [ "$py_full" = "true" ]; then
+        printf '%s\n' "NOTE python-tests: the change reaches the full Python suite ($py_reason); run ./run-tests.sh before handback"
+        if [ -s "$tmp/name-matched" ]; then
+          if MYFLAMES_CHECK_FAST_ACTIVE=1 ./run-tests.sh --only-from "$tmp/name-matched"; then
+            echo "PASS python-tests ($matched_count name-matched modules)"
+          else
+            echo "FAIL python-tests"
+            mark_failed python-tests
+          fi
+        else
+          echo "SKIP python-tests (no name-matched modules)"
+        fi
+      elif [ -s "$tmp/selected" ]; then
+        if MYFLAMES_CHECK_FAST_ACTIVE=1 ./run-tests.sh --only-from "$tmp/selected"; then
+          echo "PASS python-tests ($py_count modules)"
+        else
+          echo "FAIL python-tests"
+          mark_failed python-tests
+        fi
+      else
+        echo "PASS python-tests (no test modules to run)"
       fi
     else
-      echo "PASS python-tests (no test modules to run)"
+      echo "FAIL python-tests"
+      mark_failed python-tests
     fi
   else
     if [ -s "$tmp/affected-err" ]; then

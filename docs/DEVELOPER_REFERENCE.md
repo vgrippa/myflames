@@ -13915,10 +13915,20 @@ files changed against `git merge-base HEAD origin/master` plus staged,
 unstaged and untracked files; with neither it prints usage and exits 2. Each
 step reports `PASS`, `FAIL` or `SKIP` lines (per file for shell and workflow
 files; `workflow-yaml` is silent when no workflow changed): `python-tests` runs
-`scripts/affected.py` (passing `--files-from` for explicit file arguments and
+`scripts/affected.py` (`--python-out`, `--github-output` and `--json-out`,
+passing `--files-from` for explicit file arguments and
 `--impact local/test_impact.json` when present) and runs the selected modules
-with `./run-tests.sh --only-from`. `typescript` runs `tsc --noEmit -p .` in
-`apps/workspace` when its
+with `./run-tests.sh --only-from` when `full_python` is false. When
+`affected.py` reports `full_python: true`, `check_fast.sh` prints
+`NOTE python-tests: the change reaches the full Python suite (<first reason>); run ./run-tests.sh before handback`
+and runs only the name-matched modules (`test/test_<m>.py` for each changed
+`myflames/<m>.py` whose test file exists, plus each changed `test/test_*.py`
+that exists), printing `SKIP python-tests (no name-matched modules)` without
+failing when none match. `check_fast.sh` exports `MYFLAMES_CHECK_FAST_ACTIVE=1`
+to `./run-tests.sh`, and when `MYFLAMES_CHECK_FAST_ACTIVE` is already set on
+start it prints `SKIP python-tests (nested check_fast run)` and skips only
+`python-tests` while running the remaining steps. `typescript` runs
+`tsc --noEmit -p .` in `apps/workspace` when its
 source or test files changed (skipped with a message when `node_modules` or
 `tsc` is missing). `shell` runs `sh -n` on each changed shell script.
 `workflow-yaml` parses each changed workflow file (skipped with a message
@@ -14080,9 +14090,11 @@ binary to spawn ("mysql client needed for the consent canary"); with
 
 ### Module map and test selection
 
-Pull requests select and run the tests of the modules a change touched and of
-the modules that depend on them; pushes to `master`, nightly runs and releases
-continue to run every test and suite, and the release process is unchanged.
+Once shadow mode ends (see "CI shadow mode" below), pull requests select and
+run the tests of the modules a change touched and of the modules that depend on
+them; until then they run every test and suite and only report what the
+selection would have skipped. Pushes to `master`, nightly runs and releases
+always run every test and suite, and the release process is unchanged.
 Every new source file under `myflames/` or `apps/workspace/src/`, every new
 `test/test_*.py` test module and every new `suite` or `live` entry in
 `scripts/workspace-suites.json` must be assigned to a module in
@@ -14239,8 +14251,11 @@ full `apps/workspace/test/` inventory check first). In
 `scripts/run_tests_parallel.py`, `--only-from`, `--result-json` and
 `--impact-out` require parallel mode (not `JOBS=1`). Locally,
 `scripts/check_fast.sh [FILE...]` selects Python tests via
-`scripts/affected.py --python-out` (using `local/test_impact.json` when
-present) and executes them with `./run-tests.sh --only-from`.
+`scripts/affected.py` (`--python-out` and `--json-out`, using
+`local/test_impact.json` when present) and executes them with
+`./run-tests.sh --only-from`; when `affected.py` reports a full Python
+selection, it runs only the name-matched modules and prints a `NOTE` pointing
+to `./run-tests.sh`.
 
 #### Impact map
 
