@@ -14340,11 +14340,15 @@ Python process imports or executes functions from. When `scripts/impact` is on
 `PYTHONPATH` with `MYFLAMES_IMPACT_OUT` (output directory) and
 `MYFLAMES_IMPACT_LABEL` (such as `test/test_x.py` or `locks.mjs`), it installs
 a `sys.monitoring` `PY_START` hook (Python 3.12+; no-op below 3.12 or when the
-variables are unset; never raises) and appends version 2 lines to
-`<dir>/<label with / replaced by __>~<pid>.txt`: `e <path>` when a function
-code object (`co_flags & CO_NEWLOCALS`) starts and `i <path>` when a module
-or class body (without `CO_NEWLOCALS`) starts, at most once per kind per
-process.
+variables are unset; never raises). When opening a new record file
+`<dir>/<label with / replaced by __ and chars outside [A-Za-z0-9._-] replaced by _>~<pid>.txt`
+(mode `0o600`, opened with `O_NOFOLLOW`, `O_NONBLOCK` and regular-file `fstat`
+checks), it writes a first line `# label <label>` where `<label>` is
+`MYFLAMES_IMPACT_LABEL` with every character below `0x20`, `0x7F`, `U+0085`,
+`U+2028` and `U+2029` replaced by `?`, then appends version 2 lines: `e <path>`
+when a function code object (`co_flags & CO_NEWLOCALS`) starts and `i <path>`
+when a module or class body (without `CO_NEWLOCALS`) starts, at most once per
+kind per process.
 
 Both `./run-tests.sh --impact-out DIR` (`scripts/run_tests_parallel.py`) and
 `scripts/run_workspace_suites.mjs --impact-out DIR` configure those variables
@@ -14353,7 +14357,11 @@ the suites). `python3 scripts/impact_map.py build DIR -o FILE [--commit SHA]
 [--python-results FILE] [--suite-receipts DIR]` recursively merges the
 per-process trace files into a version-2 JSON map (`version`, `commit`,
 `generated`, `python` for `test/` labels, `suites` for `.mjs` labels, and
-`dropped` with `python` and `suites` lists). Each kept label maps to
+`dropped` with `python` and `suites` lists). It reads the label from a
+first-line `# label <value>` header when present and non-empty after stripping,
+falling back to filename decoding (`__` to `/`) for version-1 and earlier
+version-2 files; any line starting with `#` is ignored silently and never
+treated as a path. Each kept label maps to
 `{"executed": [...], "imported": [...]}` with sorted, unique paths; version-1
 record lines without a kind letter still merge as `e`, and empty record files
 for a passing label produce empty lists. When `--python-results` (the JSON from

@@ -66,7 +66,7 @@ class HookTests(unittest.TestCase):
         self.assertRegex(files[0].name, r"^test__test_demo\.py~\d+\.txt$")
         self.assertEqual(
             files[0].read_text(encoding="utf-8").splitlines(),
-            ["i myflames/inside.py", "e myflames/inside.py"],
+            ["# label test/test_demo.py", "i myflames/inside.py", "e myflames/inside.py"],
         )
 
     @unittest.skipUnless(MODERN, "needs sys.monitoring (Python 3.12+)")
@@ -79,7 +79,7 @@ class HookTests(unittest.TestCase):
             importlib.reload(inside)
         """)
         lines = self.records()[0].read_text(encoding="utf-8").splitlines()
-        self.assertEqual(lines, ["i myflames/inside.py", "e myflames/inside.py"])
+        self.assertEqual(lines, ["# label test/test_demo.py", "i myflames/inside.py", "e myflames/inside.py"])
 
     @unittest.skipUnless(MODERN, "needs sys.monitoring (Python 3.12+)")
     def test_dotdot_and_relative_import_paths_are_normalized(self):
@@ -92,7 +92,7 @@ class HookTests(unittest.TestCase):
         """)
         self.assertEqual(
             self.records()[0].read_text(encoding="utf-8").splitlines(),
-            ["i myflames/inside.py", "e myflames/inside.py"],
+            ["# label test/test_demo.py", "i myflames/inside.py", "e myflames/inside.py"],
         )
 
     def test_no_op_without_the_environment(self):
@@ -125,7 +125,7 @@ class HookTests(unittest.TestCase):
         self.assertEqual(len(files), 1, files)
         self.assertEqual(
             files[0].read_text(encoding="utf-8").splitlines(),
-            ["i myflames/imported_only.py"],
+            ["# label test/test_demo.py", "i myflames/imported_only.py"],
         )
 
         # Calling a function in inside.py while only reading constants from
@@ -142,6 +142,7 @@ class HookTests(unittest.TestCase):
         self.assertEqual(
             set(files[0].read_text(encoding="utf-8").splitlines()),
             {
+                "# label test/test_demo.py",
                 "i myflames/imported_only.py",
                 "i myflames/inside.py",
                 "e myflames/inside.py",
@@ -158,7 +159,7 @@ class HookTests(unittest.TestCase):
         self.assertEqual(len(files), 1, files)
         self.assertEqual(
             files[0].read_text(encoding="utf-8").splitlines(),
-            ["i myflames/imported_only.py", "e myflames/imported_only.py"],
+            ["# label test/test_demo.py", "i myflames/imported_only.py", "e myflames/imported_only.py"],
         )
 
     @unittest.skipUnless(MODERN, "needs sys.monitoring (Python 3.12+)")
@@ -181,7 +182,7 @@ class HookTests(unittest.TestCase):
         self.assertEqual(len(files), 1, files)
         self.assertEqual(
             files[0].read_text(encoding="utf-8").splitlines(),
-            ["i myflames/class_only.py"],
+            ["# label test/test_demo.py", "i myflames/class_only.py"],
         )
 
     @unittest.skipUnless(MODERN and hasattr(os, "fork"), "needs sys.monitoring and fork")
@@ -207,8 +208,8 @@ class HookTests(unittest.TestCase):
         self.assertEqual(
             contents,
             [
-                ["i myflames/child_only.py", "e myflames/child_only.py"],
-                ["i myflames/inside.py", "e myflames/inside.py"],
+                ["# label test/test_demo.py", "i myflames/child_only.py", "e myflames/child_only.py"],
+                ["# label test/test_demo.py", "i myflames/inside.py", "e myflames/inside.py"],
             ],
         )
 
@@ -302,12 +303,82 @@ class HookTests(unittest.TestCase):
         self.assertRegex(record_file.name, r"^\.\.__escape_dir_sub~\d+\.txt$")
         self.assertEqual(
             record_file.read_text(encoding="utf-8").splitlines(),
-            ["i myflames/inside.py", "e myflames/inside.py"],
+            ["# label ../escape:dir\\sub", "i myflames/inside.py", "e myflames/inside.py"],
         )
         after_parent = set(os.listdir(str(self.out.parent)))
         self.assertEqual(after_parent - before_parent, {self.out.name})
         if os.name != "nt":
             self.assertEqual(stat.S_IMODE(record_file.stat().st_mode), 0o600)
+
+    @unittest.skipUnless(MODERN, "needs sys.monitoring (Python 3.12+)")
+    def test_double_underscore_label_survives_record_and_map(self):
+        (self.repo / "myflames" / "other_mod.py").write_text("def g():\n    return 2\n", encoding="utf-8")
+        self.run_python("""
+            import myflames.inside as inside
+            assert inside.f() == 1
+        """, label="test/test_a__b.py")
+        self.run_python("""
+            import myflames.other_mod as other_mod
+            assert other_mod.g() == 2
+        """, label="test/test_a/b.py")
+        files = self.records()
+        self.assertEqual(len(files), 2, files)
+        for path in files:
+            self.assertRegex(path.name, r"^test__test_a__b\.py~\d+\.txt$")
+        mapped = impact_map.build(str(self.out))
+        self.assertEqual(mapped["python"], {
+            "test/test_a__b.py": {
+                "executed": ["myflames/inside.py"],
+                "imported": ["myflames/inside.py"],
+            },
+            "test/test_a/b.py": {
+                "executed": ["myflames/other_mod.py"],
+                "imported": ["myflames/other_mod.py"],
+            },
+        })
+
+    @unittest.skipUnless(MODERN, "needs sys.monitoring (Python 3.12+)")
+    def test_newline_and_control_chars_in_label_written_with_question_mark_and_map(self):
+        self.run_python("""
+            import myflames.inside as inside
+            assert inside.f() == 1
+        """, label="test/test_line\nbreak.py")
+        files = self.records()
+        self.assertEqual(len(files), 1, files)
+        self.assertEqual(
+            files[0].read_text(encoding="utf-8").splitlines(),
+            ["# label test/test_line?break.py", "i myflames/inside.py", "e myflames/inside.py"],
+        )
+        mapped = impact_map.build(str(self.out))
+        self.assertEqual(mapped["python"], {
+            "test/test_line?break.py": {
+                "executed": ["myflames/inside.py"],
+                "imported": ["myflames/inside.py"],
+            },
+        })
+
+        self.out = Path(self.temporary.name) / "out_ctrl"
+        bad_chars = "\x01\x09\x0a\x0d\x1f\x7f\x85\u2028\u2029"
+        self.run_python("""
+            import myflames.inside as inside
+            assert inside.f() == 1
+        """, label="test/test_café_%send.py" % bad_chars)
+        ctrl_files = self.records()
+        self.assertEqual(len(ctrl_files), 1, ctrl_files)
+        expected_label = "test/test_café_%send.py" % ("?" * len(bad_chars))
+        self.assertEqual(
+            ctrl_files[0].read_text(encoding="utf-8").splitlines(),
+            ["# label " + expected_label, "i myflames/inside.py", "e myflames/inside.py"],
+        )
+        self.assertEqual(
+            impact_map.build(str(self.out))["python"],
+            {expected_label: {"executed": ["myflames/inside.py"], "imported": ["myflames/inside.py"]}},
+        )
+
+        hook_spec = importlib.util.spec_from_file_location("impact_hook_helper", str(HOOK))
+        hook_mod = importlib.util.module_from_spec(hook_spec)
+        hook_spec.loader.exec_module(hook_mod)
+        self.assertEqual(hook_mod._header_label("a\x00b\x1fc\x7fd\x85e\u2028f\u2029g"), "a?b?c?d?e?f?g")
 
 
 class MapTests(unittest.TestCase):
@@ -467,14 +538,66 @@ class MapTests(unittest.TestCase):
         empty_receipts = self.directory / "empty-receipts"
         empty_receipts.mkdir()
         process = subprocess.run(
-            [sys.executable, str(MAP), "build", str(self.directory), "-o", str(self.directory / "o.json"),
-             "--suite-receipts", str(empty_receipts)],
+            [sys.executable, str(MAP), "build", str(self.directory), "-o", str(self.directory / "o.json"), "--suite-receipts", str(empty_receipts)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
         self.assertEqual(process.returncode, 2)
         process = subprocess.run(
             [sys.executable, str(MAP), "build", str(self.directory / "nope"), "-o", str(self.directory / "o.json")],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
         self.assertEqual(process.returncode, 2)
+
+    def test_header_label_overrides_filename_and_fallback_handles_legacy_and_empty_headers(self):
+        self.write("test__test_a__b.py~1.txt", "# label test/test_a__b.py\ni myflames/a.py\ne myflames/a.py\n")
+        self.write("opaque~2.txt", "# label suite__one.mjs\ni myflames/ui.py\n")
+        self.write("test__test_no_hdr_v2.py~3.txt", "i myflames/b.py\ne myflames/b.py\n")
+        self.write("test__test_no_hdr_v1.py~4.txt", "myflames/c.py\n")
+        self.write("test__test_empty_hdr.py~5.txt", "# label   \ne myflames/d.py\n")
+        self.write("test__test_bare_hdr.py~6.txt", "# label\ne myflames/e.py\n")
+        self.write("test__test_blank_first.py~7.txt", "\n# label test/wrong.py\ne myflames/f.py\n")
+        self.write("test__test_late_hdr.py~8.txt", "i myflames/g.py\n# label test/wrong.py\n")
+        data = impact_map.build(str(self.directory))
+        self.assertEqual(data["python"], {
+            "test/test_a__b.py": {"executed": ["myflames/a.py"], "imported": ["myflames/a.py"]},
+            "test/test_bare_hdr.py": {"executed": ["myflames/e.py"], "imported": []},
+            "test/test_blank_first.py": {"executed": ["myflames/f.py"], "imported": []},
+            "test/test_empty_hdr.py": {"executed": ["myflames/d.py"], "imported": []},
+            "test/test_late_hdr.py": {"executed": [], "imported": ["myflames/g.py"]},
+            "test/test_no_hdr_v1.py": {"executed": ["myflames/c.py"], "imported": []},
+            "test/test_no_hdr_v2.py": {"executed": ["myflames/b.py"], "imported": ["myflames/b.py"]},
+        })
+        self.assertEqual(data["suites"], {
+            "suite__one.mjs": {"executed": [], "imported": ["myflames/ui.py"]},
+        })
+
+    def test_hash_lines_never_become_paths_and_emit_no_warnings(self):
+        self.write(
+            "test__test_a__b.py~10.txt",
+            "# label test/test_a__b.py\n"
+            "# header comment\n"
+            "#nospace\n"
+            "#\n"
+            "  # indented comment\n"
+            "# label test/should_not_override.py\n"
+            "i myflames/a.py\n"
+            "e myflames/b.py\n",
+        )
+        for line in ("#", "#nospace", "# comment", "# label test/x.py"):
+            self.assertIsNone(impact_map._parse_record_line(line))
+        output = self.directory / "map.json"
+        process = subprocess.run(
+            [sys.executable, str(MAP), "build", str(self.directory), "-o", str(output)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+        self.assertEqual(process.returncode, 0, process.stderr.decode())
+        data = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(data["python"], {
+            "test/test_a__b.py": {
+                "executed": ["myflames/b.py"],
+                "imported": ["myflames/a.py"],
+            },
+        })
+        stderr = process.stderr.decode()
+        self.assertNotIn("malformed", stderr)
+        self.assertNotIn("#", stderr)
 
 
 if __name__ == "__main__":

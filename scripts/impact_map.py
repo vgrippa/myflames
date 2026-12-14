@@ -4,10 +4,14 @@
     python3 scripts/impact_map.py build <dir> -o <out.json> [--commit SHA]
         [--python-results FILE] [--suite-receipts DIR]
 
-Each record file is named <label with / replaced by __>~<pid>.txt and holds
-version 2 lines ("e <path>" or "i <path>", or version 1 "<path>" treated as
-"e") written by scripts/impact/sitecustomize.py. Labels that start with test/
-are Python test modules; labels that end with .mjs are browser suites.
+Each record file is named <sanitized label>~<pid>.txt and holds optional header
+lines starting with "#" followed by version 2 lines ("e <path>" or "i <path>",
+or version 1 "<path>" treated as "e") written by
+scripts/impact/sitecustomize.py. When the first line is "# label <value>" and
+the stripped value is non-empty, that value is the label; otherwise the label
+is decoded from the filename (version 1 and earlier version 2 files). Other "#"
+lines are ignored silently and never become paths. Labels that start with
+test/ are Python test modules; labels that end with .mjs are browser suites.
 """
 import argparse
 import json
@@ -17,6 +21,7 @@ import time
 
 
 PASSING_SUITE_STATUSES = frozenset(("passed", "flaky", "quarantined-passed"))
+_LABEL_HEADER = "# label "
 
 
 class InputError(Exception):
@@ -26,6 +31,15 @@ class InputError(Exception):
 def label_of(filename):
     stem = filename[:-4] if filename.endswith(".txt") else filename
     return stem.rsplit("~", 1)[0].replace("__", "/")
+
+
+def _record_label(raw_lines, filename):
+    """Return the record's label from a '# label <value>' first line or filename."""
+    if raw_lines and raw_lines[0].startswith(_LABEL_HEADER):
+        value = raw_lines[0][len(_LABEL_HEADER):].strip()
+        if value:
+            return value
+    return label_of(filename)
 
 
 def _read_json_object(path, description):
@@ -90,6 +104,8 @@ def load_passing_suites(directory):
 
 
 def _parse_record_line(line):
+    if line.startswith("#"):
+        return None
     if line.startswith("e "):
         path = line[2:].strip()
         return ("e", path) if path else None
@@ -136,7 +152,14 @@ def build(directory, commit=None, python_results=None, suite_receipts=None):
         for filename in sorted(filenames):
             if not filename.endswith(".txt") or "~" not in filename:
                 continue
-            label = label_of(filename)
+            filepath = os.path.join(dirpath, filename)
+            try:
+                with open(filepath, encoding="utf-8") as handle:
+                    raw_lines = [line.rstrip("\r\n") for line in handle]
+            except (OSError, UnicodeDecodeError) as exc:
+                print("impact_map: ignoring unreadable %s: %s" % (filename, exc), file=sys.stderr)
+                continue
+            label = _record_label(raw_lines, filename)
             if label.startswith("test/"):
                 target = python
             elif label.endswith(".mjs"):
@@ -144,15 +167,11 @@ def build(directory, commit=None, python_results=None, suite_receipts=None):
             else:
                 print("impact_map: skipping unrecognized label %r (%s)" % (label, filename), file=sys.stderr)
                 continue
-            filepath = os.path.join(dirpath, filename)
-            try:
-                with open(filepath, encoding="utf-8") as handle:
-                    lines = [line.strip() for line in handle if line.strip()]
-            except (OSError, UnicodeDecodeError) as exc:
-                print("impact_map: ignoring unreadable %s: %s" % (filename, exc), file=sys.stderr)
-                continue
             entry = target.setdefault(label, {"e": set(), "i": set()})
-            for line in lines:
+            for raw_line in raw_lines:
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
                 parsed = _parse_record_line(line)
                 if parsed is None:
                     print("impact_map: ignoring malformed line in %s: %r" % (filename, line), file=sys.stderr)
