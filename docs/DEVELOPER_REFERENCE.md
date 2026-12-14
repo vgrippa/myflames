@@ -69,6 +69,7 @@ This is the detailed contract per feature; [AGENTS.md](../AGENTS.md) has the rul
   - [File transfer: SSH connections and SFTP](#file-transfer-ssh-connections-and-sftp)
     - [Remote management](#remote-management)
   - [Test runner and CI](#test-runner-and-ci)
+  - [Module map and test selection](#module-map-and-test-selection)
   - [MySQL Fixtures](#mysql-fixtures)
   - [MariaDB Fixtures](#mariadb-fixtures)
 - [Visual Explain (merged Diagram / Workbench)](#visual-explain-merged-diagram--workbench)
@@ -13462,7 +13463,11 @@ they explain discovered-but-not-run tests. A module that ran zero or more
 than once, a worker missing from the inventory, a differing discovery count,
 or a discovered test that never ran without a fixture skip fails the run as
 an INVENTORY MISMATCH; tests a package's `__init__` or `load_tests` hook
-supplies cannot be isolated per file and require `JOBS=1`.
+supplies cannot be isolated per file and require `JOBS=1`. Parallel runs
+(not `JOBS=1`) also accept `--only-from FILE` (one test path per line; exits 0
+with `0 test modules selected` when empty), `--result-json PATH` and
+`--impact-out DIR`; see
+[Module map and test selection](#module-map-and-test-selection).
 
 **Workspace browser suites.** `npm run test:suites` in `apps/workspace`
 calls `scripts/run_workspace_suites.mjs` (Node 22 built-ins only). Local
@@ -13560,7 +13565,11 @@ Pass runner flags after npm's `--`, for example
   duration file. Equal-weight shards prefer fewer entries before their
   index, including when recorded durations are zero. `--only a.mjs,b.mjs`
   selects distinct `suite` entries before sharding, rejects other kinds or
-  unknown names, and cannot be combined with `--kind live`.
+  unknown names, and cannot be combined with `--kind live`. `--only-from FILE`
+  reads distinct `suite` file names from a file (one per line, `#` comments
+  ignored; mutually exclusive with `--only` and `--kind live`), and
+  `--impact-out DIR` records the `myflames/` files each suite executes
+  ([Module map and test selection](#module-map-and-test-selection)).
 - `--list` validates the inventory and prints selected file names in their
   execution order, then exits 0 without building, running, or writing
   artifacts. An execution with an empty selection, including an empty
@@ -13905,10 +13914,11 @@ named files (paths relative to the repository root), or without arguments the
 files changed against `git merge-base HEAD origin/master` plus staged,
 unstaged and untracked files; with neither it prints usage and exits 2. Each
 step reports `PASS`, `FAIL` or `SKIP` lines (per file for shell and workflow
-files; `workflow-yaml` is silent when no workflow changed): `python-tests` runs `test/test_<m>.py` for each changed
-`myflames/<m>.py`, plus each changed test module itself, each in a throwaway
-HOME with the vault backend and `MYFLAMES_LIVE_DOCKER=0`, up to four at a
-time. `typescript` runs `tsc --noEmit -p .` in `apps/workspace` when its
+files; `workflow-yaml` is silent when no workflow changed): `python-tests` runs
+`scripts/affected.py` (passing `--files-from` for explicit file arguments and
+`--impact local/test_impact.json` when present) and runs the selected modules
+with `./run-tests.sh --only-from`. `typescript` runs `tsc --noEmit -p .` in
+`apps/workspace` when its
 source or test files changed (skipped with a message when `node_modules` or
 `tsc` is missing). `shell` runs `sh -n` on each changed shell script.
 `workflow-yaml` parses each changed workflow file (skipped with a message
@@ -14067,6 +14077,222 @@ controls repeat the identical setup with the peer in the active topology
 can never pass vacuously. It skips only when the connector has no client
 binary to spawn ("mysql client needed for the consent canary"); with
 `MYFLAMES_REQUIRE_LIVE=1` a missing client fails instead.
+
+### Module map and test selection
+
+Pull requests select and run the tests of the modules a change touched and of
+the modules that depend on them; pushes to `master`, nightly runs and releases
+continue to run every test and suite, and the release process is unchanged.
+Every new source file under `myflames/` or `apps/workspace/src/`, every new
+`test/test_*.py` test module and every new `suite` or `live` entry in
+`scripts/workspace-suites.json` must be assigned to a module in
+`scripts/modules.json` in the same change.
+
+#### Module map
+
+`scripts/modules.json` (format `"version": 1`; loaded and validated by
+`scripts/module_map.py`) partitions the codebase into 35 modules across five
+layers (`layers: ["core", "platform", "feature", "shell", "tooling"]`):
+
+- `core`: pure helpers (labels, TLS, secrets, review tokens, cancellation
+  primitives and sibling utilities under `myflames/`). May import only `core`.
+- `platform`: transport, storage, write safety policy, connection model
+  (`platform`) and the shared front-end kit (`kit`). May import `core` and
+  `platform`.
+- `feature`: one module per product area (such as `plans`, `editor`, `locks`,
+  `health`, `clusters`, `readyset`). May import `core`, `platform`, its own
+  files and the `feature` modules listed in its `depends`. Only `feature`
+  modules may declare `depends`, targets must be other `feature` modules and
+  the `depends` graph must stay acyclic.
+- `shell`: app-shell entry points and top-level layout (`myflames/ui.py`,
+  `myflames/ui_routes.py`, `myflames/backend.py`, `myflames/__main__.py`,
+  `apps/workspace/src/main.tsx`, `apps/workspace/src/Sidebar.tsx`,
+  `apps/workspace/src/Server.tsx`, `apps/workspace/src/styles.ts` and sibling
+  shell files). May import any layer.
+- `tooling`: build, CI and release scripts and their tests (`ci-tooling`,
+  `release-tooling`). Not checked for imports.
+
+Each module entry lists `layer`, `description`, optional `depends` (`feature`
+only), `python` (files under `myflames/`, any extension), `workspace` (files
+under `apps/workspace/src/`), `scripts` (optional), `tests` (`test/test_*.py`)
+and `suites` (`suite` or `live` entry names from
+`scripts/workspace-suites.json`). Every source file under `myflames/` and
+`apps/workspace/src/` has exactly one owner; a test module or suite may be
+listed under multiple modules and means "run this when that module changes".
+Path globs use Python `fnmatch` (`fnmatchcase`) on the repository-relative POSIX
+path (`*` crosses `/`).
+
+Top-level `rules` in `scripts/modules.json` govern repository-wide paths:
+
+- `rules.full_run`: paths whose changes run every Python test and every suite
+  (`.github/*`, `run-tests.sh`, `pyproject.toml`, the test runners and their
+  manifests and duration files, `scripts/modules.json`, the map and selection
+  tooling, test helpers `test/_*.py`, `test/skip_allowlist.txt`, test fixtures
+  `test/fixtures/*` and `test/*.json`, workspace build configuration under
+  `apps/workspace/`, published schemas `docs/schemas/*`, brand images
+  `docs/brand/*` and the desktop app `apps/desktop/*`).
+- `rules.reference`: `*.md`, `docs/*`, `assets/*`, `LICENSE`, `NOTICE`. Changes
+  select the tests and suites whose text names the file or its folder.
+- `rules.no_tests`: `.claude/*`, `.gitignore`, `local/*`. Changes select no
+  tests.
+
+#### Import rules and baseline
+
+`python3 scripts/module_graph.py check` validates `scripts/modules.json`,
+`scripts/module_baseline.json` and cross-module imports. Global options
+(`--root PATH`, `--map PATH`, `--baseline PATH`) are accepted before or after
+any subcommand:
+
+- Python import scanning parses every `myflames/**/*.py` file with `ast.parse`
+  and collects imports anywhere in a file (top-level and function-level
+  imports, absolute `myflames...` imports and relative imports).
+- Workspace import scanning reads `.ts`, `.tsx`, `.js` and `.mjs` files under
+  `apps/workspace/src/` for relative static imports (`import ... from`),
+  type-only imports (`import type ... from`), re-exports (`export ... from`),
+  side-effect imports (`import '...'`), dynamic `import('...')` and literal or
+  array `import.meta.glob(...)`.
+- A violation is a `(importer, imported, kind)` edge formatted as
+  `<importer> -> <imported> [<kind>]`, with `kind` set to `layer` or
+  `undeclared`. Existing violations are recorded in
+  `scripts/module_baseline.json` (`"version": 1`, sorted unique `"violations"`
+  list), which may only shrink.
+- `check` exits 0 when valid and exits 1 on any new violation not in the
+  baseline, on any baseline entry that no longer occurs (remove stale entries
+  with `prune-baseline`), on an unsorted or duplicated baseline or on any
+  file under `myflames/` or `apps/workspace/src/`, any `test/test_*.py` module
+  or any `suite`/`live` entry in `scripts/workspace-suites.json` that has no
+  module (usage and unreadable/invalid JSON errors exit 2).
+
+Additional `scripts/module_graph.py` subcommands:
+
+- `report [--json]`: reports per-module file counts, cross-module edges,
+  cross-module file import cycles, top 15 files by fan-in and fan-out,
+  violations by kind and module pair, unmapped files and parse/read errors.
+- `owner PATH...`: prints the owning module (or `unmapped`) for each path.
+- `suggest-depends [--write]`: computes an acyclic `feature`-to-`feature`
+  `depends` graph and lists skipped cyclic edges; `--write` updates
+  `scripts/modules.json`.
+- `prune-baseline`: removes baseline entries that no longer occur and rewrites
+  `scripts/module_baseline.json` sorted and deduplicated.
+- `init-baseline [--force]`: writes all current violations to
+  `scripts/module_baseline.json` (`--force` overwrites an existing file).
+
+To fix a violation, move the shared code down a layer (`core` or `platform`) or
+declare the dependency in `depends` while keeping the `depends` graph acyclic;
+never add entries to `scripts/module_baseline.json` by hand.
+
+#### Test selection
+
+`python3 scripts/affected.py` computes affected Python test modules
+(`test/test_*.py`), workspace `suite` entries and `live` suite entries. By
+default it takes the union of `git diff --name-only --no-renames <base>...HEAD`,
+staged changes (`--cached`), unstaged changes and untracked non-ignored files,
+where `--base REV` defaults to `git merge-base HEAD origin/master` (falling back
+to `master`, `origin/main`, `main`). `--files-from FILE` reads changed paths
+from a file (one per line, `#` comments ignored) instead of running git.
+
+Other options: `--map PATH` (alternate `modules.json`), `--impact PATH`
+(optional impact map JSON; omitted or missing falls back to static selection
+with a note), `--root PATH`, `--python-out FILE` (selected Python test paths,
+one per line), `--suites-out FILE` (selected `suite` names, one per line),
+`--json-out FILE` (full JSON selection report), `--github-output FILE` (appends
+`python_count`, `suites_count`, `full_python`, `full_suites`) and `--estimate`
+(adds estimated seconds from `scripts/test_durations.json` and
+`scripts/workspace_suite_durations.json`). Exits 0 on success and 2 on usage,
+git or input errors.
+
+Rules evaluated in order per changed file:
+
+1. `rules.no_tests`: selects no tests.
+2. `rules.full_run`: selects every Python test and every suite.
+3. Changed `test/test_*.py`: selects that test module itself.
+4. File under `apps/workspace/test/`: selects its `suite` or `live` entry in
+   `scripts/workspace-suites.json`; `helper`, `fixture`, `generator` and
+   unlisted entries select every suite.
+5. Reference files (`rules.reference`: `*.md`, `docs/*`, `assets/*`, `LICENSE`,
+   `NOTICE`): selects the tests and suites whose text names the file or its
+   folder (a name found in the bundle sources runs every suite; a name found in
+   a test helper runs every Python test).
+6. File owned by a module:
+   - `tooling`: selects the module's `tests` and `suites`.
+   - `core`, `platform` and `shell` Python files: run every Python test,
+     narrowed when an impact map is loaded to only the tests that executed the
+     file, tests with no impact record, tests that import it and the module's
+     own `tests` (plus impacted suites, or every suite for `shell` or when no
+     impact map is present).
+   - `kit` (`platform`) and `shell` front-end files (`workspace`): run every
+     suite (plus the module's `tests`).
+   - `feature` file: runs the module's `tests` and `suites`, those of the
+     modules that depend on it transitively, those of the modules whose files
+     import it directly, the tests that import its files, the suites that refer
+     to its front-end files and the tests and suites whose impact record
+     contains the file.
+7. Any other unmapped file: runs every Python test and every suite.
+
+Runner flags for selected execution: `./run-tests.sh --only-from FILE` (and
+`scripts/run_tests_parallel.py --only-from FILE`) runs only the listed Python
+test modules (`0 test modules selected` and exit 0 when empty) and
+`--result-json PATH` writes per-module results JSON;
+`scripts/run_workspace_suites.mjs --only-from FILE` selects distinct `suite`
+entries (mutually exclusive with `--only` and `--kind live`, still running the
+full `apps/workspace/test/` inventory check first). In
+`scripts/run_tests_parallel.py`, `--only-from`, `--result-json` and
+`--impact-out` require parallel mode (not `JOBS=1`). Locally,
+`scripts/check_fast.sh [FILE...]` selects Python tests via
+`scripts/affected.py --python-out` (using `local/test_impact.json` when
+present) and executes them with `./run-tests.sh --only-from`.
+
+#### Impact map
+
+`scripts/impact/sitecustomize.py` records which `myflames/` source files a
+Python process executes functions from. When `scripts/impact` is on
+`PYTHONPATH` with `MYFLAMES_IMPACT_OUT` (output directory) and
+`MYFLAMES_IMPACT_LABEL` (such as `test/test_x.py` or `locks.mjs`), it installs
+a `sys.monitoring` `PY_START` hook (Python 3.12+; no-op below 3.12 or when the
+variables are unset; never raises) and appends one repository-relative
+`myflames/` path per line to `<dir>/<label with / replaced by __>~<pid>.txt`.
+
+Both `./run-tests.sh --impact-out DIR` (`scripts/run_tests_parallel.py`) and
+`scripts/run_workspace_suites.mjs --impact-out DIR` configure those variables
+per test module and per workspace suite (reaching backend processes started by
+the suites). `python3 scripts/impact_map.py build DIR -o FILE [--commit SHA]`
+merges the per-process trace files into a version-1 JSON map (`commit`,
+`generated`, `python` for `test/` labels, `suites` for `.mjs` labels).
+
+The nightly `.github/workflows/impact.yml` workflow (`master`, cron `41 2 * * *`
+and `workflow_dispatch`) runs `./run-tests.sh --impact-out local/impact/python`
+and all six workspace suite shards with
+`--jobs 1 --retries 1 --shard "$SHARD/6" --impact-out`, builds
+`local/test_impact.json` with `scripts/impact_map.py build`, builds
+`local/module-report.json` with `scripts/module_graph.py report --json` and
+publishes the `test-impact` and `module-report` artifacts. The composite action
+`.github/actions/selection/action.yml` downloads the newest `test-impact`
+artifact from a successful `impact.yml` run on `master` (falling back to static
+selection with a note when unavailable) and runs `scripts/affected.py` with
+`--base`, `--json-out`, `--python-out`, `--suites-out`, `--github-output` and
+`--estimate` (plus `--impact` when `test_impact.json` is present).
+
+#### CI shadow mode
+
+Pull requests still run every Python test and every workspace suite. In
+`.github/workflows/test.yml` (the `test` job, passing
+`--result-json local/py-results.json` to `./run-tests.sh`) and
+`.github/workflows/workspace.yml` (the `suites` job, reading downloaded shard
+receipts), pull requests run `./.github/actions/selection` and
+`python3 scripts/shadow_misses.py` (`--selection local/selection/selection.json`,
+`--python-results local/py-results.json` or
+`--suite-receipts local/workspace-suite-receipts`, `--github-annotations`).
+`shadow_misses.py` summarizes in `$GITHUB_STEP_SUMMARY` any failing Python test
+module or failed/timed-out workspace suite that the selection would have left
+out and emits `::warning title=Selection miss::<name>` annotations (`--strict`
+exits 1 on misses).
+
+Selection becomes the pull-request default only after 20 consecutive pull
+requests with no selection miss; pushes to `master`, nightly runs and releases
+continue to run everything. `.github/workflows/test.yml` also runs the
+`module-map` job (`python3 scripts/module_graph.py check`, plus
+`python3 scripts/module_graph.py report >> "$GITHUB_STEP_SUMMARY"`), which is
+not a required check.
 
 ### MySQL Fixtures
 
