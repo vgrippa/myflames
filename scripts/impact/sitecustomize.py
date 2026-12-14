@@ -13,6 +13,10 @@ import sys
 
 # inspect.CO_NEWLOCALS; hardcoded to avoid importing inspect at startup.
 _CO_NEWLOCALS = 0x0002
+_ALLOWED_LABEL_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"
+)
+_OPEN_FLAGS = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
 
 
 def _install():
@@ -25,7 +29,10 @@ def _install():
     root = os.path.dirname(os.path.dirname(os.path.dirname(here)))
     roots = {root, os.path.realpath(root)}
     prefixes = tuple(sorted(os.path.join(r, "myflames") + os.sep for r in roots))
-    name = label.replace("/", "__").replace("\\", "__")
+    name = "".join(
+        ch if ch in _ALLOWED_LABEL_CHARS else "_"
+        for ch in label.replace("/", "__")
+    )
     state = {"pid": None, "handle": None, "seen": set()}
     disable = monitoring.DISABLE
 
@@ -36,7 +43,14 @@ def _install():
         pid = os.getpid()
         if state["pid"] != pid:
             os.makedirs(out, exist_ok=True)
-            state["handle"] = open(os.path.join(out, "%s~%d.txt" % (name, pid)), "a", buffering=1)
+            record_path = os.path.join(out, "%s~%d.txt" % (name, pid))
+            fd = os.open(record_path, _OPEN_FLAGS, 0o600)
+            try:
+                handle = os.fdopen(fd, "a", buffering=1)
+            except Exception:
+                os.close(fd)
+                raise
+            state["handle"] = handle
             state["pid"] = pid
             state["seen"] = set()
         for prefix in prefixes:

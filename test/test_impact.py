@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -34,14 +35,14 @@ class HookTests(unittest.TestCase):
         (self.repo / "other.py").write_text("def g():\n    return 2\n", encoding="utf-8")
         self.out = Path(self.temporary.name) / "out"
 
-    def run_python(self, code, set_out=True, set_label=True):
+    def run_python(self, code, set_out=True, set_label=True, label="test/test_demo.py"):
         env = os.environ.copy()
         for key in ("MYFLAMES_IMPACT_OUT", "MYFLAMES_IMPACT_LABEL"):
             env.pop(key, None)
         if set_out:
             env["MYFLAMES_IMPACT_OUT"] = str(self.out)
         if set_label:
-            env["MYFLAMES_IMPACT_LABEL"] = "test/test_demo.py"
+            env["MYFLAMES_IMPACT_LABEL"] = label
         env["PYTHONPATH"] = os.pathsep.join(
             [str(self.repo / "scripts" / "impact"), str(self.repo)])
         process = subprocess.run([sys.executable, "-c", textwrap.dedent(code)], env=env, cwd=str(self.repo),
@@ -162,6 +163,41 @@ class HookTests(unittest.TestCase):
         self.assertEqual(len(files), 2, files)
         contents = sorted(path.read_text(encoding="utf-8").strip() for path in files)
         self.assertEqual(contents, ["myflames/child_only.py", "myflames/inside.py"])
+
+    @unittest.skipUnless(MODERN and os.name != "nt", "needs sys.monitoring and POSIX symlinks")
+    def test_refuses_symlink_at_record_path(self):
+        self.out.mkdir(parents=True, exist_ok=True)
+        target = Path(self.temporary.name) / "target.txt"
+        target.write_text("untouched\n", encoding="utf-8")
+        self.run_python("""
+            import os
+            link = os.path.join(os.environ["MYFLAMES_IMPACT_OUT"], "test__test_demo.py~%%d.txt" %% os.getpid())
+            os.symlink(%r, link)
+            import myflames.inside as inside
+            assert inside.f() == 1
+        """ % str(target))
+        self.assertEqual(target.read_text(encoding="utf-8"), "untouched\n")
+        links = list(self.out.glob("*.txt"))
+        self.assertEqual(len(links), 1)
+        self.assertTrue(links[0].is_symlink())
+
+    @unittest.skipUnless(MODERN, "needs sys.monitoring (Python 3.12+)")
+    def test_sanitizes_label_and_keeps_record_inside_output_dir(self):
+        before_parent = set(os.listdir(str(self.out.parent)))
+        self.run_python("""
+            import myflames.inside as inside
+            assert inside.f() == 1
+        """, label="../escape:dir\\sub")
+        files = self.records()
+        self.assertEqual(len(files), 1, files)
+        record_file = files[0]
+        self.assertEqual(record_file.resolve().parent, self.out.resolve())
+        self.assertRegex(record_file.name, r"^\.\.__escape_dir_sub~\d+\.txt$")
+        self.assertEqual(record_file.read_text(encoding="utf-8").splitlines(), ["myflames/inside.py"])
+        after_parent = set(os.listdir(str(self.out.parent)))
+        self.assertEqual(after_parent - before_parent, {self.out.name})
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(record_file.stat().st_mode), 0o600)
 
 
 class MapTests(unittest.TestCase):

@@ -818,6 +818,34 @@ class AffectedGitSelectionTests(_RepoMixin, unittest.TestCase):
         self.assertEqual([e["test"] for e in data["python"]], ["test/test_feat_other.py"])
         self.assertEqual([e["suite"] for e in data["suites"]], ["feat-other.mjs"])
 
+    @unittest.skipUnless(os.name != "nt", "POSIX allows newlines in file names")
+    def test_newline_workflow_command_in_changed_path_is_sanitized_in_stdout(self):
+        note_path = "docs/a\n::warning::forged-note.md"
+        unmapped_path = "evil\n::warning::forged-summary.py"
+        self.write(note_path, "# doc\n")
+        self.write(unmapped_path, "X = 1\n")
+        self.commit_all("newline paths")
+
+        py_out = self.out_dir / "py_exact.txt"
+        suites_out = self.out_dir / "suites_exact.txt"
+        rc, data, out, err = self.run_json(
+            "--python-out", str(py_out),
+            "--suites-out", str(suites_out),
+        )
+        self.assertEqual(rc, 0, err)
+        for line in out.splitlines():
+            self.assertFalse(line.startswith("::"), "workflow command leaked to stdout: %r" % line)
+        self.assertIn("docs/a?::warning::forged-note.md: docs only", out)
+        self.assertIn("evil?::warning::forged-summary.py (unmapped)", out)
+        # JSON and list files preserve the exact paths and names.
+        self.assertEqual(data["changed"], sorted([note_path, unmapped_path]))
+        self.assertIn("%s: docs only" % note_path, data["notes"])
+        self.assertTrue(
+            all("%s (unmapped)" % unmapped_path in e["reasons"] for e in data["python"])
+        )
+        self.assertEqual(py_out.read_text(encoding="utf-8").splitlines(), ALL_TESTS)
+        self.assertEqual(suites_out.read_text(encoding="utf-8").splitlines(), ALL_SUITES)
+
 
 class AffectedStaticAndErrorTests(_RepoMixin, unittest.TestCase):
     """Tests that do not require git (--files-from, --estimate, invalid maps)."""
@@ -1545,6 +1573,42 @@ class AffectedReferenceAndImportRulesTests(_RepoMixin, unittest.TestCase):
             self.assertEqual(rc, 0, err)
             self.assertEqual(data["python"], [])
             self.assertEqual(data["suites"], [])
+
+    def test_sanitize_stdout_replaces_control_chars_and_neutralizes_workflow_commands(self):
+        self.assertEqual(affected.sanitize_stdout("::warning::boom"), " ::warning::boom")
+        self.assertEqual(
+            affected.sanitize_stdout("a\x00b\tc\nd\re\x1bf\x7fg"),
+            "a?b?c?d?e?f?g",
+        )
+        self.assertEqual(affected.sanitize_stdout("\n::warning::x"), "?::warning::x")
+        self.assertEqual(affected.sanitize_stdout("normal/path.py"), "normal/path.py")
+
+        note_path = "docs/x\n::warning::note.md"
+        unmapped_path = "src/y\n::warning::unmapped\x7f.py"
+        py_out = self.out_dir / "py_sanitized.txt"
+        suites_out = self.out_dir / "suites_sanitized.txt"
+        with mock.patch.object(
+            affected,
+            "_git_changed_files",
+            return_value=("HEAD", [note_path, unmapped_path]),
+        ):
+            rc, data, out, err = self.run_json(
+                "--python-out", str(py_out),
+                "--suites-out", str(suites_out),
+            )
+        self.assertEqual(rc, 0, err)
+        for line in out.splitlines():
+            self.assertFalse(line.startswith("::"), "workflow command leaked to stdout: %r" % line)
+        self.assertIn("docs/x?::warning::note.md: docs only", out)
+        self.assertIn("src/y?::warning::unmapped?.py (unmapped)", out)
+        # JSON and output files keep the exact names.
+        self.assertEqual(data["changed"], [note_path, unmapped_path])
+        self.assertIn("%s: docs only" % note_path, data["notes"])
+        self.assertTrue(
+            all("%s (unmapped)" % unmapped_path in e["reasons"] for e in data["python"])
+        )
+        self.assertEqual(py_out.read_text(encoding="utf-8").splitlines(), ALL_TESTS)
+        self.assertEqual(suites_out.read_text(encoding="utf-8").splitlines(), ALL_SUITES)
 
 
 if __name__ == "__main__":

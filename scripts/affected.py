@@ -1325,20 +1325,43 @@ def _append_github_output(path, python_count, suites_count, full_python, full_su
         fh.write("\n".join(lines) + "\n")
 
 
+def sanitize_stdout(text):
+    """Replace control chars (< 0x20, 0x7f) with '?' and prefix leading '::' with a space."""
+    cleaned = "".join(
+        "?" if (ord(ch) < 0x20 or ord(ch) == 0x7F) else ch
+        for ch in str(text)
+    )
+    if cleaned.startswith("::"):
+        cleaned = " " + cleaned
+    return cleaned
+
+
 def _print_summary(payload, live_reasons):
     """Print readable selection summary to stdout."""
     for note in payload["notes"]:
-        print("note: %s" % note)
+        print(sanitize_stdout("note: %s" % note))
 
     for entry in payload["python"]:
-        print("python: %s <- %s" % (entry["test"], "; ".join(entry["reasons"])))
+        print(
+            sanitize_stdout(
+                "python: %s <- %s" % (entry["test"], "; ".join(entry["reasons"]))
+            )
+        )
 
     for entry in payload["suites"]:
-        print("suite: %s <- %s" % (entry["suite"], "; ".join(entry["reasons"])))
+        print(
+            sanitize_stdout(
+                "suite: %s <- %s" % (entry["suite"], "; ".join(entry["reasons"]))
+            )
+        )
 
     for name in payload["live_suites"]:
         reasons = live_reasons.get(name, ())
-        print("live-suite: %s <- %s" % (name, "; ".join(reasons)))
+        print(
+            sanitize_stdout(
+                "live-suite: %s <- %s" % (name, "; ".join(reasons))
+            )
+        )
 
     py_scope = "full" if payload["full_python"] else (
         "narrowed" if payload.get("narrowed") else "partial"
@@ -1357,7 +1380,7 @@ def _print_summary(payload, live_reasons):
             est["python_seconds"],
             est["suites_seconds"],
         )
-    print(line)
+    print(sanitize_stdout(line))
 
 
 def _build_parser():
