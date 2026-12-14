@@ -787,7 +787,8 @@ class AffectedGitSelectionTests(_RepoMixin, unittest.TestCase):
             ["test/test_feat_b.py", "test/test_feat_c.py"],
         )
 
-        # 5) Full selection prints '(full)' in selection summary.
+        # 5) A full selection prints '(full)' and a NOTE, and runs only the
+        #    name-matched modules (none for pyproject.toml), never the suite.
         recorded.unlink()
         proc = subprocess.run(
             ["/bin/sh", "scripts/check_fast.sh", "pyproject.toml"],
@@ -802,8 +803,12 @@ class AffectedGitSelectionTests(_RepoMixin, unittest.TestCase):
             "python-tests selection: %d modules (full)" % len(ALL_TESTS),
             proc.stdout,
         )
-        self.assertIn("PASS python-tests (%d modules)" % len(ALL_TESTS), proc.stdout)
-        self.assertEqual(recorded.read_text(encoding="utf-8").splitlines(), ALL_TESTS)
+        self.assertIn(
+            "NOTE python-tests: the change reaches the full Python suite",
+            proc.stdout,
+        )
+        self.assertIn("SKIP python-tests (no name-matched modules)", proc.stdout)
+        self.assertFalse(recorded.exists(), "check_fast ran tests on a full selection")
 
     def test_explicit_base_revision(self):
         self.write("myflames/feat_a.py", "A = 10\n")
@@ -835,8 +840,9 @@ class AffectedGitSelectionTests(_RepoMixin, unittest.TestCase):
         self.assertEqual(rc, 0, err)
         for line in out.splitlines():
             self.assertFalse(line.startswith("::"), "workflow command leaked to stdout: %r" % line)
-        self.assertIn("docs/a?::warning::forged-note.md: docs only", out)
-        self.assertIn("evil?::warning::forged-summary.py (unmapped)", out)
+        self.assertNotIn("::", out)
+        self.assertIn("docs/a?: :warning: :forged-note.md: docs only", out)
+        self.assertIn("evil?: :warning: :forged-summary.py (unmapped)", out)
         # JSON and list files preserve the exact paths and names.
         self.assertEqual(data["changed"], sorted([note_path, unmapped_path]))
         self.assertIn("%s: docs only" % note_path, data["notes"])
@@ -950,6 +956,17 @@ class AffectedStaticAndErrorTests(_RepoMixin, unittest.TestCase):
         rc, _, err = self.run_affected("--files-from", str(self.out_dir / "missing.txt"))
         self.assertEqual(rc, 2)
         self.assertIn("cannot read", err)
+
+    def test_stderr_sanitizes_workflow_commands(self):
+        bad_path = str(self.out_dir / "missing\n::error::x##[error]y\u2028\u0085.txt")
+        rc, _, err = self.run_affected("--files-from", bad_path)
+        self.assertEqual(rc, 2)
+        self.assertNotIn("::", err)
+        self.assertNotIn("##[", err)
+        self.assertNotIn("\u2028", err)
+        self.assertNotIn("\u0085", err)
+        self.assertIn(": :error: :x", err)
+        self.assertIn("# #[error]y", err)
 
     def test_invalid_impact_map_exits_2(self):
         bad_impact = self.out_dir / "bad_impact.json"
@@ -1575,12 +1592,14 @@ class AffectedReferenceAndImportRulesTests(_RepoMixin, unittest.TestCase):
             self.assertEqual(data["suites"], [])
 
     def test_sanitize_stdout_replaces_control_chars_and_neutralizes_workflow_commands(self):
-        self.assertEqual(affected.sanitize_stdout("::warning::boom"), " ::warning::boom")
+        self.assertEqual(affected.sanitize_stdout("::warning::boom"), ": :warning: :boom")
+        self.assertEqual(affected.sanitize_stdout(":::"), ": : :")
+        self.assertEqual(affected.sanitize_stdout("##[warning]boom"), "# #[warning]boom")
         self.assertEqual(
-            affected.sanitize_stdout("a\x00b\tc\nd\re\x1bf\x7fg"),
-            "a?b?c?d?e?f?g",
+            affected.sanitize_stdout("a\x00b\tc\nd\re\x1bf\x7fg\u0085h\u2028i\u2029j"),
+            "a?b?c?d?e?f?g?h?i?j",
         )
-        self.assertEqual(affected.sanitize_stdout("\n::warning::x"), "?::warning::x")
+        self.assertEqual(affected.sanitize_stdout("\n::warning::x"), "?: :warning: :x")
         self.assertEqual(affected.sanitize_stdout("normal/path.py"), "normal/path.py")
 
         note_path = "docs/x\n::warning::note.md"
@@ -1597,10 +1616,12 @@ class AffectedReferenceAndImportRulesTests(_RepoMixin, unittest.TestCase):
                 "--suites-out", str(suites_out),
             )
         self.assertEqual(rc, 0, err)
+        self.assertNotIn("::", out)
+        self.assertNotIn("##[", out)
         for line in out.splitlines():
             self.assertFalse(line.startswith("::"), "workflow command leaked to stdout: %r" % line)
-        self.assertIn("docs/x?::warning::note.md: docs only", out)
-        self.assertIn("src/y?::warning::unmapped?.py (unmapped)", out)
+        self.assertIn("docs/x?: :warning: :note.md: docs only", out)
+        self.assertIn("src/y?: :warning: :unmapped?.py (unmapped)", out)
         # JSON and output files keep the exact names.
         self.assertEqual(data["changed"], [note_path, unmapped_path])
         self.assertIn("%s: docs only" % note_path, data["notes"])
@@ -1609,6 +1630,42 @@ class AffectedReferenceAndImportRulesTests(_RepoMixin, unittest.TestCase):
         )
         self.assertEqual(py_out.read_text(encoding="utf-8").splitlines(), ALL_TESTS)
         self.assertEqual(suites_out.read_text(encoding="utf-8").splitlines(), ALL_SUITES)
+
+    def test_sanitize_stdout_handles_command_markers_and_unicode_line_separators(self):
+        changed_paths = [
+            "docs/a\u2028::warning::x.md",
+            "src/b\u0085##[warning]x\u2029.py",
+        ]
+        py_out = self.out_dir / "py_unicode.txt"
+        suites_out = self.out_dir / "suites_unicode.txt"
+        gh_out = self.out_dir / "gh_unicode.txt"
+        with mock.patch.object(
+            affected,
+            "_git_changed_files",
+            return_value=("HEAD", changed_paths),
+        ):
+            rc, data, out, err = self.run_json(
+                "--python-out", str(py_out),
+                "--suites-out", str(suites_out),
+                "--github-output", str(gh_out),
+            )
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("::", out)
+        self.assertNotIn("##[", out)
+        self.assertNotIn("\u2028", out)
+        self.assertNotIn("\u0085", out)
+        self.assertNotIn("\u2029", out)
+        self.assertIn("docs/a?: :warning: :x.md: docs only", out)
+        self.assertIn("src/b?# #[warning]x?.py (unmapped)", out)
+        # Machine-readable outputs stay exact.
+        self.assertEqual(data["changed"], changed_paths)
+        self.assertIn("%s: docs only" % changed_paths[0], data["notes"])
+        self.assertTrue(
+            all("%s (unmapped)" % changed_paths[1] in e["reasons"] for e in data["python"])
+        )
+        self.assertEqual(py_out.read_text(encoding="utf-8").splitlines(), ALL_TESTS)
+        self.assertEqual(suites_out.read_text(encoding="utf-8").splitlines(), ALL_SUITES)
+        self.assertIn("full_python=true", gh_out.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

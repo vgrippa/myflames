@@ -9,6 +9,7 @@ at import time are ignored). Needs Python 3.12+ (sys.monitoring); anywhere
 else, or without the variables, it does nothing. It never raises.
 """
 import os
+import stat
 import sys
 
 # inspect.CO_NEWLOCALS; hardcoded to avoid importing inspect at startup.
@@ -16,7 +17,13 @@ _CO_NEWLOCALS = 0x0002
 _ALLOWED_LABEL_CHARS = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"
 )
-_OPEN_FLAGS = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+_OPEN_FLAGS = (
+    os.O_WRONLY
+    | os.O_APPEND
+    | os.O_CREAT
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+)
 
 
 def _install():
@@ -46,6 +53,13 @@ def _install():
             record_path = os.path.join(out, "%s~%d.txt" % (name, pid))
             fd = os.open(record_path, _OPEN_FLAGS, 0o600)
             try:
+                st = os.fstat(fd)
+                if (
+                    not stat.S_ISREG(st.st_mode)
+                    or st.st_nlink != 1
+                    or (hasattr(os, "geteuid") and st.st_uid != os.geteuid())
+                ):
+                    raise OSError("refusing unsafe impact record path")
                 handle = os.fdopen(fd, "a", buffering=1)
             except Exception:
                 os.close(fd)

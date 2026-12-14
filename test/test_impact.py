@@ -35,7 +35,7 @@ class HookTests(unittest.TestCase):
         (self.repo / "other.py").write_text("def g():\n    return 2\n", encoding="utf-8")
         self.out = Path(self.temporary.name) / "out"
 
-    def run_python(self, code, set_out=True, set_label=True, label="test/test_demo.py"):
+    def run_python(self, code, set_out=True, set_label=True, label="test/test_demo.py", timeout=60):
         env = os.environ.copy()
         for key in ("MYFLAMES_IMPACT_OUT", "MYFLAMES_IMPACT_LABEL"):
             env.pop(key, None)
@@ -46,7 +46,7 @@ class HookTests(unittest.TestCase):
         env["PYTHONPATH"] = os.pathsep.join(
             [str(self.repo / "scripts" / "impact"), str(self.repo)])
         process = subprocess.run([sys.executable, "-c", textwrap.dedent(code)], env=env, cwd=str(self.repo),
-                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
         self.assertEqual(process.returncode, 0, process.stdout.decode())
         return process.stdout.decode()
 
@@ -180,6 +180,65 @@ class HookTests(unittest.TestCase):
         links = list(self.out.glob("*.txt"))
         self.assertEqual(len(links), 1)
         self.assertTrue(links[0].is_symlink())
+
+    @unittest.skipUnless(
+        MODERN and os.name != "nt" and hasattr(os, "mkfifo"),
+        "needs sys.monitoring and POSIX FIFOs",
+    )
+    def test_refuses_fifo_at_record_path(self):
+        self.out.mkdir(parents=True, exist_ok=True)
+        self.run_python("""
+            import os
+            fifo = os.path.join(os.environ["MYFLAMES_IMPACT_OUT"], "test__test_demo.py~%d.txt" % os.getpid())
+            os.mkfifo(fifo)
+            import myflames.inside as inside
+            assert inside.f() == 1
+        """, timeout=20)
+        fifos = list(self.out.glob("*.txt"))
+        self.assertEqual(len(fifos), 1, fifos)
+        self.assertTrue(stat.S_ISFIFO(fifos[0].lstat().st_mode))
+
+        # Even with an active reader (so O_NONBLOCK open succeeds), fstat S_ISREG
+        # must refuse the FIFO and write nothing to it.
+        self.out = Path(self.temporary.name) / "out_fifo_reader"
+        self.out.mkdir(parents=True, exist_ok=True)
+        self.run_python("""
+            import errno, os
+            fifo = os.path.join(os.environ["MYFLAMES_IMPACT_OUT"], "test__test_demo.py~%d.txt" % os.getpid())
+            os.mkfifo(fifo)
+            reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                import myflames.inside as inside
+                assert inside.f() == 1
+                try:
+                    data = os.read(reader, 4096)
+                except OSError as exc:
+                    assert exc.errno == errno.EAGAIN, exc
+                    data = b""
+                assert data == b"", data
+            finally:
+                os.close(reader)
+        """, timeout=20)
+        fifos = list(self.out.glob("*.txt"))
+        self.assertEqual(len(fifos), 1, fifos)
+        self.assertTrue(stat.S_ISFIFO(fifos[0].lstat().st_mode))
+
+    @unittest.skipUnless(MODERN and os.name != "nt", "needs sys.monitoring and POSIX hard links")
+    def test_refuses_hardlink_at_record_path(self):
+        self.out.mkdir(parents=True, exist_ok=True)
+        target = Path(self.temporary.name) / "target.txt"
+        target.write_text("untouched\n", encoding="utf-8")
+        self.run_python("""
+            import os
+            link = os.path.join(os.environ["MYFLAMES_IMPACT_OUT"], "test__test_demo.py~%%d.txt" %% os.getpid())
+            os.link(%r, link)
+            import myflames.inside as inside
+            assert inside.f() == 1
+        """ % str(target))
+        self.assertEqual(target.read_text(encoding="utf-8"), "untouched\n")
+        links = list(self.out.glob("*.txt"))
+        self.assertEqual(len(links), 1, links)
+        self.assertEqual(links[0].stat().st_nlink, 2)
 
     @unittest.skipUnless(MODERN, "needs sys.monitoring (Python 3.12+)")
     def test_sanitizes_label_and_keeps_record_inside_output_dir(self):

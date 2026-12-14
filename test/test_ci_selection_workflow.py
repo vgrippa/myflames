@@ -322,6 +322,29 @@ class SelectionWorkflowInvariantsTest(unittest.TestCase):
             "%s checkout must set persist-credentials: false" % label,
         )
 
+    def _assert_all_checkouts_disable_persist_credentials(self, workflow_text, label):
+        jobs = _split_jobs(workflow_text)
+        job_ids = workflow_scan.job_names(workflow_text)
+        self.assertEqual(sorted(jobs), sorted(job_ids), label)
+        checked = 0
+        for job_name in job_ids:
+            for step in _split_steps(jobs[job_name]):
+                if re.search(r"(?m)^\s*(?:-\s+)?uses:\s*actions/checkout(?:@|\s|$)", step):
+                    checked += 1
+                    self.assertRegex(
+                        step,
+                        r"(?m)^\s+persist-credentials:\s*false\s*(?:#.*)?$",
+                        "%s:%s checkout must set persist-credentials: false" % (label, job_name),
+                    )
+        total_mentions = len(re.findall(r"actions/checkout", workflow_text))
+        self.assertGreater(checked, 0, "%s: expected at least one actions/checkout step" % label)
+        self.assertEqual(
+            checked,
+            total_mentions,
+            "%s: found %d actions/checkout mentions but checked %d steps"
+            % (label, total_mentions, checked),
+        )
+
     def _assert_selection_steps_continue_on_error(self, job_text, expected_names, label):
         steps = _split_steps(job_text)
         found = []
@@ -383,10 +406,7 @@ class SelectionWorkflowInvariantsTest(unittest.TestCase):
         for job_name in ("live", "windows", "module-map"):
             self.assertIsNone(_job_permissions(jobs[job_name]), job_name)
             self.assertNotIn("actions: read", jobs[job_name], job_name)
-        self._assert_checkout_disables_persist_credentials(jobs["test"], "test.yml:test")
-        self._assert_checkout_disables_persist_credentials(
-            jobs["module-map"], "test.yml:module-map"
-        )
+        self._assert_all_checkouts_disable_persist_credentials(self.test_yml, "test.yml")
 
     def test_workspace_yml_permissions_and_checkout_credentials(self):
         self.assertEqual(_workflow_permissions(self.workspace_yml), ["contents: read"])
@@ -419,6 +439,14 @@ class SelectionWorkflowInvariantsTest(unittest.TestCase):
         )
         with self.assertRaises(AssertionError):
             self._assert_checkout_disables_persist_credentials(bad_checkout, "mutated checkout")
+
+        bad_workflow_checkout = self.test_yml.replace(
+            "          persist-credentials: false\n", "", 1
+        )
+        with self.assertRaises(AssertionError):
+            self._assert_all_checkouts_disable_persist_credentials(
+                bad_workflow_checkout, "mutated workflow checkout"
+            )
 
         bad_perms = self.workspace_yml.replace(
             "permissions:\n  contents: read\n",

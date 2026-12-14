@@ -1325,14 +1325,19 @@ def _append_github_output(path, python_count, suites_count, full_python, full_su
         fh.write("\n".join(lines) + "\n")
 
 
+_UNSAFE_LINE_CHARS = frozenset(("\x7f", "\u0085", "\u2028", "\u2029"))
+
+
 def sanitize_stdout(text):
-    """Replace control chars (< 0x20, 0x7f) with '?' and prefix leading '::' with a space."""
+    """Replace control/line-break chars with '?' and neutralize workflow command markers."""
     cleaned = "".join(
-        "?" if (ord(ch) < 0x20 or ord(ch) == 0x7F) else ch
+        "?" if (ord(ch) < 0x20 or ch in _UNSAFE_LINE_CHARS) else ch
         for ch in str(text)
     )
-    if cleaned.startswith("::"):
-        cleaned = " " + cleaned
+    while "::" in cleaned:
+        cleaned = cleaned.replace("::", ": :")
+    while "##[" in cleaned:
+        cleaned = cleaned.replace("##[", "# #[")
     return cleaned
 
 
@@ -1449,7 +1454,10 @@ def main(argv=None):
 
     root = Path(args.root).resolve() if args.root is not None else ROOT
     if not root.is_dir():
-        print("error: root directory does not exist: %s" % root, file=sys.stderr)
+        print(
+            sanitize_stdout("error: root directory does not exist: %s" % root),
+            file=sys.stderr,
+        )
         return 2
 
     map_path = _resolve_input_path(args.map_path, root, module_map.DEFAULT_MAP_RELPATH)
@@ -1457,7 +1465,7 @@ def main(argv=None):
         mmap = module_map.load(root, path=map_path)
     except module_map.MapError as exc:
         for problem in exc.problems:
-            print("error: %s" % problem, file=sys.stderr)
+            print(sanitize_stdout("error: %s" % problem), file=sys.stderr)
         return 2
 
     notes = []
@@ -1533,10 +1541,10 @@ def main(argv=None):
                 result["full_suites"],
             )
     except UsageError as exc:
-        print("error: %s" % exc, file=sys.stderr)
+        print(sanitize_stdout("error: %s" % exc), file=sys.stderr)
         return 2
     except OSError as exc:
-        print("error: %s" % exc, file=sys.stderr)
+        print(sanitize_stdout("error: %s" % exc), file=sys.stderr)
         return 2
 
     _print_summary(payload, result["live_reasons"])
