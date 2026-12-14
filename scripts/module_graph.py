@@ -35,35 +35,29 @@ ROOT = HERE.parent
 
 
 def _resolve_optional_path(raw, root, default_relpath):
-    """Resolve an optional CLI path argument against root (preferring root) or cwd."""
+    """Resolve an optional CLI path argument strictly against root (no cwd fallback)."""
     if raw is None:
         return root / default_relpath
     candidate = Path(raw)
     if candidate.is_absolute():
         return candidate
-    under_root = root / candidate
-    if under_root.exists():
-        return under_root
-    if candidate.exists():
-        return candidate.resolve()
-    return under_root
+    return root / candidate
 
 
 def _all_imports(root, parse_errors):
     """Merge Python and workspace TypeScript import graphs."""
     merged = {}
     py_imp = module_map.python_imports(root, errors=parse_errors)
-    ws_imp = module_map.workspace_imports(root)
+    ws_imp = module_map.workspace_imports(root, errors=parse_errors)
     merged.update(py_imp)
     merged.update(ws_imp)
     return merged
 
 
-def _build_report_data(root, mmap, all_imp):
+def _build_report_data(root, mmap, all_imp, read_errors=None):
     """Compute the structured report dictionary for `report` and `report --json`."""
-    py_files = module_map.discover_python_files(root)
+    py_files = module_map.discover_myflames_files(root)
     all_ws_files = module_map.discover_all_workspace_files(root)
-    ws_source_files = module_map.discover_workspace_source_files(root)
     script_files = module_map.discover_script_files(root)
 
     counts = {}
@@ -78,12 +72,10 @@ def _build_report_data(root, mmap, all_imp):
         else:
             counts[owner]["python"] += 1
 
-    ws_source_set = set(ws_source_files)
     for rel in all_ws_files:
         owner = mmap.owner(rel)
         if owner is None:
-            if rel in ws_source_set:
-                unmapped.append(rel)
+            unmapped.append(rel)
         else:
             counts[owner]["workspace"] += 1
 
@@ -187,6 +179,7 @@ def _build_report_data(root, mmap, all_imp):
             "by_module_pair": by_module_pair,
         },
         "unmapped": unmapped,
+        "errors": list(read_errors) if read_errors else [],
     }
 
 
@@ -260,6 +253,15 @@ def _format_report_text(report):
         for path in unmapped:
             lines.append("  %s" % path)
 
+    errors = report.get("errors", [])
+    lines.append("")
+    lines.append("Errors (%d):" % len(errors))
+    if not errors:
+        lines.append("  none")
+    else:
+        for err in errors:
+            lines.append("  %s" % err)
+
     return "\n".join(lines)
 
 
@@ -269,7 +271,7 @@ def cmd_report(args, root, map_path, _baseline_path):
     all_imp = _all_imports(root, parse_errors)
     for err in parse_errors:
         print("WARNING: %s" % err, file=sys.stderr)
-    report = _build_report_data(root, mmap, all_imp)
+    report = _build_report_data(root, mmap, all_imp, read_errors=parse_errors)
     if args.as_json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
@@ -277,16 +279,22 @@ def cmd_report(args, root, map_path, _baseline_path):
     return 0
 
 
-def cmd_check(_args, root, map_path, baseline_path):
+def cmd_check(args, root, map_path, baseline_path):
     mmap, problems = module_map.load_unchecked(root, path=map_path)
-    baseline_entries = module_map.load_baseline(root, path=baseline_path)
+    baseline_entries = module_map.load_baseline(
+        root,
+        path=baseline_path,
+        require_exists=(args.baseline_path is not None),
+    )
+    if baseline_entries != sorted(set(baseline_entries)):
+        problems.append("baseline is not sorted and unique")
     baseline_set = set(baseline_entries)
     current_count = 0
 
     if mmap is not None:
-        # Unmapped source files under myflames/**/*.py and apps/workspace/src/**.
+        # Unmapped source files under myflames/** and apps/workspace/src/**.
         source_files = []
-        source_files.extend(module_map.discover_python_files(root))
+        source_files.extend(module_map.discover_myflames_files(root))
         source_files.extend(module_map.discover_workspace_source_files(root))
         for rel in sorted(source_files):
             if mmap.owner(rel) is None:
@@ -339,9 +347,13 @@ def cmd_check(_args, root, map_path, baseline_path):
     return 0
 
 
-def cmd_prune_baseline(_args, root, map_path, baseline_path):
+def cmd_prune_baseline(args, root, map_path, baseline_path):
     mmap = module_map.load(root, path=map_path)
-    baseline_entries = module_map.load_baseline(root, path=baseline_path)
+    baseline_entries = module_map.load_baseline(
+        root,
+        path=baseline_path,
+        require_exists=(args.baseline_path is not None),
+    )
     parse_errors = []
     all_imp = _all_imports(root, parse_errors)
     if parse_errors:
@@ -352,7 +364,7 @@ def cmd_prune_baseline(_args, root, map_path, baseline_path):
     current_set = set(str(v) for v in module_map.violations(mmap, all_imp))
     unique_before = set(baseline_entries)
     kept = sorted(entry for entry in unique_before if entry in current_set)
-    removed = len(baseline_entries) - len(kept)
+    removed = len(unique_before) - len(kept)
 
     if baseline_path.exists():
         module_map.write_baseline(baseline_path, kept)

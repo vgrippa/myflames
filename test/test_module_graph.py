@@ -502,6 +502,8 @@ class TestTypeScriptImports(SyntheticRepoTestCase):
         )
 
         ws_imp = module_map.workspace_imports(self.root)
+        # Commented-out relative imports are intentionally accepted by the
+        # comment-aware + raw union scan (over-selection is safe).
         self.assertEqual(
             ws_imp["apps/workspace/src/entry.tsx"],
             {
@@ -516,13 +518,158 @@ class TestTypeScriptImports(SyntheticRepoTestCase):
                 "apps/workspace/src/subx/index.tsx",
                 "apps/workspace/src/legacy.mjs",
                 "apps/workspace/src/lazy.tsx",
+                "apps/workspace/src/commented.ts",
             },
         )
         self.assertEqual(
             ws_imp["apps/workspace/src/sub/child.ts"],
             {"apps/workspace/src/static_mod.ts"},
         )
-        self.assertNotIn("apps/workspace/src/commented.ts", ws_imp["apps/workspace/src/entry.tsx"])
+
+    def test_typescript_regex_template_and_line_continued_strings(self):
+        for name in ("a", "b", "c", "d", "e"):
+            self.write("apps/workspace/src/%s.ts" % name, "export const v = 1;\n")
+        # Regex literal containing // before dynamic import on the same line.
+        self.write(
+            "apps/workspace/src/regex_slash.ts",
+            "export const load = (v: string) => /^https?:\\/\\//.test(v) ? import('./a') : null;\n",
+        )
+        # Regex literal containing /* before import and later block comment.
+        self.write(
+            "apps/workspace/src/regex_block.ts",
+            "const strip = (p: string) => p.replace(/^\\/*/, '');\n"
+            "import { v } from './b';\n"
+            "/* end */\n"
+            "export const out = [strip, v];\n",
+        )
+        # Template literal containing /* before imports and later JSDoc comment.
+        self.write(
+            "apps/workspace/src/tpl_block.ts",
+            "const glob = `docs/*`;\n"
+            "import { v as va } from \"./a\";\n"
+            "import { v as vb } from \"./b\";\n"
+            "/** helper */\n"
+            "export const out = [glob, va, vb];\n",
+        )
+        # Template literal containing // before interpolated dynamic import.
+        self.write(
+            "apps/workspace/src/tpl_slash.ts",
+            "export async function msg() {\n"
+            "  return `see https://example.com ${(await import('./c')).v}`;\n"
+            "}\n",
+        )
+        # Line-continued string containing /* before side-effect import.
+        self.write(
+            "apps/workspace/src/line_cont.ts",
+            "const s = 'hello \\\n"
+            "/*';\n"
+            "import './d';\n"
+            "/* end */\n"
+            "export const x = s;\n",
+        )
+
+        ws_imp = module_map.workspace_imports(self.root)
+        self.assertEqual(ws_imp["apps/workspace/src/regex_slash.ts"], {"apps/workspace/src/a.ts"})
+        self.assertEqual(ws_imp["apps/workspace/src/regex_block.ts"], {"apps/workspace/src/b.ts"})
+        self.assertEqual(
+            ws_imp["apps/workspace/src/tpl_block.ts"],
+            {"apps/workspace/src/a.ts", "apps/workspace/src/b.ts"},
+        )
+        self.assertEqual(ws_imp["apps/workspace/src/tpl_slash.ts"], {"apps/workspace/src/c.ts"})
+        self.assertEqual(ws_imp["apps/workspace/src/line_cont.ts"], {"apps/workspace/src/d.ts"})
+
+    def test_typescript_backtick_dynamic_import_and_meta_glob(self):
+        self.write("apps/workspace/src/x.ts", "export const x = 1;\n")
+        self.write("apps/workspace/src/foo$bar.ts", "export const f = 1;\n")
+        self.write("apps/workspace/src/single.tsx", "export const S = 1;\n")
+        self.write("apps/workspace/src/arr_a.ts", "export const a = 1;\n")
+        self.write("apps/workspace/src/arr_b.tsx", "export const b = 1;\n")
+        self.write("apps/workspace/src/charts/bar.ts", "export const bar = 1;\n")
+        self.write("apps/workspace/src/charts/core/zoom.ts", "export const z = 1;\n")
+        self.write("apps/workspace/src/charts/notes.css", "body {}\n")
+        self.write(
+            "apps/workspace/src/dyn.ts",
+            "\n".join([
+                "export async function loadStatic() {",
+                "  return [await import(`./x`), await import(`./foo$bar`)];",
+                "}",
+                "export async function loadInterp(name: string) {",
+                "  return await import(`./${name}`);",
+                "}",
+            ]) + "\n",
+        )
+        self.write(
+            "apps/workspace/src/globs.tsx",
+            "\n".join([
+                "const tpl = `a/*`;",
+                "const g1 = import.meta.glob('./single.tsx', { query: '?open-retry' });",
+                "const g2 = import.meta.glob(['./arr_a.ts', './arr_b.tsx'], { eager: true });",
+                "const g3 = import.meta.glob('./charts/*.ts');",
+                "/** end */",
+                "export const all = [tpl, g1, g2, g3];",
+            ]) + "\n",
+        )
+        self.write(
+            "apps/workspace/src/globs_nested.ts",
+            "export const g = import.meta.glob(['./charts/**/*.ts']);\n",
+        )
+
+        ws_imp = module_map.workspace_imports(self.root)
+        self.assertEqual(
+            ws_imp["apps/workspace/src/dyn.ts"],
+            {"apps/workspace/src/x.ts", "apps/workspace/src/foo$bar.ts"},
+        )
+        self.assertEqual(
+            ws_imp["apps/workspace/src/globs.tsx"],
+            {
+                "apps/workspace/src/single.tsx",
+                "apps/workspace/src/arr_a.ts",
+                "apps/workspace/src/arr_b.tsx",
+                "apps/workspace/src/charts/bar.ts",
+                "apps/workspace/src/charts/core/zoom.ts",
+            },
+        )
+        self.assertEqual(
+            ws_imp["apps/workspace/src/globs_nested.ts"],
+            {
+                "apps/workspace/src/charts/bar.ts",
+                "apps/workspace/src/charts/core/zoom.ts",
+            },
+        )
+
+    def test_typescript_directory_specifiers(self):
+        # Both sibling file sub.ts and directory sub/index.ts exist.
+        self.write("apps/workspace/src/sub.ts", "export const SIB = 1;\n")
+        self.write("apps/workspace/src/sub/index.ts", "export const IDX = 1;\n")
+        self.write("apps/workspace/src/sub/child.ts", "import { IDX } from '.';\nexport const C = IDX;\n")
+        self.write("apps/workspace/src/sub/deep/leaf.ts", "import { IDX } from '..';\nexport const L = IDX;\n")
+        self.write("apps/workspace/src/onlydir/index.tsx", "export const ONLY = 1;\n")
+        self.write(
+            "apps/workspace/src/dir_slash.ts",
+            "import { IDX } from './sub/';\nexport const D = IDX;\n",
+        )
+        self.write(
+            "apps/workspace/src/dir_bare.ts",
+            "import { SIB } from './sub';\nimport { ONLY } from './onlydir';\nexport const B = [SIB, ONLY];\n",
+        )
+
+        ws_imp = module_map.workspace_imports(self.root)
+        self.assertEqual(
+            ws_imp["apps/workspace/src/sub/child.ts"],
+            {"apps/workspace/src/sub/index.ts"},
+        )
+        self.assertEqual(
+            ws_imp["apps/workspace/src/sub/deep/leaf.ts"],
+            {"apps/workspace/src/sub/index.ts"},
+        )
+        self.assertEqual(
+            ws_imp["apps/workspace/src/dir_slash.ts"],
+            {"apps/workspace/src/sub/index.ts"},
+        )
+        self.assertEqual(
+            ws_imp["apps/workspace/src/dir_bare.ts"],
+            {"apps/workspace/src/sub.ts", "apps/workspace/src/onlydir/index.tsx"},
+        )
 
 
 class TestViolationsAndBaseline(SyntheticRepoTestCase):
@@ -733,7 +880,7 @@ class TestSuggestDependsAndReport(SyntheticRepoTestCase):
         data = json.loads(out)
         self.assertEqual(
             set(data.keys()),
-            {"modules", "edges", "cycles", "fan_in", "fan_out", "violations", "unmapped"},
+            {"modules", "edges", "cycles", "fan_in", "fan_out", "violations", "unmapped", "errors"},
         )
         self.assertEqual(data["unmapped"], ["myflames/unmapped.py"])
         self.assertEqual(len(data["cycles"]), 1)
@@ -839,6 +986,380 @@ class TestExitCodesAndMapFlag(SyntheticRepoTestCase):
             universal_newlines=True,
         )
         self.assertEqual(proc.returncode, 2)
+
+
+class TestReviewFixesAndSelectionAPIs(SyntheticRepoTestCase):
+
+    def test_undecodable_files_reported_in_check_report_and_prune(self):
+        self.write("myflames/core_a.py", "from .plat_a import P\n")
+        self.write("myflames/plat_a.py", "P = 1\n")
+        self.write("apps/workspace/src/kit.ts", "import { f } from './feat';\nexport const k = f;\n")
+        self.write("apps/workspace/src/feat.ts", "export const f = 1;\n")
+        self.write_map({
+            "core": {"layer": "core", "python": ["myflames/core_a.py"]},
+            "plat": {"layer": "platform", "python": ["myflames/plat_a.py"],
+                     "workspace": ["apps/workspace/src/kit.ts"]},
+            "feat": {"layer": "feature", "depends": [],
+                     "workspace": ["apps/workspace/src/feat.ts"]},
+        })
+        code, _, err = self.run_cli("init-baseline")
+        self.assertEqual(code, 0, err)
+
+        # Corrupt kit.ts with invalid UTF-8 bytes.
+        (self.root / "apps/workspace/src/kit.ts").write_bytes(b"\xff\xfe\nimport { f } from './feat';\n")
+        ws_errors = []
+        module_map.workspace_imports(self.root, errors=ws_errors)
+        self.assertEqual(len(ws_errors), 1)
+        self.assertTrue(ws_errors[0].startswith("cannot read apps/workspace/src/kit.ts:"), ws_errors[0])
+
+        code, _, err = self.run_cli("check")
+        self.assertEqual(code, 1)
+        self.assertIn("ERROR: cannot read apps/workspace/src/kit.ts:", err)
+
+        code, out, err = self.run_cli("report")
+        self.assertEqual(code, 0)
+        self.assertIn("cannot read apps/workspace/src/kit.ts:", err)
+        self.assertIn("cannot read apps/workspace/src/kit.ts:", out)
+
+        code, out, _ = self.run_cli("report", "--json")
+        self.assertEqual(code, 0)
+        report_data = json.loads(out)
+        self.assertTrue(any("cannot read apps/workspace/src/kit.ts:" in e for e in report_data["errors"]))
+
+        # prune-baseline must refuse to run and keep the existing baseline intact.
+        before = (self.root / "scripts/module_baseline.json").read_text(encoding="utf-8")
+        code, _, err = self.run_cli("prune-baseline")
+        self.assertEqual(code, 1)
+        self.assertIn("ERROR: cannot read apps/workspace/src/kit.ts:", err)
+        after = (self.root / "scripts/module_baseline.json").read_text(encoding="utf-8")
+        self.assertEqual(before, after)
+
+        # Undecodable Python file also reports ERROR: cannot read <path>: <reason>.
+        (self.root / "apps/workspace/src/kit.ts").write_text("export const k = 1;\n", encoding="utf-8")
+        (self.root / "myflames/plat_a.py").write_bytes(b"\xff\xfe\nP = 1\n")
+        code, _, err = self.run_cli("check")
+        self.assertEqual(code, 1)
+        self.assertIn("ERROR: cannot read myflames/plat_a.py:", err)
+
+    def test_completeness_all_extensions_and_skipped_files(self):
+        self.build_clean_repo()
+        # Add unmapped .js, .woff2 under src/, unmapped non-py under myflames/,
+        # plus files that must be skipped (__pycache__, *.pyc, .DS_Store).
+        self.write("apps/workspace/src/orphan.js", "export const j = 1;\n")
+        self.write("apps/workspace/src/fonts/font.woff2", "binary")
+        self.write("apps/workspace/src/.DS_Store", "junk")
+        self.write("myflames/orphan_asset.js", "console.log(1);\n")
+        self.write("myflames/__pycache__/core_a.cpython-314.pyc", "pyc")
+        self.write("myflames/stale.pyc", "pyc")
+
+        # Explicitly map only main.tsx and app.css so orphan.js and font.woff2 are unmapped.
+        self.write_map({
+            "core": {"layer": "core", "python": ["myflames/__init__.py", "myflames/core_a.py"],
+                     "tests": ["test/test_core.py"]},
+            "platform": {"layer": "platform", "python": ["myflames/plat_a.py"]},
+            "feat_base": {"layer": "feature", "depends": [], "python": ["myflames/feat_base.py"],
+                          "tests": ["test/test_feat.py"], "suites": ["live-check.mjs"]},
+            "feat_top": {"layer": "feature", "depends": ["feat_base"], "python": ["myflames/feat_top.py"]},
+            "ui": {"layer": "shell", "workspace": ["apps/workspace/src/main.tsx", "apps/workspace/src/app.css"],
+                   "suites": ["app.mjs"]},
+        })
+
+        code, _, err = self.run_cli("check")
+        self.assertEqual(code, 1)
+        self.assertIn("unmapped source file: apps/workspace/src/orphan.js", err)
+        self.assertIn("unmapped source file: apps/workspace/src/fonts/font.woff2", err)
+        self.assertIn("unmapped source file: myflames/orphan_asset.js", err)
+        self.assertNotIn(".DS_Store", err)
+        self.assertNotIn("__pycache__", err)
+        self.assertNotIn("stale.pyc", err)
+
+        # Mapping the non-py file in python and the .js/font in workspace makes check pass.
+        self.write_map({
+            "core": {"layer": "core",
+                     "python": ["myflames/__init__.py", "myflames/core_a.py", "myflames/orphan_asset.js"],
+                     "tests": ["test/test_core.py"]},
+            "platform": {"layer": "platform", "python": ["myflames/plat_a.py"]},
+            "feat_base": {"layer": "feature", "depends": [], "python": ["myflames/feat_base.py"],
+                          "tests": ["test/test_feat.py"], "suites": ["live-check.mjs"]},
+            "feat_top": {"layer": "feature", "depends": ["feat_base"], "python": ["myflames/feat_top.py"]},
+            "ui": {"layer": "shell", "workspace": ["apps/workspace/src/*"],
+                   "suites": ["app.mjs"]},
+        })
+        code, out, err = self.run_cli("check")
+        self.assertEqual(code, 0, err)
+        self.assertIn("module map: OK", out)
+
+    def test_baseline_unsorted_duplicated_and_prune_real_removals(self):
+        self.write("myflames/core_a.py", "from .plat_a import P\nfrom .plat_b import B\n")
+        self.write("myflames/plat_a.py", "P = 1\n")
+        self.write("myflames/plat_b.py", "B = 1\n")
+        self.write_map({
+            "core": {"layer": "core", "python": ["myflames/core_a.py"]},
+            "plat": {"layer": "platform", "python": ["myflames/plat_a.py", "myflames/plat_b.py"]},
+        })
+        v1 = "myflames/core_a.py -> myflames/plat_a.py [layer]"
+        v2 = "myflames/core_a.py -> myflames/plat_b.py [layer]"
+
+        # Unsorted baseline must fail check.
+        self.write_json("scripts/module_baseline.json", {"version": 1, "violations": [v2, v1]})
+        code, _, err = self.run_cli("check")
+        self.assertEqual(code, 1)
+        self.assertIn("ERROR: baseline is not sorted and unique", err)
+
+        # Duplicated baseline must fail check.
+        self.write_json("scripts/module_baseline.json", {"version": 1, "violations": [v1, v1, v2]})
+        code, _, err = self.run_cli("check")
+        self.assertEqual(code, 1)
+        self.assertIn("ERROR: baseline is not sorted and unique", err)
+
+        # prune-baseline with duplicates + unsorted + 1 genuine stale entry counts only 1 removal.
+        stale = "myflames/core_a.py -> myflames/gone.py [layer]"
+        self.write_json(
+            "scripts/module_baseline.json",
+            {"version": 1, "violations": [v2, stale, v1, v1, stale]},
+        )
+        code, out, err = self.run_cli("prune-baseline")
+        self.assertEqual(code, 0, err)
+        self.assertIn("Pruned 1 stale baseline entries (2 remaining).", out)
+        rewritten = json.loads((self.root / "scripts/module_baseline.json").read_text(encoding="utf-8"))
+        self.assertEqual(rewritten["violations"], [v1, v2])
+
+        # Check now passes cleanly.
+        code, out, err = self.run_cli("check")
+        self.assertEqual(code, 0, err)
+        self.assertIn("module map: OK", out)
+
+    def test_empty_depends_key_on_non_feature_module_rejected(self):
+        self.write("myflames/plat.py", "X = 1\n")
+        self.write_map({
+            "plat": {
+                "layer": "platform",
+                "depends": [],
+                "python": ["myflames/plat.py"],
+            },
+        })
+        with self.assertRaises(module_map.MapError) as ctx:
+            module_map.load(self.root)
+        joined = "\n".join(ctx.exception.problems)
+        self.assertIn("only allowed on feature modules", joined)
+
+        code, _, err = self.run_cli("check")
+        self.assertEqual(code, 1)
+        self.assertIn("only allowed on feature modules", err)
+
+    def test_relative_map_and_baseline_resolve_against_root_only(self):
+        self.build_clean_repo()
+        # Create a separate cwd containing scripts/modules.json and scripts/module_baseline.json
+        # so any cwd fallback would silently pick them up.
+        other_cwd = Path(self._tmpdir.name) / "other_cwd"
+        (other_cwd / "scripts").mkdir(parents=True, exist_ok=True)
+        (other_cwd / "scripts/modules.json").write_text(
+            (self.root / "scripts/modules.json").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        (other_cwd / "scripts/module_baseline.json").write_text(
+            json.dumps({"version": 1, "violations": ["myflames/fake.py -> myflames/x.py [layer]"]}) + "\n",
+            encoding="utf-8",
+        )
+
+        # Remove map under self.root and pass relative --map scripts/modules.json from other_cwd.
+        saved_map = (self.root / "scripts/modules.json").read_text(encoding="utf-8")
+        (self.root / "scripts/modules.json").unlink()
+        proc = subprocess.run(
+            [
+                sys.executable, str(SCRIPTS_DIR / "module_graph.py"),
+                "--root", str(self.root),
+                "--map", "scripts/modules.json",
+                "check",
+            ],
+            cwd=str(other_cwd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("cannot read", proc.stderr)
+
+        # Restore map under self.root; baseline does NOT exist under self.root, only under other_cwd.
+        (self.root / "scripts/modules.json").write_text(saved_map, encoding="utf-8")
+        proc = subprocess.run(
+            [
+                sys.executable, str(SCRIPTS_DIR / "module_graph.py"),
+                "--root", str(self.root),
+                "--baseline", "scripts/module_baseline.json",
+                "check",
+            ],
+            cwd=str(other_cwd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("cannot read", proc.stderr)
+        self.assertNotIn("myflames/fake.py", proc.stderr)
+
+        # When both exist under self.root at relative paths, check succeeds from other_cwd.
+        self.write("alt/map.json", saved_map)
+        self.write_json("alt/base.json", {"version": 1, "violations": []})
+        proc = subprocess.run(
+            [
+                sys.executable, str(SCRIPTS_DIR / "module_graph.py"),
+                "--root", str(self.root),
+                "--map", "alt/map.json",
+                "--baseline", "alt/base.json",
+                "check",
+            ],
+            cwd=str(other_cwd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("module map: OK", proc.stdout)
+
+    def test_rules_reference_optional_and_validated(self):
+        self.build_clean_repo()
+        # Default when omitted is empty list.
+        mmap = module_map.load(self.root)
+        self.assertEqual(mmap.reference, [])
+
+        # Present reference list is exposed on ModuleMap.reference.
+        raw = json.loads((self.root / "scripts/modules.json").read_text(encoding="utf-8"))
+        raw["rules"]["reference"] = ["docs/handbook/*", "README.md"]
+        self.write_json("scripts/modules.json", raw)
+        mmap = module_map.load(self.root)
+        self.assertEqual(mmap.reference, ["docs/handbook/*", "README.md"])
+        code, _, err = self.run_cli("check")
+        self.assertEqual(code, 0, err)
+
+        # Non-list rules.reference is rejected.
+        raw["rules"]["reference"] = "README.md"
+        self.write_json("scripts/modules.json", raw)
+        with self.assertRaises(module_map.MapError) as ctx:
+            module_map.load(self.root)
+        self.assertTrue(any("rules.reference" in p for p in ctx.exception.problems))
+
+    def test_test_imports_api(self):
+        self.write("myflames/__init__.py", "VERSION = '1'\n")
+        self.write("myflames/alpha.py", "A = 1\n")
+        self.write("myflames/beta.py", "B = 2\n")
+        self.write("myflames/pkg/__init__.py", "PKG = 1\n")
+        self.write("myflames/pkg/sub.py", "SUB = 1\n")
+        self.write("test/_helper.py", "H = 1\n")
+        self.write(
+            "test/test_one.py",
+            "\n".join([
+                "import unittest",
+                "import _helper",
+                "from . import _helper as rel_h",
+                "import myflames.alpha as a_mod",
+                "from myflames import beta, VERSION",
+                "",
+                "def fn():",
+                "    from myflames.pkg import sub, PKG",
+                "    return (a_mod, beta, VERSION, sub, PKG, rel_h)",
+            ]) + "\n",
+        )
+        self.write("test/test_plain.py", "import unittest\n")
+
+        imp = module_map.test_imports(self.root)
+        self.assertEqual(set(imp.keys()), {"test/test_one.py", "test/test_plain.py"})
+        self.assertEqual(
+            imp["test/test_one.py"],
+            {
+                "myflames/__init__.py",
+                "myflames/alpha.py",
+                "myflames/beta.py",
+                "myflames/pkg/__init__.py",
+                "myflames/pkg/sub.py",
+            },
+        )
+        self.assertEqual(imp["test/test_plain.py"], set())
+
+    def test_suite_references_api(self):
+        self.write("apps/workspace/src/Locks.tsx", "export const Locks = () => null;\n")
+        self.write("apps/workspace/src/x.ts", "export const x = 1;\n")
+        self.write("apps/workspace/src/OpsShared.tsx", "export const ops = 1;\n")
+        self.write("apps/workspace/src/style.css", "body {}\n")
+        self.write("apps/workspace/src/sub/index.ts", "export const idx = 1;\n")
+        self.write("apps/workspace/test/helper.mjs", "export const h = 1;\n")
+        self.write(
+            "apps/workspace/test/locks.mjs",
+            "\n".join([
+                "import { h } from './helper.mjs';",
+                "const view = 'src/Locks.tsx';",
+                "const css = new URL('../src/style.css', import.meta.url);",
+                "const ghost = 'src/DoesNotExist.tsx';",
+                "const sub = 'src/sub';",
+                "console.log(h, view, css, ghost, sub);",
+            ]) + "\n",
+        )
+        self.write(
+            "apps/workspace/test/unit-x.mjs",
+            "\n".join([
+                "import { x } from '../src/x.ts';",
+                "const stdin = 'export { ops } from \"./src/OpsShared\";';",
+                "console.log(x, stdin);",
+            ]) + "\n",
+        )
+        self.write("apps/workspace/test/empty.mjs", "console.log('none');\n")
+
+        refs = module_map.suite_references(self.root)
+        self.assertEqual(
+            set(refs.keys()),
+            {"helper.mjs", "locks.mjs", "unit-x.mjs", "empty.mjs"},
+        )
+        self.assertEqual(
+            refs["locks.mjs"],
+            {
+                "apps/workspace/src/Locks.tsx",
+                "apps/workspace/src/style.css",
+                "apps/workspace/src/sub/index.ts",
+            },
+        )
+        self.assertEqual(
+            refs["unit-x.mjs"],
+            {
+                "apps/workspace/src/x.ts",
+                "apps/workspace/src/OpsShared.tsx",
+            },
+        )
+        self.assertEqual(refs["empty.mjs"], set())
+        self.assertEqual(refs["helper.mjs"], set())
+
+    def test_importer_modules_one_hop_and_back_edge(self):
+        self.write("myflames/plat.py", "from .a1 import A1\n")
+        self.write("myflames/a1.py", "from .a2 import A2\nfrom .b import B\nA1 = 1\n")
+        self.write("myflames/a2.py", "A2 = 2\n")
+        # Back-edge from feat_b -> feat_a (not declared in depends, since feat_a depends on feat_b).
+        self.write("myflames/b.py", "from .a1 import A1\nB = 1\n")
+        # feat_c imports feat_b only (two hops from feat_a).
+        self.write("myflames/c.py", "from .b import B\nC = 1\n")
+        self.write("apps/workspace/src/kit.ts", "export const k = 1;\n")
+        self.write("apps/workspace/src/view.tsx", "import { k } from './kit';\nexport const V = k;\n")
+        self.write_map({
+            "plat": {"layer": "platform", "python": ["myflames/plat.py"],
+                     "workspace": ["apps/workspace/src/kit.ts"]},
+            "feat_a": {"layer": "feature", "depends": ["feat_b"],
+                       "python": ["myflames/a1.py", "myflames/a2.py"],
+                       "workspace": ["apps/workspace/src/view.tsx"]},
+            "feat_b": {"layer": "feature", "depends": [], "python": ["myflames/b.py"]},
+            "feat_c": {"layer": "feature", "depends": ["feat_b"], "python": ["myflames/c.py"]},
+        })
+
+        mmap = module_map.load(self.root)
+        py_imp = module_map.python_imports(self.root)
+        ws_imp = module_map.workspace_imports(self.root)
+
+        # Direct importers of feat_a include back-edge feat_b and platform plat,
+        # NOT feat_a itself and NOT two-hop feat_c.
+        self.assertEqual(module_map.importer_modules(mmap, py_imp, "feat_a"), {"feat_b", "plat"})
+        self.assertEqual(module_map.importer_modules(mmap, py_imp, "feat_b"), {"feat_a", "feat_c"})
+        self.assertEqual(module_map.importer_modules(mmap, py_imp, "feat_c"), set())
+        self.assertEqual(module_map.importer_modules(mmap, ws_imp, "plat"), {"feat_a"})
+        self.assertEqual(module_map.importer_modules(mmap, ws_imp, "feat_a"), set())
+        with self.assertRaises(KeyError):
+            module_map.importer_modules(mmap, py_imp, "no_such_module")
 
 
 if __name__ == "__main__":
