@@ -346,17 +346,24 @@ class CheckFastTests(unittest.TestCase):
         self.assertIn("check_fast: PASS", result.stdout)
 
     def test_explicit_impact_map_env_narrows_core_file(self):
+        # A private root: the core module's other test modules are empty
+        # placeholders there, so the narrowed run stays a few seconds long.
+        private_root = self.make_private_root(real_tests=("test_labels.py",))
         with tempfile.TemporaryDirectory() as tmpdir:
             map_path = Path(tmpdir) / "temp_impact.json"
             payload = self._build_impact_map(
-                {"test/test_labels.py": ["myflames/_labels.py"]}
+                {"test/test_labels.py": ["myflames/_labels.py"]},
+                root=private_root,
             )
             map_path.write_text(json.dumps(payload), encoding="utf-8")
 
+            started = time.monotonic()
             result = self.run_check(
                 "myflames/_labels.py",
+                root=private_root,
                 MYFLAMES_CHECK_FAST_IMPACT=str(map_path),
             )
+            self.assertLess(time.monotonic() - started, 60.0, result.stdout)
             self.assertRegex(
                 result.stdout,
                 r"python-tests selection: \d+ modules \((?:partial|narrowed)\)",
