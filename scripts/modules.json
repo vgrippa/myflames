@@ -33,16 +33,15 @@
       "apps/workspace/vite*.ts",
       "apps/workspace/tsconfig.json",
       "apps/workspace/index.html",
-      "apps/workspace/scripts/*"
+      "apps/workspace/scripts/*",
+      "docs/schemas/*",
+      "docs/brand/*",
+      "apps/desktop/*"
     ],
     "no_tests": [
-      "docs/*",
-      "*.md",
-      "assets/*",
-      "LICENSE",
-      "NOTICE",
       ".claude/*",
-      ".gitignore"
+      ".gitignore",
+      "local/*"
     ]
   },
   "modules": {
@@ -185,6 +184,8 @@
         "safe-frames.mjs",
         "session-rules.mjs",
         "session.mjs",
+        "sql-ident.mjs",
+        "sql-paste-safety-unit.mjs",
         "startup-reads.mjs",
         "table-column-gutter.mjs",
         "table-index-pagination.mjs",
@@ -211,6 +212,7 @@
         "myflames/file_picker.py",
         "myflames/live.py",
         "myflames/managed_shell.py",
+        "myflames/mysql-shell.lock.json",
         "myflames/own_sessions.py",
         "myflames/perf_common.py",
         "myflames/privileges.py",
@@ -622,6 +624,7 @@
         "apps/workspace/src/ImportConnections.tsx",
         "apps/workspace/src/RollingChangeSheet.tsx",
         "apps/workspace/src/ServerLinkSheet.tsx",
+        "apps/workspace/src/SshConnections.tsx",
         "apps/workspace/src/TopologyMap.tsx",
         "apps/workspace/src/TopologyPlace.tsx",
         "apps/workspace/src/TopologyPresentation.tsx",
@@ -639,6 +642,7 @@
         "apps/workspace/src/group-connections.css",
         "apps/workspace/src/rollingRuns.ts",
         "apps/workspace/src/savedConnections.ts",
+        "apps/workspace/src/ssh-connections.css",
         "apps/workspace/src/topology-place.css",
         "apps/workspace/src/topology-presentation.css",
         "apps/workspace/src/topologyApi.ts"
@@ -831,8 +835,6 @@
         "safe-updates-info.mjs",
         "sql-completion.mjs",
         "sql-format.mjs",
-        "sql-ident.mjs",
-        "sql-paste-safety-unit.mjs",
         "sql-select-unit.mjs",
         "sql-selection.mjs",
         "sql-tree-parity.mjs",
@@ -1126,6 +1128,7 @@
       "description": "Interactive SQL plan operator lessons and teach-lesson hooks.",
       "depends": [],
       "python": [
+        "myflames/assets/anim-runtime.js",
         "myflames/teach/*",
         "myflames/teach_hooks.py"
       ],
@@ -1255,6 +1258,7 @@
       "python": [
         "myflames/advisor.py",
         "myflames/analysis_query.py",
+        "myflames/assets/myflames-charts.js",
         "myflames/chart_assets.py",
         "myflames/chart_data.py",
         "myflames/complexity.py",
@@ -1269,6 +1273,8 @@
         "myflames/output_compare.py",
         "myflames/output_compare_sidecar.py",
         "myflames/output_diagram.py",
+        "myflames/output_html_report.css",
+        "myflames/output_html_report.js",
         "myflames/output_html_report.py",
         "myflames/output_sidecar.py",
         "myflames/output_tree.py",
@@ -1277,7 +1283,8 @@
         "myflames/plan_input.py",
         "myflames/plan_matching.py",
         "myflames/plan_privacy.py",
-        "myflames/render.py"
+        "myflames/render.py",
+        "myflames/workbench.js"
       ],
       "workspace": [
         "apps/workspace/src/ImportPlanDialog.tsx",
@@ -1454,10 +1461,8 @@
         "apps/workspace/src/RemoteActionSheet.tsx",
         "apps/workspace/src/RemoteSettings.tsx",
         "apps/workspace/src/ServiceView.tsx",
-        "apps/workspace/src/SshConnections.tsx",
         "apps/workspace/src/remoteApi.ts",
-        "apps/workspace/src/service.css",
-        "apps/workspace/src/ssh-connections.css"
+        "apps/workspace/src/service.css"
       ],
       "scripts": [],
       "tests": [
@@ -2017,7 +2022,6 @@
       "python": [],
       "workspace": [],
       "scripts": [
-        "apps/desktop/**",
         "scripts/check_release_assets.py",
         "scripts/check_release_sync.py",
         "scripts/check_release_verification.py",
