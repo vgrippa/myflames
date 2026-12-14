@@ -9,9 +9,9 @@
 # and untracked files are checked. With neither, print usage and exit 2.
 #
 # Steps (each prints one PASS/FAIL/SKIP line, details on the lines above it):
-#   python-tests        selects test modules via scripts/affected.py (using
-#                       local/test_impact.json when present) and runs them
-#                       with ./run-tests.sh --only-from (exporting
+#   python-tests        selects test modules via scripts/affected.py (impact
+#                       map controlled by MYFLAMES_CHECK_FAST_IMPACT below) and
+#                       runs them with ./run-tests.sh --only-from (exporting
 #                       MYFLAMES_CHECK_FAST_ACTIVE=1 and MYFLAMES_LIVE_DOCKER=0
 #                       unless already set). When full_python is
 #                       true, runs only name-matched modules (test/test_<m>.py
@@ -27,6 +27,13 @@
 #   shell               sh -n on each changed .sh file.
 #   workflow-yaml       ruby -ryaml parse of each changed .github/workflows
 #                       file (skipped with a message when ruby is missing).
+#
+# Environment:
+#   MYFLAMES_CHECK_FAST_IMPACT  selects the impact map for scripts/affected.py:
+#                               unset (or empty) uses local/test_impact.json
+#                               when present; "none" disables the map; any
+#                               other value is passed to --impact as a path to
+#                               a map file.
 #
 # Exit status: 0 when every step passes, 1 when any step fails, 2 on usage
 # errors.
@@ -101,9 +108,18 @@ run_affected() {
   if [ "$has_args" -eq 1 ]; then
     set -- "$@" --files-from "$tmp/files-from"
   fi
-  if [ -f local/test_impact.json ]; then
-    set -- "$@" --impact local/test_impact.json
-  fi
+  case "${MYFLAMES_CHECK_FAST_IMPACT:-}" in
+    "")
+      if [ -f local/test_impact.json ]; then
+        set -- "$@" --impact local/test_impact.json
+      fi
+      ;;
+    none)
+      ;;
+    *)
+      set -- "$@" --impact "$MYFLAMES_CHECK_FAST_IMPACT"
+      ;;
+  esac
   python3 "$@" > "$tmp/affected-out" 2> "$tmp/affected-err"
 }
 

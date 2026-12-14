@@ -7,6 +7,7 @@ heuristics when ``scripts/check_fast.sh scripts/check_fast.sh
 test/test_check_fast.py`` runs.
 """
 
+import json
 import os
 from pathlib import Path
 import signal
@@ -25,7 +26,12 @@ class CheckFastTests(unittest.TestCase):
         merged = dict(os.environ)
         merged.pop("MYFLAMES_CHECK_FAST_ACTIVE", None)
         merged.pop("MYFLAMES_LIVE_DOCKER", None)
-        merged.update(env)
+        merged["MYFLAMES_CHECK_FAST_IMPACT"] = "none"
+        for key, value in env.items():
+            if value is None:
+                merged.pop(key, None)
+            else:
+                merged[key] = value
         proc = subprocess.Popen(
             ["/bin/sh", str(SCRIPT)] + list(args),
             cwd=str(ROOT),
@@ -171,6 +177,96 @@ class CheckFastTests(unittest.TestCase):
             )
             self.assertEqual(res_override.returncode, 0, res_override.stdout)
             self.assertEqual(out_file.read_text(encoding="utf-8"), "1")
+
+    def _build_impact_map(self, recorded_map):
+        all_tests = sorted(
+            "test/" + path.name for path in (ROOT / "test").glob("test_*.py")
+        )
+        python_entries = {
+            test_path: {"executed": [], "imported": []} for test_path in all_tests
+        }
+        for test_path, sources in recorded_map.items():
+            python_entries[test_path] = {
+                "executed": list(sources),
+                "imported": list(sources),
+            }
+        return {"version": 2, "python": python_entries, "suites": {}}
+
+    def test_local_impact_map_ignored_by_default_in_run_check(self):
+        local_dir = ROOT / "local"
+        impact_path = local_dir / "test_impact.json"
+        if impact_path.exists():
+            self.skipTest(
+                "local/test_impact.json already exists; leaving maintainer map untouched"
+            )
+        created_local_dir = not local_dir.exists()
+        local_dir.mkdir(exist_ok=True)
+
+        def cleanup():
+            try:
+                impact_path.unlink()
+            except OSError:
+                pass
+            if created_local_dir:
+                try:
+                    local_dir.rmdir()
+                except OSError:
+                    pass
+
+        self.addCleanup(cleanup)
+        payload = self._build_impact_map(
+            {
+                "test/test_tls.py": ["myflames/tls.py"],
+                "test/test_check_fast.py": ["myflames/tls.py"],
+            }
+        )
+        impact_path.write_text(json.dumps(payload), encoding="utf-8")
+
+        started = time.monotonic()
+        result = self.run_check("myflames/tls.py")
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 60.0, result.stdout)
+        self.assertIn(
+            "NOTE python-tests: the change reaches the full Python suite",
+            result.stdout,
+        )
+        self.assertIn("1 test modules selected", result.stdout)
+        self.assertIn("test_tls", result.stdout)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("PASS python-tests (1 name-matched modules)", result.stdout)
+        self.assertIn("check_fast: PASS", result.stdout)
+
+    def test_explicit_impact_map_env_narrows_core_file(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            map_path = Path(tmpdir) / "temp_impact.json"
+            payload = self._build_impact_map(
+                {"test/test_labels.py": ["myflames/_labels.py"]}
+            )
+            map_path.write_text(json.dumps(payload), encoding="utf-8")
+
+            result = self.run_check(
+                "myflames/_labels.py",
+                MYFLAMES_CHECK_FAST_IMPACT=str(map_path),
+            )
+            self.assertRegex(
+                result.stdout,
+                r"python-tests selection: \d+ modules \((?:partial|narrowed)\)",
+            )
+            self.assertNotIn(
+                "NOTE python-tests: the change reaches the full Python suite",
+                result.stdout,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertIn("check_fast: PASS", result.stdout)
+
+    def test_explicit_impact_map_missing_file_fails(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            missing_result = self.run_check(
+                "myflames/_labels.py",
+                MYFLAMES_CHECK_FAST_IMPACT=str(Path(tmpdir) / "missing.json"),
+            )
+            self.assertNotEqual(missing_result.returncode, 0, missing_result.stdout)
+            self.assertIn("FAIL python-tests", missing_result.stdout)
 
 
 if __name__ == "__main__":

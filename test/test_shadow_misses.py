@@ -450,6 +450,138 @@ class TestShadowMisses(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("run_errors", err)
 
+    def test_run_errors_sanitize_workflow_commands(self):
+        self.assertEqual(
+            shadow_misses.sanitize_name("x ##[set-output name=a;]b"),
+            "x # #[set-output name=a;]b",
+        )
+        self.assertNotIn("##[", shadow_misses.sanitize_name("###[nested"))
+        self.assertNotIn("##[", shadow_misses.sanitize_name("#::#[split"))
+        self.assertNotIn("::", shadow_misses.sanitize_name("#::#[split"))
+
+        partial_sel = _write_json(self.tmp / "partial.json", self._base_selection(estimate=None))
+        full_sel = _write_json(
+            self.tmp / "full.json",
+            self._base_selection(full_python=True, python=[], estimate=None),
+        )
+        py = _write_json(
+            self.tmp / "py-results.json",
+            {
+                "version": 1,
+                "exit": 1,
+                "modules": {
+                    "test/test_locks.py": {
+                        "status": "ok",
+                        "tests": 4,
+                        "failures": 0,
+                        "errors": 0,
+                        "skipped": 0,
+                        "seconds": 5.0,
+                    }
+                },
+                "run_errors": [
+                    "inventory mismatch: x ##[set-output name=a;]b",
+                    "inventory mismatch: ::error::y",
+                ],
+            },
+        )
+
+        # Partial selection: stdout (with annotations) and step summary file.
+        code, out, err = _run_cli(
+            [
+                "--selection",
+                str(partial_sel),
+                "--python-results",
+                str(py),
+                "--github-annotations",
+                "--strict",
+            ]
+        )
+        self.assertEqual(code, 1, err)
+        self.assertNotIn("##[", out)
+
+        summary_lines = [
+            line for line in out.splitlines() if not line.startswith("::warning ")
+        ]
+        summary_file = self.tmp / "step-summary.md"
+        summary_file.write_text("\n".join(summary_lines) + "\n", encoding="utf-8")
+        summary_text = summary_file.read_text(encoding="utf-8")
+        self.assertNotIn("##[", summary_text)
+        self.assertNotIn("::", summary_text)
+        self.assertIn(
+            "- `run-level failure: inventory mismatch: x # #[set-output name=a;]b`",
+            summary_text,
+        )
+        self.assertIn(
+            "- `run-level failure: inventory mismatch: errory`",
+            summary_text,
+        )
+
+        prefix = "::warning title=Selection miss::"
+        annotation_lines = [
+            line for line in out.splitlines() if line.startswith("::warning ")
+        ]
+        self.assertEqual(len(annotation_lines), 2)
+        for line in annotation_lines:
+            self.assertTrue(line.startswith(prefix), line)
+            payload = line[len(prefix):]
+            self.assertNotIn("##[", payload)
+            self.assertNotIn("::", payload)
+
+        # Plain stdout (without --github-annotations) has neither ##[ nor ::.
+        code_plain, out_plain, err_plain = _run_cli(
+            [
+                "--selection",
+                str(partial_sel),
+                "--python-results",
+                str(py),
+            ]
+        )
+        self.assertEqual(code_plain, 0, err_plain)
+        self.assertNotIn("##[", out_plain)
+        self.assertNotIn("::", out_plain)
+
+        # Full selection: run_errors still print sanitized in stdout / step summary.
+        code_full, out_full, err_full = _run_cli(
+            [
+                "--selection",
+                str(full_sel),
+                "--python-results",
+                str(py),
+                "--github-annotations",
+                "--strict",
+            ]
+        )
+        self.assertEqual(code_full, 0, err_full)
+        self.assertNotIn("##[", out_full)
+        self.assertNotIn("::", out_full)
+        self.assertIn(
+            "run-level failure: inventory mismatch: x # #[set-output name=a;]b",
+            out_full,
+        )
+        self.assertIn(
+            "run-level failure: inventory mismatch: errory",
+            out_full,
+        )
+
+        # Malformed input carrying workflow markers is sanitized on stderr too.
+        bad_py = _write_json(
+            self.tmp / "bad-status.json",
+            {
+                "version": 1,
+                "exit": 1,
+                "modules": {
+                    "bad ##[set-output name=a;]b ::error::y": {"status": 123},
+                },
+            },
+        )
+        code_bad, _, err_bad = _run_cli(
+            ["--selection", str(partial_sel), "--python-results", str(bad_py)]
+        )
+        self.assertEqual(code_bad, 2)
+        self.assertNotIn("##[", err_bad)
+        self.assertNotIn("::", err_bad)
+
 
 if __name__ == "__main__":
     unittest.main()

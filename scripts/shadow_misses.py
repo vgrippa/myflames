@@ -29,12 +29,14 @@ class InputError(Exception):
 
 
 def sanitize_name(name: str) -> str:
-    """Drop newlines and '::' so a name is safe in a GitHub annotation."""
+    """Drop newlines and '::' and neutralize '##[' for GitHub output and annotations."""
     clean = str(name)
     for sep in LINE_BREAKS:
         clean = clean.replace(sep, "")
     while "::" in clean:
         clean = clean.replace("::", "")
+    while "##[" in clean:
+        clean = clean.replace("##[", "# #[")
     return clean
 
 
@@ -342,7 +344,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             else None
         )
     except InputError as exc:
-        sys.stderr.write("shadow_misses.py: %s\n" % exc)
+        sys.stderr.write("shadow_misses.py: %s\n" % sanitize_name(str(exc)))
         return 2
 
     py_misses, suite_misses = compute_misses(selection, py_results, suite_results)
