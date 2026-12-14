@@ -14460,7 +14460,11 @@ receipts), pull requests run `./.github/actions/selection` and
 `shadow_misses.py` summarizes in `$GITHUB_STEP_SUMMARY` any failing Python test
 module or failed/timed-out workspace suite that the selection would have left
 out and emits `::warning title=Selection miss::<name>` annotations (`--strict`
-exits 1 on misses). Printed and annotated names and error strings (including
+exits 1 on misses). Its summary table also shows, per kind, the selected
+modules' or suites' recorded seconds over all recorded seconds of the same
+run (`Selected time (this run)`; a full selection reads 100%), so the share
+never mixes the duration file's machine with the CI runner. Printed and
+annotated names and error strings (including
 `run_errors`) are sanitized to strip line breaks and `::` and neutralize `##[`
 markers (`# #[`). Each `run_errors` entry in Python results is treated as a
 miss when `full_python` is false (reported as `run-level failure: <text>` in

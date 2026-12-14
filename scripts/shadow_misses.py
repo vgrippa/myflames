@@ -119,6 +119,7 @@ def load_python_results(path: Path) -> Dict[str, Any]:
 
     failed: List[str] = []
     recorded_seconds = 0.0
+    seconds_by_name: Dict[str, float] = {}
     for mod_name, info in modules.items():
         if not isinstance(mod_name, str) or not isinstance(info, dict):
             raise InputError("Invalid module entry in python results (%s)" % path)
@@ -130,6 +131,7 @@ def load_python_results(path: Path) -> Dict[str, Any]:
         sec = _nonneg_number(info.get("seconds"))
         if sec is not None:
             recorded_seconds += sec
+            seconds_by_name[mod_name] = sec
 
     raw_run_errors = data.get("run_errors")
     if raw_run_errors is None:
@@ -144,6 +146,7 @@ def load_python_results(path: Path) -> Dict[str, Any]:
         "ran": len(modules),
         "failed": failed,
         "recorded_seconds": recorded_seconds,
+        "seconds_by_name": seconds_by_name,
         "run_errors": run_errors,
     }
 
@@ -161,6 +164,7 @@ def load_suite_receipts(directory: Path) -> Dict[str, Any]:
     ran = 0
     failed_set: Set[str] = set()
     recorded_seconds = 0.0
+    seconds_by_name: Dict[str, float] = {}
     for receipt_path in receipt_files:
         data = _read_json_object(receipt_path, "suite receipt")
         suites = data.get("suites")
@@ -178,11 +182,13 @@ def load_suite_receipts(directory: Path) -> Dict[str, Any]:
             sec = _nonneg_number(entry.get("seconds"))
             if sec is not None:
                 recorded_seconds += sec
+                seconds_by_name[entry["file"]] = seconds_by_name.get(entry["file"], 0.0) + sec
 
     return {
         "ran": ran,
         "failed": sorted(failed_set),
         "recorded_seconds": recorded_seconds,
+        "seconds_by_name": seconds_by_name,
     }
 
 
@@ -206,13 +212,21 @@ def compute_misses(
     return py_misses, suite_misses
 
 
-def _format_share(estimated: Optional[float], recorded: float) -> str:
-    if estimated is None:
+def _format_share(full: bool, selected: Any, results: Dict[str, Any]) -> str:
+    """Selected modules' or suites' recorded seconds over all recorded seconds of this run.
+
+    Both sides come from the same run, so a full selection always reads 100%.
+    """
+    total = results["recorded_seconds"]
+    if total <= 0.0:
         return "n/a"
-    if recorded <= 0.0:
-        return "%.1fs / 0.0s" % estimated
-    pct = (estimated / recorded) * 100.0
-    return "%.1fs / %.1fs (%.1f%%)" % (estimated, recorded, pct)
+    if full:
+        chosen = total
+    else:
+        chosen = sum(
+            sec for name, sec in results.get("seconds_by_name", {}).items() if name in selected
+        )
+    return "%.1fs / %.1fs (%.1f%%)" % (chosen, total, (chosen / total) * 100.0)
 
 
 def render_report(
@@ -222,17 +236,9 @@ def render_report(
     py_misses: List[str],
     suite_misses: List[str],
 ) -> str:
-    estimate = selection["estimate"]
-    has_estimate = estimate is not None
-
     lines: List[str] = ["### Shadow selection check", ""]
-
-    if has_estimate:
-        lines.append("| Kind | Selected | Ran | Failed | Misses | Estimated share |")
-        lines.append("| --- | --- | --- | --- | --- | --- |")
-    else:
-        lines.append("| Kind | Selected | Ran | Failed | Misses |")
-        lines.append("| --- | --- | --- | --- | --- |")
+    lines.append("| Kind | Selected | Ran | Failed | Misses | Selected time (this run) |")
+    lines.append("| --- | --- | --- | --- | --- | --- |")
 
     if py_results is not None:
         selected_label = "full" if selection["full_python"] else str(len(selection["python"]))
@@ -243,12 +249,8 @@ def render_report(
             py_failed_count,
             len(py_misses),
         )
-        if has_estimate:
-            share = _format_share(
-                estimate.get("python_seconds"),
-                py_results["recorded_seconds"],
-            )
-            row = "%s %s |" % (row, share)
+        share = _format_share(selection["full_python"], selection["python"], py_results)
+        row = "%s %s |" % (row, share)
         lines.append(row)
 
     if suite_results is not None:
@@ -259,12 +261,8 @@ def render_report(
             len(suite_results["failed"]),
             len(suite_misses),
         )
-        if has_estimate:
-            share = _format_share(
-                estimate.get("suites_seconds"),
-                suite_results["recorded_seconds"],
-            )
-            row = "%s %s |" % (row, share)
+        share = _format_share(selection["full_suites"], selection["suites"], suite_results)
+        row = "%s %s |" % (row, share)
         lines.append(row)
 
     all_misses = py_misses + suite_misses

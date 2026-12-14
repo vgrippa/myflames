@@ -102,6 +102,43 @@ class TestShadowMisses(unittest.TestCase):
         self.assertIn("No selection misses.", out)
         self.assertNotIn("::warning", out)
 
+    def test_time_share_uses_this_runs_times_and_full_reads_100(self):
+        py = _write_json(
+            self.tmp / "py-results.json",
+            {
+                "version": 1,
+                "exit": 0,
+                "modules": {
+                    "test/test_locks.py": {"status": "ok", "tests": 1, "failures": 0,
+                                           "errors": 0, "skipped": 0, "seconds": 3.0},
+                    "test/test_health.py": {"status": "ok", "tests": 1, "failures": 0,
+                                            "errors": 0, "skipped": 0, "seconds": 9.0},
+                },
+            },
+        )
+        receipts = self.tmp / "receipts"
+        receipts.mkdir()
+        _write_json(
+            receipts / "receipt-1.json",
+            {"suites": [
+                {"file": "locks.mjs", "status": "passed", "seconds": 2.0},
+                {"file": "health.mjs", "status": "passed", "seconds": 6.0},
+            ]},
+        )
+        # The estimate from another machine must not drive the share.
+        full_sel = _write_json(
+            self.tmp / "full.json",
+            self._base_selection(full_python=True, python=[],
+                                 estimate={"python_seconds": 1.0, "suites_seconds": 1.0}),
+        )
+        code, out, err = _run_cli(
+            ["--selection", str(full_sel), "--python-results", str(py),
+             "--suite-receipts", str(receipts)]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("| Python | full | 2 | 0 | 0 | 12.0s / 12.0s (100.0%) |", out)
+        self.assertIn("| Suites | 1 | 2 | 0 | 0 | 2.0s / 8.0s (25.0%) |", out)
+
     def test_failure_inside_selection_is_not_a_miss(self):
         sel = _write_json(
             self.tmp / "selection.json",
@@ -143,8 +180,8 @@ class TestShadowMisses(unittest.TestCase):
             ]
         )
         self.assertEqual(code, 0, err)
-        self.assertIn("| Python | 1 | 2 | 1 | 0 |", out)
-        self.assertNotIn("Estimated share", out)
+        # The share uses this run's own times: 4.2 s selected of 6.2 s recorded.
+        self.assertIn("| Python | 1 | 2 | 1 | 0 | 4.2s / 6.2s (67.7%) |", out)
         self.assertIn("No selection misses.", out)
         self.assertNotIn("::warning", out)
 
