@@ -96,9 +96,57 @@ class HookTests(unittest.TestCase):
         self.assertEqual(self.records(), [])
         self.assertFalse(self.out.exists())
 
+    @unittest.skipUnless(MODERN, "needs sys.monitoring (Python 3.12+)")
+    def test_import_only_records_nothing_and_calling_function_records_it(self):
+        (self.repo / "myflames" / "imported_only.py").write_text(
+            "VALUE = 42\n"
+            "class Box:\n"
+            "    TAG = 'box'\n"
+            "    def get(self):\n"
+            "        return self.TAG\n"
+            "def run():\n"
+            "    return VALUE\n",
+            encoding="utf-8",
+        )
+        # Importing a module (executing module and class bodies) records nothing.
+        self.run_python("""
+            import myflames.imported_only as imported_only
+            assert imported_only.VALUE == 42
+            assert imported_only.Box.TAG == 'box'
+        """)
+        self.assertEqual(self.records(), [])
+
+        # Calling a function in inside.py while only importing imported_only.py
+        # records only inside.py.
+        self.run_python("""
+            import myflames.imported_only as imported_only
+            import myflames.inside as inside
+            assert imported_only.VALUE == 42
+            inside.f()
+        """)
+        files = self.records()
+        self.assertEqual(len(files), 1, files)
+        self.assertEqual(files[0].read_text(encoding="utf-8").splitlines(), ["myflames/inside.py"])
+
+        # Calling a function in imported_only.py records it.
+        self.out = Path(self.temporary.name) / "out_called"
+        self.run_python("""
+            import myflames.imported_only as imported_only
+            assert imported_only.run() == 42
+        """)
+        files = self.records()
+        self.assertEqual(len(files), 1, files)
+        self.assertEqual(
+            files[0].read_text(encoding="utf-8").splitlines(),
+            ["myflames/imported_only.py"],
+        )
+
     @unittest.skipUnless(MODERN and hasattr(os, "fork"), "needs sys.monitoring and fork")
     def test_a_forked_child_writes_its_own_file(self):
-        (self.repo / "myflames" / "child_only.py").write_text("VALUE = 3\n", encoding="utf-8")
+        (self.repo / "myflames" / "child_only.py").write_text(
+            "VALUE = 3\ndef read_value():\n    return VALUE\n",
+            encoding="utf-8",
+        )
         self.run_python("""
             import os, sys
             import myflames.inside as inside
@@ -106,6 +154,7 @@ class HookTests(unittest.TestCase):
             pid = os.fork()
             if pid == 0:
                 import myflames.child_only
+                myflames.child_only.read_value()
                 os._exit(0)
             os.waitpid(pid, 0)
         """)

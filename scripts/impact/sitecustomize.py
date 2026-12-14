@@ -3,11 +3,16 @@
 Put this folder on PYTHONPATH and set MYFLAMES_IMPACT_OUT (a directory) and
 MYFLAMES_IMPACT_LABEL (for example test/test_x.py). Each process then appends
 one repository-relative path per line to
-<dir>/<label with / replaced by __>~<pid>.txt. Needs Python 3.12+ (sys.monitoring);
-anywhere else, or without the variables, it does nothing. It never raises.
+<dir>/<label with / replaced by __>~<pid>.txt when a function, method, lambda
+or generator expression in that file starts (module and class bodies executed
+at import time are ignored). Needs Python 3.12+ (sys.monitoring); anywhere
+else, or without the variables, it does nothing. It never raises.
 """
 import os
 import sys
+
+# inspect.CO_NEWLOCALS; hardcoded to avoid importing inspect at startup.
+_CO_NEWLOCALS = 0x0002
 
 
 def _install():
@@ -44,12 +49,13 @@ def _install():
 
     def on_start(code, offset):
         try:
-            path = code.co_filename
-            if "myflames" in path:
-                if not path.startswith(prefixes) and (".." in path or not os.path.isabs(path)):
-                    path = os.path.normpath(os.path.abspath(path))
-                if path.startswith(prefixes):
-                    record(path)
+            if code.co_flags & _CO_NEWLOCALS:
+                path = code.co_filename
+                if "myflames" in path:
+                    if not path.startswith(prefixes) and (".." in path or not os.path.isabs(path)):
+                        path = os.path.normpath(os.path.abspath(path))
+                    if path.startswith(prefixes):
+                        record(path)
         except Exception:
             try:
                 stop()

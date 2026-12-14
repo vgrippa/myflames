@@ -42,6 +42,13 @@
       ".claude/*",
       ".gitignore",
       "local/*"
+    ],
+    "reference": [
+      "*.md",
+      "docs/*",
+      "assets/*",
+      "LICENSE",
+      "NOTICE"
     ]
   },
   "modules": {

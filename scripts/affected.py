@@ -100,6 +100,44 @@ def _is_python_test_path(relpath):
     return fnmatch.fnmatchcase(name, "test_*.py")
 
 
+def _discover_test_helpers(root):
+    """Return sorted repo-relative paths of all top-level test/_*.py helpers."""
+    test_dir = Path(root) / "test"
+    if not test_dir.is_dir():
+        return []
+    found = []
+    for entry in sorted(test_dir.iterdir(), key=lambda p: p.name):
+        if entry.is_file() and fnmatch.fnmatchcase(entry.name, "_*.py"):
+            found.append("test/" + entry.name)
+    return found
+
+
+def _reference_tokens(relpath):
+    """Return search tokens for a rules.reference path.
+
+    Includes the file's base name, plus its parent directory's name when the
+    parent is not the repository root, 'docs' or 'test'.
+    """
+    parts = relpath.split("/")
+    base = parts[-1]
+    tokens = [base] if base else []
+    if len(parts) >= 2:
+        parent_name = parts[-2]
+        if parent_name and parent_name not in ("docs", "test") and parent_name not in tokens:
+            tokens.append(parent_name)
+    return tokens
+
+
+def _text_contains_any(text, tokens):
+    """Return True when *text* contains any substring in *tokens*."""
+    if not text:
+        return False
+    for token in tokens:
+        if token in text:
+            return True
+    return False
+
+
 def _load_suite_manifest(root):
     """Load scripts/workspace-suites.json as dict[entry_name, kind].
 
@@ -132,8 +170,10 @@ def _load_suite_manifest(root):
 def _load_impact_map(impact_path):
     """Load and validate an impact map JSON file.
 
-    Returns (python_by_src, suites_by_src) where each maps repo-relative
-    source paths to sorted lists of test paths or suite names.
+    Returns (python_by_src, suites_by_src, recorded_python_tests) where the
+    first two map repo-relative source paths to sorted lists of test paths or
+    suite names, and the third is the frozenset of normalized test paths that
+    have an entry in 'python'.
     """
     try:
         text = Path(impact_path).read_text(encoding="utf-8")
@@ -158,10 +198,13 @@ def _load_impact_map(impact_path):
         raise UsageError("impact map %s: 'suites' must be an object" % impact_path)
 
     python_by_src = {}
+    recorded_python_tests = set()
     for test_path, sources in raw_python.items():
         if not isinstance(test_path, str) or not isinstance(sources, list):
             raise UsageError("impact map %s: invalid 'python' entry for %r" % (impact_path, test_path))
         norm_test = _norm_relpath(test_path)
+        if norm_test:
+            recorded_python_tests.add(norm_test)
         for src in sources:
             if not isinstance(src, str):
                 raise UsageError(
@@ -187,6 +230,7 @@ def _load_impact_map(impact_path):
     return (
         dict((src, sorted(items)) for src, items in python_by_src.items()),
         dict((src, sorted(items)) for src, items in suites_by_src.items()),
+        frozenset(recorded_python_tests),
     )
 
 
@@ -350,11 +394,13 @@ def select_affected(
 ):
     """Compute affected Python tests, browser suites and live suites for *changed*.
 
-    *impact* is None (static selection) or a tuple (python_by_src, suites_by_src).
-    Returns a dict with keys: full_python, full_suites, python, suites,
-    live_suites, live_reasons, notes.
+    *impact* is None (static selection) or a tuple
+    (python_by_src, suites_by_src[, recorded_python_tests]).
+    Returns a dict with keys: full_python, full_suites, narrowed, python,
+    suites, live_suites, live_reasons, notes.
     """
-    all_tests = module_map.discover_test_files(root)
+    root_path = Path(root).resolve()
+    all_tests = module_map.discover_test_files(root_path)
     all_tests_set = set(all_tests)
     all_suite_entries = sorted(
         name for name, kind in suite_manifest.items() if kind == "suite"
@@ -370,10 +416,30 @@ def select_affected(
     live_reasons = {}
     full_python_reasons = []
     full_suites_reasons = []
+    rule5_narrowed = False
 
+    owner_cache = {}
     tests_cache = {}
     suites_cache = {}
     dependents_cache = {}
+    lazy = {
+        "python_imports": None,
+        "workspace_imports": None,
+        "test_imports_by_file": None,
+        "test_imports_by_mod": None,
+        "suite_refs_by_file": None,
+        "py_importers": {},
+        "ws_importers": {},
+        "test_helpers": None,
+        "ws_bundle_files": None,
+        "myflames_files": None,
+        "file_texts": {},
+    }
+
+    def get_owner(relpath):
+        if relpath not in owner_cache:
+            owner_cache[relpath] = mmap.owner(relpath)
+        return owner_cache[relpath]
 
     def get_tests(mod_name):
         if mod_name not in tests_cache:
@@ -390,6 +456,92 @@ def select_affected(
             dependents_cache[mod_name] = module_map.dependents(mmap, mod_name)
         return dependents_cache[mod_name]
 
+    def get_python_imports():
+        if lazy["python_imports"] is None:
+            lazy["python_imports"] = module_map.python_imports(root_path)
+        return lazy["python_imports"]
+
+    def get_workspace_imports():
+        if lazy["workspace_imports"] is None:
+            lazy["workspace_imports"] = module_map.workspace_imports(root_path)
+        return lazy["workspace_imports"]
+
+    def get_py_importers(mod_name):
+        if mod_name not in lazy["py_importers"]:
+            lazy["py_importers"][mod_name] = sorted(
+                module_map.importer_modules(mmap, get_python_imports(), mod_name)
+            )
+        return lazy["py_importers"][mod_name]
+
+    def get_ws_importers(mod_name):
+        if mod_name not in lazy["ws_importers"]:
+            lazy["ws_importers"][mod_name] = sorted(
+                module_map.importer_modules(mmap, get_workspace_imports(), mod_name)
+            )
+        return lazy["ws_importers"][mod_name]
+
+    def ensure_test_imports():
+        if lazy["test_imports_by_file"] is not None:
+            return
+        by_file = {}
+        by_mod = {}
+        raw = module_map.test_imports(root_path)
+        for test_path in sorted(raw):
+            if test_path not in all_tests_set:
+                continue
+            for src_file in sorted(raw[test_path]):
+                by_file.setdefault(src_file, []).append(test_path)
+                src_owner = get_owner(src_file)
+                if src_owner is not None:
+                    by_mod.setdefault(src_owner, []).append((test_path, src_file))
+        lazy["test_imports_by_file"] = by_file
+        lazy["test_imports_by_mod"] = by_mod
+
+    def get_tests_importing_file(src_file):
+        ensure_test_imports()
+        return lazy["test_imports_by_file"].get(src_file, ())
+
+    def get_tests_importing_module(mod_name):
+        ensure_test_imports()
+        return lazy["test_imports_by_mod"].get(mod_name, ())
+
+    def get_suites_referencing(ws_file):
+        if lazy["suite_refs_by_file"] is None:
+            by_file = {}
+            raw = module_map.suite_references(root_path)
+            for suite_name in sorted(raw):
+                for target in sorted(raw[suite_name]):
+                    by_file.setdefault(target, []).append(suite_name)
+            lazy["suite_refs_by_file"] = by_file
+        return lazy["suite_refs_by_file"].get(ws_file, ())
+
+    def read_text_cached(relpath):
+        texts = lazy["file_texts"]
+        if relpath not in texts:
+            try:
+                texts[relpath] = (root_path / relpath).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                texts[relpath] = ""
+        return texts[relpath]
+
+    def get_test_helpers():
+        if lazy["test_helpers"] is None:
+            lazy["test_helpers"] = _discover_test_helpers(root_path)
+        return lazy["test_helpers"]
+
+    def get_ws_bundle_files():
+        if lazy["ws_bundle_files"] is None:
+            ws = list(module_map.discover_all_workspace_files(root_path))
+            if (root_path / "apps/workspace/index.html").is_file():
+                ws.append("apps/workspace/index.html")
+            lazy["ws_bundle_files"] = ws
+        return lazy["ws_bundle_files"]
+
+    def get_myflames_files():
+        if lazy["myflames_files"] is None:
+            lazy["myflames_files"] = module_map.discover_myflames_files(root_path)
+        return lazy["myflames_files"]
+
     def add_suite_entry(entry_name, reason):
         kind = suite_manifest.get(entry_name)
         if kind == "suite":
@@ -397,8 +549,209 @@ def select_affected(
         elif kind == "live":
             _add_reason(live_reasons, entry_name, reason)
 
-    python_by_src = impact[0] if impact is not None else None
-    suites_by_src = impact[1] if impact is not None else None
+    if impact is not None:
+        python_by_src = impact[0]
+        suites_by_src = impact[1]
+        if len(impact) >= 3:
+            recorded_python_tests = set(impact[2])
+        else:
+            recorded_python_tests = set()
+            for tests in python_by_src.values():
+                recorded_python_tests.update(tests)
+    else:
+        python_by_src = None
+        suites_by_src = None
+        recorded_python_tests = None
+
+    def fmt_reason(target_relpath, detail, source_relpath=None):
+        if source_relpath is None:
+            return "%s (%s)" % (target_relpath, detail)
+        return "%s (read by %s; %s)" % (source_relpath, target_relpath, detail)
+
+    def fmt_direct_reason(target_relpath, text, source_relpath=None):
+        if source_relpath is None:
+            return text
+        return "%s (read by %s; %s)" % (source_relpath, target_relpath, text)
+
+    def apply_owner_rule(relpath, owner_name, source_relpath=None):
+        nonlocal rule5_narrowed
+        mod = mmap.modules[owner_name]
+        layer = mod.layer
+        is_python = mmap.matches(relpath, mod.python)
+        is_workspace = mmap.matches(relpath, mod.workspace)
+
+        if layer == "tooling":
+            reason = fmt_reason(relpath, "tooling %s" % owner_name, source_relpath)
+            for t in get_tests(owner_name):
+                _add_reason(python_reasons, t, reason)
+            for s in get_suites(owner_name):
+                add_suite_entry(s, reason)
+            return
+
+        if layer in ("core", "platform", "shell") and is_python:
+            if python_by_src is not None:
+                selected_for_f = set()
+
+                exec_reason = fmt_direct_reason(
+                    relpath, "executed %s" % relpath, source_relpath
+                )
+                for t in python_by_src.get(relpath, ()):
+                    if t in all_tests_set:
+                        _add_reason(python_reasons, t, exec_reason)
+                        selected_for_f.add(t)
+
+                no_rec_reason = fmt_reason(relpath, "no impact record", source_relpath)
+                for t in all_tests:
+                    if t not in recorded_python_tests:
+                        _add_reason(python_reasons, t, no_rec_reason)
+                        selected_for_f.add(t)
+
+                imp_reason = fmt_direct_reason(
+                    relpath, "imports %s" % relpath, source_relpath
+                )
+                for t in get_tests_importing_file(relpath):
+                    _add_reason(python_reasons, t, imp_reason)
+                    selected_for_f.add(t)
+
+                mod_reason = fmt_reason(
+                    relpath, "%s/%s" % (layer, owner_name), source_relpath
+                )
+                for t in get_tests(owner_name):
+                    _add_reason(python_reasons, t, mod_reason)
+                    selected_for_f.add(t)
+
+                if len(selected_for_f) < len(all_tests_set):
+                    rule5_narrowed = True
+
+                if layer == "shell":
+                    _add_unique(
+                        full_suites_reasons,
+                        fmt_reason(relpath, "shell/%s" % owner_name, source_relpath),
+                    )
+                else:
+                    impact_suite_reason = fmt_reason(
+                        relpath, "impact of %s/%s" % (layer, owner_name), source_relpath
+                    )
+                    for s in suites_by_src.get(relpath, ()):
+                        add_suite_entry(s, impact_suite_reason)
+                return
+
+            if layer == "shell":
+                reason = fmt_reason(relpath, "shell/%s" % owner_name, source_relpath)
+                _add_unique(full_python_reasons, reason)
+                _add_unique(full_suites_reasons, reason)
+            else:
+                _add_unique(
+                    full_python_reasons,
+                    fmt_reason(relpath, "%s/%s" % (layer, owner_name), source_relpath),
+                )
+                _add_unique(
+                    full_suites_reasons,
+                    fmt_reason(
+                        relpath, "%s/%s, no impact map" % (layer, owner_name), source_relpath
+                    ),
+                )
+            return
+
+        if layer in ("core", "platform", "shell") and is_workspace:
+            reason = fmt_reason(relpath, "%s/%s workspace" % (layer, owner_name), source_relpath)
+            _add_unique(full_suites_reasons, reason)
+            for t in get_tests(owner_name):
+                _add_reason(python_reasons, t, reason)
+            ref_reason = fmt_direct_reason(relpath, "refers to %s" % relpath, source_relpath)
+            for s in get_suites_referencing(relpath):
+                add_suite_entry(s, ref_reason)
+            return
+
+        if layer == "feature" and is_python:
+            mod_reason = fmt_reason(relpath, "module %s" % owner_name, source_relpath)
+            for t in get_tests(owner_name):
+                _add_reason(python_reasons, t, mod_reason)
+            for s in get_suites(owner_name):
+                add_suite_entry(s, mod_reason)
+
+            for dep_name in get_dependents(owner_name):
+                dep_reason = fmt_reason(
+                    relpath, "dependent %s of %s" % (dep_name, owner_name), source_relpath
+                )
+                for t in get_tests(dep_name):
+                    _add_reason(python_reasons, t, dep_reason)
+                for s in get_suites(dep_name):
+                    add_suite_entry(s, dep_reason)
+
+            if python_by_src is not None:
+                impact_reason = fmt_reason(relpath, "impact", source_relpath)
+                for t in python_by_src.get(relpath, ()):
+                    if t in all_tests_set:
+                        _add_reason(python_reasons, t, impact_reason)
+            if suites_by_src is not None:
+                impact_reason = fmt_reason(relpath, "impact", source_relpath)
+                for s in suites_by_src.get(relpath, ()):
+                    add_suite_entry(s, impact_reason)
+
+            for t, imp_file in get_tests_importing_module(owner_name):
+                if imp_file == relpath:
+                    imp_reason = fmt_direct_reason(
+                        relpath, "imports %s" % imp_file, source_relpath
+                    )
+                else:
+                    imp_reason = fmt_reason(
+                        relpath, "imports %s" % imp_file, source_relpath
+                    )
+                _add_reason(python_reasons, t, imp_reason)
+
+            for imp_mod in get_py_importers(owner_name):
+                imp_mod_reason = fmt_reason(
+                    relpath, "imports %s via %s" % (owner_name, imp_mod), source_relpath
+                )
+                for t in get_tests(imp_mod):
+                    _add_reason(python_reasons, t, imp_mod_reason)
+                for s in get_suites(imp_mod):
+                    add_suite_entry(s, imp_mod_reason)
+            return
+
+        if layer == "feature" and is_workspace:
+            mod_reason = fmt_reason(relpath, "module %s workspace" % owner_name, source_relpath)
+            for s in get_suites(owner_name):
+                add_suite_entry(s, mod_reason)
+            for dep_name in get_dependents(owner_name):
+                dep_reason = fmt_reason(
+                    relpath, "dependent %s of %s" % (dep_name, owner_name), source_relpath
+                )
+                for s in get_suites(dep_name):
+                    add_suite_entry(s, dep_reason)
+
+            ref_reason = fmt_direct_reason(relpath, "refers to %s" % relpath, source_relpath)
+            for s in get_suites_referencing(relpath):
+                add_suite_entry(s, ref_reason)
+
+            for imp_mod in get_ws_importers(owner_name):
+                imp_mod_reason = fmt_reason(
+                    relpath, "imports %s via %s" % (owner_name, imp_mod), source_relpath
+                )
+                for s in get_suites(imp_mod):
+                    add_suite_entry(s, imp_mod_reason)
+            return
+
+        # Defensive fallback for scripts owned by a non-tooling module.
+        if layer == "feature":
+            mod_reason = fmt_reason(relpath, "module %s" % owner_name, source_relpath)
+            for t in get_tests(owner_name):
+                _add_reason(python_reasons, t, mod_reason)
+            for s in get_suites(owner_name):
+                add_suite_entry(s, mod_reason)
+            for dep_name in get_dependents(owner_name):
+                dep_reason = fmt_reason(
+                    relpath, "dependent %s of %s" % (dep_name, owner_name), source_relpath
+                )
+                for t in get_tests(dep_name):
+                    _add_reason(python_reasons, t, dep_reason)
+                for s in get_suites(dep_name):
+                    add_suite_entry(s, dep_reason)
+        else:
+            reason = fmt_reason(relpath, "%s/%s" % (layer, owner_name), source_relpath)
+            _add_unique(full_python_reasons, reason)
+            _add_unique(full_suites_reasons, reason)
 
     for relpath in changed:
         # Rule 1: matches rules.no_tests -> nothing (reason: docs only)
@@ -440,112 +793,76 @@ def select_affected(
                 )
             continue
 
-        # Rule 5: owned by a module M
-        owner_name = mmap.owner(relpath)
-        if owner_name is not None:
-            mod = mmap.modules[owner_name]
-            layer = mod.layer
-            is_python = mmap.matches(relpath, mod.python)
-            is_workspace = mmap.matches(relpath, mod.workspace)
+        # Rule 5: matches rules.reference -> scan candidate files for tokens
+        if _first_matching_glob(relpath, mmap.reference) is not None:
+            tokens = _reference_tokens(relpath)
+            matched_any = False
 
-            if layer == "tooling":
-                reason = "%s (tooling %s)" % (relpath, owner_name)
-                for t in get_tests(owner_name):
-                    _add_reason(python_reasons, t, reason)
-                for s in get_suites(owner_name):
-                    add_suite_entry(s, reason)
-                continue
+            if tokens:
+                for t in all_tests:
+                    if t == relpath:
+                        continue
+                    if _text_contains_any(read_text_cached(t), tokens):
+                        matched_any = True
+                        _add_reason(python_reasons, t, "%s (read by %s)" % (relpath, t))
 
-            if layer in ("core", "platform") and is_python:
-                _add_unique(
-                    full_python_reasons,
-                    "%s (%s/%s)" % (relpath, layer, owner_name),
-                )
-                if suites_by_src is not None:
-                    impact_reason = "%s (impact of %s/%s)" % (relpath, layer, owner_name)
-                    for s in suites_by_src.get(relpath, ()):
-                        add_suite_entry(s, impact_reason)
-                else:
-                    _add_unique(
-                        full_suites_reasons,
-                        "%s (%s/%s, no impact map)" % (relpath, layer, owner_name),
-                    )
-                continue
+                for entry_name in all_suite_entries + all_live_entries:
+                    suite_rel = WORKSPACE_TEST_PREFIX + entry_name
+                    if suite_rel == relpath:
+                        continue
+                    if _text_contains_any(read_text_cached(suite_rel), tokens):
+                        matched_any = True
+                        add_suite_entry(entry_name, "%s (read by %s)" % (relpath, suite_rel))
 
-            if layer == "shell" and is_python:
-                reason = "%s (shell/%s)" % (relpath, owner_name)
-                _add_unique(full_python_reasons, reason)
-                _add_unique(full_suites_reasons, reason)
-                continue
+                for helper_rel in get_test_helpers():
+                    if helper_rel == relpath:
+                        continue
+                    if _text_contains_any(read_text_cached(helper_rel), tokens):
+                        matched_any = True
+                        _add_unique(
+                            full_python_reasons, "%s (read by %s)" % (relpath, helper_rel)
+                        )
 
-            if layer in ("core", "platform", "shell") and is_workspace:
-                reason = "%s (%s/%s workspace)" % (relpath, layer, owner_name)
-                _add_unique(full_suites_reasons, reason)
-                for t in get_tests(owner_name):
-                    _add_reason(python_reasons, t, reason)
-                continue
+                for ws_rel in get_ws_bundle_files():
+                    if ws_rel == relpath:
+                        continue
+                    if _text_contains_any(read_text_cached(ws_rel), tokens):
+                        matched_any = True
+                        _add_unique(
+                            full_suites_reasons, "%s (read by %s)" % (relpath, ws_rel)
+                        )
 
-            if layer == "feature" and is_python:
-                mod_reason = "%s (module %s)" % (relpath, owner_name)
-                for t in get_tests(owner_name):
-                    _add_reason(python_reasons, t, mod_reason)
-                for s in get_suites(owner_name):
-                    add_suite_entry(s, mod_reason)
+                for mf_rel in get_myflames_files():
+                    if mf_rel == relpath:
+                        continue
+                    if _text_contains_any(read_text_cached(mf_rel), tokens):
+                        matched_any = True
+                        mf_owner = get_owner(mf_rel)
+                        if mf_owner is not None:
+                            apply_owner_rule(mf_rel, mf_owner, source_relpath=relpath)
+                        else:
+                            unmapped_reason = "%s (read by %s; unmapped)" % (relpath, mf_rel)
+                            _add_unique(full_python_reasons, unmapped_reason)
+                            _add_unique(full_suites_reasons, unmapped_reason)
 
-                for dep_name in get_dependents(owner_name):
-                    dep_reason = "%s (dependent %s of %s)" % (relpath, dep_name, owner_name)
-                    for t in get_tests(dep_name):
-                        _add_reason(python_reasons, t, dep_reason)
-                    for s in get_suites(dep_name):
-                        add_suite_entry(s, dep_reason)
-
-                if python_by_src is not None:
-                    impact_reason = "%s (impact)" % relpath
-                    for t in python_by_src.get(relpath, ()):
-                        if t in all_tests_set:
-                            _add_reason(python_reasons, t, impact_reason)
-                if suites_by_src is not None:
-                    impact_reason = "%s (impact)" % relpath
-                    for s in suites_by_src.get(relpath, ()):
-                        add_suite_entry(s, impact_reason)
-                continue
-
-            if layer == "feature" and is_workspace:
-                mod_reason = "%s (module %s workspace)" % (relpath, owner_name)
-                for s in get_suites(owner_name):
-                    add_suite_entry(s, mod_reason)
-                for dep_name in get_dependents(owner_name):
-                    dep_reason = "%s (dependent %s of %s)" % (relpath, dep_name, owner_name)
-                    for s in get_suites(dep_name):
-                        add_suite_entry(s, dep_reason)
-                continue
-
-            # Defensive fallback for scripts owned by a non-tooling module.
-            if layer == "feature":
-                mod_reason = "%s (module %s)" % (relpath, owner_name)
-                for t in get_tests(owner_name):
-                    _add_reason(python_reasons, t, mod_reason)
-                for s in get_suites(owner_name):
-                    add_suite_entry(s, mod_reason)
-                for dep_name in get_dependents(owner_name):
-                    dep_reason = "%s (dependent %s of %s)" % (relpath, dep_name, owner_name)
-                    for t in get_tests(dep_name):
-                        _add_reason(python_reasons, t, dep_reason)
-                    for s in get_suites(dep_name):
-                        add_suite_entry(s, dep_reason)
-            else:
-                reason = "%s (%s/%s)" % (relpath, layer, owner_name)
-                _add_unique(full_python_reasons, reason)
-                _add_unique(full_suites_reasons, reason)
+            if not matched_any:
+                _add_unique(out_notes, "%s: no test reads it" % relpath)
             continue
 
-        # Rule 6: unmapped -> full Python and full suites
+        # Rule 6: owned by a module M
+        owner_name = get_owner(relpath)
+        if owner_name is not None:
+            apply_owner_rule(relpath, owner_name)
+            continue
+
+        # Rule 7: unmapped -> full Python and full suites
         reason = "%s (unmapped)" % relpath
         _add_unique(full_python_reasons, reason)
         _add_unique(full_suites_reasons, reason)
 
     full_python = bool(full_python_reasons)
     full_suites = bool(full_suites_reasons)
+    narrowed = bool(rule5_narrowed and not full_python and len(python_reasons) < len(all_tests_set))
 
     if full_python:
         for t in all_tests:
@@ -573,6 +890,7 @@ def select_affected(
     return {
         "full_python": full_python,
         "full_suites": full_suites,
+        "narrowed": narrowed,
         "python": python_list,
         "suites": suites_list,
         "live_suites": live_list,
@@ -618,7 +936,9 @@ def _print_summary(payload, live_reasons):
         reasons = live_reasons.get(name, ())
         print("live-suite: %s <- %s" % (name, "; ".join(reasons)))
 
-    py_scope = "full" if payload["full_python"] else "partial"
+    py_scope = "full" if payload["full_python"] else (
+        "narrowed" if payload.get("narrowed") else "partial"
+    )
     suites_scope = "full" if payload["full_suites"] else "partial"
     parts = [
         "%d python test(s) (%s)" % (len(payload["python"]), py_scope),
@@ -758,6 +1078,7 @@ def main(argv=None):
             "changed": changed,
             "full_python": result["full_python"],
             "full_suites": result["full_suites"],
+            "narrowed": result["narrowed"],
             "python": result["python"],
             "suites": result["suites"],
             "live_suites": result["live_suites"],
