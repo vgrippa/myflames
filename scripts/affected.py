@@ -1,0 +1,799 @@
+#!/usr/bin/env python3
+"""Select Python test modules and browser suites affected by a change set.
+
+Usage:
+    python3 scripts/affected.py [options]
+
+Change set:
+    By default, computes the union of:
+      - git diff --name-only --no-renames <base>...HEAD
+      - git diff --name-only --no-renames --cached
+      - git diff --name-only --no-renames
+      - git ls-files --others --exclude-standard
+    where --base REV defaults to `git merge-base HEAD origin/master`
+    (falling back to `master`, `origin/main`, `main`).
+    Pass --files-from FILE (one path per line, '#' comments ignored) to
+    replace git entirely.
+
+Exit status:
+    0  selection succeeded
+    2  usage error, git failure, or invalid map / manifest / impact / duration file
+
+Stdlib only, Python 3.7+.
+"""
+import argparse
+import fnmatch
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import module_map  # noqa: E402  (sibling script, not a package)
+
+ROOT = HERE.parent
+
+TEST_DURATIONS_RELPATH = "scripts/test_durations.json"
+SUITE_DURATIONS_RELPATH = "scripts/workspace_suite_durations.json"
+WORKSPACE_TEST_PREFIX = "apps/workspace/test/"
+NON_SELECTABLE_SUITE_KINDS = frozenset(("helper", "fixture", "generator"))
+
+
+class UsageError(Exception):
+    """Raised on CLI usage, git, or input file errors (exit 2)."""
+
+
+def _norm_relpath(relpath, root=None):
+    """Normalize a path to repository-relative POSIX form without leading './'."""
+    text = str(relpath).strip()
+    if not text:
+        return ""
+    if root is not None:
+        raw_path = Path(text)
+        if raw_path.is_absolute():
+            try:
+                text = raw_path.resolve().relative_to(Path(root).resolve()).as_posix()
+            except ValueError:
+                pass
+    text = text.replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    return text
+
+
+def _resolve_input_path(raw, root, default_relpath=None, prefer_cwd=False):
+    """Resolve an optional CLI input file path against root or cwd."""
+    if raw is None:
+        return (root / default_relpath) if default_relpath is not None else None
+    candidate = Path(raw)
+    if candidate.is_absolute():
+        return candidate
+    first = candidate if prefer_cwd else (root / candidate)
+    second = (root / candidate) if prefer_cwd else candidate
+    if first.exists():
+        return first.resolve()
+    if second.exists():
+        return second.resolve()
+    return first
+
+
+def _first_matching_glob(relpath, globs):
+    """Return the first glob in *globs* matching *relpath*, or None.
+
+    Local helper because module_map.ModuleMap.matches() returns only bool.
+    """
+    path = _norm_relpath(relpath)
+    for pattern in globs:
+        if fnmatch.fnmatchcase(path, pattern):
+            return pattern
+    return None
+
+
+def _is_python_test_path(relpath):
+    """Return True iff *relpath* is a top-level test/test_*.py path."""
+    if not relpath.startswith("test/"):
+        return False
+    name = relpath[5:]
+    if "/" in name or not name:
+        return False
+    return fnmatch.fnmatchcase(name, "test_*.py")
+
+
+def _load_suite_manifest(root):
+    """Load scripts/workspace-suites.json as dict[entry_name, kind].
+
+    Local helper because module_map.load_suite_names() merges 'suite' and
+    'live' and omits helper/fixture/generator entry kinds.
+    """
+    manifest_path = Path(root) / module_map.SUITES_MANIFEST_RELPATH
+    if not manifest_path.exists():
+        return {}
+    try:
+        text = manifest_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise UsageError("cannot read %s: %s" % (module_map.SUITES_MANIFEST_RELPATH, exc))
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise UsageError("invalid JSON in %s: %s" % (module_map.SUITES_MANIFEST_RELPATH, exc))
+    if not isinstance(data, dict) or not isinstance(data.get("entries"), dict):
+        raise UsageError(
+            "%s: expected a JSON object with an 'entries' object"
+            % module_map.SUITES_MANIFEST_RELPATH
+        )
+    result = {}
+    for name, entry in data["entries"].items():
+        if isinstance(name, str) and isinstance(entry, dict) and isinstance(entry.get("kind"), str):
+            result[name] = entry["kind"]
+    return result
+
+
+def _load_impact_map(impact_path):
+    """Load and validate an impact map JSON file.
+
+    Returns (python_by_src, suites_by_src) where each maps repo-relative
+    source paths to sorted lists of test paths or suite names.
+    """
+    try:
+        text = Path(impact_path).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise UsageError("cannot read impact map %s: %s" % (impact_path, exc))
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise UsageError("invalid JSON in impact map %s: %s" % (impact_path, exc))
+
+    if not isinstance(data, dict):
+        raise UsageError("impact map %s: root JSON value must be an object" % impact_path)
+    version = data.get("version")
+    if type(version) is not int or version != 1:
+        raise UsageError("impact map %s: version must be 1, got %r" % (impact_path, version))
+
+    raw_python = data.get("python")
+    raw_suites = data.get("suites")
+    if not isinstance(raw_python, dict):
+        raise UsageError("impact map %s: 'python' must be an object" % impact_path)
+    if not isinstance(raw_suites, dict):
+        raise UsageError("impact map %s: 'suites' must be an object" % impact_path)
+
+    python_by_src = {}
+    for test_path, sources in raw_python.items():
+        if not isinstance(test_path, str) or not isinstance(sources, list):
+            raise UsageError("impact map %s: invalid 'python' entry for %r" % (impact_path, test_path))
+        norm_test = _norm_relpath(test_path)
+        for src in sources:
+            if not isinstance(src, str):
+                raise UsageError(
+                    "impact map %s: non-string source path under python[%r]" % (impact_path, test_path)
+                )
+            norm_src = _norm_relpath(src)
+            if norm_src:
+                python_by_src.setdefault(norm_src, set()).add(norm_test)
+
+    suites_by_src = {}
+    for suite_name, sources in raw_suites.items():
+        if not isinstance(suite_name, str) or not isinstance(sources, list):
+            raise UsageError("impact map %s: invalid 'suites' entry for %r" % (impact_path, suite_name))
+        for src in sources:
+            if not isinstance(src, str):
+                raise UsageError(
+                    "impact map %s: non-string source path under suites[%r]" % (impact_path, suite_name)
+                )
+            norm_src = _norm_relpath(src)
+            if norm_src:
+                suites_by_src.setdefault(norm_src, set()).add(suite_name)
+
+    return (
+        dict((src, sorted(items)) for src, items in python_by_src.items()),
+        dict((src, sorted(items)) for src, items in suites_by_src.items()),
+    )
+
+
+def _load_durations(path, label, notes):
+    """Load a JSON object mapping name -> numeric seconds. Missing file adds a note."""
+    if not path.exists():
+        notes.append("duration file missing: %s" % label)
+        return {}
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise UsageError("cannot read %s: %s" % (label, exc))
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise UsageError("invalid JSON in %s: %s" % (label, exc))
+    if not isinstance(data, dict):
+        raise UsageError("%s: expected a JSON object" % label)
+    durations = {}
+    for key, val in data.items():
+        if isinstance(key, str) and isinstance(val, (int, float)) and not isinstance(val, bool):
+            durations[key] = float(val)
+    return durations
+
+
+def _estimate_durations(root, selected_python, selected_suites, notes):
+    """Compute estimated runtime seconds for selected Python tests and browser suites."""
+    py_durations = _load_durations(
+        Path(root) / TEST_DURATIONS_RELPATH, TEST_DURATIONS_RELPATH, notes
+    )
+    suite_durations = _load_durations(
+        Path(root) / SUITE_DURATIONS_RELPATH, SUITE_DURATIONS_RELPATH, notes
+    )
+
+    py_total = 0.0
+    for test_path in selected_python:
+        if test_path in py_durations:
+            py_total += py_durations[test_path]
+        else:
+            p = Path(test_path)
+            if p.stem in py_durations:
+                py_total += py_durations[p.stem]
+            elif p.name in py_durations:
+                py_total += py_durations[p.name]
+
+    suites_total = 0.0
+    for suite_name in selected_suites:
+        if suite_name in suite_durations:
+            suites_total += suite_durations[suite_name]
+
+    return {
+        "python_seconds": round(py_total, 3),
+        "suites_seconds": round(suites_total, 3),
+    }
+
+
+def _read_files_from(path, root):
+    """Read changed file paths from a file (one per line, '#' comments ignored)."""
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise UsageError("cannot read --files-from %s: %s" % (path, exc))
+    seen = set()
+    changed = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        norm = _norm_relpath(line, root=root)
+        if norm and norm not in seen:
+            seen.add(norm)
+            changed.append(norm)
+    changed.sort()
+    return changed
+
+
+def _run_git(root, git_args):
+    """Run a git command in *root*, returning (returncode, stdout, stderr)."""
+    try:
+        proc = subprocess.run(
+            ["git"] + list(git_args),
+            cwd=str(root),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+        )
+    except OSError as exc:
+        raise UsageError("failed to run git: %s" % exc)
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def _parse_nul_paths(output, root):
+    """Split NUL-delimited git output into normalized repo-relative paths."""
+    paths = []
+    for item in output.split("\0"):
+        norm = _norm_relpath(item, root=root)
+        if norm:
+            paths.append(norm)
+    return paths
+
+
+def _git_changed_files(root, explicit_base):
+    """Collect changed files from git, returning (base_rev, sorted_changed_paths)."""
+    rc, out, err = _run_git(root, ["rev-parse", "--is-inside-work-tree"])
+    if rc != 0 or out.strip() != "true":
+        detail = err.strip() or "not a git work tree"
+        raise UsageError("git cannot inspect %s: %s" % (root, detail))
+
+    if explicit_base is not None:
+        base_rev = explicit_base
+    else:
+        base_rev = None
+        for candidate in ("origin/master", "master", "origin/main", "main"):
+            rc, out, _ = _run_git(root, ["merge-base", "HEAD", candidate])
+            if rc == 0 and out.strip():
+                base_rev = out.strip()
+                break
+        if base_rev is None:
+            raise UsageError(
+                "cannot determine git merge-base against origin/master or master; "
+                "pass --base or --files-from"
+            )
+
+    changed = set()
+    git_queries = (
+        ["diff", "--name-only", "--no-renames", "-z", "%s...HEAD" % base_rev],
+        ["diff", "--name-only", "--no-renames", "-z", "--cached"],
+        ["diff", "--name-only", "--no-renames", "-z"],
+        ["ls-files", "--others", "--exclude-standard", "-z"],
+    )
+    for query in git_queries:
+        rc, out, err = _run_git(root, query)
+        if rc != 0:
+            detail = err.strip() or ("exit %d" % rc)
+            raise UsageError("git %s failed: %s" % (" ".join(query), detail))
+        changed.update(_parse_nul_paths(out, root=root))
+
+    return base_rev, sorted(changed)
+
+
+def _add_unique(items, value):
+    """Append *value* to list *items* if not already present."""
+    if value not in items:
+        items.append(value)
+
+
+def _add_reason(mapping, key, reason):
+    """Record *reason* under *mapping[key]* without duplicates."""
+    reasons = mapping.setdefault(key, [])
+    if reason not in reasons:
+        reasons.append(reason)
+
+
+def select_affected(
+    root,
+    mmap,
+    changed,
+    suite_manifest,
+    impact=None,
+    notes=None,
+):
+    """Compute affected Python tests, browser suites and live suites for *changed*.
+
+    *impact* is None (static selection) or a tuple (python_by_src, suites_by_src).
+    Returns a dict with keys: full_python, full_suites, python, suites,
+    live_suites, live_reasons, notes.
+    """
+    all_tests = module_map.discover_test_files(root)
+    all_tests_set = set(all_tests)
+    all_suite_entries = sorted(
+        name for name, kind in suite_manifest.items() if kind == "suite"
+    )
+    all_live_entries = sorted(
+        name for name, kind in suite_manifest.items() if kind == "live"
+    )
+
+    out_notes = list(notes) if notes else []
+
+    python_reasons = {}
+    suite_reasons = {}
+    live_reasons = {}
+    full_python_reasons = []
+    full_suites_reasons = []
+
+    tests_cache = {}
+    suites_cache = {}
+    dependents_cache = {}
+
+    def get_tests(mod_name):
+        if mod_name not in tests_cache:
+            tests_cache[mod_name] = mmap.tests_for(mod_name)
+        return tests_cache[mod_name]
+
+    def get_suites(mod_name):
+        if mod_name not in suites_cache:
+            suites_cache[mod_name] = mmap.suites_for(mod_name)
+        return suites_cache[mod_name]
+
+    def get_dependents(mod_name):
+        if mod_name not in dependents_cache:
+            dependents_cache[mod_name] = module_map.dependents(mmap, mod_name)
+        return dependents_cache[mod_name]
+
+    def add_suite_entry(entry_name, reason):
+        kind = suite_manifest.get(entry_name)
+        if kind == "suite":
+            _add_reason(suite_reasons, entry_name, reason)
+        elif kind == "live":
+            _add_reason(live_reasons, entry_name, reason)
+
+    python_by_src = impact[0] if impact is not None else None
+    suites_by_src = impact[1] if impact is not None else None
+
+    for relpath in changed:
+        # Rule 1: matches rules.no_tests -> nothing (reason: docs only)
+        if _first_matching_glob(relpath, mmap.no_tests) is not None:
+            _add_unique(out_notes, "%s: docs only" % relpath)
+            continue
+
+        # Rule 2: matches rules.full_run -> full Python and full suites
+        full_glob = _first_matching_glob(relpath, mmap.full_run)
+        if full_glob is not None:
+            reason = "%s (full_run: %s)" % (relpath, full_glob)
+            _add_unique(full_python_reasons, reason)
+            _add_unique(full_suites_reasons, reason)
+            continue
+
+        # Rule 3: test/test_*.py -> that test (if it still exists)
+        if _is_python_test_path(relpath):
+            if relpath in all_tests_set:
+                _add_reason(python_reasons, relpath, "%s (changed test)" % relpath)
+            continue
+
+        # Rule 4: apps/workspace/test/*
+        if relpath.startswith(WORKSPACE_TEST_PREFIX):
+            entry_name = relpath[len(WORKSPACE_TEST_PREFIX):]
+            entry_kind = suite_manifest.get(entry_name)
+            if entry_kind == "suite":
+                _add_reason(suite_reasons, entry_name, "%s (changed suite)" % relpath)
+            elif entry_kind == "live":
+                _add_reason(live_reasons, entry_name, "%s (changed live suite)" % relpath)
+            elif entry_kind in NON_SELECTABLE_SUITE_KINDS:
+                _add_unique(
+                    full_suites_reasons,
+                    "%s (workspace test %s)" % (relpath, entry_kind),
+                )
+            else:
+                _add_unique(
+                    full_suites_reasons,
+                    "%s (unlisted under apps/workspace/test)" % relpath,
+                )
+            continue
+
+        # Rule 5: owned by a module M
+        owner_name = mmap.owner(relpath)
+        if owner_name is not None:
+            mod = mmap.modules[owner_name]
+            layer = mod.layer
+            is_python = mmap.matches(relpath, mod.python)
+            is_workspace = mmap.matches(relpath, mod.workspace)
+
+            if layer == "tooling":
+                reason = "%s (tooling %s)" % (relpath, owner_name)
+                for t in get_tests(owner_name):
+                    _add_reason(python_reasons, t, reason)
+                for s in get_suites(owner_name):
+                    add_suite_entry(s, reason)
+                continue
+
+            if layer in ("core", "platform") and is_python:
+                _add_unique(
+                    full_python_reasons,
+                    "%s (%s/%s)" % (relpath, layer, owner_name),
+                )
+                if suites_by_src is not None:
+                    impact_reason = "%s (impact of %s/%s)" % (relpath, layer, owner_name)
+                    for s in suites_by_src.get(relpath, ()):
+                        add_suite_entry(s, impact_reason)
+                else:
+                    _add_unique(
+                        full_suites_reasons,
+                        "%s (%s/%s, no impact map)" % (relpath, layer, owner_name),
+                    )
+                continue
+
+            if layer == "shell" and is_python:
+                reason = "%s (shell/%s)" % (relpath, owner_name)
+                _add_unique(full_python_reasons, reason)
+                _add_unique(full_suites_reasons, reason)
+                continue
+
+            if layer in ("core", "platform", "shell") and is_workspace:
+                reason = "%s (%s/%s workspace)" % (relpath, layer, owner_name)
+                _add_unique(full_suites_reasons, reason)
+                for t in get_tests(owner_name):
+                    _add_reason(python_reasons, t, reason)
+                continue
+
+            if layer == "feature" and is_python:
+                mod_reason = "%s (module %s)" % (relpath, owner_name)
+                for t in get_tests(owner_name):
+                    _add_reason(python_reasons, t, mod_reason)
+                for s in get_suites(owner_name):
+                    add_suite_entry(s, mod_reason)
+
+                for dep_name in get_dependents(owner_name):
+                    dep_reason = "%s (dependent %s of %s)" % (relpath, dep_name, owner_name)
+                    for t in get_tests(dep_name):
+                        _add_reason(python_reasons, t, dep_reason)
+                    for s in get_suites(dep_name):
+                        add_suite_entry(s, dep_reason)
+
+                if python_by_src is not None:
+                    impact_reason = "%s (impact)" % relpath
+                    for t in python_by_src.get(relpath, ()):
+                        if t in all_tests_set:
+                            _add_reason(python_reasons, t, impact_reason)
+                if suites_by_src is not None:
+                    impact_reason = "%s (impact)" % relpath
+                    for s in suites_by_src.get(relpath, ()):
+                        add_suite_entry(s, impact_reason)
+                continue
+
+            if layer == "feature" and is_workspace:
+                mod_reason = "%s (module %s workspace)" % (relpath, owner_name)
+                for s in get_suites(owner_name):
+                    add_suite_entry(s, mod_reason)
+                for dep_name in get_dependents(owner_name):
+                    dep_reason = "%s (dependent %s of %s)" % (relpath, dep_name, owner_name)
+                    for s in get_suites(dep_name):
+                        add_suite_entry(s, dep_reason)
+                continue
+
+            # Defensive fallback for scripts owned by a non-tooling module.
+            if layer == "feature":
+                mod_reason = "%s (module %s)" % (relpath, owner_name)
+                for t in get_tests(owner_name):
+                    _add_reason(python_reasons, t, mod_reason)
+                for s in get_suites(owner_name):
+                    add_suite_entry(s, mod_reason)
+                for dep_name in get_dependents(owner_name):
+                    dep_reason = "%s (dependent %s of %s)" % (relpath, dep_name, owner_name)
+                    for t in get_tests(dep_name):
+                        _add_reason(python_reasons, t, dep_reason)
+                    for s in get_suites(dep_name):
+                        add_suite_entry(s, dep_reason)
+            else:
+                reason = "%s (%s/%s)" % (relpath, layer, owner_name)
+                _add_unique(full_python_reasons, reason)
+                _add_unique(full_suites_reasons, reason)
+            continue
+
+        # Rule 6: unmapped -> full Python and full suites
+        reason = "%s (unmapped)" % relpath
+        _add_unique(full_python_reasons, reason)
+        _add_unique(full_suites_reasons, reason)
+
+    full_python = bool(full_python_reasons)
+    full_suites = bool(full_suites_reasons)
+
+    if full_python:
+        for t in all_tests:
+            for r in full_python_reasons:
+                _add_reason(python_reasons, t, r)
+
+    if full_suites:
+        for s in all_suite_entries:
+            for r in full_suites_reasons:
+                _add_reason(suite_reasons, s, r)
+        for ls in all_live_entries:
+            for r in full_suites_reasons:
+                _add_reason(live_reasons, ls, r)
+
+    python_list = [
+        {"test": t, "reasons": python_reasons[t]}
+        for t in sorted(python_reasons)
+    ]
+    suites_list = [
+        {"suite": s, "reasons": suite_reasons[s]}
+        for s in sorted(suite_reasons)
+    ]
+    live_list = sorted(live_reasons)
+
+    return {
+        "full_python": full_python,
+        "full_suites": full_suites,
+        "python": python_list,
+        "suites": suites_list,
+        "live_suites": live_list,
+        "live_reasons": live_reasons,
+        "notes": out_notes,
+    }
+
+
+def _write_lines(path, lines):
+    """Write lines to *path* (one per line; empty file when empty)."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    content = ("\n".join(lines) + "\n") if lines else ""
+    target.write_text(content, encoding="utf-8")
+
+
+def _append_github_output(path, python_count, suites_count, full_python, full_suites):
+    """Append GitHub Actions output key=value lines to *path*."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        "python_count=%d" % python_count,
+        "suites_count=%d" % suites_count,
+        "full_python=%s" % ("true" if full_python else "false"),
+        "full_suites=%s" % ("true" if full_suites else "false"),
+    ]
+    with target.open("a", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+
+
+def _print_summary(payload, live_reasons):
+    """Print readable selection summary to stdout."""
+    for note in payload["notes"]:
+        print("note: %s" % note)
+
+    for entry in payload["python"]:
+        print("python: %s <- %s" % (entry["test"], "; ".join(entry["reasons"])))
+
+    for entry in payload["suites"]:
+        print("suite: %s <- %s" % (entry["suite"], "; ".join(entry["reasons"])))
+
+    for name in payload["live_suites"]:
+        reasons = live_reasons.get(name, ())
+        print("live-suite: %s <- %s" % (name, "; ".join(reasons)))
+
+    py_scope = "full" if payload["full_python"] else "partial"
+    suites_scope = "full" if payload["full_suites"] else "partial"
+    parts = [
+        "%d python test(s) (%s)" % (len(payload["python"]), py_scope),
+        "%d browser suite(s) (%s)" % (len(payload["suites"]), suites_scope),
+    ]
+    if payload["live_suites"]:
+        parts.append("%d live suite(s)" % len(payload["live_suites"]))
+    line = "Total: " + ", ".join(parts)
+    if payload["estimate"] is not None:
+        est = payload["estimate"]
+        line += " [est. python=%.3fs, suites=%.3fs]" % (
+            est["python_seconds"],
+            est["suites_seconds"],
+        )
+    print(line)
+
+
+def _build_parser():
+    parser = argparse.ArgumentParser(
+        prog="affected.py",
+        description="Select Python test modules and browser suites affected by a change set.",
+    )
+    parser.add_argument(
+        "--base",
+        default=None,
+        help="Git base revision (default: merge-base of HEAD and origin/master, else master).",
+    )
+    parser.add_argument(
+        "--files-from",
+        default=None,
+        help="Read changed paths from FILE (one per line, '#' comments ignored); replaces git.",
+    )
+    parser.add_argument(
+        "--map",
+        dest="map_path",
+        default=None,
+        help="Path to modules.json (default: <root>/scripts/modules.json).",
+    )
+    parser.add_argument(
+        "--impact",
+        dest="impact_path",
+        default=None,
+        help="Optional impact map JSON; when absent, print a note and select statically.",
+    )
+    parser.add_argument(
+        "--root",
+        default=None,
+        help="Repository root directory (default: parent of scripts/).",
+    )
+    parser.add_argument(
+        "--python-out",
+        default=None,
+        help="Write selected Python test paths to FILE (one per line).",
+    )
+    parser.add_argument(
+        "--suites-out",
+        default=None,
+        help="Write selected browser suite names (kind 'suite' only) to FILE (one per line).",
+    )
+    parser.add_argument(
+        "--json-out",
+        default=None,
+        help="Write full selection report JSON to FILE.",
+    )
+    parser.add_argument(
+        "--github-output",
+        default=None,
+        help="Append python_count, suites_count, full_python, full_suites to FILE.",
+    )
+    parser.add_argument(
+        "--estimate",
+        action="store_true",
+        help="Estimate runtime seconds from scripts/test_durations.json and scripts/workspace_suite_durations.json.",
+    )
+    return parser
+
+
+def main(argv=None):
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    root = Path(args.root).resolve() if args.root is not None else ROOT
+    if not root.is_dir():
+        print("error: root directory does not exist: %s" % root, file=sys.stderr)
+        return 2
+
+    map_path = _resolve_input_path(args.map_path, root, module_map.DEFAULT_MAP_RELPATH)
+    try:
+        mmap = module_map.load(root, path=map_path)
+    except module_map.MapError as exc:
+        for problem in exc.problems:
+            print("error: %s" % problem, file=sys.stderr)
+        return 2
+
+    notes = []
+    try:
+        suite_manifest = _load_suite_manifest(root)
+
+        if args.files_from is not None:
+            files_from_path = _resolve_input_path(args.files_from, root, prefer_cwd=True)
+            base_rev = None
+            changed = _read_files_from(files_from_path, root)
+        else:
+            base_rev, changed = _git_changed_files(root, args.base)
+
+        impact = None
+        if args.impact_path is None:
+            notes.append("no impact map provided; selecting statically")
+        else:
+            impact_file = _resolve_input_path(args.impact_path, root, prefer_cwd=False)
+            if not impact_file.exists():
+                notes.append("impact map not found (%s); selecting statically" % args.impact_path)
+            else:
+                impact = _load_impact_map(impact_file)
+
+        result = select_affected(
+            root=root,
+            mmap=mmap,
+            changed=changed,
+            suite_manifest=suite_manifest,
+            impact=impact,
+            notes=notes,
+        )
+
+        selected_python = [entry["test"] for entry in result["python"]]
+        selected_suites = [entry["suite"] for entry in result["suites"]]
+
+        estimate = None
+        if args.estimate:
+            estimate = _estimate_durations(
+                root, selected_python, selected_suites, result["notes"]
+            )
+
+        payload = {
+            "version": 1,
+            "base": base_rev,
+            "changed": changed,
+            "full_python": result["full_python"],
+            "full_suites": result["full_suites"],
+            "python": result["python"],
+            "suites": result["suites"],
+            "live_suites": result["live_suites"],
+            "notes": result["notes"],
+            "estimate": estimate,
+        }
+
+        if args.python_out is not None:
+            _write_lines(args.python_out, selected_python)
+        if args.suites_out is not None:
+            _write_lines(args.suites_out, selected_suites)
+        if args.json_out is not None:
+            out_path = Path(args.json_out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(
+                json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+        if args.github_output is not None:
+            _append_github_output(
+                args.github_output,
+                len(selected_python),
+                len(selected_suites),
+                result["full_python"],
+                result["full_suites"],
+            )
+    except UsageError as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 2
+
+    _print_summary(payload, result["live_reasons"])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

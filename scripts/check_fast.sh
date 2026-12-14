@@ -9,10 +9,9 @@
 # and untracked files are checked. With neither, print usage and exit 2.
 #
 # Steps (each prints one PASS/FAIL line, details on the lines above it):
-#   python-tests        test/test_<m>.py for each changed myflames/<m>.py,
-#                       and each changed test/test_*.py itself, each in its
-#                       own throwaway HOME with MYFLAMES_SECRET_BACKEND=vault
-#                       and MYFLAMES_LIVE_DOCKER=0, up to 4 at a time.
+#   python-tests        selects test modules via scripts/affected.py (using
+#                       local/test_impact.json when present) and runs them
+#                       with ./run-tests.sh --only-from.
 #   typescript          tsc --noEmit -p . in apps/workspace when anything
 #                       under apps/workspace/src or apps/workspace/test
 #                       changed (skipped with a message when node_modules
@@ -41,7 +40,9 @@ mark_failed() {
   esac
 }
 
+has_args=0
 if [ "$#" -gt 0 ]; then
+  has_args=1
   files="$*"
 else
   if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
@@ -87,60 +88,67 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 # --- python-tests --------------------------------------------------------
-: > "$tmp/test-files-raw"
-for f in $files; do
-  case "$f" in
-    myflames/*.py)
-      m=${f##*/}
-      m=${m%.py}
-      if [ -f "test/test_$m.py" ]; then printf '%s\n' "test/test_$m.py" >> "$tmp/test-files-raw"; fi ;;
-    test/test_*.py)
-      printf '%s\n' "$f" >> "$tmp/test-files-raw" ;;
-  esac
-done
-sort -u "$tmp/test-files-raw" > "$tmp/test-files"
-if [ -s "$tmp/test-files" ]; then
-  if command -v python3 >/dev/null 2>&1; then
-    : > "$tmp/test-results"
-    n=0
-    while IFS= read -r t; do
-      (
-        home=$(mktemp -d)
-        HOME="$home" USERPROFILE="$home" MYFLAMES_SECRET_BACKEND=vault MYFLAMES_LIVE_DOCKER=0 \
-          python3 -m unittest discover -s test -p "${t##*/}" > "$home/out" 2>&1
-        code=$?
-        printf '%s %s\n' "$code" "$t" >> "$tmp/test-results"
-        if [ "$code" -ne 0 ]; then
-          echo "--- python-test $t failed (exit $code); last lines:"
-          tail -n 15 "$home/out"
-        fi
-        rm -rf "$home"
-      ) &
-      n=$((n + 1))
-      [ $((n % 4)) -eq 0 ] && wait
-    done < "$tmp/test-files"
-    wait
-    step_failed=0
-    while read -r code t; do
-      if [ "$code" -eq 0 ]; then
-        echo "PASS python-test $t"
-      else
-        echo "FAIL python-test $t"
-        step_failed=1
-      fi
-    done < "$tmp/test-results"
-    if [ "$step_failed" -eq 0 ]; then
-      echo "PASS python-tests ($(wc -l < "$tmp/test-files" | tr -d ' ') modules)"
+run_affected() {
+  set -- scripts/affected.py --python-out "$tmp/selected" --github-output "$tmp/affected-gh"
+  if [ "$has_args" -eq 1 ]; then
+    set -- "$@" --files-from "$tmp/files-from"
+  fi
+  if [ -f local/test_impact.json ]; then
+    set -- "$@" --impact local/test_impact.json
+  fi
+  python3 "$@" > "$tmp/affected-out" 2> "$tmp/affected-err"
+}
+
+if command -v python3 >/dev/null 2>&1; then
+  if [ "$has_args" -eq 1 ]; then
+    : > "$tmp/files-from"
+    for f in "$@"; do
+      case "$f" in
+        /*)
+          case "$f" in
+            "$ROOT"/*) f=${f#"$ROOT"/} ;;
+            *) continue ;;
+          esac ;;
+      esac
+      printf '%s\n' "$f" >> "$tmp/files-from"
+    done
+  fi
+  : > "$tmp/affected-gh"
+  if run_affected; then
+    py_count=0
+    py_full="false"
+    while IFS='=' read -r k v; do
+      case "$k" in
+        python_count) py_count=$v ;;
+        full_python) py_full=$v ;;
+      esac
+    done < "$tmp/affected-gh"
+    if [ "$py_full" = "true" ]; then
+      py_scope="full"
     else
-      echo "FAIL python-tests"
-      mark_failed python-tests
+      py_scope="partial"
+    fi
+    echo "python-tests selection: $py_count modules ($py_scope)"
+    if [ -s "$tmp/selected" ]; then
+      if ./run-tests.sh --only-from "$tmp/selected"; then
+        echo "PASS python-tests ($py_count modules)"
+      else
+        echo "FAIL python-tests"
+        mark_failed python-tests
+      fi
+    else
+      echo "PASS python-tests (no test modules to run)"
     fi
   else
-    echo "FAIL python-tests (python3 not found)"
+    if [ -s "$tmp/affected-err" ]; then
+      cat "$tmp/affected-err"
+    fi
+    echo "FAIL python-tests"
     mark_failed python-tests
   fi
 else
-  echo "PASS python-tests (no test modules to run)"
+  echo "FAIL python-tests (python3 not found)"
+  mark_failed python-tests
 fi
 
 # --- typescript ----------------------------------------------------------
