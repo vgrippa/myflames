@@ -1058,11 +1058,34 @@ class AffectedReferenceAndImportRulesTests(_RepoMixin, unittest.TestCase):
             mod_map["modules"]["shell"]["workspace"].append("apps/workspace/src/main.tsx")
 
         self._enable_reference_rules(mutate_map=add_main)
+
+        # Comments and plain strings in apps/workspace/src/ select nothing.
         self.write(
             "apps/workspace/src/main.tsx",
-            "export const docLink = 'guide.md';\n",
+            "// docs/guide.md\n"
+            "// import fake from '../../../docs/guide.md';\n"
+            "/* guide.md */\n"
+            "export const docLink = 'guide.md';\n"
+            "export const fakeImport = \"import x from '../../../docs/guide.md'\";\n"
+            "export const fakeTemplate = `import x from '../../../docs/guide.md'`;\n",
+        )
+        rc, data_plain, _, err = self._run_for_files(["docs/guide.md"])
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(data_plain["full_python"])
+        self.assertFalse(data_plain["full_suites"])
+        self.assertEqual(data_plain["python"], [])
+        self.assertEqual(data_plain["suites"], [])
+        self.assertTrue(
+            any("docs/guide.md: no test reads it" in n for n in data_plain["notes"]),
+            data_plain["notes"],
         )
 
+        # A real import specifier resolving to docs/guide.md selects every suite.
+        self.write(
+            "apps/workspace/src/main.tsx",
+            "import guideText from '../../../docs/guide.md?raw';\n"
+            "export const docLink = guideText;\n",
+        )
         rc, data, _, err = self._run_for_files(["docs/guide.md"])
         self.assertEqual(rc, 0, err)
         self.assertFalse(data["full_python"])
@@ -1076,6 +1099,17 @@ class AffectedReferenceAndImportRulesTests(_RepoMixin, unittest.TestCase):
                 for e in data["suites"]
             )
         )
+
+        # import.meta.glob resolving outside src/ also selects every suite.
+        self.write(
+            "apps/workspace/src/main.tsx",
+            "export const docs = import.meta.glob('../../../docs/*.md');\n",
+        )
+        rc, data_glob, _, err = self._run_for_files(["docs/guide.md"])
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(data_glob["full_python"])
+        self.assertTrue(data_glob["full_suites"])
+        self.assertEqual([e["suite"] for e in data_glob["suites"]], ALL_SUITES)
 
         # apps/workspace/index.html containing a token also triggers full suites.
         self.write("docs/changelog-note.md", "# Note\n")
@@ -1094,21 +1128,62 @@ class AffectedReferenceAndImportRulesTests(_RepoMixin, unittest.TestCase):
             )
         )
 
-    def test_reference_docs_file_read_by_test_helper_triggers_full_python(self):
+    def test_reference_readme_named_by_test_helper_selects_only_importers(self):
         self._enable_reference_rules()
-        self.write("test/_doc_helper.py", "DOC_FILE = 'guide.md'\n")
+        self.write(
+            "test/_doc_helper.py",
+            '"""See test/README.md for recording instructions."""\nVALUE = 1\n',
+        )
+        self.write("test/test_feat_a.py", "import unittest\nimport _doc_helper\n")
+        self.write("test/test_feat_b.py", "import unittest\nfrom _doc_helper import VALUE\n")
+        self.write(
+            "test/test_feat_c.py",
+            "import importlib\nimport unittest\nMOD = importlib.import_module('_doc_helper')\n",
+        )
+        self.write(
+            "test/test_feat_other.py",
+            "import importlib.util\n"
+            "from pathlib import Path\n"
+            "import unittest\n"
+            "SPEC = importlib.util.spec_from_file_location('h', str(Path(__file__).parent / '_doc_helper.py'))\n",
+        )
+        # Comment or plain string mentioning _doc_helper without importing it must not match.
+        self.write(
+            "test/test_core.py",
+            "import unittest\n# _doc_helper\nNAME = '_doc_helper'\n",
+        )
 
-        rc, data, _, err = self._run_for_files(["docs/guide.md"])
+        rc, data, _, err = self._run_for_files(["README.md"])
         self.assertEqual(rc, 0, err)
-        self.assertTrue(data["full_python"])
+        self.assertFalse(data["full_python"])
         self.assertFalse(data["full_suites"])
-        self.assertEqual([e["test"] for e in data["python"]], ALL_TESTS)
+        self.assertEqual(
+            [e["test"] for e in data["python"]],
+            [
+                "test/test_feat_a.py",
+                "test/test_feat_b.py",
+                "test/test_feat_c.py",
+                "test/test_feat_other.py",
+            ],
+        )
         self.assertEqual(data["suites"], [])
-        self.assertTrue(
-            all(
-                any("read by test/_doc_helper.py" in r for r in e["reasons"])
-                for e in data["python"]
+        for entry in data["python"]:
+            self.assertIn(
+                "uses test/_doc_helper.py, which names README.md",
+                entry["reasons"],
+                entry,
             )
+
+        # A helper that no test imports selects nothing and emits 'no test reads it'.
+        self.write("docs/orphan.md", "# Orphan\n")
+        self.write("test/_unused_helper.py", "DOC = 'orphan.md'\n")
+        rc, data_orphan, _, err = self._run_for_files(["docs/orphan.md"])
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(data_orphan["full_python"])
+        self.assertEqual(data_orphan["python"], [])
+        self.assertTrue(
+            any("docs/orphan.md: no test reads it" in n for n in data_orphan["notes"]),
+            data_orphan["notes"],
         )
 
     def test_reference_docs_file_read_by_myflames_file_uses_owner_rule(self):
@@ -1124,6 +1199,57 @@ class AffectedReferenceAndImportRulesTests(_RepoMixin, unittest.TestCase):
         self.assertTrue(
             any("read by myflames/feat_other.py" in r for r in data["python"][0]["reasons"]),
             data["python"][0]["reasons"],
+        )
+
+    def test_reference_myflames_skips_docstrings_comments_and_non_python(self):
+        def add_non_py(mod_map):
+            mod_map["modules"]["feat-other"]["python"].append("myflames/feat_other.js")
+
+        self._enable_reference_rules(mutate_map=add_non_py)
+        self.write(
+            "myflames/feat_other.py",
+            '"""Module docstring mentioning docs/guide.md."""\n'
+            "# Comment mentioning docs/guide.md\n"
+            "class Helper:\n"
+            '    """Class docstring mentioning guide.md."""\n'
+            "    def method(self):\n"
+            '        """Method docstring mentioning guide.md."""\n'
+            "        return 1\n"
+            "async def async_fn():\n"
+            '    """Async function docstring mentioning guide.md."""\n'
+            "    return 2\n",
+        )
+        # Non-Python files under myflames/ are ignored by the reference rule.
+        self.write("myflames/feat_other.js", "const doc = 'docs/guide.md';\n")
+
+        rc, data_none, _, err = self._run_for_files(["docs/guide.md"])
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(data_none["full_python"])
+        self.assertFalse(data_none["full_suites"])
+        self.assertEqual(data_none["python"], [])
+        self.assertEqual(data_none["suites"], [])
+        self.assertTrue(
+            any("docs/guide.md: no test reads it" in n for n in data_none["notes"]),
+            data_none["notes"],
+        )
+
+        # Adding a real string literal path in code selects the owning module.
+        self.write(
+            "myflames/feat_other.py",
+            '"""Module docstring mentioning docs/guide.md."""\n'
+            "def load_guide(root):\n"
+            '    """Docstring mentioning guide.md."""\n'
+            "    return root / 'docs/guide.md'\n",
+        )
+        rc, data_hit, _, err = self._run_for_files(["docs/guide.md"])
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(data_hit["full_python"])
+        self.assertFalse(data_hit["full_suites"])
+        self.assertEqual([e["test"] for e in data_hit["python"]], ["test/test_feat_other.py"])
+        self.assertEqual([e["suite"] for e in data_hit["suites"]], ["feat-other.mjs"])
+        self.assertTrue(
+            any("read by myflames/feat_other.py" in r for r in data_hit["python"][0]["reasons"]),
+            data_hit["python"][0]["reasons"],
         )
 
     def test_feature_python_imported_directly_by_test_of_another_module(self):
@@ -1162,12 +1288,21 @@ class AffectedReferenceAndImportRulesTests(_RepoMixin, unittest.TestCase):
         )
 
     def test_feature_python_imported_by_platform_and_undeclared_feature(self):
-        # Platform imports feat_a (layer violation, must NOT escalate to full run).
+        # Platform file imports feat_a: platform's declared tests are NOT taken;
+        # only tests whose test_imports contain plat_conn.py are selected.
         self.write("myflames/plat_conn.py", "from . import feat_a\nCONN = feat_a.A\n")
-        # feat-other imports feat_a without declaring depends on feat-a.
+        self.write("test/test_tooling.py", "import unittest\nimport myflames.plat_conn\n")
+        # Core file imports feat_a_extra (same module feat-a): only tests importing
+        # core_util.py are selected, not core's unrelated declared tests.
+        self.write("myflames/core_util.py", "from . import feat_a_extra\nVALUE = feat_a_extra.A2\n")
+        self.write("test/test_kit.py", "import unittest\nfrom myflames import core_util\n")
+        # feat-other (layer feature) imports feat_a without declaring depends on feat-a:
+        # its declared tests and suites ARE still selected.
         self.write("myflames/feat_other.py", "import myflames.feat_a\nOTHER = 1\n")
-        # Two hops away: shell imports feat_other only, so shell must NOT be selected.
-        self.write("myflames/shell_ui.py", "from . import feat_other\nUI = feat_other.OTHER\n")
+        # Shell directly imports feat_a AND test_shell imports shell_ui: shell importer
+        # is ignored completely (no shell tests or suites added).
+        self.write("myflames/shell_ui.py", "from . import feat_a\nUI = feat_a.A\n")
+        self.write("test/test_shell.py", "import unittest\nimport myflames.shell_ui\n")
 
         rc, data, _, err = self._run_for_files(["myflames/feat_a.py"])
         self.assertEqual(rc, 0, err)
@@ -1181,7 +1316,8 @@ class AffectedReferenceAndImportRulesTests(_RepoMixin, unittest.TestCase):
                 "test/test_feat_b.py",
                 "test/test_feat_c.py",
                 "test/test_feat_other.py",
-                "test/test_platform.py",
+                "test/test_kit.py",
+                "test/test_tooling.py",
             ],
         )
         self.assertEqual(
@@ -1189,15 +1325,29 @@ class AffectedReferenceAndImportRulesTests(_RepoMixin, unittest.TestCase):
             ["feat-a.mjs", "feat-b.mjs", "feat-c.mjs", "feat-other.mjs"],
         )
         by_test = dict((e["test"], e["reasons"]) for e in data["python"])
+        self.assertNotIn("test/test_platform.py", by_test)
+        self.assertNotIn("test/test_core.py", by_test)
+        self.assertNotIn("test/test_shell.py", by_test)
         self.assertTrue(
-            any("imports feat-a via platform" in r for r in by_test["test/test_platform.py"]),
-            by_test["test/test_platform.py"],
+            any(
+                "imports myflames/plat_conn.py, which imports feat-a" in r
+                for r in by_test["test/test_tooling.py"]
+            ),
+            by_test["test/test_tooling.py"],
+        )
+        self.assertTrue(
+            any(
+                "imports myflames/core_util.py, which imports feat-a" in r
+                for r in by_test["test/test_kit.py"]
+            ),
+            by_test["test/test_kit.py"],
         )
         self.assertTrue(
             any("imports feat-a via feat-other" in r for r in by_test["test/test_feat_other.py"]),
             by_test["test/test_feat_other.py"],
         )
         by_suite = dict((e["suite"], e["reasons"]) for e in data["suites"])
+        self.assertNotIn("shell.mjs", by_suite)
         self.assertTrue(
             any("imports feat-a via feat-other" in r for r in by_suite["feat-other.mjs"]),
             by_suite["feat-other.mjs"],
@@ -1225,7 +1375,11 @@ class AffectedReferenceAndImportRulesTests(_RepoMixin, unittest.TestCase):
             "apps/workspace/src/FeatOtherView.tsx",
             "import { FeatAView } from './FeatAView';\nexport const X = FeatAView;\n",
         )
-        # Shell imports FeatAView too: shell's declared suite is added with no full-suite escalation.
+        # Platform (kit) and shell workspace importers are ignored (no declared suites added).
+        self.write(
+            "apps/workspace/src/KitButton.tsx",
+            "import { FeatAView } from './FeatAView';\nexport const KitButton = FeatAView;\n",
+        )
         self.write(
             "apps/workspace/src/ShellApp.tsx",
             "import { FeatAView } from './FeatAView';\nexport const ShellApp = FeatAView;\n",
@@ -1244,22 +1398,22 @@ class AffectedReferenceAndImportRulesTests(_RepoMixin, unittest.TestCase):
                 "feat-c.mjs",
                 "feat-other.mjs",
                 "kit-unit.mjs",
-                "shell.mjs",
             ],
         )
         self.assertEqual(data["live_suites"], ["feat-a-live.mjs"])
         by_suite = dict((e["suite"], e["reasons"]) for e in data["suites"])
+        self.assertNotIn("shell.mjs", by_suite)
         self.assertTrue(
             any("refers to apps/workspace/src/FeatAView.tsx" in r for r in by_suite["kit-unit.mjs"]),
+            by_suite["kit-unit.mjs"],
+        )
+        self.assertFalse(
+            any("via kit" in r for r in by_suite["kit-unit.mjs"]),
             by_suite["kit-unit.mjs"],
         )
         self.assertTrue(
             any("imports feat-a via feat-other" in r for r in by_suite["feat-other.mjs"]),
             by_suite["feat-other.mjs"],
-        )
-        self.assertTrue(
-            any("imports feat-a via shell" in r for r in by_suite["shell.mjs"]),
-            by_suite["shell.mjs"],
         )
 
     def test_kit_workspace_lists_suite_references_reason_in_full_suites(self):

@@ -22,9 +22,14 @@ Exit status:
 Stdlib only, Python 3.7+.
 """
 import argparse
+import ast
+import bisect
 import fnmatch
 import json
-from pathlib import Path
+import os
+from pathlib import Path, PurePosixPath
+import posixpath
+import re
 import subprocess
 import sys
 
@@ -38,6 +43,13 @@ TEST_DURATIONS_RELPATH = "scripts/test_durations.json"
 SUITE_DURATIONS_RELPATH = "scripts/workspace_suite_durations.json"
 WORKSPACE_TEST_PREFIX = "apps/workspace/test/"
 NON_SELECTABLE_SUITE_KINDS = frozenset(("helper", "fixture", "generator"))
+_PY37_AST_STR = ast.Str if sys.version_info < (3, 8) else None
+_DOCSTRING_OWNERS = (
+    ast.Module,
+    ast.ClassDef,
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+)
 
 
 class UsageError(Exception):
@@ -134,6 +146,323 @@ def _text_contains_any(text, tokens):
         return False
     for token in tokens:
         if token in text:
+            return True
+    return False
+
+
+def _ast_str_value(node):
+    """Return string value for an AST string literal node (Python 3.7+), else None."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if _PY37_AST_STR is not None and isinstance(node, _PY37_AST_STR):
+        return node.s
+    return None
+
+
+def _extract_py_code_strings(source, filename):
+    """Return non-docstring string literals in Python *source*.
+
+    Skips docstrings (the first statement of a module, class, function or async
+    function when it is a string expression) and comments (discarded by ast).
+    """
+    if not source:
+        return []
+    try:
+        tree = ast.parse(source, filename=filename)
+    except (SyntaxError, ValueError):
+        return []
+
+    docstring_nodes = set()
+    for node in ast.walk(tree):
+        if isinstance(node, _DOCSTRING_OWNERS) and node.body:
+            first = node.body[0]
+            if isinstance(first, ast.Expr) and _ast_str_value(first.value) is not None:
+                docstring_nodes.add(first.value)
+
+    strings = []
+    for node in ast.walk(tree):
+        if node in docstring_nodes:
+            continue
+        val = _ast_str_value(node)
+        if val is not None:
+            strings.append(val)
+    return strings
+
+
+def _is_importlib_call(func, importlib_aliases, importlib_util_aliases, importlib_fn_aliases):
+    """Return True when *func* calls a known importlib loader function."""
+    if isinstance(func, ast.Name):
+        return func.id in importlib_fn_aliases
+    if isinstance(func, ast.Attribute):
+        if isinstance(func.value, ast.Name):
+            if func.value.id in importlib_aliases and func.attr == "import_module":
+                return True
+            if func.value.id in importlib_util_aliases and func.attr == "spec_from_file_location":
+                return True
+        elif isinstance(func.value, ast.Attribute):
+            if (
+                isinstance(func.value.value, ast.Name)
+                and func.value.value.id in importlib_aliases
+                and func.value.attr == "util"
+                and func.attr == "spec_from_file_location"
+            ):
+                return True
+    return False
+
+
+def _match_helper_literal(value, helper_by_name):
+    """Match a literal string in an importlib call against known test/_*.py helpers."""
+    if not value:
+        return None
+    if value in helper_by_name:
+        return helper_by_name[value]
+    if value.startswith("test."):
+        name = value[5:]
+        if name in helper_by_name:
+            return helper_by_name[name]
+    norm = value.replace("\\", "/")
+    if norm.endswith(".py"):
+        if "/" not in norm:
+            stem = norm[:-3]
+            if stem in helper_by_name:
+                return helper_by_name[stem]
+        else:
+            parts = norm.split("/")
+            if len(parts) >= 2 and parts[-2] == "test":
+                stem = parts[-1][:-3]
+                if stem in helper_by_name:
+                    return helper_by_name[stem]
+    return None
+
+
+def _extract_test_helper_imports(source, filename, helper_by_name):
+    """Return set of test/_*.py helper paths imported by a Python test file."""
+    if not source or not helper_by_name:
+        return set()
+    try:
+        tree = ast.parse(source, filename=filename)
+    except (SyntaxError, ValueError):
+        return set()
+
+    found = set()
+    importlib_aliases = set()
+    importlib_util_aliases = set()
+    importlib_fn_aliases = set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                mod = alias.name
+                if mod == "importlib":
+                    importlib_aliases.add(alias.asname or "importlib")
+                elif mod == "importlib.util":
+                    if alias.asname:
+                        importlib_util_aliases.add(alias.asname)
+                    else:
+                        importlib_aliases.add("importlib")
+                elif mod.startswith("importlib.") and not alias.asname:
+                    importlib_aliases.add("importlib")
+
+                head = mod.split(".")[0]
+                if head in helper_by_name:
+                    found.add(helper_by_name[head])
+                elif mod.startswith("test."):
+                    parts = mod.split(".")
+                    if len(parts) >= 2 and parts[1] in helper_by_name:
+                        found.add(helper_by_name[parts[1]])
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if node.level == 0:
+                if mod == "importlib":
+                    for alias in node.names:
+                        if alias.name == "util":
+                            importlib_util_aliases.add(alias.asname or "util")
+                        elif alias.name == "import_module":
+                            importlib_fn_aliases.add(alias.asname or "import_module")
+                elif mod == "importlib.util":
+                    for alias in node.names:
+                        if alias.name == "spec_from_file_location":
+                            importlib_fn_aliases.add(
+                                alias.asname or "spec_from_file_location"
+                            )
+
+                if mod:
+                    head = mod.split(".")[0]
+                    if head in helper_by_name:
+                        found.add(helper_by_name[head])
+                    elif mod == "test":
+                        for alias in node.names:
+                            if alias.name in helper_by_name:
+                                found.add(helper_by_name[alias.name])
+                    elif mod.startswith("test."):
+                        parts = mod.split(".")
+                        if len(parts) >= 2 and parts[1] in helper_by_name:
+                            found.add(helper_by_name[parts[1]])
+            elif node.level == 1:
+                if mod:
+                    head = mod.split(".")[0]
+                    if head in helper_by_name:
+                        found.add(helper_by_name[head])
+                else:
+                    for alias in node.names:
+                        if alias.name in helper_by_name:
+                            found.add(helper_by_name[alias.name])
+
+    if importlib_aliases or importlib_util_aliases or importlib_fn_aliases:
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            if not _is_importlib_call(
+                node.func, importlib_aliases, importlib_util_aliases, importlib_fn_aliases
+            ):
+                continue
+            arg_nodes = list(node.args) + [kw.value for kw in node.keywords]
+            for arg in arg_nodes:
+                for sub in ast.walk(arg):
+                    val = _ast_str_value(sub)
+                    if val is None:
+                        continue
+                    helper_rel = _match_helper_literal(val, helper_by_name)
+                    if helper_rel is not None:
+                        found.add(helper_rel)
+
+    return found
+
+
+_TS_COMMENT_OR_STR_FOR_BUNDLE_RE = re.compile(
+    r"//[^\n]*"
+    r"|/\*[\s\S]*?\*/"
+    r"|'(?:\\.|[^'\\\n])*'"
+    r'|"(?:\\.|[^"\\\n])*"'
+    r"|`(?:\\.|[^`$\\]|\$(?!\{))*`"
+)
+
+
+def _strip_ts_comments_with_string_spans(text):
+    """Strip // and /* */ comments and return (cleaned, string_starts, string_ends)."""
+    parts = []
+    starts = []
+    ends = []
+    pos = 0
+    out_len = 0
+    for match in _TS_COMMENT_OR_STR_FOR_BUNDLE_RE.finditer(text):
+        start, end = match.span()
+        if start > pos:
+            chunk = text[pos:start]
+            parts.append(chunk)
+            out_len += len(chunk)
+        token = match.group(0)
+        if token.startswith("//"):
+            replacement = ""
+        elif token.startswith("/*"):
+            replacement = "\n" if "\n" in token else " "
+        else:
+            replacement = token
+            starts.append(out_len)
+            ends.append(out_len + len(replacement))
+        if replacement:
+            parts.append(replacement)
+            out_len += len(replacement)
+        pos = end
+    if pos < len(text):
+        parts.append(text[pos:])
+    return "".join(parts), starts, ends
+
+
+def _pos_in_spans(pos, starts, ends):
+    """Return True when *pos* falls inside any half-open [starts[i], ends[i])."""
+    idx = bisect.bisect_right(starts, pos) - 1
+    return idx >= 0 and pos < ends[idx]
+
+
+def _extract_ts_bundle_specs(text):
+    """Extract (import_specs, glob_specs) from TS/JS source, ignoring comments and strings."""
+    if not text:
+        return (), ()
+    cleaned, starts, ends = _strip_ts_comments_with_string_spans(text)
+    specs = []
+    seen_specs = set()
+
+    def add_spec(spec):
+        if spec and spec not in seen_specs:
+            seen_specs.add(spec)
+            specs.append(spec)
+
+    for regex in (
+        module_map._TS_IMPORT_FROM_RE,
+        module_map._TS_EXPORT_FROM_RE,
+        module_map._TS_SIDE_EFFECT_IMPORT_RE,
+    ):
+        for match in regex.finditer(cleaned):
+            if not _pos_in_spans(match.start(), starts, ends):
+                add_spec(match.group(2))
+    for match in module_map._TS_DYNAMIC_IMPORT_RE.finditer(cleaned):
+        if not _pos_in_spans(match.start(), starts, ends):
+            add_spec(module_map._match_str_group(match))
+
+    glob_specs = []
+    seen_globs = set()
+
+    def add_glob(spec):
+        if spec and spec not in seen_globs:
+            seen_globs.add(spec)
+            glob_specs.append(spec)
+
+    for match in module_map._TS_META_GLOB_SINGLE_RE.finditer(cleaned):
+        if not _pos_in_spans(match.start(), starts, ends):
+            add_glob(module_map._match_str_group(match))
+    for match in module_map._TS_META_GLOB_ARRAY_RE.finditer(cleaned):
+        if _pos_in_spans(match.start(), starts, ends):
+            continue
+        body = match.group(1)
+        if not body:
+            continue
+        for item in module_map._TS_STR_LITERAL_RE.finditer(body):
+            add_glob(module_map._match_str_group(item))
+
+    return tuple(specs), tuple(glob_specs)
+
+
+def _resolve_repo_ts_spec(importer_relpath, spec, root_path, target_relpath):
+    """Return True if relative TS/JS specifier *spec* resolves to *target_relpath*."""
+    if "?" in spec:
+        spec = spec.split("?", 1)[0]
+    if not (spec in (".", "..") or spec.startswith("./") or spec.startswith("../")):
+        return False
+    is_dir = module_map._is_explicit_dir_spec(spec)
+    parent = str(PurePosixPath(importer_relpath).parent)
+    base = posixpath.normpath(posixpath.join(parent, spec))
+    if base == ".." or base.startswith("../"):
+        return False
+    suffixes = (
+        module_map._TS_INDEX_SUFFIXES if is_dir else module_map._TS_RESOLVE_SUFFIXES
+    )
+    for suffix in suffixes:
+        candidate = base + suffix
+        if candidate == target_relpath:
+            return True
+        if (root_path / candidate).is_file():
+            return False
+    return False
+
+
+def _resolve_repo_ts_glob(importer_relpath, spec, root_path, target_relpath):
+    """Return True if relative import.meta.glob *spec* matches *target_relpath*."""
+    if "?" in spec:
+        spec = spec.split("?", 1)[0]
+    if "*" not in spec:
+        return _resolve_repo_ts_spec(importer_relpath, spec, root_path, target_relpath)
+    if not (spec.startswith("./") or spec.startswith("../")):
+        return False
+    parent = str(PurePosixPath(importer_relpath).parent)
+    pattern = posixpath.normpath(posixpath.join(parent, spec))
+    if pattern == ".." or pattern.startswith("../"):
+        return False
+    patterns = [pattern]
+    if "/**/" in pattern:
+        patterns.append(pattern.replace("/**/", "/"))
+    for pat in patterns:
+        if fnmatch.fnmatchcase(target_relpath, pat):
             return True
     return False
 
@@ -428,11 +757,14 @@ def select_affected(
         "test_imports_by_file": None,
         "test_imports_by_mod": None,
         "suite_refs_by_file": None,
-        "py_importers": {},
+        "py_importer_files": {},
         "ws_importers": {},
         "test_helpers": None,
-        "ws_bundle_files": None,
-        "myflames_files": None,
+        "tests_by_helper": None,
+        "ws_src_scan_files": None,
+        "ws_bundle_specs": {},
+        "myflames_py_files": None,
+        "py_code_strings": {},
         "file_texts": {},
     }
 
@@ -466,12 +798,19 @@ def select_affected(
             lazy["workspace_imports"] = module_map.workspace_imports(root_path)
         return lazy["workspace_imports"]
 
-    def get_py_importers(mod_name):
-        if mod_name not in lazy["py_importers"]:
-            lazy["py_importers"][mod_name] = sorted(
-                module_map.importer_modules(mmap, get_python_imports(), mod_name)
-            )
-        return lazy["py_importers"][mod_name]
+    def get_py_importer_files(mod_name):
+        if mod_name not in lazy["py_importer_files"]:
+            by_mod = {}
+            for importer_file, targets in get_python_imports().items():
+                src_mod = get_owner(importer_file)
+                if src_mod is None or src_mod == mod_name:
+                    continue
+                if any(get_owner(target) == mod_name for target in targets):
+                    by_mod.setdefault(src_mod, []).append(importer_file)
+            for files in by_mod.values():
+                files.sort()
+            lazy["py_importer_files"][mod_name] = by_mod
+        return lazy["py_importer_files"][mod_name]
 
     def get_ws_importers(mod_name):
         if mod_name not in lazy["ws_importers"]:
@@ -529,18 +868,46 @@ def select_affected(
             lazy["test_helpers"] = _discover_test_helpers(root_path)
         return lazy["test_helpers"]
 
-    def get_ws_bundle_files():
-        if lazy["ws_bundle_files"] is None:
-            ws = list(module_map.discover_all_workspace_files(root_path))
-            if (root_path / "apps/workspace/index.html").is_file():
-                ws.append("apps/workspace/index.html")
-            lazy["ws_bundle_files"] = ws
-        return lazy["ws_bundle_files"]
+    def get_tests_importing_helper(helper_rel):
+        if lazy["tests_by_helper"] is None:
+            helpers = get_test_helpers()
+            helper_by_name = dict((Path(h).stem, h) for h in helpers)
+            by_helper = {}
+            if helper_by_name:
+                for t in all_tests:
+                    imported = _extract_test_helper_imports(
+                        read_text_cached(t), t, helper_by_name
+                    )
+                    for h in sorted(imported):
+                        by_helper.setdefault(h, []).append(t)
+            lazy["tests_by_helper"] = by_helper
+        return lazy["tests_by_helper"].get(helper_rel, ())
 
-    def get_myflames_files():
-        if lazy["myflames_files"] is None:
-            lazy["myflames_files"] = module_map.discover_myflames_files(root_path)
-        return lazy["myflames_files"]
+    def get_ws_src_scan_files():
+        if lazy["ws_src_scan_files"] is None:
+            lazy["ws_src_scan_files"] = [
+                p
+                for p in module_map.discover_all_workspace_files(root_path)
+                if os.path.splitext(p)[1] in module_map.WORKSPACE_IMPORT_SCAN_EXTS
+            ]
+        return lazy["ws_src_scan_files"]
+
+    def get_ws_bundle_specs(ws_rel):
+        specs_cache = lazy["ws_bundle_specs"]
+        if ws_rel not in specs_cache:
+            specs_cache[ws_rel] = _extract_ts_bundle_specs(read_text_cached(ws_rel))
+        return specs_cache[ws_rel]
+
+    def get_myflames_py_files():
+        if lazy["myflames_py_files"] is None:
+            lazy["myflames_py_files"] = module_map.discover_python_files(root_path)
+        return lazy["myflames_py_files"]
+
+    def get_py_code_strings(mf_rel):
+        str_cache = lazy["py_code_strings"]
+        if mf_rel not in str_cache:
+            str_cache[mf_rel] = _extract_py_code_strings(read_text_cached(mf_rel), mf_rel)
+        return str_cache[mf_rel]
 
     def add_suite_entry(entry_name, reason):
         kind = suite_manifest.get(entry_name)
@@ -700,14 +1067,28 @@ def select_affected(
                     )
                 _add_reason(python_reasons, t, imp_reason)
 
-            for imp_mod in get_py_importers(owner_name):
-                imp_mod_reason = fmt_reason(
-                    relpath, "imports %s via %s" % (owner_name, imp_mod), source_relpath
-                )
-                for t in get_tests(imp_mod):
-                    _add_reason(python_reasons, t, imp_mod_reason)
-                for s in get_suites(imp_mod):
-                    add_suite_entry(s, imp_mod_reason)
+            for imp_mod, imp_files in sorted(get_py_importer_files(owner_name).items()):
+                imp_layer = mmap.modules[imp_mod].layer
+                if imp_layer == "shell":
+                    continue
+                if imp_layer in ("core", "platform"):
+                    for imp_file in imp_files:
+                        imp_file_reason = fmt_reason(
+                            relpath,
+                            "imports %s, which imports %s" % (imp_file, owner_name),
+                            source_relpath,
+                        )
+                        for t in get_tests_importing_file(imp_file):
+                            _add_reason(python_reasons, t, imp_file_reason)
+                    continue
+                if imp_layer == "feature":
+                    imp_mod_reason = fmt_reason(
+                        relpath, "imports %s via %s" % (owner_name, imp_mod), source_relpath
+                    )
+                    for t in get_tests(imp_mod):
+                        _add_reason(python_reasons, t, imp_mod_reason)
+                    for s in get_suites(imp_mod):
+                        add_suite_entry(s, imp_mod_reason)
             return
 
         if layer == "feature" and is_workspace:
@@ -726,6 +1107,8 @@ def select_affected(
                 add_suite_entry(s, ref_reason)
 
             for imp_mod in get_ws_importers(owner_name):
+                if mmap.modules[imp_mod].layer != "feature":
+                    continue
                 imp_mod_reason = fmt_reason(
                     relpath, "imports %s via %s" % (owner_name, imp_mod), source_relpath
                 )
@@ -818,24 +1201,45 @@ def select_affected(
                     if helper_rel == relpath:
                         continue
                     if _text_contains_any(read_text_cached(helper_rel), tokens):
-                        matched_any = True
-                        _add_unique(
-                            full_python_reasons, "%s (read by %s)" % (relpath, helper_rel)
-                        )
+                        helper_reason = "uses %s, which names %s" % (helper_rel, relpath)
+                        for t in get_tests_importing_helper(helper_rel):
+                            matched_any = True
+                            _add_reason(python_reasons, t, helper_reason)
 
-                for ws_rel in get_ws_bundle_files():
+                for ws_rel in get_ws_src_scan_files():
                     if ws_rel == relpath:
                         continue
-                    if _text_contains_any(read_text_cached(ws_rel), tokens):
+                    specs, glob_specs = get_ws_bundle_specs(ws_rel)
+                    if any(
+                        _resolve_repo_ts_spec(ws_rel, spec, root_path, relpath)
+                        for spec in specs
+                    ) or any(
+                        _resolve_repo_ts_glob(ws_rel, spec, root_path, relpath)
+                        for spec in glob_specs
+                    ):
                         matched_any = True
                         _add_unique(
                             full_suites_reasons, "%s (read by %s)" % (relpath, ws_rel)
                         )
 
-                for mf_rel in get_myflames_files():
+                ws_index = "apps/workspace/index.html"
+                if (
+                    ws_index != relpath
+                    and (root_path / ws_index).is_file()
+                    and _text_contains_any(read_text_cached(ws_index), tokens)
+                ):
+                    matched_any = True
+                    _add_unique(
+                        full_suites_reasons, "%s (read by %s)" % (relpath, ws_index)
+                    )
+
+                for mf_rel in get_myflames_py_files():
                     if mf_rel == relpath:
                         continue
-                    if _text_contains_any(read_text_cached(mf_rel), tokens):
+                    if any(
+                        _text_contains_any(literal, tokens)
+                        for literal in get_py_code_strings(mf_rel)
+                    ):
                         matched_any = True
                         mf_owner = get_owner(mf_rel)
                         if mf_owner is not None:
