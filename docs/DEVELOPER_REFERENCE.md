@@ -14245,17 +14245,18 @@ impact selection), `affected.py` compares the file against `git show
 git works; missing git or an unreadable base never fails the run) and classifies
 the edit:
 
-- **function-body change**: the file existed at `<base>`, both versions parse,
-  and their AST skeletons match (`ast.dump` with `include_attributes=False`
-  after replacing every `FunctionDef` and `AsyncFunctionDef` body, including
-  methods, nested functions and function docstrings, with a single `Pass`;
-  decorators, arguments, defaults, annotations, class bodies and module-level
-  statements stay). Selects tests and suites with the file in `executed`
-  (`executed <file>`).
-- **module-level change**: anything else (skeletons differ, new or deleted
-  file, parse error, unknown base or a file reached via a reference rule).
-  Selects tests and suites with the file in `executed` or `imported`
-  (`imported <file> (module-level change)` when not already in `executed`).
+- **function-body change**: the file existed at `<base>`, differs from `<base>`,
+  both versions parse, and their AST skeletons match (`ast.dump` with
+  `include_attributes=False` after replacing every `FunctionDef` and
+  `AsyncFunctionDef` body, including methods, nested functions and function
+  docstrings, with a single `Pass`; decorators, arguments, defaults,
+  annotations, class bodies and module-level statements stay). Selects tests and
+  suites with the file in `executed` (`executed <file>`).
+- **module-level change**: anything else (unchanged bytes, skeletons differ,
+  new or deleted file, parse error, unknown base or a file reached via a
+  reference rule). Selects tests and suites with the file in `executed` or
+  `imported` (`imported <file> (module-level change)` when not already in
+  `executed`).
 
 Launcher and reader rule: for every changed file `F` under `myflames/` (in
 `core`, `platform`, `shell` narrowing and `feature`), `affected.py` finds every
@@ -14327,23 +14328,27 @@ Rules evaluated in order per changed file:
      its front-end files, the tests and suites from the launcher rule (for
      `myflames/` files) and, when an impact map is loaded, the tests and suites
      selected by the file's impact record (using the function-body vs
-     module-level classification for `.py` files), direct one-hop importers
-     (`core`/`platform` importer tests for Python; `feature` importer `tests`
-     and `suites`), and (for `myflames/` files) every Python test missing from
-     the map's `python` records and every `suite` or `live` entry missing from
-     its `suites` records (`no impact record`, including `dropped` labels,
-     keeping `live` entries out of `--suites-out`). For a `feature` front-end (`workspace`) file, direct
-     one-hop importer files in non-`feature` modules (`core`, `platform`
-     including `kit`, or `shell`) also select every suite that references
-     (`suite_references`) or bundles that importer file (reason `imported by
-     <importer file>`), one hop only, without adding the importer module's whole
-     suite list or triggering full suites. In static mode (no impact map
-     loaded), a `feature` file under `myflames/` replaces the one-hop Python
-     importer step with the transitive closure over `python_imports`
-     (function-level imports included), never entering or expanding from a
-     `shell`-layer file: every test importing a closure file and the declared
-     `tests` and `suites` of every `feature` module owning a closure file are
-     selected, with reasons naming the chain's first hop.
+     module-level classification for `.py` files), direct one-hop Python
+     importers (`core`/`platform` importer tests; `feature` importer `tests` and
+     `suites`), and (for `myflames/` files) every Python test missing from the
+     map's `python` records and every `suite` or `live` entry missing from its
+     `suites` records (`no impact record`, including `dropped` labels, keeping
+     `live` entries out of `--suites-out`). For a `feature` front-end
+     (`workspace`) file (with or without an impact map), the walk follows
+     reverse `workspace_imports` transitively across `feature` files
+     (cycle-safe, never entering `shell` or other non-`feature` files),
+     selecting the declared `suites` of every `feature` module reached (with
+     reasons naming the chain's first hop); non-`feature` importer files (`core`,
+     `platform` including `kit`, or `shell`) of any file in that closure select
+     every suite that references (`suite_references`) or bundles that importer
+     file (reason `imported by <importer file>`), one hop only, without adding
+     the importer module's whole suite list or triggering full suites. In
+     static mode (no impact map loaded), a `feature` file under `myflames/`
+     replaces the one-hop Python importer step with the transitive closure over
+     `python_imports` (function-level imports included), never entering or
+     expanding from a `shell`-layer file: every test importing a closure file
+     and the declared `tests` and `suites` of every `feature` module owning a
+     closure file are selected, with reasons naming the chain's first hop.
 7. Any other unmapped file: runs every Python test and every suite.
 
 Runner flags for selected execution: `./run-tests.sh --only-from FILE` (and

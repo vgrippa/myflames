@@ -344,10 +344,12 @@ def _py_skeleton(source, filename="<unknown>"):
 def classify_py_change(base_source, current_source, filename="<unknown>"):
     """Classify a Python file edit as 'function-body' or 'module-level'.
 
-    Returns 'function-body' only when both base and current sources exist, parse,
-    and have identical skeletons; otherwise returns 'module-level'.
+    Returns 'function-body' only when both base and current sources exist,
+    differ, parse, and have identical skeletons; otherwise returns 'module-level'.
     """
     if base_source is None or current_source is None:
+        return "module-level"
+    if base_source == current_source:
         return "module-level"
     base_skel = _py_skeleton(base_source, filename=filename)
     if base_skel is None:
@@ -944,6 +946,17 @@ def _add_reason(mapping, key, reason):
         reasons.append(reason)
 
 
+def _invert_imports(imports_map):
+    """Return dict[target, sorted list of importer files] for *imports_map*."""
+    rev = {}
+    for importer_file, targets in imports_map.items():
+        for target in targets:
+            rev.setdefault(target, []).append(importer_file)
+    for importers in rev.values():
+        importers.sort()
+    return rev
+
+
 def select_affected(
     root,
     mmap,
@@ -988,18 +1001,19 @@ def select_affected(
         "python_imports": None,
         "rev_python_imports": None,
         "workspace_imports": None,
+        "rev_workspace_imports": None,
         "test_imports_by_file": None,
         "test_imports_by_mod": None,
         "suite_refs_by_file": None,
         "suite_bundles_by_file": {},
         "py_importer_files": {},
-        "ws_importer_files": {},
         "test_helpers": None,
         "direct_tests_by_helper": None,
         "rev_helper_imports": None,
         "tests_by_helper": {},
         "rev_test_imports": None,
         "test_importers": {},
+        "ws_all_files": None,
         "ws_src_scan_files": None,
         "ws_bundle_specs": {},
         "myflames_py_files": None,
@@ -1056,20 +1070,6 @@ def select_affected(
                 files.sort()
             lazy["py_importer_files"][mod_name] = by_mod
         return lazy["py_importer_files"][mod_name]
-
-    def get_ws_importer_files(mod_name):
-        if mod_name not in lazy["ws_importer_files"]:
-            by_mod = {}
-            for importer_file, targets in get_workspace_imports().items():
-                src_mod = get_owner(importer_file)
-                if src_mod is None or src_mod == mod_name:
-                    continue
-                if any(get_owner(target) == mod_name for target in targets):
-                    by_mod.setdefault(src_mod, []).append(importer_file)
-            for files in by_mod.values():
-                files.sort()
-            lazy["ws_importer_files"][mod_name] = by_mod
-        return lazy["ws_importer_files"][mod_name]
 
     def ensure_test_imports():
         if lazy["test_imports_by_file"] is not None:
@@ -1205,11 +1205,16 @@ def select_affected(
             cache[test_rel] = sorted(chains.items())
         return cache[test_rel]
 
+    def get_ws_all_files():
+        if lazy["ws_all_files"] is None:
+            lazy["ws_all_files"] = module_map.discover_all_workspace_files(root_path)
+        return lazy["ws_all_files"]
+
     def get_ws_src_scan_files():
         if lazy["ws_src_scan_files"] is None:
             lazy["ws_src_scan_files"] = [
                 p
-                for p in module_map.discover_all_workspace_files(root_path)
+                for p in get_ws_all_files()
                 if os.path.splitext(p)[1] in module_map.WORKSPACE_IMPORT_SCAN_EXTS
             ]
         return lazy["ws_src_scan_files"]
@@ -1233,14 +1238,13 @@ def select_affected(
 
     def get_rev_python_imports():
         if lazy["rev_python_imports"] is None:
-            rev = {}
-            for importer_file, targets in get_python_imports().items():
-                for target in targets:
-                    rev.setdefault(target, []).append(importer_file)
-            for importers in rev.values():
-                importers.sort()
-            lazy["rev_python_imports"] = rev
+            lazy["rev_python_imports"] = _invert_imports(get_python_imports())
         return lazy["rev_python_imports"]
+
+    def get_rev_workspace_imports():
+        if lazy["rev_workspace_imports"] is None:
+            lazy["rev_workspace_imports"] = _invert_imports(get_workspace_imports())
+        return lazy["rev_workspace_imports"]
 
     def get_py_code_strings(mf_rel):
         str_cache = lazy["py_code_strings"]
@@ -1364,6 +1368,15 @@ def select_affected(
         if source_relpath is None:
             return text
         return "%s (read by %s; %s)" % (source_relpath, target_relpath, text)
+
+    def fmt_closure_mod_reason(
+        target_relpath, owner_name, imp_mod, closure_file, first_hop, source_relpath=None
+    ):
+        if closure_file == first_hop:
+            detail = "imports %s via %s (%s)" % (owner_name, imp_mod, first_hop)
+        else:
+            detail = "imports %s via %s (through %s)" % (owner_name, imp_mod, first_hop)
+        return fmt_reason(target_relpath, detail, source_relpath)
 
     def apply_launchers(relpath, source_relpath=None, selected_for_f=None):
         for launcher in get_launchers_for(relpath):
@@ -1669,19 +1682,14 @@ def select_affected(
                         and imp_mod != owner_name
                         and mmap.modules[imp_mod].layer == "feature"
                     ):
-                        if closure_file == first_hop:
-                            m_reason = fmt_reason(
-                                relpath,
-                                "imports %s via %s (%s)" % (owner_name, imp_mod, first_hop),
-                                source_relpath,
-                            )
-                        else:
-                            m_reason = fmt_reason(
-                                relpath,
-                                "imports %s via %s (through %s)"
-                                % (owner_name, imp_mod, first_hop),
-                                source_relpath,
-                            )
+                        m_reason = fmt_closure_mod_reason(
+                            relpath,
+                            owner_name,
+                            imp_mod,
+                            closure_file,
+                            first_hop,
+                            source_relpath,
+                        )
                         for t in get_tests(imp_mod):
                             _add_reason(python_reasons, t, m_reason)
                         for s in get_suites(imp_mod):
@@ -1703,22 +1711,58 @@ def select_affected(
             for s in get_suites_referencing(relpath):
                 add_suite_entry(s, ref_reason)
 
-            for imp_mod, imp_files in sorted(get_ws_importer_files(owner_name).items()):
-                if mmap.modules[imp_mod].layer == "feature":
-                    imp_mod_reason = fmt_reason(
-                        relpath, "imports %s via %s" % (owner_name, imp_mod), source_relpath
+            seeds = {relpath}
+            for ws_rel in get_ws_all_files():
+                if get_owner(ws_rel) == owner_name:
+                    seeds.add(ws_rel)
+            rev_ws_imports = get_rev_workspace_imports()
+            visited = dict((s, None) for s in seeds)
+            queue = deque(sorted(seeds))
+            non_feature_importers = set()
+            while queue:
+                cur = queue.popleft()
+                for imp_file in rev_ws_imports.get(cur, ()):
+                    imp_owner = get_owner(imp_file)
+                    if imp_owner is None:
+                        continue
+                    if mmap.modules[imp_owner].layer != "feature":
+                        non_feature_importers.add(imp_file)
+                        continue
+                    if imp_file in visited:
+                        continue
+                    first_hop = imp_file if cur in seeds else visited[cur]
+                    visited[imp_file] = first_hop
+                    queue.append(imp_file)
+
+            for closure_file in sorted(visited):
+                if closure_file in seeds:
+                    continue
+                first_hop = visited[closure_file]
+                imp_mod = get_owner(closure_file)
+                if (
+                    imp_mod is not None
+                    and imp_mod != owner_name
+                    and mmap.modules[imp_mod].layer == "feature"
+                ):
+                    imp_mod_reason = fmt_closure_mod_reason(
+                        relpath,
+                        owner_name,
+                        imp_mod,
+                        closure_file,
+                        first_hop,
+                        source_relpath,
                     )
                     for s in get_suites(imp_mod):
                         add_suite_entry(s, imp_mod_reason)
-                else:
-                    for imp_file in imp_files:
-                        imp_file_reason = fmt_reason(
-                            relpath, "imported by %s" % imp_file, source_relpath
-                        )
-                        for s in get_suites_referencing(imp_file):
-                            add_suite_entry(s, imp_file_reason)
-                        for s in get_suites_bundling(imp_file):
-                            add_suite_entry(s, imp_file_reason)
+
+            for imp_file in sorted(non_feature_importers):
+                imp_file_reason = fmt_reason(
+                    relpath, "imported by %s" % imp_file, source_relpath
+                )
+                for s in get_suites_referencing(imp_file):
+                    add_suite_entry(s, imp_file_reason)
+                for s in get_suites_bundling(imp_file):
+                    add_suite_entry(s, imp_file_reason)
             return
 
         # Defensive fallback for scripts owned by a non-tooling module.

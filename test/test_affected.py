@@ -1169,10 +1169,26 @@ class AffectedGitSelectionTests(_RepoMixin, unittest.TestCase):
             affected.classify_py_change(base, base.replace("CONST = 1", "CONST = 2")),
             "module-level",
         )
-        # New file, deleted file, syntax error -> module-level.
+        # New file, deleted file, syntax error, identical bytes -> module-level.
         self.assertEqual(affected.classify_py_change(None, base), "module-level")
         self.assertEqual(affected.classify_py_change(base, None), "module-level")
         self.assertEqual(affected.classify_py_change(base, "def broken(\n"), "module-level")
+        self.assertEqual(affected.classify_py_change(base, base), "module-level")
+        base_bytes = base.encode("utf-8")
+        self.assertEqual(affected.classify_py_change(base_bytes, base_bytes), "module-level")
+        self.assertEqual(affected.classify_py_change(b"", b""), "module-level")
+        self.assertEqual(
+            affected.classify_py_change(b"def broken(\n", b"def broken(\n"),
+            "module-level",
+        )
+        self.assertEqual(
+            affected.classify_py_change(b"\xff\xfe", base_bytes),
+            "module-level",
+        )
+        self.assertEqual(
+            affected.classify_py_change(base_bytes, fn_body_edit.encode("utf-8")),
+            "function-body",
+        )
 
         # End-to-end: new core file not at base -> module-level (selects imported-only test).
         mod_map = _default_modules_map()
@@ -1223,6 +1239,124 @@ class AffectedGitSelectionTests(_RepoMixin, unittest.TestCase):
             )
         self.assertEqual(rc, 0, err)
         self.assertIn("test/test_feat_b.py", [e["test"] for e in data_nogit["python"]])
+
+    def test_unchanged_file_against_head_is_module_level_and_keeps_importers(self):
+        # Mirrors --base HEAD and --files-from naming myflames/server_info.py on an
+        # unchanged tree where test/test_param_versions.py only imports server_info.py.
+        mod_map = _default_modules_map()
+        mod_map["modules"]["core"]["python"].append("myflames/server_info.py")
+        mod_map["modules"]["feat-a"]["tests"].append("test/test_param_versions.py")
+        self.write_json("scripts/modules.json", mod_map)
+        self.write(
+            "myflames/server_info.py",
+            "BASE_CONST = 1\n\ndef version():\n    return BASE_CONST\n",
+        )
+        self.write("test/test_param_versions.py", "import unittest\n")
+        self.commit_all("add server_info and test_param_versions")
+        self.git("branch", "-f", "master", "HEAD")
+
+        tests = ALL_TESTS + ["test/test_param_versions.py"]
+        py_records = dict((t, {"executed": [], "imported": []}) for t in tests)
+        py_records["test/test_param_versions.py"] = {
+            "executed": [],
+            "imported": ["myflames/server_info.py"],
+        }
+        py_records["test/test_feat_other.py"] = {
+            "executed": ["myflames/server_info.py"],
+            "imported": ["myflames/server_info.py"],
+        }
+        suites = dict(
+            (s, {"executed": [], "imported": []}) for s in ALL_SUITES + ALL_LIVE_SUITES
+        )
+        impact_path = self.out_dir / "unchanged_head_v2.json"
+        impact_path.write_text(
+            json.dumps(
+                {"version": 2, "python": py_records, "suites": suites},
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        files_list = self.out_dir / "server_info_only.txt"
+        files_list.write_text("myflames/server_info.py\n", encoding="utf-8")
+
+        # Unchanged tree vs HEAD -> module-level -> keeps imported-only test_param_versions.py.
+        rc, data_same, _, err = self.run_json(
+            "--files-from", str(files_list),
+            "--base", "HEAD",
+            "--impact", str(impact_path),
+        )
+        self.assertEqual(rc, 0, err)
+        by_test = dict((e["test"], e["reasons"]) for e in data_same["python"])
+        self.assertIn("test/test_param_versions.py", by_test)
+        self.assertIn(
+            "imported myflames/server_info.py (module-level change)",
+            by_test["test/test_param_versions.py"],
+        )
+        self.assertIn("test/test_feat_other.py", by_test)
+
+        # Real function-body edit vs HEAD -> function-body -> drops imported-only test.
+        self.write(
+            "myflames/server_info.py",
+            "BASE_CONST = 1\n\ndef version():\n    return BASE_CONST + 1\n",
+        )
+        rc_edit, data_edit, _, err_edit = self.run_json(
+            "--files-from", str(files_list),
+            "--base", "HEAD",
+            "--impact", str(impact_path),
+        )
+        self.assertEqual(rc_edit, 0, err_edit)
+        by_test_edit = dict((e["test"], e["reasons"]) for e in data_edit["python"])
+        self.assertNotIn("test/test_param_versions.py", by_test_edit)
+        self.assertIn("test/test_feat_other.py", by_test_edit)
+
+        # Also check against the real repository map and myflames/server_info.py bytes.
+        real_tests = module_map.discover_test_files(REPO)
+        real_manifest = affected._load_suite_manifest(REPO)
+        real_py = dict((t, {"executed": [], "imported": []}) for t in real_tests)
+        real_py["test/test_param_versions.py"] = {
+            "executed": [],
+            "imported": ["myflames/server_info.py"],
+        }
+        real_suites = dict(
+            (name, {"executed": [], "imported": []})
+            for name, kind in real_manifest.items()
+            if kind in ("suite", "live")
+        )
+        real_impact_path = self.out_dir / "real_server_info_v2.json"
+        real_impact_path.write_text(
+            json.dumps(
+                {"version": 2, "python": real_py, "suites": real_suites},
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        real_json = self.out_dir / "real_server_info_report.json"
+        server_info_bytes = (REPO / "myflames/server_info.py").read_bytes()
+        out = io.StringIO()
+        err_buf = io.StringIO()
+        with mock.patch.object(
+            affected, "_git_show_bytes", return_value=server_info_bytes
+        ), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err_buf):
+            rc_real = affected.main(
+                [
+                    "--root", str(REPO),
+                    "--files-from", str(files_list),
+                    "--base", "HEAD",
+                    "--impact", str(real_impact_path),
+                    "--json-out", str(real_json),
+                ]
+            )
+        self.assertEqual(rc_real, 0, err_buf.getvalue())
+        real_data = json.loads(real_json.read_text(encoding="utf-8"))
+        real_by_test = dict((e["test"], e["reasons"]) for e in real_data["python"])
+        self.assertIn("test/test_param_versions.py", real_by_test)
+        self.assertIn(
+            "imported myflames/server_info.py (module-level change)",
+            real_by_test["test/test_param_versions.py"],
+        )
 
     def test_imported_module_file_launcher_catches_function_body_edit_under_v2_map(self):
         # Mirrors myflames/ssh_tunnel.py launching myflames/ssh_watchdog.py with python -I
@@ -2342,6 +2476,201 @@ class AffectedReferenceAndImportRulesTests(_RepoMixin, unittest.TestCase):
         self.assertIn(
             "apps/workspace/src/FeatAView.tsx (imported by apps/workspace/src/CoreHelper.ts)",
             bundle_suites["core-bundle.mjs"],
+        )
+
+    def test_feature_workspace_transitive_importers_cycle_and_shell_stop(self):
+        def add_modules(mod_map):
+            mod_map["modules"]["feat-other"]["workspace"].append(
+                "apps/workspace/src/FeatOtherView.tsx"
+            )
+            mod_map["modules"]["feat-two-hop"] = {
+                "layer": "feature",
+                "description": "Two-hop feature importer",
+                "depends": [],
+                "python": [],
+                "workspace": ["apps/workspace/src/FeatTwoHopView.tsx"],
+                "scripts": [],
+                "tests": [],
+                "suites": ["feat-two-hop.mjs"],
+            }
+            mod_map["modules"]["feat-cycle-a"] = {
+                "layer": "feature",
+                "description": "Cycle feature A",
+                "depends": [],
+                "python": [],
+                "workspace": ["apps/workspace/src/FeatCycleA.tsx"],
+                "scripts": [],
+                "tests": [],
+                "suites": ["feat-cycle-a.mjs"],
+            }
+            mod_map["modules"]["feat-cycle-b"] = {
+                "layer": "feature",
+                "description": "Cycle feature B",
+                "depends": [],
+                "python": [],
+                "workspace": ["apps/workspace/src/FeatCycleB.tsx"],
+                "scripts": [],
+                "tests": [],
+                "suites": ["feat-cycle-b.mjs"],
+            }
+            mod_map["modules"]["feat-behind-shell"] = {
+                "layer": "feature",
+                "description": "Feature behind shell",
+                "depends": [],
+                "python": [],
+                "workspace": ["apps/workspace/src/FeatBehindShell.tsx"],
+                "scripts": [],
+                "tests": [],
+                "suites": ["behind-shell.mjs"],
+            }
+            mod_map["modules"]["kit"]["workspace"].extend(
+                [
+                    "apps/workspace/src/KitAfterHop.tsx",
+                    "apps/workspace/src/KitHop2.tsx",
+                ]
+            )
+            mod_map["modules"]["kit"]["suites"].extend(
+                ["kit-after-hop.mjs", "kit-hop2.mjs"]
+            )
+            mod_map["modules"]["shell"]["suites"].append("shell-ref.mjs")
+
+        def add_manifest(manifest):
+            for name in (
+                "feat-two-hop.mjs",
+                "feat-cycle-a.mjs",
+                "feat-cycle-b.mjs",
+                "behind-shell.mjs",
+                "kit-after-hop.mjs",
+                "kit-hop2.mjs",
+                "shell-ref.mjs",
+            ):
+                manifest["entries"][name] = {"kind": "suite"}
+
+        self._enable_reference_rules(mutate_map=add_modules, mutate_manifest=add_manifest)
+        # 2-hop chain: FeatTwoHopView -> FeatOtherView -> FeatAView
+        # Plus cycle: FeatOtherView <-> FeatCycleA <-> FeatCycleB
+        self.write(
+            "apps/workspace/src/FeatOtherView.tsx",
+            "import { FeatAView } from './FeatAView';\n"
+            "import { FeatCycleA } from './FeatCycleA';\n"
+            "export const X = [FeatAView, FeatCycleA];\n",
+        )
+        self.write(
+            "apps/workspace/src/FeatTwoHopView.tsx",
+            "import { X } from './FeatOtherView';\nexport const Y = X;\n",
+        )
+        self.write(
+            "apps/workspace/src/FeatCycleA.tsx",
+            "import { X } from './FeatOtherView';\n"
+            "import { CB } from './FeatCycleB';\n"
+            "export const CA = [X, CB];\n",
+        )
+        self.write(
+            "apps/workspace/src/FeatCycleB.tsx",
+            "import { CA } from './FeatCycleA';\nexport const CB = CA;\n",
+        )
+        # Shell boundary: ShellApp imports FeatOtherView, and FeatBehindShell imports ShellApp.
+        self.write(
+            "apps/workspace/src/ShellApp.tsx",
+            "import { X } from './FeatOtherView';\nexport const ShellApp = X;\n",
+        )
+        self.write(
+            "apps/workspace/src/FeatBehindShell.tsx",
+            "import { ShellApp } from './ShellApp';\nexport const BS = ShellApp;\n",
+        )
+        self.write(
+            "apps/workspace/test/shell-ref.mjs",
+            "const target = 'src/ShellApp.tsx';\n",
+        )
+        # Non-feature importer of a 2-hop closure file (1-hop only for kit).
+        self.write(
+            "apps/workspace/src/KitAfterHop.tsx",
+            "import { Y } from './FeatTwoHopView';\nexport const K = Y;\n",
+        )
+        self.write(
+            "apps/workspace/src/KitHop2.tsx",
+            "import { K } from './KitAfterHop';\nexport const K2 = K;\n",
+        )
+        self.write(
+            "apps/workspace/test/kit-after-hop.mjs",
+            "import { K } from '../src/KitAfterHop';\n",
+        )
+        self.write(
+            "apps/workspace/test/kit-hop2.mjs",
+            "const target = 'src/KitHop2.tsx';\n",
+        )
+
+        rc, data, _, err = self._run_for_files(["apps/workspace/src/FeatAView.tsx"])
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(data["full_python"])
+        self.assertFalse(data["full_suites"])
+        self.assertEqual(data["python"], [])
+
+        by_suite = dict((e["suite"], e["reasons"]) for e in data["suites"])
+        self.assertIn("feat-other.mjs", by_suite)
+        self.assertIn("feat-two-hop.mjs", by_suite)
+        self.assertIn("feat-cycle-a.mjs", by_suite)
+        self.assertIn("feat-cycle-b.mjs", by_suite)
+        self.assertIn("kit-after-hop.mjs", by_suite)
+        self.assertIn("shell-ref.mjs", by_suite)
+
+        self.assertNotIn("behind-shell.mjs", by_suite)
+        self.assertNotIn("shell.mjs", by_suite)
+        self.assertNotIn("kit-hop2.mjs", by_suite)
+
+        self.assertTrue(
+            any(
+                "imports feat-a via feat-two-hop (through apps/workspace/src/FeatOtherView.tsx)"
+                in r
+                for r in by_suite["feat-two-hop.mjs"]
+            ),
+            by_suite["feat-two-hop.mjs"],
+        )
+        self.assertTrue(
+            any(
+                "imports feat-a via feat-cycle-b (through apps/workspace/src/FeatOtherView.tsx)"
+                in r
+                for r in by_suite["feat-cycle-b.mjs"]
+            ),
+            by_suite["feat-cycle-b.mjs"],
+        )
+        self.assertIn(
+            "apps/workspace/src/FeatAView.tsx (imported by apps/workspace/src/KitAfterHop.tsx)",
+            by_suite["kit-after-hop.mjs"],
+        )
+        self.assertIn(
+            "apps/workspace/src/FeatAView.tsx (imported by apps/workspace/src/ShellApp.tsx)",
+            by_suite["shell-ref.mjs"],
+        )
+
+    def test_real_baselines_workspace_closure_selects_config_suite(self):
+        files_list = self.out_dir / "baselines_changed.txt"
+        files_list.write_text("apps/workspace/src/Baselines.tsx\n", encoding="utf-8")
+        json_out = self.out_dir / "baselines_report.json"
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = affected.main(
+                [
+                    "--root", str(REPO),
+                    "--files-from", str(files_list),
+                    "--json-out", str(json_out),
+                ]
+            )
+        self.assertEqual(rc, 0, err.getvalue())
+        data = json.loads(json_out.read_text(encoding="utf-8"))
+        self.assertFalse(data["full_python"])
+        self.assertFalse(data["full_suites"])
+        self.assertEqual(data["python"], [])
+        by_suite = dict((e["suite"], e["reasons"]) for e in data["suites"])
+        self.assertIn("config.mjs", by_suite)
+        self.assertTrue(
+            any(
+                "imports workload via config (through apps/workspace/src/Health.tsx)"
+                in r
+                for r in by_suite["config.mjs"]
+            ),
+            by_suite["config.mjs"],
         )
 
     def test_kit_workspace_lists_suite_references_reason_in_full_suites(self):
