@@ -1427,6 +1427,124 @@ class AffectedStaticAndErrorTests(_RepoMixin, unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertIn("invalid JSON", proc.stderr)
 
+    def test_relative_map_and_impact_resolve_against_root_only_no_cwd_fallback(self):
+        other_cwd = Path(self._tmpdir.name) / "other_cwd"
+        other_cwd.mkdir()
+
+        # Put decoy map, decoy impact, and caller's --files-from list under other_cwd.
+        (other_cwd / "alt").mkdir()
+        (other_cwd / "alt/modules.json").write_text(
+            (self.root / "scripts/modules.json").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        (other_cwd / "local").mkdir()
+        (other_cwd / "local/test_impact.json").write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "python": dict(
+                        (t, {"executed": [], "imported": []}) for t in ALL_TESTS
+                    ),
+                    "suites": dict(
+                        (s, {"executed": [], "imported": []}) for s in ALL_SUITES + ALL_LIVE_SUITES
+                    ),
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (other_cwd / "changed.txt").write_text("myflames/core_util.py\n", encoding="utf-8")
+
+        # 1) Relative --impact existing only under cwd (not under --root) must fail
+        #    with exit 2 and name the root-relative path.
+        expected_impact = str((self.root / "local/test_impact.json").resolve())
+        proc_imp = subprocess.run(
+            [
+                sys.executable,
+                str(AFFECTED_SCRIPT),
+                "--root", str(self.root),
+                "--files-from", "changed.txt",
+                "--impact", "local/test_impact.json",
+            ],
+            cwd=str(other_cwd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+        )
+        self.assertEqual(proc_imp.returncode, 2, proc_imp.stdout + proc_imp.stderr)
+        self.assertIn("cannot read impact map", proc_imp.stderr)
+        self.assertIn(expected_impact, proc_imp.stderr)
+
+        # 2) Relative --map existing only under cwd (not under --root) must fail
+        #    with exit 2 and name the root-relative path.
+        expected_map = str((self.root / "alt/modules.json").resolve())
+        proc_map = subprocess.run(
+            [
+                sys.executable,
+                str(AFFECTED_SCRIPT),
+                "--root", str(self.root),
+                "--files-from", "changed.txt",
+                "--map", "alt/modules.json",
+            ],
+            cwd=str(other_cwd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+        )
+        self.assertEqual(proc_map.returncode, 2, proc_map.stdout + proc_map.stderr)
+        self.assertIn("cannot read", proc_map.stderr)
+        self.assertIn(expected_map, proc_map.stderr)
+
+        # 3) When --map and --impact exist under --root, they resolve from --root
+        #    (not cwd's decoys), while --files-from still resolves relative to cwd.
+        self.write(
+            "alt/modules.json",
+            (self.root / "scripts/modules.json").read_text(encoding="utf-8"),
+        )
+        self.write_json(
+            "local/test_impact.json",
+            {
+                "version": 2,
+                "python": dict(
+                    list((t, {"executed": [], "imported": []}) for t in ALL_TESTS)
+                    + [
+                        (
+                            "test/test_feat_other.py",
+                            {
+                                "executed": ["myflames/core_util.py"],
+                                "imported": ["myflames/core_util.py"],
+                            },
+                        )
+                    ]
+                ),
+                "suites": dict(
+                    (s, {"executed": [], "imported": []}) for s in ALL_SUITES + ALL_LIVE_SUITES
+                ),
+            },
+        )
+        json_out = self.out_dir / "rel_root.json"
+        proc_ok = subprocess.run(
+            [
+                sys.executable,
+                str(AFFECTED_SCRIPT),
+                "--root", str(self.root),
+                "--files-from", "changed.txt",
+                "--map", "alt/modules.json",
+                "--impact", "local/test_impact.json",
+                "--json-out", str(json_out),
+            ],
+            cwd=str(other_cwd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+        )
+        self.assertEqual(proc_ok.returncode, 0, proc_ok.stdout + proc_ok.stderr)
+        payload = json.loads(json_out.read_text(encoding="utf-8"))
+        self.assertEqual(
+            [e["test"] for e in payload["python"]],
+            ["test/test_core.py", "test/test_feat_other.py"],
+        )
+
 
 class AffectedReferenceAndImportRulesTests(_RepoMixin, unittest.TestCase):
     """Tests for reference scanning, import/importer selection, and impact narrowing."""
@@ -1533,15 +1651,13 @@ class AffectedReferenceAndImportRulesTests(_RepoMixin, unittest.TestCase):
 
         self._enable_reference_rules(mutate_map=add_main)
 
-        # Comments and plain strings in apps/workspace/src/ select nothing.
+        # Plain comments and non-import strings in apps/workspace/src/ select nothing.
         self.write(
             "apps/workspace/src/main.tsx",
             "// docs/guide.md\n"
-            "// import fake from '../../../docs/guide.md';\n"
             "/* guide.md */\n"
             "export const docLink = 'guide.md';\n"
-            "export const fakeImport = \"import x from '../../../docs/guide.md'\";\n"
-            "export const fakeTemplate = `import x from '../../../docs/guide.md'`;\n",
+            "export const docTemplate = `docs/guide.md`;\n",
         )
         rc, data_plain, _, err = self._run_for_files(["docs/guide.md"])
         self.assertEqual(rc, 0, err)
@@ -1602,6 +1718,74 @@ class AffectedReferenceAndImportRulesTests(_RepoMixin, unittest.TestCase):
             )
         )
 
+    def test_reference_bundle_specs_after_regex_and_template_literals(self):
+        def add_main(mod_map):
+            mod_map["modules"]["shell"]["workspace"].append("apps/workspace/src/main.tsx")
+
+        self._enable_reference_rules(mutate_map=add_main)
+
+        # 1) Regex literal containing /* before a relative import and a later block comment.
+        regex_src = (
+            "const strip = (p: string) => p.replace(/\\/*/, '');\n"
+            "import guideText from '../../../docs/guide.md?raw';\n"
+            "/* trailing comment */\n"
+            "export const docLink = [strip, guideText];\n"
+        )
+        specs_re, globs_re = affected._extract_ts_bundle_specs(regex_src)
+        self.assertIn("../../../docs/guide.md?raw", specs_re)
+        self.assertEqual(globs_re, ())
+
+        self.write("apps/workspace/src/main.tsx", regex_src)
+        rc, data_re, _, err = self._run_for_files(["docs/guide.md"])
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(data_re["full_python"])
+        self.assertTrue(data_re["full_suites"])
+        self.assertTrue(
+            all(
+                any("read by apps/workspace/src/main.tsx" in r for r in e["reasons"])
+                for e in data_re["suites"]
+            )
+        )
+
+        # 2) Interpolated template literal containing /* before an import and a later */.
+        tpl_src = (
+            "export const label = (x: string) => `${x} /*`;\n"
+            "import guideText from '../../../docs/guide.md?raw';\n"
+            "const closer = `*/`;\n"
+            "export const docLink = [guideText, closer];\n"
+        )
+        specs_tpl, _ = affected._extract_ts_bundle_specs(tpl_src)
+        self.assertIn("../../../docs/guide.md?raw", specs_tpl)
+
+        self.write("apps/workspace/src/main.tsx", tpl_src)
+        rc, data_tpl, _, err = self._run_for_files(["docs/guide.md"])
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(data_tpl["full_python"])
+        self.assertTrue(data_tpl["full_suites"])
+        self.assertTrue(
+            all(
+                any("read by apps/workspace/src/main.tsx" in r for r in e["reasons"])
+                for e in data_tpl["suites"]
+            )
+        )
+
+        # 3) Dynamic import and import.meta.glob after regex/template literals also survive.
+        glob_src = (
+            "const re = /\\/*/;\n"
+            "const s = `${re} /*`;\n"
+            "export const load = () => import('../../../docs/guide.md?raw');\n"
+            "export const docs = import.meta.glob('../../../docs/*.md');\n"
+            "/* end */\n"
+        )
+        specs_g, globs_g = affected._extract_ts_bundle_specs(glob_src)
+        self.assertIn("../../../docs/guide.md?raw", specs_g)
+        self.assertIn("../../../docs/*.md", globs_g)
+
+        self.write("apps/workspace/src/main.tsx", glob_src)
+        rc, data_g, _, err = self._run_for_files(["docs/guide.md"])
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(data_g["full_suites"])
+
     def test_reference_readme_named_by_test_helper_selects_only_importers(self):
         self._enable_reference_rules()
         self.write(
@@ -1658,6 +1842,78 @@ class AffectedReferenceAndImportRulesTests(_RepoMixin, unittest.TestCase):
         self.assertTrue(
             any("docs/orphan.md: no test reads it" in n for n in data_orphan["notes"]),
             data_orphan["notes"],
+        )
+
+    def test_reference_test_helper_transitive_chain_and_cycles(self):
+        self._enable_reference_rules()
+        # Chain mirroring _accounts_replay -> _reviewed_replay -> _perf_replay,
+        # plus a helper import cycle (_cycle_a <-> _cycle_b) reaching _perf_replay.
+        self.write("test/_perf_replay.py", "GUIDE = 'guide.md'\n")
+        self.write("test/_reviewed_replay.py", "from _perf_replay import GUIDE\n")
+        self.write(
+            "test/_accounts_replay.py",
+            "from _reviewed_replay import GUIDE\n"
+            "def use():\n"
+            "    from _reviewed_replay import GUIDE as G\n"
+            "    return G\n",
+        )
+        self.write(
+            "test/_cycle_a.py",
+            "import _cycle_b\nfrom _perf_replay import GUIDE\n",
+        )
+        self.write("test/_cycle_b.py", "import _cycle_a\n")
+        self.write("test/_unrelated_helper.py", "OTHER = 1\n")
+
+        self.write("test/test_feat_a.py", "import unittest\nimport _perf_replay\n")
+        self.write("test/test_feat_b.py", "import unittest\nimport _reviewed_replay\n")
+        self.write("test/test_feat_c.py", "import unittest\nimport _accounts_replay\n")
+        self.write("test/test_feat_other.py", "import unittest\nimport _cycle_b\n")
+        self.write("test/test_core.py", "import unittest\nimport _unrelated_helper\n")
+
+        rc, data, _, err = self._run_for_files(["docs/guide.md"])
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(data["full_python"])
+        self.assertFalse(data["full_suites"])
+        self.assertEqual(
+            [e["test"] for e in data["python"]],
+            [
+                "test/test_feat_a.py",
+                "test/test_feat_b.py",
+                "test/test_feat_c.py",
+                "test/test_feat_other.py",
+            ],
+        )
+        by_test = dict((e["test"], e["reasons"]) for e in data["python"])
+        self.assertIn(
+            "uses test/_perf_replay.py, which names docs/guide.md",
+            by_test["test/test_feat_a.py"],
+        )
+        self.assertIn(
+            "uses test/_reviewed_replay.py -> test/_perf_replay.py, which names docs/guide.md",
+            by_test["test/test_feat_b.py"],
+        )
+        self.assertIn(
+            "uses test/_accounts_replay.py -> test/_reviewed_replay.py -> test/_perf_replay.py, "
+            "which names docs/guide.md",
+            by_test["test/test_feat_c.py"],
+        )
+        self.assertIn(
+            "uses test/_cycle_b.py -> test/_cycle_a.py -> test/_perf_replay.py, which names docs/guide.md",
+            by_test["test/test_feat_other.py"],
+        )
+
+        # Pure cycle starting at the helper that names the reference file terminates safely.
+        self.write("docs/cycle.md", "# Cycle\n")
+        self.write("test/_cyc_one.py", "import _cyc_two\nDOC = 'cycle.md'\n")
+        self.write("test/_cyc_two.py", "import _cyc_one\n")
+        self.write("test/test_kit.py", "import unittest\nimport _cyc_two\n")
+        rc, data_cyc, _, err = self._run_for_files(["docs/cycle.md"])
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(data_cyc["full_python"])
+        self.assertEqual([e["test"] for e in data_cyc["python"]], ["test/test_kit.py"])
+        self.assertIn(
+            "uses test/_cyc_two.py -> test/_cyc_one.py, which names docs/cycle.md",
+            data_cyc["python"][0]["reasons"],
         )
 
     def test_reference_docs_file_read_by_myflames_file_uses_owner_rule(self):
@@ -1888,6 +2144,130 @@ class AffectedReferenceAndImportRulesTests(_RepoMixin, unittest.TestCase):
         self.assertTrue(
             any("imports feat-a via feat-other" in r for r in by_suite["feat-other.mjs"]),
             by_suite["feat-other.mjs"],
+        )
+
+    def test_feature_workspace_imported_by_non_feature_selects_referencing_or_bundling_suites_one_hop(self):
+        def add_modules(mod_map):
+            mod_map["modules"]["core"]["workspace"].append("apps/workspace/src/CoreHelper.ts")
+            mod_map["modules"]["kit"]["workspace"].append("apps/workspace/src/KitHop2.tsx")
+            mod_map["modules"]["kit"]["suites"].extend(
+                ["kit-ref.mjs", "kit-bundle.mjs", "kit-hop2.mjs", "kit-unrelated.mjs"]
+            )
+            mod_map["modules"]["shell"]["suites"].append("shell-ref.mjs")
+            mod_map["modules"]["core"]["suites"].append("core-bundle.mjs")
+
+        def add_manifest(manifest):
+            for name in (
+                "kit-ref.mjs",
+                "kit-bundle.mjs",
+                "kit-hop2.mjs",
+                "kit-unrelated.mjs",
+                "shell-ref.mjs",
+                "core-bundle.mjs",
+            ):
+                manifest["entries"][name] = {"kind": "suite"}
+
+        self._enable_reference_rules(mutate_map=add_modules, mutate_manifest=add_manifest)
+        # Non-feature files directly importing feature workspace file FeatAView.tsx (1 hop):
+        self.write(
+            "apps/workspace/src/KitButton.tsx",
+            "import { FeatAView } from './FeatAView';\nexport const KitButton = FeatAView;\n",
+        )
+        self.write(
+            "apps/workspace/src/CoreHelper.ts",
+            "import { FeatAView } from './FeatAView';\nexport const CoreHelper = FeatAView;\n",
+        )
+        self.write(
+            "apps/workspace/src/ShellApp.tsx",
+            "import { FeatAView } from './FeatAView';\nexport const ShellApp = FeatAView;\n",
+        )
+        # Two-hop non-feature importer (KitHop2 -> KitButton -> FeatAView): must NOT trigger.
+        self.write(
+            "apps/workspace/src/KitHop2.tsx",
+            "import { KitButton } from './KitButton';\nexport const KitHop2 = KitButton;\n",
+        )
+
+        # Suites referencing or bundling the 1-hop non-feature importer files:
+        self.write(
+            "apps/workspace/test/kit-ref.mjs",
+            "import path from 'node:path';\n"
+            "const entry = path.join(here, '../src/KitButton.tsx');\n",
+        )
+        self.write(
+            "apps/workspace/test/kit-bundle.mjs",
+            "const re = /\\/*/;\n"
+            "import { KitButton } from '../src/KitButton';\n"
+            "/* end */\n"
+            "export const x = [re, KitButton];\n",
+        )
+        self.write(
+            "apps/workspace/test/core-bundle.mjs",
+            "export const mods = import.meta.glob('../src/CoreHelper.*');\n",
+        )
+        self.write(
+            "apps/workspace/test/shell-ref.mjs",
+            "const src = 'src/ShellApp.tsx';\n",
+        )
+        # Two-hop suite and unrelated declared suites of kit/shell: must NOT be selected.
+        self.write(
+            "apps/workspace/test/kit-hop2.mjs",
+            "const src = 'src/KitHop2.tsx';\n",
+        )
+        self.write("apps/workspace/test/kit-unrelated.mjs", "// unrelated kit suite\n")
+
+        rc, data, _, err = self._run_for_files(["apps/workspace/src/FeatAView.tsx"])
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(data["full_python"])
+        self.assertFalse(data["full_suites"])
+        self.assertEqual(data["python"], [])
+        self.assertEqual(
+            [e["suite"] for e in data["suites"]],
+            [
+                "core-bundle.mjs",
+                "feat-a.mjs",
+                "feat-b.mjs",
+                "feat-c.mjs",
+                "kit-bundle.mjs",
+                "kit-ref.mjs",
+                "shell-ref.mjs",
+            ],
+        )
+        by_suite = dict((e["suite"], e["reasons"]) for e in data["suites"])
+        self.assertIn(
+            "apps/workspace/src/FeatAView.tsx (imported by apps/workspace/src/KitButton.tsx)",
+            by_suite["kit-ref.mjs"],
+        )
+        self.assertIn(
+            "apps/workspace/src/FeatAView.tsx (imported by apps/workspace/src/KitButton.tsx)",
+            by_suite["kit-bundle.mjs"],
+        )
+        self.assertIn(
+            "apps/workspace/src/FeatAView.tsx (imported by apps/workspace/src/CoreHelper.ts)",
+            by_suite["core-bundle.mjs"],
+        )
+        self.assertIn(
+            "apps/workspace/src/FeatAView.tsx (imported by apps/workspace/src/ShellApp.tsx)",
+            by_suite["shell-ref.mjs"],
+        )
+        self.assertNotIn("kit-hop2.mjs", by_suite)
+        self.assertNotIn("kit-unrelated.mjs", by_suite)
+        self.assertNotIn("shell.mjs", by_suite)
+
+        # Verify the bundle-spec scan selects bundling suites even without suite_references.
+        with mock.patch.object(affected.module_map, "suite_references", return_value={}):
+            rc, data_bundle, _, err = self._run_for_files(["apps/workspace/src/FeatAView.tsx"])
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(data_bundle["full_suites"])
+        bundle_suites = dict((e["suite"], e["reasons"]) for e in data_bundle["suites"])
+        self.assertIn("kit-bundle.mjs", bundle_suites)
+        self.assertIn("core-bundle.mjs", bundle_suites)
+        self.assertIn(
+            "apps/workspace/src/FeatAView.tsx (imported by apps/workspace/src/KitButton.tsx)",
+            bundle_suites["kit-bundle.mjs"],
+        )
+        self.assertIn(
+            "apps/workspace/src/FeatAView.tsx (imported by apps/workspace/src/CoreHelper.ts)",
+            bundle_suites["core-bundle.mjs"],
         )
 
     def test_kit_workspace_lists_suite_references_reason_in_full_suites(self):

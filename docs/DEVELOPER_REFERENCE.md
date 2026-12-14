@@ -14147,7 +14147,8 @@ Top-level `rules` in `scripts/modules.json` govern repository-wide paths:
   `apps/workspace/`, published schemas `docs/schemas/*`, brand images
   `docs/brand/*` and the desktop app `apps/desktop/*`).
 - `rules.reference`: `*.md`, `docs/*`, `assets/*`, `LICENSE`, `NOTICE`. Changes
-  select the tests and suites whose text names the file or its folder.
+  select the tests, suites and modules that read, name or bundle the file
+  (see Rule 5 below).
 - `rules.no_tests`: `.claude/*`, `.gitignore`, `local/*`. Changes select no
   tests.
 
@@ -14217,15 +14218,18 @@ to `master`, `origin/main`, `main`). `--files-from FILE` reads changed paths
 from a file (one per line, `#` comments ignored) instead of running git.
 
 Other options: `--map PATH` (alternate `modules.json`), `--impact PATH`
-(optional impact map JSON, version 2 or version 1; omitted or missing falls
-back to static selection with a note; any other version exits 2), `--root PATH`,
-`--python-out FILE` (selected Python test paths, one per line), `--suites-out
-FILE` (selected `suite` names, one per line), `--json-out FILE` (full JSON
-selection report), `--github-output FILE` (appends `python_count`,
-`suites_count`, `full_python`, `full_suites`) and `--estimate` (adds estimated
-seconds from `scripts/test_durations.json` and
-`scripts/workspace_suite_durations.json`). Exits 0 on success and 2 on usage,
-git or input errors.
+(optional impact map JSON, version 2 or version 1; omitting `--impact` falls
+back to static selection with a note, while passing a missing, unreadable or
+unsupported-version path exits 2), `--root PATH`, `--python-out FILE`
+(selected Python test paths, one per line), `--suites-out FILE` (selected
+`suite` names, one per line), `--json-out FILE` (full JSON selection report),
+`--github-output FILE` (appends `python_count`, `suites_count`, `full_python`,
+`full_suites`) and `--estimate` (adds estimated seconds from
+`scripts/test_durations.json` and `scripts/workspace_suite_durations.json`).
+Relative `--map` and `--impact` paths resolve strictly against `--root` with no
+current-directory fallback (absolute paths are used as given); `--files-from`
+resolves relative to the caller's current working directory first, falling back
+to `--root`. Exits 0 on success and 2 on usage, git or input errors.
 
 Impact maps used by selection carry per-test (`python`) and per-suite
 (`suites`) records. Version 2 stores `{"executed": [...], "imported": [...]}`
@@ -14270,9 +14274,29 @@ Rules evaluated in order per changed file:
    `scripts/workspace-suites.json`; `helper`, `fixture`, `generator` and
    unlisted entries select every suite.
 5. Reference files (`rules.reference`: `*.md`, `docs/*`, `assets/*`, `LICENSE`,
-   `NOTICE`): selects the tests and suites whose text names the file or its
-   folder (a name found in the bundle sources runs every suite; a name found in
-   a test helper runs every Python test).
+   `NOTICE`): builds search tokens from the file's basename and its parent
+   folder name (excluding the repository root, `docs` and `test`), then scans:
+   - `test/test_*.py` and `apps/workspace/test/*` (`suite` and `live` entries):
+     selects every test or suite whose text contains a token
+     (`<file> (read by <path>)`).
+   - `test/_*.py` helpers: when a helper's text contains a token, follows
+     helper-to-helper imports transitively (cycle-safe, reusing
+     `module_map._extract_test_helper_imports` plus `importlib` dynamic loads)
+     and selects every Python test importing any helper in the chain
+     (`uses <helper chain>, which names <file>`).
+   - Workspace bundle sources (`apps/workspace/src/**/*.{ts,tsx,js,mjs}`):
+     extracts relative import, re-export, side-effect import, dynamic
+     `import(...)` and `import.meta.glob(...)` specifiers (unioning
+     comment-stripped and raw-text scans so regex or template literals cannot
+     drop imports) and runs every suite only when a specifier or glob resolves
+     to `<file>` (`<file> (read by <source>)`); plain comments and non-import
+     strings do not trigger suites. `apps/workspace/index.html` triggers every
+     suite when its text contains a token.
+   - `myflames/**/*.py`: scans non-docstring code string literals (ignoring
+     comments, docstrings and non-`.py` files under `myflames/`) and applies the
+     owning module's selection rule (or a full run if unmapped) when a literal
+     contains a token.
+   If nothing matches, records `<file>: no test reads it` in `notes`.
 6. File owned by a module:
    - `tooling`: selects the module's `tests` and `suites`.
    - `core`, `platform` and `shell` files under `myflames/`: without an impact
@@ -14290,20 +14314,26 @@ Rules evaluated in order per changed file:
      suite).
    - `kit` (`platform`) and `shell` front-end files (`workspace`): run every
      suite (plus the module's `tests`).
-   - `feature` file: runs the module's `tests` and `suites`, those of the
-     modules that depend on it transitively, the tests that import its files,
-     the suites that refer to its front-end files, the tests and suites from
-     the launcher rule (for `myflames/` files) and, when an impact map is
-     loaded, the tests and suites selected by the file's impact record (using
-     the function-body vs module-level classification for `.py` files) plus
-     direct one-hop importers (`core`/`platform` importer tests, `feature`
-     importer `tests` and `suites`). In static mode (no impact map loaded),
-     a `feature` file under `myflames/` replaces the one-hop Python importer
-     step with the transitive closure over `python_imports` (function-level
-     imports included), never entering or expanding from a `shell`-layer file:
-     every test importing a closure file and the declared `tests` and `suites`
-     of every `feature` module owning a closure file are selected, with
-     reasons naming the chain's first hop.
+   - `feature` file: runs the module's `tests` and `suites` (suites only for
+     front-end `workspace` files), those of the `feature` modules that depend on
+     it transitively, the tests that import its files, the suites that refer to
+     its front-end files, the tests and suites from the launcher rule (for
+     `myflames/` files) and, when an impact map is loaded, the tests and suites
+     selected by the file's impact record (using the function-body vs
+     module-level classification for `.py` files) plus direct one-hop importers
+     (`core`/`platform` importer tests for Python; `feature` importer `tests`
+     and `suites`). For a `feature` front-end (`workspace`) file, direct
+     one-hop importer files in non-`feature` modules (`core`, `platform`
+     including `kit`, or `shell`) also select every suite that references
+     (`suite_references`) or bundles that importer file (reason `imported by
+     <importer file>`), one hop only, without adding the importer module's whole
+     suite list or triggering full suites. In static mode (no impact map
+     loaded), a `feature` file under `myflames/` replaces the one-hop Python
+     importer step with the transitive closure over `python_imports`
+     (function-level imports included), never entering or expanding from a
+     `shell`-layer file: every test importing a closure file and the declared
+     `tests` and `suites` of every `feature` module owning a closure file are
+     selected, with reasons naming the chain's first hop.
 7. Any other unmapped file: runs every Python test and every suite.
 
 Runner flags for selected execution: `./run-tests.sh --only-from FILE` (and

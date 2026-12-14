@@ -23,7 +23,6 @@ Stdlib only, Python 3.7+.
 """
 import argparse
 import ast
-import bisect
 from collections import deque, namedtuple
 import fnmatch
 import json
@@ -88,6 +87,16 @@ def _norm_relpath(relpath, root=None):
     return text
 
 
+def _resolve_optional_path(raw, root, default_relpath=None):
+    """Resolve an optional CLI path argument strictly against root (no cwd fallback)."""
+    if raw is None:
+        return (root / default_relpath) if default_relpath is not None else None
+    candidate = Path(raw)
+    if candidate.is_absolute():
+        return candidate
+    return root / candidate
+
+
 def _resolve_input_path(raw, root, default_relpath=None, prefer_cwd=False):
     """Resolve an optional CLI input file path against root or cwd."""
     if raw is None:
@@ -128,14 +137,7 @@ def _is_python_test_path(relpath):
 
 def _discover_test_helpers(root):
     """Return sorted repo-relative paths of all top-level test/_*.py helpers."""
-    test_dir = Path(root) / "test"
-    if not test_dir.is_dir():
-        return []
-    found = []
-    for entry in sorted(test_dir.iterdir(), key=lambda p: p.name):
-        if entry.is_file() and fnmatch.fnmatchcase(entry.name, "_*.py"):
-            found.append("test/" + entry.name)
-    return found
+    return module_map.discover_test_helper_files(root)
 
 
 def _reference_tokens(relpath):
@@ -403,7 +405,11 @@ def _match_helper_literal(value, helper_by_name):
 
 
 def _extract_test_helper_imports(source, filename, helper_by_name):
-    """Return set of test/_*.py helper paths imported by a Python test file."""
+    """Return set of test/_*.py helper paths imported by a Python file in test/.
+
+    Reuses module_map._extract_test_helper_imports for static imports and adds
+    importlib.import_module / importlib.util.spec_from_file_location calls.
+    """
     if not source or not helper_by_name:
         return set()
     try:
@@ -411,7 +417,7 @@ def _extract_test_helper_imports(source, filename, helper_by_name):
     except (SyntaxError, ValueError):
         return set()
 
-    found = set()
+    found = set(module_map._extract_test_helper_imports(tree, helper_by_name, filename))
     importlib_aliases = set()
     importlib_util_aliases = set()
     importlib_fn_aliases = set()
@@ -429,51 +435,20 @@ def _extract_test_helper_imports(source, filename, helper_by_name):
                         importlib_aliases.add("importlib")
                 elif mod.startswith("importlib.") and not alias.asname:
                     importlib_aliases.add("importlib")
-
-                head = mod.split(".")[0]
-                if head in helper_by_name:
-                    found.add(helper_by_name[head])
-                elif mod.startswith("test."):
-                    parts = mod.split(".")
-                    if len(parts) >= 2 and parts[1] in helper_by_name:
-                        found.add(helper_by_name[parts[1]])
-        elif isinstance(node, ast.ImportFrom):
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
             mod = node.module or ""
-            if node.level == 0:
-                if mod == "importlib":
-                    for alias in node.names:
-                        if alias.name == "util":
-                            importlib_util_aliases.add(alias.asname or "util")
-                        elif alias.name == "import_module":
-                            importlib_fn_aliases.add(alias.asname or "import_module")
-                elif mod == "importlib.util":
-                    for alias in node.names:
-                        if alias.name == "spec_from_file_location":
-                            importlib_fn_aliases.add(
-                                alias.asname or "spec_from_file_location"
-                            )
-
-                if mod:
-                    head = mod.split(".")[0]
-                    if head in helper_by_name:
-                        found.add(helper_by_name[head])
-                    elif mod == "test":
-                        for alias in node.names:
-                            if alias.name in helper_by_name:
-                                found.add(helper_by_name[alias.name])
-                    elif mod.startswith("test."):
-                        parts = mod.split(".")
-                        if len(parts) >= 2 and parts[1] in helper_by_name:
-                            found.add(helper_by_name[parts[1]])
-            elif node.level == 1:
-                if mod:
-                    head = mod.split(".")[0]
-                    if head in helper_by_name:
-                        found.add(helper_by_name[head])
-                else:
-                    for alias in node.names:
-                        if alias.name in helper_by_name:
-                            found.add(helper_by_name[alias.name])
+            if mod == "importlib":
+                for alias in node.names:
+                    if alias.name == "util":
+                        importlib_util_aliases.add(alias.asname or "util")
+                    elif alias.name == "import_module":
+                        importlib_fn_aliases.add(alias.asname or "import_module")
+            elif mod == "importlib.util":
+                for alias in node.names:
+                    if alias.name == "spec_from_file_location":
+                        importlib_fn_aliases.add(
+                            alias.asname or "spec_from_file_location"
+                        )
 
     if importlib_aliases or importlib_util_aliases or importlib_fn_aliases:
         for node in ast.walk(tree):
@@ -490,104 +465,25 @@ def _extract_test_helper_imports(source, filename, helper_by_name):
                     if val is None:
                         continue
                     helper_rel = _match_helper_literal(val, helper_by_name)
-                    if helper_rel is not None:
+                    if helper_rel is not None and helper_rel != filename:
                         found.add(helper_rel)
 
     return found
 
 
-_TS_COMMENT_OR_STR_FOR_BUNDLE_RE = re.compile(
-    r"//[^\n]*"
-    r"|/\*[\s\S]*?\*/"
-    r"|'(?:\\.|[^'\\\n])*'"
-    r'|"(?:\\.|[^"\\\n])*"'
-    r"|`(?:\\.|[^`$\\]|\$(?!\{))*`"
-)
-
-
-def _strip_ts_comments_with_string_spans(text):
-    """Strip // and /* */ comments and return (cleaned, string_starts, string_ends)."""
-    parts = []
-    starts = []
-    ends = []
-    pos = 0
-    out_len = 0
-    for match in _TS_COMMENT_OR_STR_FOR_BUNDLE_RE.finditer(text):
-        start, end = match.span()
-        if start > pos:
-            chunk = text[pos:start]
-            parts.append(chunk)
-            out_len += len(chunk)
-        token = match.group(0)
-        if token.startswith("//"):
-            replacement = ""
-        elif token.startswith("/*"):
-            replacement = "\n" if "\n" in token else " "
-        else:
-            replacement = token
-            starts.append(out_len)
-            ends.append(out_len + len(replacement))
-        if replacement:
-            parts.append(replacement)
-            out_len += len(replacement)
-        pos = end
-    if pos < len(text):
-        parts.append(text[pos:])
-    return "".join(parts), starts, ends
-
-
-def _pos_in_spans(pos, starts, ends):
-    """Return True when *pos* falls inside any half-open [starts[i], ends[i])."""
-    idx = bisect.bisect_right(starts, pos) - 1
-    return idx >= 0 and pos < ends[idx]
-
-
 def _extract_ts_bundle_specs(text):
-    """Extract (import_specs, glob_specs) from TS/JS source, ignoring comments and strings."""
+    """Extract (import_specs, glob_specs) from TS/JS source.
+
+    Reuses module_map's comment-aware + raw-text union scanners so regex
+    literals, template literals and line-continued strings never drop imports.
+    """
     if not text:
         return (), ()
-    cleaned, starts, ends = _strip_ts_comments_with_string_spans(text)
-    specs = []
-    seen_specs = set()
-
-    def add_spec(spec):
-        if spec and spec not in seen_specs:
-            seen_specs.add(spec)
-            specs.append(spec)
-
-    for regex in (
-        module_map._TS_IMPORT_FROM_RE,
-        module_map._TS_EXPORT_FROM_RE,
-        module_map._TS_SIDE_EFFECT_IMPORT_RE,
-    ):
-        for match in regex.finditer(cleaned):
-            if not _pos_in_spans(match.start(), starts, ends):
-                add_spec(match.group(2))
-    for match in module_map._TS_DYNAMIC_IMPORT_RE.finditer(cleaned):
-        if not _pos_in_spans(match.start(), starts, ends):
-            add_spec(module_map._match_str_group(match))
-
-    glob_specs = []
-    seen_globs = set()
-
-    def add_glob(spec):
-        if spec and spec not in seen_globs:
-            seen_globs.add(spec)
-            glob_specs.append(spec)
-
-    for match in module_map._TS_META_GLOB_SINGLE_RE.finditer(cleaned):
-        if not _pos_in_spans(match.start(), starts, ends):
-            add_glob(module_map._match_str_group(match))
-    for match in module_map._TS_META_GLOB_ARRAY_RE.finditer(cleaned):
-        if _pos_in_spans(match.start(), starts, ends):
-            continue
-        body = match.group(1)
-        if not body:
-            continue
-        for item in module_map._TS_STR_LITERAL_RE.finditer(body):
-            add_glob(module_map._match_str_group(item))
-
-    return tuple(specs), tuple(glob_specs)
+    cleaned = module_map._strip_ts_comments(text)
+    return (
+        tuple(module_map._extract_ts_specs(text, cleaned=cleaned)),
+        tuple(module_map._extract_ts_glob_specs(text, cleaned=cleaned)),
+    )
 
 
 def _resolve_repo_ts_spec(importer_relpath, spec, root_path, target_relpath):
@@ -1036,10 +932,13 @@ def select_affected(
         "test_imports_by_file": None,
         "test_imports_by_mod": None,
         "suite_refs_by_file": None,
+        "suite_bundles_by_file": {},
         "py_importer_files": {},
-        "ws_importers": {},
+        "ws_importer_files": {},
         "test_helpers": None,
-        "tests_by_helper": None,
+        "direct_tests_by_helper": None,
+        "rev_helper_imports": None,
+        "tests_by_helper": {},
         "ws_src_scan_files": None,
         "ws_bundle_specs": {},
         "myflames_py_files": None,
@@ -1097,12 +996,19 @@ def select_affected(
             lazy["py_importer_files"][mod_name] = by_mod
         return lazy["py_importer_files"][mod_name]
 
-    def get_ws_importers(mod_name):
-        if mod_name not in lazy["ws_importers"]:
-            lazy["ws_importers"][mod_name] = sorted(
-                module_map.importer_modules(mmap, get_workspace_imports(), mod_name)
-            )
-        return lazy["ws_importers"][mod_name]
+    def get_ws_importer_files(mod_name):
+        if mod_name not in lazy["ws_importer_files"]:
+            by_mod = {}
+            for importer_file, targets in get_workspace_imports().items():
+                src_mod = get_owner(importer_file)
+                if src_mod is None or src_mod == mod_name:
+                    continue
+                if any(get_owner(target) == mod_name for target in targets):
+                    by_mod.setdefault(src_mod, []).append(importer_file)
+            for files in by_mod.values():
+                files.sort()
+            lazy["ws_importer_files"][mod_name] = by_mod
+        return lazy["ws_importer_files"][mod_name]
 
     def ensure_test_imports():
         if lazy["test_imports_by_file"] is not None:
@@ -1139,6 +1045,24 @@ def select_affected(
             lazy["suite_refs_by_file"] = by_file
         return lazy["suite_refs_by_file"].get(ws_file, ())
 
+    def get_suites_bundling(target_relpath):
+        cache = lazy["suite_bundles_by_file"]
+        if target_relpath not in cache:
+            found = []
+            for entry_name in all_suite_entries + all_live_entries:
+                suite_rel = WORKSPACE_TEST_PREFIX + entry_name
+                specs, glob_specs = get_ws_bundle_specs(suite_rel)
+                if any(
+                    _resolve_repo_ts_spec(suite_rel, spec, root_path, target_relpath)
+                    for spec in specs
+                ) or any(
+                    _resolve_repo_ts_glob(suite_rel, spec, root_path, target_relpath)
+                    for spec in glob_specs
+                ):
+                    found.append(entry_name)
+            cache[target_relpath] = tuple(found)
+        return cache[target_relpath]
+
     def read_text_cached(relpath):
         texts = lazy["file_texts"]
         if relpath not in texts:
@@ -1153,20 +1077,49 @@ def select_affected(
             lazy["test_helpers"] = _discover_test_helpers(root_path)
         return lazy["test_helpers"]
 
+    def ensure_test_helper_graph():
+        if lazy["direct_tests_by_helper"] is not None:
+            return
+        helpers = get_test_helpers()
+        helper_by_name = dict((Path(h).stem, h) for h in helpers)
+        direct_by_helper = {}
+        rev_helpers = {}
+        if helper_by_name:
+            for t in all_tests:
+                imported = _extract_test_helper_imports(
+                    read_text_cached(t), t, helper_by_name
+                )
+                for h in sorted(imported):
+                    direct_by_helper.setdefault(h, []).append(t)
+            for h in helpers:
+                imported = _extract_test_helper_imports(
+                    read_text_cached(h), h, helper_by_name
+                )
+                for dep in sorted(imported):
+                    rev_helpers.setdefault(dep, []).append(h)
+        lazy["direct_tests_by_helper"] = direct_by_helper
+        lazy["rev_helper_imports"] = rev_helpers
+
     def get_tests_importing_helper(helper_rel):
-        if lazy["tests_by_helper"] is None:
-            helpers = get_test_helpers()
-            helper_by_name = dict((Path(h).stem, h) for h in helpers)
-            by_helper = {}
-            if helper_by_name:
-                for t in all_tests:
-                    imported = _extract_test_helper_imports(
-                        read_text_cached(t), t, helper_by_name
-                    )
-                    for h in sorted(imported):
-                        by_helper.setdefault(h, []).append(t)
-            lazy["tests_by_helper"] = by_helper
-        return lazy["tests_by_helper"].get(helper_rel, ())
+        cache = lazy["tests_by_helper"]
+        if helper_rel not in cache:
+            ensure_test_helper_graph()
+            direct_by_helper = lazy["direct_tests_by_helper"]
+            rev_helpers = lazy["rev_helper_imports"]
+            visited = {helper_rel}
+            queue = deque([(helper_rel, (helper_rel,))])
+            test_chains = {}
+            while queue:
+                cur_helper, chain = queue.popleft()
+                for t in direct_by_helper.get(cur_helper, ()):
+                    if t not in test_chains:
+                        test_chains[t] = chain
+                for importer_helper in rev_helpers.get(cur_helper, ()):
+                    if importer_helper not in visited:
+                        visited.add(importer_helper)
+                        queue.append((importer_helper, (importer_helper,) + chain))
+            cache[helper_rel] = sorted(test_chains.items())
+        return cache[helper_rel]
 
     def get_ws_src_scan_files():
         if lazy["ws_src_scan_files"] is None:
@@ -1644,14 +1597,22 @@ def select_affected(
             for s in get_suites_referencing(relpath):
                 add_suite_entry(s, ref_reason)
 
-            for imp_mod in get_ws_importers(owner_name):
-                if mmap.modules[imp_mod].layer != "feature":
-                    continue
-                imp_mod_reason = fmt_reason(
-                    relpath, "imports %s via %s" % (owner_name, imp_mod), source_relpath
-                )
-                for s in get_suites(imp_mod):
-                    add_suite_entry(s, imp_mod_reason)
+            for imp_mod, imp_files in sorted(get_ws_importer_files(owner_name).items()):
+                if mmap.modules[imp_mod].layer == "feature":
+                    imp_mod_reason = fmt_reason(
+                        relpath, "imports %s via %s" % (owner_name, imp_mod), source_relpath
+                    )
+                    for s in get_suites(imp_mod):
+                        add_suite_entry(s, imp_mod_reason)
+                else:
+                    for imp_file in imp_files:
+                        imp_file_reason = fmt_reason(
+                            relpath, "imported by %s" % imp_file, source_relpath
+                        )
+                        for s in get_suites_referencing(imp_file):
+                            add_suite_entry(s, imp_file_reason)
+                        for s in get_suites_bundling(imp_file):
+                            add_suite_entry(s, imp_file_reason)
             return
 
         # Defensive fallback for scripts owned by a non-tooling module.
@@ -1739,10 +1700,13 @@ def select_affected(
                     if helper_rel == relpath:
                         continue
                     if _text_contains_any(read_text_cached(helper_rel), tokens):
-                        helper_reason = "uses %s, which names %s" % (helper_rel, relpath)
-                        for t in get_tests_importing_helper(helper_rel):
+                        for t, chain in get_tests_importing_helper(helper_rel):
                             matched_any = True
-                            _add_reason(python_reasons, t, helper_reason)
+                            _add_reason(
+                                python_reasons,
+                                t,
+                                "uses %s, which names %s" % (" -> ".join(chain), relpath),
+                            )
 
                 for ws_rel in get_ws_src_scan_files():
                     if ws_rel == relpath:
@@ -1945,13 +1909,13 @@ def _build_parser():
         "--map",
         dest="map_path",
         default=None,
-        help="Path to modules.json (default: <root>/scripts/modules.json).",
+        help="Path to modules.json (relative paths resolve against --root; default: <root>/scripts/modules.json).",
     )
     parser.add_argument(
         "--impact",
         dest="impact_path",
         default=None,
-        help="Optional impact map JSON; when absent, print a note and select statically.",
+        help="Optional impact map JSON (relative paths resolve against --root); when omitted, print a note and select statically.",
     )
     parser.add_argument(
         "--root",
@@ -1998,7 +1962,7 @@ def main(argv=None):
         )
         return 2
 
-    map_path = _resolve_input_path(args.map_path, root, module_map.DEFAULT_MAP_RELPATH)
+    map_path = _resolve_optional_path(args.map_path, root, module_map.DEFAULT_MAP_RELPATH)
     try:
         mmap = module_map.load(root, path=map_path)
     except module_map.MapError as exc:
@@ -2023,11 +1987,8 @@ def main(argv=None):
         if args.impact_path is None:
             notes.append("no impact map provided; selecting statically")
         else:
-            impact_file = _resolve_input_path(args.impact_path, root, prefer_cwd=False)
-            if not impact_file.exists():
-                notes.append("impact map not found (%s); selecting statically" % args.impact_path)
-            else:
-                impact = _load_impact_map(impact_file)
+            impact_file = _resolve_optional_path(args.impact_path, root)
+            impact = _load_impact_map(impact_file)
 
         result = select_affected(
             root=root,
