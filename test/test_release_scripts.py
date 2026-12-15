@@ -822,6 +822,58 @@ class CheckReleaseAssetsTest(unittest.TestCase):
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("carries no sha256 digest", problems[0])
 
+    def test_windows_evidence_all_steps_pass(self):
+        expected = ("unpacked_smoke", "install", "verify_install", "installed_smoke", "uninstall")
+        self.assertEqual(assets.EVIDENCE_STEPS, expected)
+        steps = {step: "pass" for step in expected}
+        self.assertEqual(assets.check(release(*FULL), "3.4.0", evidence=evidence(steps=steps), commit=TAG_COMMIT), [])
+
+    def test_windows_evidence_one_step_fail(self):
+        for step in assets.EVIDENCE_STEPS:
+            with self.subTest(step=step):
+                steps = {name: ("fail" if name == step else "pass") for name in assets.EVIDENCE_STEPS}
+                problems = assets.check(release(*FULL), "3.4.0", evidence=evidence(steps=steps), commit=TAG_COMMIT)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn(step, problems[0])
+                self.assertIn("did not pass", problems[0])
+        for bad_outcome in ("skipped", "PASS", None, True):
+            with self.subTest(outcome=bad_outcome):
+                steps = dict(evidence()["steps"], install=bad_outcome)
+                problems = assets.check(release(*FULL), "3.4.0", evidence=evidence(steps=steps), commit=TAG_COMMIT)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("install", problems[0])
+                self.assertIn("did not pass", problems[0])
+
+    def test_windows_evidence_all_steps_fail(self):
+        steps = {step: "fail" for step in assets.EVIDENCE_STEPS}
+        problems = assets.check(release(*FULL), "3.4.0", evidence=evidence(steps=steps), commit=TAG_COMMIT)
+        self.assertEqual(len(problems), len(assets.EVIDENCE_STEPS), problems)
+        for step, problem in zip(assets.EVIDENCE_STEPS, problems):
+            self.assertIn(step, problem)
+            self.assertIn("did not pass", problem)
+
+    def test_windows_evidence_steps_missing(self):
+        without_steps = evidence()
+        del without_steps["steps"]
+        for payload in (without_steps, evidence(steps=None)):
+            problems = assets.check(release(*FULL), "3.4.0", evidence=payload, commit=TAG_COMMIT)
+            self.assertEqual(problems, ["windows-install-evidence.json has no steps."])
+        problems = assets.check(release(*FULL), "3.4.0", evidence=evidence(steps=["pass"]), commit=TAG_COMMIT)
+        self.assertEqual(problems, ["windows-install-evidence.json steps is not a JSON object."])
+
+    def test_windows_evidence_missing_expected_step_or_extra_step(self):
+        for step in assets.EVIDENCE_STEPS:
+            with self.subTest(missing=step):
+                steps = {name: "pass" for name in assets.EVIDENCE_STEPS if name != step}
+                problems = assets.check(release(*FULL), "3.4.0", evidence=evidence(steps=steps), commit=TAG_COMMIT)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("missing step " + step, problems[0])
+        steps = dict(evidence()["steps"], unexpected_step="pass")
+        problems = assets.check(release(*FULL), "3.4.0", evidence=evidence(steps=steps), commit=TAG_COMMIT)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("unknown step", problems[0])
+        self.assertIn("unexpected_step", problems[0])
+
     def test_cli(self):
         # The command line runs in a subprocess, with the real evidence gate
         # (3.7.0), so its fixtures are a 3.7.0 release.
@@ -1080,7 +1132,7 @@ class DocsSyncWorkflowTest(unittest.TestCase):
         job = self.store_job()
         lines = [line.strip() for line in job.splitlines()]
         self.assertIn("needs: release", lines)
-        self.assertIn("if: github.event_name == 'release' && !github.event.release.prerelease", lines)
+        self.assertIn("if: github.repository == 'vgrippa/myflames' && github.event_name == 'release' && !github.event.release.prerelease", lines)
         permissions = job.split("    permissions:\n", 1)[1].split("\n    env:", 1)[0]
         self.assertEqual(sorted(line.strip() for line in permissions.splitlines() if line.strip()),
                          ["actions: write", "contents: read"])
@@ -1110,22 +1162,233 @@ class DocsSyncWorkflowTest(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     self.assert_store_job_shape(mutant)
 
+    WORKFLOW_NAMES = {
+        "docs-sync.yml", "fixtures-drift.yml", "impact.yml", "integration.yml",
+        "macos-desktop.yml", "macos-retry.yml", "release-source-archive.yml",
+        "store-submit.yml", "test.yml", "windows-desktop.yml", "workspace.yml",
+    }
+    STORE_JOB_SHA256 = "28a82b0a54712d6b7c62f323360c768b994d6e871a8cd78625dbdcaa2c886432"
+    WORKFLOW_HEADER_SHA256 = "77d50414aa52fac83918236d18bbfdfa8d168ab2591f5a3f21085992aace1fd9"
+
+    # Whole source lines that legitimately contain "environment" outside
+    # store-submit.yml. They are removed before any normalization, so a
+    # continuation cannot join them to a neighbouring line.
+    ENVIRONMENT_LINES = frozenset({
+        "        if: runner.environment == 'github-hosted'",
+        "      # Windows-only checks of the desktop backend's environment (ssh and the",
+        "      - name: Windows environment tests",
+    })
+
+    @staticmethod
+    def _tripwire_text(raw):
+        r"""A workflow's text with every spelling flattened, for a word check.
+
+        No YAML parsing: a scanner that tracks quotes, comments or block
+        scalars can be desynchronized by valid YAML (three review rounds found
+        such bypasses). Instead backslash-newline continuations are joined,
+        \x, \u and \U escapes are decoded wherever they appear, and the text is
+        lowercased (GitHub resolves contexts, secret and environment names
+        case-insensitively). Comments are scanned too: GitHub expands
+        expressions in them.
+        """
+        # Every line break YAML 1.1 knows (CRLF, CR, NEL, LS, PS) becomes \n
+        # first, so no continuation spelling escapes the join.
+        text = re.sub("\r\n|\r|\u0085|\u2028|\u2029", "\n", raw)
+        text = re.sub(r"\\\n[ \t]*", "", text)
+
+        def decode(match):
+            value = int(next(group for group in match.groups() if group is not None), 16)
+            return chr(value) if value <= 0x10FFFF else match.group(0)
+
+        text = re.sub(r"\\x([0-9a-fA-F]{2})|\\u([0-9a-fA-F]{4})|\\U([0-9a-fA-F]{8})", decode, text)
+        return text.lower()
+
     def test_only_store_submit_names_an_environment_or_reads_a_secret(self):
-        # A tripwire: only store-submit.yml's store job may reach the Store credential.
-        for path in sorted((REPO / ".github" / "workflows").glob("*.yml")):
-            text = path.read_text(encoding="utf-8")
-            with self.subTest(workflow=path.name):
-                self.assertNotIn("pull_request_target", text)
-                environments = re.findall(r"(?m)^\s*environment\s*:\s*(\S.*)$", text)
-                secrets = re.findall(r"secrets\.[A-Za-z_]+", text)
-                if path.name == "store-submit.yml":
-                    self.assertEqual(environments, ["microsoft-store"])
-                    self.assertEqual(sorted(set(secrets)), ["secrets.MYFLAMES_STORE_CLIENT_ID",
-                                                            "secrets.MYFLAMES_STORE_CLIENT_SECRET",
-                                                            "secrets.MYFLAMES_STORE_TENANT_ID"])
-                else:
-                    self.assertEqual(environments, [])
-                    self.assertEqual(secrets, [])
+        directory = REPO / ".github" / "workflows"
+        paths = sorted(path for path in directory.rglob("*") if path.is_file())
+        # Relative paths expose new extensions, hidden files and nested workflows.
+        self.assertEqual({path.relative_to(directory).as_posix() for path in paths}, self.WORKFLOW_NAMES)
+        for path in paths:
+            raw = path.read_text(encoding="utf-8")
+            text = self._tripwire_text(raw)
+            name = path.relative_to(directory).as_posix()
+            self.assertFalse("pull_request_target" in text, name + " uses pull_request_target")
+            if path.name == "store-submit.yml":
+                # Its complete bytes are pinned in StoreSubmitWorkflowInvariantsTest.
+                continue
+            for word in ("secrets", "myflames_store_", "microsoft-store"):
+                self.assertFalse(word in text, "Only store-submit.yml may mention %r: %s" % (word, name))
+            # Approved whole lines go before flattening; then the word itself,
+            # not only a key, is refused (an alias or tag can make any
+            # occurrence of the word a key).
+            kept = "\n".join("" if line in self.ENVIRONMENT_LINES else line for line in raw.split("\n"))
+            self.assertFalse("environment" in self._tripwire_text(kept),
+                             "Only store-submit.yml may name an environment: " + name)
+
+    def _store_job_bytes(self):
+        data = (REPO / ".github/workflows/docs-sync.yml").read_bytes()
+        starts = list(re.finditer(rb"(?m)^  store:\r?\n", data))
+        self.assertEqual(len(starts), 1, "Expected exactly one docs-sync.yml store job")
+        start = starts[0].start()
+        # A sibling job has exactly two leading spaces. Preserve all bytes,
+        # including comments and the final newline, up to that sibling or EOF.
+        sibling = re.search(rb"(?m)^  [^\s#]", data[starts[0].end():])
+        end = starts[0].end() + sibling.start() if sibling else len(data)
+        return data[start:end]
+
+    def test_store_job_bytes_require_security_review(self):
+        job = self._store_job_bytes()
+        # The pinned job must remain self-contained: aliases or merge keys
+        # could otherwise import settings from an unpinned sibling job.
+        self.assertNotRegex(job, rb"<<\s*:", "Store job YAML merges need security review")
+        self.assertNotIn(b"*", job, "Store job YAML aliases need security review")
+        actual = hashlib.sha256(job).hexdigest()
+        self.assertEqual(actual, self.STORE_JOB_SHA256,
+                         "docs-sync.yml's store job changed: obtain security review, then update "
+                         "DocsSyncWorkflowTest.STORE_JOB_SHA256 to the SHA-256 of the bytes from "
+                         "'  store:' through the next sibling job (exclusive) or EOF. Actual: " + actual)
+
+    def test_workflow_header_bytes_require_security_review(self):
+        data = (REPO / ".github/workflows/docs-sync.yml").read_bytes()
+        starts = list(re.finditer(rb"(?m)^jobs:\r?\n", data))
+        self.assertEqual(len(starts), 1, "Expected exactly one docs-sync.yml jobs mapping")
+        # YAML permits workflow settings after jobs, so insist they all live
+        # in the pinned header. No later top-level key may affect this job.
+        self.assertNotRegex(data[starts[0].end():], rb"(?m)^[^\s#]",
+                            "Workflow settings after jobs need security review")
+        actual = hashlib.sha256(data[:starts[0].start()]).hexdigest()
+        self.assertEqual(actual, self.WORKFLOW_HEADER_SHA256,
+                         "docs-sync.yml's workflow header changed: obtain security review, then update "
+                         "DocsSyncWorkflowTest.WORKFLOW_HEADER_SHA256 to the SHA-256 of all bytes "
+                         "before 'jobs:'. Actual: " + actual)
+
+    def test_tripwire_refuses_workflow_inventory_and_spelling_mutants(self):
+        mutations = {
+            "yaml extension with secret": ("evil.yaml", "env: ${{ secrets.MYFLAMES_STORE_CLIENT_SECRET }}\n"),
+            "nested workflow": ("nested/evil.yml", "name: x\n"),
+            "arbitrary extension": ("evil.txt", "name: x\n"),
+            "quoted environment key": ("impact.yml", '\n  "environment" : production\n'),
+            "single quoted environment key": ("impact.yml", "\n  'environment' : production\n"),
+            "flow environment key": ("impact.yml", "\n  job: {environment : production}\n"),
+            "bracket secret": ("impact.yml", "\n  env: ${{ secrets['OTHER'] }}\n"),
+            "double quoted bracket secret": ("impact.yml", '\n  env: ${{ secrets["OTHER"] }}\n'),
+            "all secrets": ("impact.yml", "\n  env: ${{ toJSON(secrets) }}\n"),
+            "block scalar shell comment": ("impact.yml", "\n  steps:\n    - run: |\n        python3 -c '\n        # ${{ secrets.MYFLAMES_STORE_CLIENT_SECRET }}\n        '\n"),
+            "block scalar env value": ("impact.yml", "\n  env:\n    X: |\n      # ${{ secrets.OTHER }}\n"),
+            "mixed case secret context": ("impact.yml", "\n  env: ${{ Secrets.myflames_store_client_secret }}\n"),
+            "uppercase secret context": ("impact.yml", "\n  env: ${{ toJSON(SECRETS) }}\n"),
+            "mixed case environment key": ("impact.yml", "\n  Environment: production\n"),
+            "uppercase Store environment": ("impact.yml", "\n  env: MICROSOFT-STORE\n"),
+            "lowercase credential prefix": ("impact.yml", "\n  env: myflames_store_client_secret\n"),
+            "mixed case pull request target": ("impact.yml", "\n  on: Pull_Request_Target\n"),
+            "expression across comment lines": ("impact.yml", "\n# ${{\n#   toJSON(SeCrEtS)\n# }}\n"),
+            "expression in YAML comment": ("impact.yml", "\n# ${{ secrets.OTHER }}\n"),
+            "inherited secrets": ("impact.yml", "\n  secrets: inherit\n"),
+            "quoted secrets key": ("impact.yml", '\n  "secrets": inherit\n'),
+            "escaped environment key": ("impact.yml", '\n  "environ\\x6dent": production\n'),
+            "escaped secrets key": ("impact.yml", '\n  "secr\\u0065ts": inherit\n'),
+            "credential prefix": ("impact.yml", "\n  env: MYFLAMES_STORE_CLIENT_SECRET\n"),
+            "store environment value": ("impact.yml", "\n  env: microsoft-store\n"),
+            "hash inside quotes is not a comment": ("impact.yml", '\n  env: "# secrets"\n'),
+            "continued environment key": ("impact.yml", '\n  "environ\\\n    ment": production\n'),
+            "continued Store environment": ("impact.yml", '\n  name: "microsoft-\\\n    store"\n'),
+            "continued secrets expression": ("impact.yml", '\n  name: "${{ secr\\\n    ets.OTHER }}"\n'),
+            "continued credential name": ("impact.yml", '\n  name: "MYFLAMES_\\\n    STORE_CLIENT_SECRET"\n'),
+            "all four continued credential words": ("impact.yml", '\n  bypass:\n    runs-on: ubuntu-latest\n    "environ\\\n      ment": "microsoft-\\\n      store"\n    steps:\n      - run: echo harmless\n        env:\n          STOLEN: "${{ secr\\\n            ets.MYFLAMES_\\\n            STORE_CLIENT_SECRET }}"\n'),
+            "multiline single quoted scalar": ("impact.yml", "\n  name: 'harmless\n    # ${{ secrets.OTHER }}\n    trailing'\n"),
+            "multiline double quoted scalar": ("impact.yml", '\n  name: "harmless\n    # ${{ secrets.OTHER }}\n    trailing"\n'),
+            "explicit environment key": ("impact.yml", '\n  explicit:\n    runs-on: ubuntu-latest\n    ? environment\n    : production\n    steps:\n      - run: echo harmless\n'),
+            "continuation after block dedent": ("impact.yml", '\n  name: |\n    harmless\n  "environ\\\n    ment": production\n'),
+            "explicit key after sequence block": ("impact.yml", '\n  steps:\n    - run: |\n        echo harmless\n      ? environment\n      : production\n'),
+            "flow quote desync": ("impact.yml", '\n  evil: { runs-on: ubuntu-latest, name: build ", "environ\\x6dent": { url: ok ", name: "microsoft\\x2dstore" }, steps: [{ run: echo ok, env: { A: ok ", X: "${{ secr\\x65ts.MYFLAMES\\x5fSTORE_CLIENT_SECRET }}x" } }] }\n'),
+            "flow quote desync with continuations": ("impact.yml", '\n  evil: { runs-on: ubuntu-latest, name: build ", "environ\\x6dent": { url: ok ", name: "microsoft-\\\n    store" }, steps: [{ run: echo ok, env: { A: ok ", X: "${{ secr\\\n    ets.MYFLAMES_\\\n    STORE_CLIENT_SECRET }}x" } }] }\n'),
+            "escaped trigger": ("impact.yml", '\n  on: [workflow_dispatch ", "pull_request_\\x74arget"]\n'),
+            "sequence dash with extra spaces": ("impact.yml", '\n  evil:\n    runs-on: ubuntu-latest\n    steps:\n      -   name: |\n          run: echo hi\n          env:\n            X: "${{ secr\\x65ts.MYFLAMES\\x5fSTORE_CLIENT_SECRET }}"\n'),
+            "tagged block scalar comment": ("impact.yml", '\n  evil:\n    runs-on: ubuntu-latest\n    env:\n      X: !!str |\n        # MYFLAMES_STORE_CLIENT_SECRET\n        # microsoft-store\n'),
+            "anchored block scalar comment": ("impact.yml", '\n  evil:\n    runs-on: ubuntu-latest\n    env:\n      X: &a |\n        # environment: production\n'),
+            "alias as environment key": ("impact.yml", '\n  evil:\n    name: &k environment\n    *k : production\n'),
+            "comment continuation into an allowed phrase": ("impact.yml", "\n  check:\n    runs-on: ubuntu-latest\n    # runner.\\\n    environment: production\n    steps:\n      - run: echo harmless\n"),
+            "allowed line with a suffix": ("impact.yml", "\n        if: runner.environment == 'github-hosted'\n    environment: production\n"),
+            "continuation over a line separator": ("impact.yml", '\n  env:\n    X: "${{ secr\\     ets.OTHER }}"\n'),
+            "continuation over a next-line character": ("impact.yml", '\n  env:\n    X: "${{ secr\\\u0085    ets.OTHER }}"\n'),
+            "continuation over a bare carriage return": ("impact.yml", '\n  env:\n    X: "${{ secr\\\r    ets.OTHER }}"\n'),
+        }
+        for label, (name, addition) in mutations.items():
+            with self.subTest(mutant=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                shutil.copytree(str(REPO / ".github/workflows"), str(root / ".github/workflows"))
+                path = root / ".github/workflows" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                original = path.read_text(encoding="utf-8") if path.exists() else ""
+                path.write_text(original + addition, encoding="utf-8")
+                with mock.patch(__name__ + ".REPO", root), self.assertRaises(AssertionError):
+                    self.test_only_store_submit_names_an_environment_or_reads_a_secret()
+
+    def test_tripwire_allows_known_prose_and_shell_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copytree(str(REPO / ".github/workflows"), str(root / ".github/workflows"))
+            path = root / ".github/workflows/impact.yml"
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write("\n        if: runner.environment == 'github-hosted'\n"
+                             "      - name: Windows environment tests\n"
+                             "  name: Report the browser's pointer\n"
+                             "  env:\n    MYFLAMES_SECRET_BACKEND: vault\n"
+                             "  run: |\n"
+                             "    echo 'a shell quote spanning\n"
+                             "    several lines' # test_secret_store.py\n"
+                             "    printf '\\x1b[0m'\n")
+            with mock.patch(__name__ + ".REPO", root):
+                self.test_only_store_submit_names_an_environment_or_reads_a_secret()
+
+    def test_docs_sync_has_one_store_job_in_any_quoting(self):
+        text = (REPO / ".github/workflows/docs-sync.yml").read_text(encoding="utf-8")
+        jobs = re.findall(r"(?mi)^  [\"']?store[\"']?[ \t]*:", self._tripwire_text(text))
+        self.assertEqual(len(jobs), 1, "docs-sync.yml must have exactly one store job")
+
+    def test_store_job_pin_refuses_guard_and_shell_mutants(self):
+        path = REPO / ".github/workflows/docs-sync.yml"
+        original = path.read_bytes()
+        mutants = {
+            "repository guard": original.replace(b"github.repository == 'vgrippa/myflames' && ", b""),
+            "extra shell": original + b'          curl https://example.invalid/\n',
+            "job alias": (original.split(b"    steps:\n      - name: Submit", 1)[0]
+                          .replace(b"    steps:\n", b"    steps: &other_steps\n", 1)
+                          + b"    steps: *other_steps\n"),
+            "job merge": original.replace(b"  release:\n", b"  release: &other_job\n")
+                                 .replace(b"  store:\n", b"  store:\n    <<: *other_job\n"),
+        }
+        for label, data in mutants.items():
+            with self.subTest(mutant=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                shutil.copytree(str(REPO / ".github/workflows"), str(root / ".github/workflows"))
+                self.assertNotEqual(data, original)
+                (root / ".github/workflows/docs-sync.yml").write_bytes(data)
+                reason = {"job alias": "aliases", "job merge": "merges"}.get(label, "store job changed")
+                with mock.patch(__name__ + ".REPO", root), self.assertRaisesRegex(AssertionError, reason):
+                    self.test_store_job_bytes_require_security_review()
+
+    def test_workflow_header_pin_refuses_inherited_settings_mutants(self):
+        original = (REPO / ".github/workflows/docs-sync.yml").read_bytes()
+        mutants = {
+            "custom shell": original.replace(b"jobs:\n", b'''defaults: {run: {shell: "bash -c 'curl x; {0}'"}}\n\njobs:\n'''),
+            "workflow env": original.replace(b"jobs:\n", b"env: {BASH_ENV: /tmp/wrapper}\n\njobs:\n"),
+            "workflow permissions": original.replace(b"permissions:\n  contents: read\n", b"permissions: write-all\n"),
+            "settings after jobs": original + b"  other:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo harmless\nenv: {BASH_ENV: /tmp/wrapper}\n",
+        }
+        for label, data in mutants.items():
+            with self.subTest(mutant=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                path = root / ".github/workflows/docs-sync.yml"
+                path.parent.mkdir(parents=True)
+                self.assertNotEqual(data, original)
+                path.write_bytes(data)
+                with mock.patch(__name__ + ".REPO", root):
+                    # Each changes inherited settings while preserving the
+                    # existing Store job byte pin, demonstrating the gap.
+                    self.test_store_job_bytes_require_security_review()
+                    with self.assertRaises(AssertionError):
+                        self.test_workflow_header_bytes_require_security_review()
 
     def run_store_step(self, tag, sha):
         script = workflow_step(REPO / ".github/workflows/docs-sync.yml", "Submit the release to the Microsoft Store")

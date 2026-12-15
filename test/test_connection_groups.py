@@ -1916,6 +1916,18 @@ class TestGroupConnect(GroupCase):
                 with self.assertRaises(ConnectorError):
                     self.connect({'group_name': 'G', 'allow_unreachable': flag}, self.workspace)
 
+    def test_allow_unreachable_reports_a_missing_client(self):
+        # A missing mysql or mariadb client is a local problem that fails every
+        # member alike: the open fails with it, never as "no member answered".
+        from myflames.connector import ClientMissingError
+        self.save('dev-a', group='G', type='development')
+        self.save('prod-b', group='G')
+        _FakeMemberConn.reset(uuids=self.UUIDS)
+        with mock.patch.object(_FakeMemberConn, '__enter__', side_effect=ClientMissingError()):
+            with self.assertRaises(ClientMissingError):
+                self.connect({'group_name': 'G', 'active_member_profile_id': 'dev-a', 'probe_members': True,
+                              'allow_unreachable': True}, self.workspace)
+
     def test_allow_unreachable_still_refuses_app_errors(self):
         self.save('dev-a', group='G', type='development')
         self.save('prod-b', group='G')

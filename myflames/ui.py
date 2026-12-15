@@ -20,7 +20,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import __version__
-from .connector import ConnectorError, client_missing_error
+from .connector import ClientMissingError, ConnectorError, client_missing_error
 from .connection_groups import ProfileReadError
 from . import read_cancel, request_secrets
 from .parser import analyze_plan
@@ -2282,7 +2282,9 @@ def _connect_response(payload, workspace):
     stopped), an active member the client cannot reach or log in to (a
     ConnectorError or OSError) does not fail the request; a missing saved
     password, a consent refusal or a member outside the topology (ValueError)
-    still raises. With ``probe_members`` the first member (in saved order) that
+    still raises, and so does a missing or unusable client (ClientMissingError,
+    including ClientAuthPluginError), which would fail every member alike.
+    With ``probe_members`` the first member (in saved order) that
     answered becomes the active member; when none answered the topology opens
     with no discovery fields and the probed members ``reachable: false``,
     after the original active member's consent is checked once more (a member
@@ -2338,6 +2340,9 @@ def _connect_response(payload, workspace):
 
     try:
         discovery, active_facts = open_member(active, True)
+    except ClientMissingError:
+        # A missing client fails every member alike: say so, never "no member answered".
+        raise
     except (ConnectorError, OSError):
         if not allow_unreachable:
             raise
