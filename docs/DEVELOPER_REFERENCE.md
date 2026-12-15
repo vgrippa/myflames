@@ -14797,6 +14797,11 @@ Rules evaluated in order per changed file:
      closure file are selected, with reasons naming the chain's first hop.
 7. Any other unmapped file: runs every Python test and every suite.
 
+On top of these rules, any change under `apps/workspace/src/` or to
+`apps/workspace/index.html` selects every manifest suite with a truthy
+`safety` field (reason `safety suite (front-end change: <path>)`), whatever
+module owns the file.
+
 Runner flags for selected execution: `./run-tests.sh --only-from FILE` (and
 `scripts/run_tests_parallel.py --only-from FILE`) runs only the listed Python
 test modules (`0 test modules selected` and exit 0 when empty) and
@@ -14888,7 +14893,14 @@ selection with a note when unavailable) and runs `scripts/affected.py` with
 
 #### CI shadow mode
 
-Pull requests still run every Python test and every workspace suite. In
+Pull requests still run every Python test and every workspace suite. The
+required `Check Python receipts` step of the `test` job
+(`python3 scripts/check_python_receipts.py local/py-results.json`, right after
+the Python tests) fails unless the result file lists every `test/test_*.py`
+module exactly once and each passed, as `scripts/check_workspace_receipts.mjs`
+does for the suites; `test/test_ci_selection_workflow.py` pins both gating
+`run:` blocks by exact text and refuses `--only` and `--only-from` in
+`test.yml` and `workspace.yml`. In
 `.github/workflows/test.yml` (the `test` job, passing
 `--result-json local/py-results.json` to `./run-tests.sh`) and
 `.github/workflows/workspace.yml` (the `suites` job, reading downloaded shard

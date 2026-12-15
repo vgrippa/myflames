@@ -364,6 +364,114 @@ class SelectionWorkflowInvariantsTest(unittest.TestCase):
                 )
         self.assertEqual(found, expected_names, label)
 
+    def _named_step(self, text, job, name):
+        steps = _split_steps(_split_jobs(text)[job])
+        matches = [step for step in steps
+                   if re.search(r"(?m)^\s+- name: " + re.escape(name) + r"$", step)]
+        self.assertEqual(len(matches), 1, name)
+        return steps, matches[0]
+
+    def _assert_full_test_run(self, text, job, name, expected):
+        _, step = self._named_step(text, job, name)
+        blocks = workflow_scan.run_blocks(step)
+        self.assertEqual(len(blocks), 1, name)
+        self.assertEqual(textwrap.dedent(blocks[0]).strip(), expected, name)
+
+    def _assert_no_selection_flags(self, text):
+        # Ignore full-line and inline YAML/shell comments. Keep quoted '#' text
+        # so a literal hash cannot hide a subsequent selection flag.
+        lines = []
+        for line in text.splitlines():
+            quote = None
+            escaped = False
+            for index, char in enumerate(line):
+                if escaped:
+                    escaped = False
+                elif char == "\\" and quote != "'":
+                    escaped = True
+                elif char in ("'", '"'):
+                    if quote == char:
+                        quote = None
+                    elif quote is None:
+                        quote = char
+                elif char == "#" and quote is None and (index == 0 or line[index - 1].isspace()):
+                    line = line[:index]
+                    break
+            lines.append(line)
+        self.assertNotRegex("\n".join(lines), r"--only(?:-from)?(?![A-Za-z0-9_-])")
+
+    def _assert_python_receipts_required(self, text):
+        name = "Check Python receipts"
+        steps, receipt = self._named_step(text, "test", name)
+        _, run = self._named_step(text, "test", "Run Python tests")
+        self.assertEqual(steps.index(receipt), steps.index(run) + 1)
+        self._assert_full_test_run(
+            text, "test", name,
+            "python3 scripts/check_python_receipts.py local/py-results.json",
+        )
+        self.assertNotRegex(receipt, r"(?m)^\s+continue-on-error:")
+        self.assertNotRegex(receipt, r"(?m)^\s+if:")
+        for job, body in _split_jobs(text).items():
+            if job != "test":
+                self.assertNotIn("scripts/check_python_receipts.py", body)
+
+    def test_shadow_mode_runs_every_python_test_and_workspace_suite(self):
+        self._assert_full_test_run(
+            self.test_yml, "test", "Run Python tests",
+            "mkdir -p local\n./run-tests.sh --result-json local/py-results.json",
+        )
+        self._assert_full_test_run(
+            self.workspace_yml, "shard", "Run workspace suites",
+            'npm run test:suites -- --jobs 1 --retries 1 --shard ${{ matrix.shard }}/6 \\\n'
+            '  --receipt "${{ github.workspace }}/local/workspace-suites/shard-${{ matrix.shard }}.json" \\\n'
+            '  --log-dir "${{ github.workspace }}/local/workspace-suites/logs-${{ matrix.shard }}"',
+        )
+        self._assert_no_selection_flags(self.test_yml)
+        self._assert_no_selection_flags(self.workspace_yml)
+
+    def test_python_receipts_are_required_after_tests(self):
+        self._assert_python_receipts_required(self.test_yml)
+
+    def test_shadow_mode_checks_catch_selection_and_receipt_regressions(self):
+        from unittest import mock
+
+        # Exercise the exact workflow mutants reported by the security gate.
+        for attr, old, new in (
+            ("test_yml", "./run-tests.sh --result-json local/py-results.json",
+             "./run-tests.sh --only-from local/selection/python.txt --result-json local/py-results.json"),
+            ("workspace_yml", "npm run test:suites -- --jobs 1 --retries 1 --shard",
+             "npm run test:suites -- --jobs 1 --retries 1 --only-from local/selection/suites.txt --shard"),
+        ):
+            original = getattr(self, attr)
+            mutant = original.replace(old, new, 1)
+            self.assertNotEqual(original, mutant)
+            with self.subTest(workflow=attr):
+                with mock.patch.object(self, attr, mutant):
+                    with self.assertRaises(AssertionError):
+                        self.test_shadow_mode_runs_every_python_test_and_workspace_suite()
+                with self.assertRaises(AssertionError):
+                    self._assert_no_selection_flags(mutant)
+        for flag in ("--only x", "--only=x", "--only-from x", "--only-from=x",
+                     "--only; echo x", "--only-from; echo x"):
+            with self.subTest(flag=flag):
+                self._assert_no_selection_flags("run: echo ok # " + flag)
+                with self.assertRaises(AssertionError):
+                    self._assert_no_selection_flags("run: echo " + flag)
+                with self.assertRaises(AssertionError):
+                    self._assert_no_selection_flags('run: echo "#" ' + flag)
+        steps, receipt = self._named_step(self.test_yml, "test", "Check Python receipts")
+        _, run = self._named_step(self.test_yml, "test", "Run Python tests")
+        for mutant in (
+            self.test_yml.replace(receipt, "", 1),
+            self.test_yml.replace(receipt, receipt + "\n        continue-on-error: true", 1),
+            self.test_yml.replace(receipt, receipt + "\n        if: false", 1),
+        ):
+            with self.assertRaises(AssertionError):
+                self._assert_python_receipts_required(mutant)
+        swapped = self.test_yml.replace(run, "__TEST_STEP__", 1).replace(receipt, run, 1).replace("__TEST_STEP__", receipt, 1)
+        with self.assertRaises(AssertionError):
+            self._assert_python_receipts_required(swapped)
+
     def test_triggers_use_pull_request_and_never_pull_request_target(self):
         self._assert_pr_trigger_safe(self.test_yml, "test.yml")
         self._assert_pr_trigger_safe(self.workspace_yml, "workspace.yml")

@@ -419,9 +419,10 @@ def _resolve_repo_ts_glob(importer_relpath, spec, root_path, target_relpath):
     return False
 
 
-def _load_suite_manifest(root):
+def _load_suite_manifest(root, safety_only=False):
     """Load scripts/workspace-suites.json as dict[entry_name, kind].
 
+    With safety_only, retain only suite entries with a truthy safety field.
     Local helper because module_map.load_suite_names() merges 'suite' and
     'live' and omits helper/fixture/generator entry kinds.
     """
@@ -444,7 +445,8 @@ def _load_suite_manifest(root):
     result = {}
     for name, entry in data["entries"].items():
         if isinstance(name, str) and isinstance(entry, dict) and isinstance(entry.get("kind"), str):
-            result[name] = entry["kind"]
+            if not safety_only or (entry["kind"] == "suite" and entry.get("safety")):
+                result[name] = entry["kind"]
     return result
 
 
@@ -1699,6 +1701,14 @@ def select_affected(
             reason = fmt_reason(relpath, "%s/%s" % (layer, owner_name), source_relpath)
             _add_unique(full_python_reasons, reason)
             _add_unique(full_suites_reasons, reason)
+
+    # Safety coverage supplements all other rules, including full-run paths.
+    front_end_changes = [p for p in changed if p.startswith("apps/workspace/src/")
+                         or p == "apps/workspace/index.html"]
+    safety_suites = _load_suite_manifest(root_path, safety_only=True) if front_end_changes else {}
+    for relpath in front_end_changes:
+        for suite in sorted(safety_suites):
+            add_suite_entry(suite, "safety suite (front-end change: %s)" % relpath)
 
     for relpath in changed:
         # Rule 1: matches rules.no_tests -> nothing (reason: docs only)

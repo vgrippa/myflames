@@ -258,6 +258,42 @@ class _RepoMixin(object):
         return rc, payload, out, err
 
 
+class AffectedSafetySuiteTests(unittest.TestCase):
+    """Safety coverage must not depend on the changed front-end file's owner."""
+
+    def _select_real(self, changed):
+        return affected.select_affected(
+            REPO, module_map.load(REPO), [changed], affected._load_suite_manifest(REPO))
+
+    def test_connections_grid_selects_every_real_manifest_safety_suite(self):
+        manifest = json.loads((REPO / "scripts/workspace-suites.json").read_text(encoding="utf-8"))
+        safety = {name for name, entry in manifest["entries"].items()
+                  if entry.get("kind") == "suite" and entry.get("safety")}
+        self.assertTrue(safety)
+        # Explicitly retain the eight omissions reported by security gate F3.
+        omissions = {name + ".mjs" for name in (
+            "iframe-attributes-unit", "auth", "safe-frames", "report-teach-abuse",
+            "decline-review-token-unit", "extensions", "instruments", "villagesql-identity-unit")}
+        self.assertTrue(omissions <= safety, omissions - safety)
+        for changed in ("apps/workspace/src/ConnectionsGrid.tsx", "apps/workspace/index.html"):
+            with self.subTest(changed=changed):
+                data = self._select_real(changed)
+                by_suite = {entry["suite"]: entry["reasons"] for entry in data["suites"]}
+                self.assertTrue(safety <= set(by_suite), safety - set(by_suite))
+                for suite in sorted(safety):
+                    self.assertIn("safety suite (front-end change: %s)" % changed, by_suite[suite])
+                if changed.endswith("ConnectionsGrid.tsx"):
+                    self.assertFalse(data["full_suites"])
+                    self.assertTrue(any(not reason.startswith("safety suite (")
+                                        for reasons in by_suite.values() for reason in reasons))
+
+    def test_python_feature_change_does_not_apply_front_end_safety_rule(self):
+        data = self._select_real("myflames/locks.py")
+        self.assertFalse(data["full_suites"])
+        self.assertFalse(any(reason.startswith("safety suite (")
+                             for entry in data["suites"] for reason in entry["reasons"]))
+
+
 @unittest.skipUnless(HAS_GIT, "git is not available")
 class AffectedGitSelectionTests(_RepoMixin, unittest.TestCase):
     """Tests exercising scripts/affected.py against real temporary git repos."""

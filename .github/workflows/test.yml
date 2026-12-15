@@ -43,6 +43,8 @@ jobs:
         run: |
           mkdir -p local
           ./run-tests.sh --result-json local/py-results.json
+      - name: Check Python receipts
+        run: python3 scripts/check_python_receipts.py local/py-results.json
       - name: Compute test selection (shadow mode)
         if: always() && github.event_name == 'pull_request'
         continue-on-error: true
