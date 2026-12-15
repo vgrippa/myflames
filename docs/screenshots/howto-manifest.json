@@ -552,7 +552,7 @@
     "topology-cluster-tabs": {
       "app_version": "3.7.1",
       "file": "howto-topology-cluster-tabs.gif",
-      "recorded_at": "2026-12-15T12:18:19Z",
+      "recorded_at": "2026-12-15T12:38:21Z",
       "sources": {
         "apps/workspace/src/ClusterPlace.tsx": "a2967bdb6f696e05cc8e7ee7de8d894cad0e432c824352cf0031e4d99859945d",
         "apps/workspace/src/TopologyClusterActions.tsx": "73fb71be0ad71adedf5d807ded800b05954bb9c0dbd07908b6cdb4cfeaf24cf3",
