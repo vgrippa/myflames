@@ -398,7 +398,9 @@ class SelectionWorkflowInvariantsTest(unittest.TestCase):
                     line = line[:index]
                     break
             lines.append(line)
-        self.assertNotRegex("\n".join(lines), r"--only(?:-from)?(?![A-Za-z0-9_-])")
+        # Any --o or --on... spelling: the runners take no other flag that
+        # starts so, and run_tests_parallel refuses abbreviations as well.
+        self.assertNotRegex("\n".join(lines), r"--o(?:n|(?![A-Za-z0-9_-]))")
 
     def _assert_python_receipts_required(self, text):
         name = "Check Python receipts"
@@ -415,17 +417,90 @@ class SelectionWorkflowInvariantsTest(unittest.TestCase):
             if job != "test":
                 self.assertNotIn("scripts/check_python_receipts.py", body)
 
+    # The steps that run every test and prove it, pinned whole: a selection
+    # flag, an if:, continue-on-error, shell:, env: or a folded run: block in
+    # any of them must be a deliberate edit of this test.
+    GATING_STEPS = (
+        ("test_yml", "test", "Run Python tests",
+         '      - name: Run Python tests\n'
+         '        env:\n'
+         '          # Live Docker classes belong to the integration workflow; the\n'
+         '          # skip budget fails the run on any other unlisted skip.\n'
+         '          MYFLAMES_LIVE_DOCKER: "0"\n'
+         '          MYFLAMES_SKIP_BUDGET: "1"\n'
+         '        run: |\n'
+         '          mkdir -p local\n'
+         '          ./run-tests.sh --result-json local/py-results.json'),
+        ("test_yml", "test", "Check Python receipts",
+         '      - name: Check Python receipts\n'
+         '        run: python3 scripts/check_python_receipts.py local/py-results.json'),
+        ("workspace_yml", "shard", "Run workspace suites",
+         '      - name: Run workspace suites\n'
+         '        working-directory: apps/workspace\n'
+         '        # Fixed waits in several suites fail under parallel load on 4-vCPU runners (measured locally).\n'
+         '        run: |\n'
+         '          npm run test:suites -- --jobs 1 --retries 1 --shard ${{ matrix.shard }}/6 \\\n'
+         '            --receipt "${{ github.workspace }}/local/workspace-suites/shard-${{ matrix.shard }}.json" \\\n'
+         '            --log-dir "${{ github.workspace }}/local/workspace-suites/logs-${{ matrix.shard }}"'),
+        ("workspace_yml", "suites", "Prove complete suite coverage",
+         '      - name: Prove complete suite coverage\n'
+         '        if: always()\n'
+         '        # The checker also appends flaky suite names and shards to the run summary.\n'
+         '        run: node scripts/check_workspace_receipts.mjs local/workspace-suite-receipts'),
+        ("workspace_yml", "suites", "Require every shard to succeed",
+         '      - name: Require every shard to succeed\n'
+         '        if: always()\n'
+         '        env:\n'
+         '          SHARD_RESULT: ${{ needs.shard.result }}\n'
+         '        run: |\n'
+         '          if [ "$SHARD_RESULT" != "success" ]; then\n'
+         '            echo "Workspace shards finished with: $SHARD_RESULT"\n'
+         '            exit 1\n'
+         '          fi'),
+    )
+    # Job-level guards allowed on the jobs that hold those steps.
+    GATING_JOBS = (
+        ("test_yml", "test", []),
+        ("workspace_yml", "shard", []),
+        ("workspace_yml", "suites", ["    if: always()"]),
+    )
+    GATING_JOB_LINES = (
+        ("workspace_yml", "shard", "    name: suites (${{ matrix.shard }}/6)"),
+        ("workspace_yml", "shard", "        shard: [1, 2, 3, 4, 5, 6]"),
+    )
+
+    @staticmethod
+    def _without_trailing_comments(step):
+        # A comment after a step's last line introduces the next step.
+        lines = step.rstrip("\n").split("\n")
+        while lines and (not lines[-1].strip() or lines[-1].lstrip().startswith("#")):
+            lines.pop()
+        return "\n".join(lines)
+
+    def _assert_gating_steps_pinned(self, texts):
+        for attr, job, name, expected in self.GATING_STEPS:
+            _, step = self._named_step(texts[attr], job, name)
+            self.assertEqual(self._without_trailing_comments(step), expected, "%s %s: %s" % (attr, job, name))
+
+    def _assert_gating_jobs_unguarded(self, texts):
+        for attr in ("test_yml", "workspace_yml"):
+            self.assertIsNone(_top_section(texts[attr], "defaults"), attr)
+            self.assertNotRegex(texts[attr], r"(?m)^[\"']?defaults[\"']?\s*:", attr)
+        for attr, job, allowed in self.GATING_JOBS:
+            body = _split_jobs(texts[attr])[job]
+            header = body.split("\n    steps:\n", 1)[0]
+            guards = re.findall(
+                r"(?m)^ {4}[\"']?(?:if|continue-on-error|defaults)[\"']?\s*:.*$", header)
+            self.assertEqual(guards, allowed, "%s %s" % (attr, job))
+            self.assertNotRegex(body, r"(?m)^\s*[\"']?(?:shell|defaults)[\"']?\s*:", "%s %s" % (attr, job))
+        for attr, job, line in self.GATING_JOB_LINES:
+            header = _split_jobs(texts[attr])[job].split("\n    steps:\n", 1)[0]
+            self.assertIn(line, header.split("\n"), "%s %s" % (attr, job))
+
     def test_shadow_mode_runs_every_python_test_and_workspace_suite(self):
-        self._assert_full_test_run(
-            self.test_yml, "test", "Run Python tests",
-            "mkdir -p local\n./run-tests.sh --result-json local/py-results.json",
-        )
-        self._assert_full_test_run(
-            self.workspace_yml, "shard", "Run workspace suites",
-            'npm run test:suites -- --jobs 1 --retries 1 --shard ${{ matrix.shard }}/6 \\\n'
-            '  --receipt "${{ github.workspace }}/local/workspace-suites/shard-${{ matrix.shard }}.json" \\\n'
-            '  --log-dir "${{ github.workspace }}/local/workspace-suites/logs-${{ matrix.shard }}"',
-        )
+        texts = {"test_yml": self.test_yml, "workspace_yml": self.workspace_yml}
+        self._assert_gating_steps_pinned(texts)
+        self._assert_gating_jobs_unguarded(texts)
         self._assert_no_selection_flags(self.test_yml)
         self._assert_no_selection_flags(self.workspace_yml)
 
@@ -451,8 +526,35 @@ class SelectionWorkflowInvariantsTest(unittest.TestCase):
                         self.test_shadow_mode_runs_every_python_test_and_workspace_suite()
                 with self.assertRaises(AssertionError):
                     self._assert_no_selection_flags(mutant)
+        test_step = dict((n, e) for _, _, n, e in self.GATING_STEPS)
+        receipts_pin = test_step["Check Python receipts"]
+        python_pin = test_step["Run Python tests"]
+        coverage_pin = test_step["Prove complete suite coverage"]
+        for attr, old, new in (
+            ("test_yml", python_pin, python_pin.replace("run: |", "run: >-")),
+            ("test_yml", receipts_pin, receipts_pin + "\n        if: false"),
+            ("test_yml", receipts_pin, receipts_pin + '\n        "if": false'),
+            ("test_yml", receipts_pin, receipts_pin + "\n        if : false"),
+            ("test_yml", receipts_pin, receipts_pin + "\n        continue-on-error : true"),
+            ("test_yml", receipts_pin, receipts_pin + "\n        shell: true {0}"),
+            ("test_yml", "  test:\n    runs-on:", "  test:\n    if: false\n    runs-on:"),
+            ("test_yml", "  test:\n    runs-on:", "  test:\n    continue-on-error: true\n    runs-on:"),
+            ("test_yml", "  test:\n    runs-on:",
+             "  test:\n    defaults:\n      run:\n        shell: true {0}\n    runs-on:"),
+            ("test_yml", "\njobs:\n", "\ndefaults:\n  run:\n    shell: true {0}\njobs:\n"),
+            ("workspace_yml", coverage_pin, coverage_pin + "\n        continue-on-error: true"),
+            ("workspace_yml", "        shard: [1, 2, 3, 4, 5, 6]", "        shard: [1]"),
+            ("workspace_yml", "    needs: shard\n    if: always()", "    needs: shard\n    if: false"),
+        ):
+            original = getattr(self, attr)
+            mutant = original.replace(old, new, 1)
+            self.assertNotEqual(original, mutant, new)
+            with self.subTest(mutant=new):
+                with mock.patch.object(self, attr, mutant):
+                    with self.assertRaises(AssertionError):
+                        self.test_shadow_mode_runs_every_python_test_and_workspace_suite()
         for flag in ("--only x", "--only=x", "--only-from x", "--only-from=x",
-                     "--only; echo x", "--only-from; echo x"):
+                     "--only; echo x", "--only-from; echo x", "--only-f x", "--onl x", "--o x"):
             with self.subTest(flag=flag):
                 self._assert_no_selection_flags("run: echo ok # " + flag)
                 with self.assertRaises(AssertionError):

@@ -600,6 +600,17 @@ class ParallelRunnerTests(unittest.TestCase):
         code, output = self.run_runner("--only-from", str(self.root / "absent.txt"))
         self.assertEqual(code, 2, output)
 
+    def test_abbreviated_flags_are_usage_errors(self):
+        # CI pins the exact runner flags; an abbreviation such as --only-f
+        # must not select a subset under a spelling those checks do not see.
+        self.passing_module("test_one")
+        selection = self.selection(self.label("test_one"))
+        for flag in ("--only-f", "--only", "--o", "--result-j"):
+            with self.subTest(flag=flag):
+                code, output = self.run_runner(flag, selection)
+                self.assertEqual(code, 2, output)
+                self.assertIn("unrecognized arguments", output)
+
     def test_only_from_empty_selection_selects_nothing(self):
         self.module("test_two", "raise RuntimeError('MUST NOT BE IMPORTED')\n")
         result = self.root / "result.json"

@@ -1702,14 +1702,6 @@ def select_affected(
             _add_unique(full_python_reasons, reason)
             _add_unique(full_suites_reasons, reason)
 
-    # Safety coverage supplements all other rules, including full-run paths.
-    front_end_changes = [p for p in changed if p.startswith("apps/workspace/src/")
-                         or p == "apps/workspace/index.html"]
-    safety_suites = _load_suite_manifest(root_path, safety_only=True) if front_end_changes else {}
-    for relpath in front_end_changes:
-        for suite in sorted(safety_suites):
-            add_suite_entry(suite, "safety suite (front-end change: %s)" % relpath)
-
     for relpath in changed:
         # Rule 1: matches rules.no_tests -> nothing (reason: docs only)
         if _first_matching_glob(relpath, mmap.no_tests) is not None:
@@ -1842,6 +1834,19 @@ def select_affected(
         reason = "%s (unmapped)" % relpath
         _add_unique(full_python_reasons, reason)
         _add_unique(full_suites_reasons, reason)
+
+    # Safety coverage supplements all other rules, including full-run paths,
+    # and runs after them so each suite keeps its other reasons first.
+    front_end_changes = []
+    for relpath in changed:
+        norm = _norm_relpath(relpath)
+        if (norm.startswith("apps/workspace/src/") or norm == "apps/workspace/index.html") \
+                and norm not in front_end_changes:
+            front_end_changes.append(norm)
+    safety_suites = _load_suite_manifest(root_path, safety_only=True) if front_end_changes else {}
+    for relpath in front_end_changes:
+        for suite in sorted(safety_suites):
+            add_suite_entry(suite, "safety suite (front-end change: %s)" % relpath)
 
     full_python = bool(full_python_reasons)
     full_suites = bool(full_suites_reasons)

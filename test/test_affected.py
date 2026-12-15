@@ -287,6 +287,22 @@ class AffectedSafetySuiteTests(unittest.TestCase):
                     self.assertTrue(any(not reason.startswith("safety suite (")
                                         for reasons in by_suite.values() for reason in reasons))
 
+    def test_safety_rule_normalizes_windows_and_dot_slash_paths(self):
+        manifest = json.loads((REPO / "scripts/workspace-suites.json").read_text(encoding="utf-8"))
+        safety = {name for name, entry in manifest["entries"].items()
+                  if entry.get("kind") == "suite" and entry.get("safety")}
+        for changed, shown in (("apps\\workspace\\src\\ConnectionsGrid.tsx", "apps/workspace/src/ConnectionsGrid.tsx"),
+                               ("./apps/workspace/index.html", "apps/workspace/index.html")):
+            with self.subTest(changed=changed):
+                by_suite = {entry["suite"]: entry["reasons"] for entry in self._select_real(changed)["suites"]}
+                self.assertTrue(safety <= set(by_suite), safety - set(by_suite))
+                for suite in sorted(safety):
+                    self.assertIn("safety suite (front-end change: %s)" % shown, by_suite[suite])
+                    if shown.endswith(".tsx"):
+                        # Other rules' reasons come first, the safety reason last
+                        # (a full run adds its reason to every suite afterwards).
+                        self.assertEqual(by_suite[suite][-1], "safety suite (front-end change: %s)" % shown)
+
     def test_python_feature_change_does_not_apply_front_end_safety_rule(self):
         data = self._select_real("myflames/locks.py")
         self.assertFalse(data["full_suites"])

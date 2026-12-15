@@ -749,7 +749,9 @@ def positive_seconds(value):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    # No abbreviations: CI pins the exact flags it passes, and "--only-f" must
+    # not select a subset under a spelling the workflow checks do not refuse.
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--start-dir", default="test")
     parser.add_argument("--jobs", type=positive_int, default=os.environ.get("JOBS", str(min(os.cpu_count() or 1, 8))),
                         help="worker processes; 1 keeps the original single-process command "

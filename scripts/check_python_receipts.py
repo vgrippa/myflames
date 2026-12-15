@@ -17,6 +17,17 @@ def _unique_object(pairs):
     return result
 
 
+def _discoverable(test_dir):
+    """test_*.py files unittest discovery finds under *test_dir*: the top
+    level, and subdirectories only through packages (an __init__.py at
+    every level), as TestLoader.discover recurses."""
+    found = [path for path in test_dir.glob("test_*.py") if path.is_file()]
+    for child in sorted(test_dir.iterdir()):
+        if child.is_dir() and (child / "__init__.py").is_file():
+            found.extend(_discoverable(child))
+    return found
+
+
 def check_receipts(receipt, test_dir):
     """Require every test/test_*.py module exactly once, with successful results.
 
@@ -24,10 +35,10 @@ def check_receipts(receipt, test_dir):
     Unknown modules are rejected, matching the workspace receipts checker.
     """
     expected = set("test/" + path.relative_to(test_dir).as_posix()
-                   for path in test_dir.glob("test_*.py") if path.is_file())
+                   for path in _discoverable(test_dir))
     if not expected:
         raise ValueError("Test directory contains no test modules: %s" % test_dir)
-    if not isinstance(receipt, dict) or receipt.get("version") != 1:
+    if not isinstance(receipt, dict) or type(receipt.get("version")) is not int or receipt["version"] != 1:
         raise ValueError("Receipt requires version 1 and a modules object")
     modules = receipt.get("modules")
     if not isinstance(modules, dict):
@@ -49,7 +60,9 @@ def check_receipts(receipt, test_dir):
             value = entry.get(key)
             if type(value) is not int or value < 0:
                 raise ValueError("%s: %s must be a nonnegative integer" % (name, key))
-        if entry["failures"] or entry["errors"] or entry["skipped"] > entry["tests"]:
+        # A module skipped in setUpClass or setUpModule reports more skips
+        # than tests (tests 0, skipped 1), so skips are not bounded by tests.
+        if entry["failures"] or entry["errors"]:
             raise ValueError("%s: counts do not match a successful result" % name)
     return len(expected)
 

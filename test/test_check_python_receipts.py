@@ -77,11 +77,37 @@ class PythonReceiptsTest(unittest.TestCase):
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                 receipts.check_receipts(changed, self.test_dir)
         for field, value in (("status", "failed"), ("tests", "2"), ("errors", 1),
-                             ("failures", -1), ("skipped", 3)):
+                             ("failures", -1), ("skipped", -1)):
             changed = copy.deepcopy(self.receipt)
             changed["modules"]["test/test_a.py"][field] = value
             with self.subTest(field=field), self.assertRaises(ValueError):
                 receipts.check_receipts(changed, self.test_dir)
+
+    def test_a_module_skipped_in_setupclass_passes(self):
+        # run_tests_parallel records a class-level skip as tests 0, skipped 1.
+        self.receipt["modules"]["test/test_a.py"].update(tests=0, skipped=1)
+        self.receipt["modules"]["test/test_b.py"].update(tests=1, skipped=3)
+        self.assertEqual(receipts.check_receipts(self.receipt, self.test_dir), 2)
+
+    def test_version_must_be_the_integer_one(self):
+        for value in (True, 1.0, "1"):
+            changed = copy.deepcopy(self.receipt)
+            changed["version"] = value
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                receipts.check_receipts(changed, self.test_dir)
+
+    def test_modules_in_test_packages_are_expected_and_others_are_not(self):
+        package = self.test_dir / "live"
+        package.mkdir()
+        (package / "__init__.py").write_text("", encoding="utf-8")
+        (package / "test_nested.py").write_text("", encoding="utf-8")
+        plain = self.test_dir / "fixtures"
+        plain.mkdir()
+        (plain / "test_not_discovered.py").write_text("", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Missing modules: test/live/test_nested.py"):
+            receipts.check_receipts(self.receipt, self.test_dir)
+        self.receipt["modules"]["test/live/test_nested.py"] = dict(self.receipt["modules"]["test/test_a.py"])
+        self.assertEqual(receipts.check_receipts(self.receipt, self.test_dir), 3)
 
     def test_duplicate_module_is_rejected(self):
         content = json.dumps(self.receipt).replace('"test/test_b.py":', '"test/test_a.py":')

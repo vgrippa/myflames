@@ -14898,9 +14898,16 @@ required `Check Python receipts` step of the `test` job
 (`python3 scripts/check_python_receipts.py local/py-results.json`, right after
 the Python tests) fails unless the result file lists every `test/test_*.py`
 module exactly once and each passed, as `scripts/check_workspace_receipts.mjs`
-does for the suites; `test/test_ci_selection_workflow.py` pins both gating
-`run:` blocks by exact text and refuses `--only` and `--only-from` in
-`test.yml` and `workspace.yml`. In
+does for the suites (a module skipped in `setUpClass` counts as passed, and
+`test_*.py` files inside test packages count as unittest discovery finds
+them). `test/test_ci_selection_workflow.py` pins whole the steps that run and
+prove the full suites (`Run Python tests`, `Check Python receipts`,
+`Run workspace suites`, `Prove complete suite coverage`,
+`Require every shard to succeed`), refuses `if:`, `continue-on-error:`,
+`defaults:` and `shell:` on their jobs other than the `suites` job's
+`if: always()`, pins the six-shard matrix, and refuses `--only`,
+`--only-from` and any abbreviation of them in `test.yml` and `workspace.yml`;
+`scripts/run_tests_parallel.py` refuses abbreviated flags. In
 `.github/workflows/test.yml` (the `test` job, passing
 `--result-json local/py-results.json` to `./run-tests.sh`) and
 `.github/workflows/workspace.yml` (the `suites` job, reading downloaded shard
