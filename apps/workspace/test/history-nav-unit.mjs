@@ -296,7 +296,7 @@ test("a lazy object destination records only its settled tab and connection swit
   assert.equal(h.ctx.navHistory.current.entries.at(-1).connection, "B");
 });
 
-const members = (...ids) => ({ members: ids.map((id) => ({ profile_id: id })), active_member_profile_id: ids[0] });
+const members = (...ids) => ({ members: ids.map((id) => ({ profile_id: id, profile_name: `Member ${id}` })), active_member_profile_id: ids[0] });
 const stops = (h) => h.ctx.navHistory.current.entries.map((e) => [e.mode, e.tab, e.member, e.connection]);
 // The member applyNavEntry asked the restore effect to read, consumed as the
 // effect consumes it ("" when nothing is to be read).
@@ -435,14 +435,22 @@ test("a single server's Topology stop restores no member and asks for no read", 
   assert.equal(h.ctx.notice, undefined);
 });
 
-test("Recent lists Topology Cluster and Topology Map as two destinations", () => {
+test("Recent lists Topology Cluster and Topology Map as two destinations and names each Cluster stop's member", () => {
   const h = history(); h.ctx.groupActive = members("mA");
   h.go("server"); h.topology("map"); h.topology("cluster", "mA"); h.go("server");
   const memo = variable(main, "recentCommands").initializer.arguments[0].getText();
   h.ctx.applyNavEntryRef = { current() {} };
   const labels = run(`(${memo})`, h.ctx)().map((c) => c.label);
-  assert.ok(labels.includes("topology::map") && labels.includes("topology::cluster"), labels.join(","));
+  assert.ok(labels.includes("topology::map") && labels.includes("topology::cluster · Member mA"), labels.join(","));
   h.topology("cluster", "mA"); h.ctx.groupActive = members("mA", "mB"); h.topology("map"); h.topology("cluster", "mB");
   const second = run(`(${memo})`, h.ctx)().map((c) => c.label);
-  assert.equal(second.filter((l) => l === "topology::cluster").length, 1, "the current stop is not repeated; the other member is its own stop");
+  assert.ok(second.includes("topology::cluster · Member mA"), `the other member is its own stop, named: ${second}`);
+  assert.ok(!second.includes("topology::cluster · Member mB"), "the current stop is not repeated");
+  assert.equal(h.ctx.navHistory.current.entries.at(-1).label, "topology::cluster · Member mB", "the Back chip and notices read the same label");
+});
+
+test("a Cluster stop whose member has no saved name keeps the tab's label", () => {
+  const h = history(); h.ctx.groupActive = { members: [{ profile_id: "mA" }], active_member_profile_id: "mA" };
+  h.topology("map"); h.topology("cluster", "mA");
+  assert.deepEqual(h.ctx.navHistory.current.entries.map((e) => e.label), ["topology::map", "topology::cluster"]);
 });

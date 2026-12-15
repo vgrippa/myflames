@@ -1771,7 +1771,7 @@ try {
     await backKey();
     await page.waitForFunction(() => [...document.querySelectorAll(".notice")].some((e) => /no longer in this topology/.test(e.textContent)));
     assert.ok((await page.$$eval(".notice", (els) => els.map((e) => e.textContent))).some((t) =>
-      t.includes("Topology · Cluster was reading a member that is no longer in this topology. Nothing was switched: the Cluster tab keeps its current member.")));
+      t.includes("Topology · Cluster · DR member: that member is no longer in this topology. Nothing was switched: the Cluster tab keeps its current member.")));
     await pause(400);
     assert.deepEqual(readsSince(goneStart), [], "a removed member is neither switched to nor read");
     assert.doesNotMatch(await memberNote(), /Using DR member/);
@@ -1788,7 +1788,7 @@ try {
     const switchStart = state.seen.length;
     await backKey();
     await page.waitForFunction(() => [...document.querySelectorAll(".notice")].some((e) =>
-      /^Topology · Cluster was open on .*production.*; this window is on .*galera.*\. Nothing was switched: views read the connection in use\./.test(e.textContent.trim())));
+      /^Topology · Cluster · DR member was open on .*production.*; this window is on .*galera.*\. Nothing was switched: views read the connection in use\./.test(e.textContent.trim())));
     await pause(400);
     assert.ok(readsSince(switchStart).every((r) => r.startsWith("galera/")), `no member of production is read: ${readsSince(switchStart)}`);
     assert.match(await page.$eval(".window-toolbar .connection-pill", (e) => e.textContent), /galera/, "the connection in use is kept");

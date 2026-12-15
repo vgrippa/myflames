@@ -20,4 +20,4 @@ This file lists the changes merged since the last release. Add an entry under [U
 
 ### Bug fixes
 
-- Fixed an issue where Back and Forward returned to the **Cluster** tab of a topology but showed another member than the one that stop was reading. Each **Cluster** stop now remembers its member and restores it when that member is still in the topology; otherwise the current member stays and a notice says so. **Recent** also lists **Topology** tabs as separate destinations.
+- Fixed an issue where Back and Forward returned to the **Cluster** tab of a topology but showed another member than the one that stop was reading. Each **Cluster** stop now remembers its member and restores it when that member is still in the topology; otherwise the current member stays and a notice says so. A **Cluster** stop is labelled with its member's name, and **Recent** lists each **Topology** tab and each **Cluster** member as a separate destination.

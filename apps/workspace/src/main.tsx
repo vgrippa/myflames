@@ -2108,7 +2108,12 @@ function App() {
     if (observedNav.current === signature) return;
     observedNav.current = signature;
     const h = navHistory.current;
-    const { label, icon } = navEntryLabel(mode, serverViewNow, topologyTabNav);
+    const named = navEntryLabel(mode, serverViewNow, topologyTabNav);
+    // A Cluster stop names its member, so Recent and the Back chip tell two
+    // members' stops apart.
+    const memberName = topologyMemberNav ? groupActive?.members.find((m) => m.profile_id === topologyMemberNav)?.profile_name : "";
+    const { icon } = named;
+    const label = memberName ? `${named.label} · ${memberName}` : named.label;
     h.entries = h.entries.slice(0, h.index + 1);
     h.entries.push({ mode, view: serverViewNow, tab: topologyTabNav, member: topologyMemberNav, selection, stop: navStop, connection: navKey,
       connectionName: connectionLabel(connectedRequest.current), label, icon });
@@ -2182,7 +2187,7 @@ function App() {
         if (entry.member !== clusterMemberId) clusterRestore.current = entry.member;
         chooseMember("cluster", entry.member);
       } else if (here && entry.member !== clusterMemberId)
-        setNotice(`${entry.label} was reading a member that is no longer in this topology. Nothing was switched: the Cluster tab keeps its current member.`);
+        setNotice(`${entry.label}: that member is no longer in this topology. Nothing was switched: the Cluster tab keeps its current member.`);
       target.member = restore ? entry.member : clusterMemberId;
     }
     if (entry.connection && entry.connection !== now.key)
