@@ -222,10 +222,15 @@ from .connection_groups import grouped_read
 from .connector import ConnectorError, terminal_text
 from .perf_common import PREFLIGHT_VARIABLES, Reader, Server, _LOST_SQL, _number, denied, now, reason, show_variables
 from .server_info import galera_enabled, galera_provider_loaded, product_name, server_label
+# The ClusterSet version check lives in shell_guard (platform layer). These
+# names come back for this module's own code and its importers; they are the
+# shell_guard objects, so a test patches shell_guard (test_shell_guard_bindings).
 from .shell_guard import (
     SHELL_CLUSTERSET_MIN_VERSION,
     SHELL_MIN_VERSION,
     _ADDRESS,
+    _ROUTER_GUIDELINE_ATTRS,
+    _SHA256_HEX,
     _clusterset_call,
     _clusterset_shell_version,
     _py,
@@ -389,9 +394,8 @@ _CS_CLUSTER_OPTIONS_SQL = ("SELECT cluster_id, router_options FROM %s.v2_cluster
 # (mysql-server/router/src/routing_guidelines/src/rpn.cc:316-345,432-443 and
 # router/src/metadata_cache/src/cluster_metadata.cc:567-609,647-722). Only
 # routing-evaluated JSON keys are projected; other Router attributes never leave
-# the server.
-_ROUTER_GUIDELINE_ATTRS = ("ROEndpoint", "RWEndpoint", "RWSplitEndpoint",
-                           "ROXEndpoint", "RWXEndpoint", "LocalCluster")
+# the server. The attribute names (_ROUTER_GUIDELINE_ATTRS) come from
+# shell_guard, so this read and the guard's routing check use one tuple.
 _CS_GUIDELINE_INSTANCES_SQL = (
     "SELECT instance_id, cluster_id, mysql_server_uuid, CONCAT('=', label), endpoint, "
     "attributes->'$.tags', attributes->'$.instance_type' FROM %s.v2_instances" % METADATA_SCHEMA
@@ -408,7 +412,6 @@ _CS_GUIDELINE_ROUTERS_SQL = (
 _CS_ROUTING_GUIDELINES_SQL = (
     "SELECT guideline_id, guideline FROM %s.routing_guidelines" % METADATA_SCHEMA
 )
-_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 #: Router ports, read by key so the rest of the attributes (configuration,
 #: the metadata account name) never leave the server.
 ROUTER_PORTS = ("RWEndpoint", "ROEndpoint", "RWSplitEndpoint", "RWXEndpoint", "ROXEndpoint")

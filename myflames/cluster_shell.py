@@ -69,23 +69,15 @@ import subprocess
 import tempfile
 
 from .connector import ConnectorError
+# The target session guard lives in shell_guard (platform layer). These names
+# come back for this module's own code and its importers; they are the
+# shell_guard objects, so a test patches shell_guard (test_shell_guard_bindings).
 from .shell_guard import (
     IDENTITY_MISMATCH_MARKER,
     _CLUSTERSET_MARKER,
     _GUARD_ACK_EXPR,
-    _INSTANCE_MARKER,
-    _PY_MAX_INT,
-    _PY_MIN_INT,
-    _ROUTER_GUIDELINE_ATTRS,
-    _ROUTING_GUARD_CODE,
-    _ROUTING_KEYS,
-    _SHA256_HEX,
-    _TARGET_PROBE_CODE,
-    _canonical_json_optional,
     _instance_target,
-    _marker_json,
     _py_escape_string,
-    _validate_clusterset_routing,
     py_literal,
     target_session_guard,
 )
