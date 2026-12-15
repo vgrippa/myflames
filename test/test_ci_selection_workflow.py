@@ -504,10 +504,10 @@ class SelectionWorkflowInvariantsTest(unittest.TestCase):
     # deliberate edit of this table. The failure prints the new digest.
     GATING_TEXT_SHA256 = (
         ("test_yml", "header", "ae5d1e42e2b32fcdc6bdb80cef1f23994902505a9b516c2169c08a0a18ddf5b8"),
-        ("test_yml", "test", "97cc37a8b82ca575192d25a88ec6895558abf88ba544b33614efc9f433bf32a9"),
-        ("test_yml", "live", "d8a9cacd587e7e1411e3ae3c5f58042dd37a935acad91ff2c64984e5a1679f19"),
+        ("test_yml", "test", "998408d85448529f414a5601a06b41e396c520f7d07d7856ab4e0c5410c840bb"),
+        ("test_yml", "live", "32f8d0d506da4c93d6d31e2a589664cfcae6a839c35dee960364a72692358095"),
         ("workspace_yml", "header", "3d685598a7721faf2c7b77f194b31833f4cf80647a9679f1b456407083ace536"),
-        ("workspace_yml", "shard", "fb3a8cf8f0154d2d2be5695eaf34b46eb551b6fb3c9862871d3f7d98023b0753"),
+        ("workspace_yml", "shard", "1c167d825401005454dd0ee2894c77779d01c3d80250b4b9cf62aa03441abe43"),
         ("workspace_yml", "suites", "016490daba0cc1b5ccfbf08d2007848632bf763d4f2462f19cfa3b9ac9a84361"),
     )
 
@@ -515,16 +515,32 @@ class SelectionWorkflowInvariantsTest(unittest.TestCase):
     def _gating_text(text, part):
         if part == "header":
             return text.partition("\njobs:\n")[0]
-        return _split_jobs(text).get(part, "")
+        # The job's own lines: blank lines and the comments at job-id depth
+        # that introduce the next job belong to no job.
+        lines = _split_jobs(text).get(part, "").split("\n")
+        while lines and (not lines[-1].strip() or re.match(r"^ {0,2}#", lines[-1])):
+            lines.pop()
+        return "\n".join(lines)
 
     def _assert_gating_text_pinned(self, texts):
-        for attr in ("test_yml", "workspace_yml"):
+        for attr, ids in (("test_yml", ["test", "live", "windows", "module-map"]),
+                          ("workspace_yml", ["shard", "suites"])):
             text = texts[attr]
             # jobs: is the last top-level key, so nothing after the jobs can
             # add workflow env:, defaults: or a second jobs: mapping.
             top = re.findall(r"(?m)^[^\s#].*$", text)
             self.assertEqual(top[-1:], ["jobs:"], attr)
             self.assertEqual(top.count("jobs:"), 1, attr)
+            # Every line at job-id depth names one of the known jobs with a
+            # plain key (no quoted, escaped or explicit "? " key the split
+            # would miss), and the jobs block opens with the first job.
+            block = text.partition("\njobs:\n")[2].split("\n")
+            content = [line for line in block if line.strip() and not line.lstrip().startswith("#")]
+            self.assertTrue(content and re.match(r"^  [A-Za-z0-9_-]+:\s*(?:#.*)?$", content[0]), attr)
+            shallow = [line for line in content if not line.startswith("   ")]
+            self.assertTrue(all(re.match(r"^  [A-Za-z0-9_-]+:\s*(?:#.*)?$", line) for line in shallow),
+                            "%s: %r" % (attr, shallow))
+            self.assertEqual([line.split(":")[0].strip() for line in shallow], ids, attr)
         for attr, part, digest in self.GATING_TEXT_SHA256:
             text = texts[attr]
             if part != "header":
@@ -671,6 +687,8 @@ class SelectionWorkflowInvariantsTest(unittest.TestCase):
             self._assert_python_receipts_required(swapped)
 
     def test_gating_text_pins_catch_job_and_workflow_edits(self):
+        from unittest import mock
+
         test_jobs = _split_jobs(self.test_yml)
         live = test_jobs["live"]
         bash_env = "      BASH_ENV: ./local/env.sh\n"
@@ -713,6 +731,11 @@ class SelectionWorkflowInvariantsTest(unittest.TestCase):
                 self.assertNotEqual(texts[attr], getattr(self, attr))
                 with self.assertRaises(AssertionError):
                     self._assert_gating_text_pinned(texts)
+                # The required test itself must fail, so the digests stay
+                # wired into it.
+                with mock.patch.object(self, attr, mutant):
+                    with self.assertRaises(AssertionError):
+                        self.test_shadow_mode_runs_every_python_test_and_workspace_suite()
         # Keys after the jobs, a second jobs: mapping or a second job with a
         # gating id.
         for attr, tail in (
@@ -721,12 +744,50 @@ class SelectionWorkflowInvariantsTest(unittest.TestCase):
             ("workspace_yml", "jobs:\n  other:\n    runs-on: ubuntu-24.04\n"),
             ("test_yml", "  test:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: true\n"),
             ("test_yml", '  "live":\n    runs-on: ubuntu-24.04\n    steps:\n      - run: true\n'),
+            ("test_yml", '  "bypass":\n    runs-on: ubuntu-24.04\n    permissions: write-all\n'),
+            ("test_yml", "  ? extra\n  : runs-on: ubuntu-24.04\n"),
         ):
             with self.subTest(tail=tail):
                 texts = self._texts()
                 texts[attr] = texts[attr].rstrip("\n") + "\n" + tail
                 with self.assertRaises(AssertionError):
                     self._assert_gating_text_pinned(texts)
+                with mock.patch.object(self, attr, texts[attr]):
+                    with self.assertRaises(AssertionError):
+                        self.test_shadow_mode_runs_every_python_test_and_workspace_suite()
+        # Only the digests catch a job-level env: the other checks accept it.
+        texts = self._texts()
+        texts["test_yml"] = self.test_yml.replace(
+            "  test:\n    runs-on: ubuntu-24.04\n",
+            "  test:\n    runs-on: ubuntu-24.04\n    env:\n" + bash_env, 1)
+        self._assert_shadow_mode(texts, pinned_text=False)
+
+    def test_jobs_block_refuses_keys_the_job_split_would_miss(self):
+        from unittest import mock
+
+        for attr, first in (("test_yml", "\njobs:\n  test:\n"), ("workspace_yml", "\njobs:\n  shard:\n")):
+            for inserted in ('  "bypass":\n    runs-on: ubuntu-24.04\n    permissions: write-all\n',
+                             '  "\\x74est":\n    runs-on: ubuntu-24.04\n',
+                             "  ? suites\n  : runs-on: ubuntu-24.04\n",
+                             "    stray: 1\n"):
+                mutant = getattr(self, attr).replace(first, first.replace("\njobs:\n", "\njobs:\n" + inserted), 1)
+                with self.subTest(attr=attr, inserted=inserted):
+                    texts = self._texts()
+                    texts[attr] = mutant
+                    self.assertNotEqual(texts[attr], getattr(self, attr))
+                    with self.assertRaises(AssertionError):
+                        self._assert_gating_text_pinned(texts)
+                    with mock.patch.object(self, attr, mutant):
+                        with self.assertRaises(AssertionError):
+                            self.test_shadow_mode_runs_every_python_test_and_workspace_suite()
+
+    def test_comments_between_jobs_do_not_change_gating_digests(self):
+        texts = self._texts()
+        for attr, intro in (("test_yml", "  # Saved connection passwords use Windows Credential Manager"),
+                            ("test_yml", "  # The whole suite with the live Docker classes required")):
+            self.assertEqual(texts[attr].count(intro), 1, intro)
+            texts[attr] = texts[attr].replace(intro, intro + " (edited)\n  # another comment line", 1)
+        self._assert_gating_text_pinned(texts)
 
     def test_triggers_use_pull_request_and_never_pull_request_target(self):
         self._assert_pr_trigger_safe(self.test_yml, "test.yml")

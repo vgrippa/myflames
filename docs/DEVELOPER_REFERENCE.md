@@ -14902,9 +14902,13 @@ after the Python tests) fails unless the result file lists every
 `scripts/check_workspace_receipts.mjs` does for the suites (a module skipped in
 `setUpClass` counts as passed, and `test_*.py` files inside test packages count
 as unittest discovery finds them). In GitHub Actions the result file must carry
-the run's commit (`GITHUB_SHA`, which `scripts/run_tests_parallel.py` records as
-`commit` from `git rev-parse HEAD`), and the module inventory comes from that
-commit's tree (`git ls-tree`), not from the working tree.
+the run's commit (`GITHUB_SHA`, a full lowercase SHA, which
+`scripts/run_tests_parallel.py` records as `commit` from `git rev-parse HEAD`
+when the repository root is Git's top level), and the module inventory comes
+from that commit's tree (`git ls-tree`), not from the working tree; a symbolic
+link or submodule under `test/` fails the check. Both inventories count only
+file names unittest discovery imports (its `VALID_MODULE_NAME`), and Git runs
+without the caller's `GIT_*` variables.
 `test/test_ci_selection_workflow.py` pins whole the steps that run and
 prove the full suites (`Run Python tests`, the `live` job's
 `Run Python tests with live servers required`, `Check Python receipts`,
@@ -14916,10 +14920,12 @@ six-shard strategy with no `include` or `exclude`, and refuses `--only`,
 `--only-from` and any abbreviation of them in `test.yml` and `workspace.yml`;
 `scripts/run_tests_parallel.py` refuses abbreviated flags. The same test pins
 the SHA-256 of the whole text of the `test`, `live`, `shard` and `suites` jobs
-and of each workflow's text before `jobs:`, and requires `jobs:` to be the last
-top-level key, so an added step, `env:`, `container:`, `needs:`, checkout
-option or trigger filter on the required gate is a deliberate edit of that
-test (its failure prints the new digest). Both receipt checkers are in the
+(without the comments at job-id depth that introduce the next job) and of each
+workflow's text before `jobs:`, requires `jobs:` to be the last top-level key,
+and requires every line at job-id depth to be a plain key naming a known job,
+so an added step, `env:`, `container:`, `needs:`, checkout option, trigger
+filter or job on the required gate is a deliberate edit of that test (its
+failure prints the new digest). Both receipt checkers are in the
 module map's `rules.full_run`. In
 `.github/workflows/test.yml` (the `test` job, passing
 `--result-json local/py-results.json` to `./run-tests.sh`) and

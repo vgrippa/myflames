@@ -690,11 +690,15 @@ def source_commit():
     A copy of the runner nested in another checkout must not borrow that
     checkout's SHA, so ROOT itself has to be the repository's top level.
     """
+    # GIT_DIR, GIT_WORK_TREE and the like would point Git elsewhere.
+    environment = dict((key, value) for key, value in os.environ.items()
+                       if not key.upper().startswith("GIT_"))
+
     def git(*args):
         result = subprocess.run(
             ["git"] + list(args), cwd=str(ROOT),
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5,
-            universal_newlines=True)
+            universal_newlines=True, env=environment)
         return result.stdout.strip() if result.returncode == 0 else None
 
     try:

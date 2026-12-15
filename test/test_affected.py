@@ -271,8 +271,11 @@ class AffectedSafetySuiteTests(unittest.TestCase):
         all_tests = module_map.discover_test_files(REPO)
         all_suites = sorted(name for name, kind in manifest.items() if kind == "suite")
         live_suites = sorted(name for name, kind in manifest.items() if kind == "live")
+        mmap = module_map.load(REPO)
         for changed in ("scripts/check_python_receipts.py", "scripts/check_workspace_receipts.mjs"):
             with self.subTest(changed=changed):
+                # Listed in rules.full_run itself, not full only because unmapped.
+                self.assertTrue(affected._first_matching_glob(changed, mmap.full_run), changed)
                 data = self._select_real(changed)
                 self.assertTrue(data["full_python"])
                 self.assertTrue(data["full_suites"])
@@ -284,7 +287,7 @@ class AffectedSafetySuiteTests(unittest.TestCase):
         mmap = module_map.load(REPO)
         required = set()
         for workflow in ("test.yml", "workspace.yml"):
-            text = (REPO / ".github/workflows" / workflow).read_text(encoding="utf-8")
+            text = (REPO / ".github/workflows" / workflow).read_text(encoding="utf-8") + "\n"
             # Steps have six spaces in these workflows. Limit extraction to
             # run values, including block continuations, and ignore soft gates.
             for step in re.split(r"(?m)^      - ", text)[1:]:
@@ -292,7 +295,7 @@ class AffectedSafetySuiteTests(unittest.TestCase):
                     continue
                 run = re.search(r"(?m)^(?:        )?run:\s*([^\n]*)(?:\n((?:          [^\n]*\n|\n)*))?", step)
                 if run:
-                    required.update(re.findall(r"scripts/[A-Za-z0-9_.-]+", run.group(0)))
+                    required.update(re.findall(r"scripts/[A-Za-z0-9_./-]*[A-Za-z0-9_]", run.group(0)))
         self.assertTrue({"scripts/check_python_receipts.py", "scripts/check_workspace_receipts.mjs",
                          "scripts/module_graph.py"}.issubset(required), required)
         for script in sorted(required):

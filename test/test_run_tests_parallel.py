@@ -96,8 +96,11 @@ class ParallelRunnerTests(unittest.TestCase):
         result = self.root / "result.json"
 
         # Git must not find a repository above the fixture (a temporary
-        # directory inside a checkout); the runner also checks the top level.
-        env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(self.root.parent))
+        # directory inside a checkout) or one a caller's GIT_DIR names; the
+        # runner also checks the top level and drops GIT_* itself.
+        env = dict((key, value) for key, value in os.environ.items()
+                   if not key.upper().startswith("GIT_"))
+        env["GIT_CEILING_DIRECTORIES"] = str(self.root.parent)
 
         def run():
             proc = subprocess.run(
@@ -112,11 +115,18 @@ class ParallelRunnerTests(unittest.TestCase):
                      ("config", "user.email", "runner@example.com"),
                      ("config", "commit.gpgsign", "false"), ("add", "scripts", "cases"),
                      ("commit", "-m", "runner fixture")):
-            subprocess.check_output(["git"] + list(args), cwd=str(self.root),
+            subprocess.check_output(["git"] + list(args), cwd=str(self.root), env=env,
                                     stderr=subprocess.PIPE, timeout=10)
         commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(self.root),
-                                         timeout=10).decode().strip()
+                                         env=env, timeout=10).decode().strip()
         self.assertEqual(run(), commit)
+        # A caller's GIT_DIR naming another repository is ignored.
+        other = self.root.parent / (self.root.name + "-other")
+        subprocess.check_output(["git", "init", "-q", str(other)], env=env, timeout=10)
+        self.addCleanup(shutil.rmtree, str(other), True)
+        env["GIT_DIR"] = str(other / ".git")
+        self.assertEqual(run(), commit)
+        del env["GIT_DIR"]
         # A runner copy below the repository's top level records no commit.
         nested = self.root / "nested" / "scripts"
         nested.mkdir(parents=True)

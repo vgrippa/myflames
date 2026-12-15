@@ -18,8 +18,20 @@ receipts = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(receipts)
 
 
+def _clean_environment():
+    """The caller's environment without GITHUB_SHA, GITHUB_ACTIONS or GIT_*
+    overrides (a Git hook sets GIT_DIR), so fixtures never reach another
+    repository and CI variables never decide a local case."""
+    return dict((key, value) for key, value in os.environ.items()
+                if key not in ("GITHUB_SHA", "GITHUB_ACTIONS")
+                and not key.upper().startswith("GIT_"))
+
+
 class PythonReceiptsTest(unittest.TestCase):
     def setUp(self):
+        environment = mock.patch.dict(os.environ, _clean_environment(), clear=True)
+        environment.start()
+        self.addCleanup(environment.stop)
         tmp = tempfile.TemporaryDirectory(prefix="myflames-python-receipts-")
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
@@ -37,9 +49,7 @@ class PythonReceiptsTest(unittest.TestCase):
         self.result.write_text(content, encoding="utf-8")
         return subprocess.run([sys.executable, str(SCRIPT), str(self.result), str(self.test_dir)],
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              universal_newlines=True, timeout=10,
-                              env=dict((key, value) for key, value in os.environ.items()
-                                       if key not in ("GITHUB_SHA", "GITHUB_ACTIONS")))
+                              universal_newlines=True, timeout=10, env=_clean_environment())
 
     def test_complete(self):
         proc = self.run_cli(json.dumps(self.receipt))
@@ -129,7 +139,9 @@ class PythonReceiptsTest(unittest.TestCase):
 
 
     def git(self, *args):
-        return subprocess.check_output(["git"] + list(args), cwd=str(self.root),
+        # The ceiling keeps Git from finding a repository above the fixture.
+        environment = dict(_clean_environment(), GIT_CEILING_DIRECTORIES=str(self.root.parent))
+        return subprocess.check_output(["git"] + list(args), cwd=str(self.root), env=environment,
                                        stderr=subprocess.PIPE, timeout=10).decode().strip()
 
     def committed_fixture(self):
@@ -196,6 +208,58 @@ class PythonReceiptsTest(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(receipts.main([str(self.result), str(self.test_dir)]), 2)
 
+    def test_unreadable_file_reports_the_file_not_the_environment(self):
+        missing = self.root / "absent.json"
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(receipts.main([str(missing), str(self.test_dir)]), 1)
+        self.assertIn("absent.json", err.getvalue())
+        self.assertNotIn("GITHUB_SHA", err.getvalue())
+
+    def test_uppercase_or_short_commits_are_refused(self):
+        commit = self.committed_fixture()
+        with mock.patch.object(receipts, "ROOT", self.root):
+            for value in (commit.upper(), commit[:12]):
+                with self.subTest(value=value), self.assertRaisesRegex(ValueError, "lowercase hex SHA"):
+                    receipts.check_receipts(self.receipt, commit=value)
+        with mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true", "GITHUB_SHA": commit.upper()}):
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(receipts.main([str(self.result)]), 1)
+            self.assertIn("lowercase hex SHA", err.getvalue())
+
+    def test_git_overrides_from_the_caller_are_ignored(self):
+        commit = self.committed_fixture()
+        other = tempfile.TemporaryDirectory(prefix="myflames-python-receipts-other-")
+        self.addCleanup(other.cleanup)
+        subprocess.check_output(["git", "init", "-q", other.name], env=_clean_environment(), timeout=10)
+        with mock.patch.object(receipts, "ROOT", self.root), mock.patch.dict(
+                os.environ, {"GIT_DIR": os.path.join(other.name, ".git"), "GIT_WORK_TREE": other.name}):
+            self.assertEqual(receipts.check_receipts(self.receipt, commit=commit), 4)
+
+    def test_symlinks_and_empty_trees_fail_closed(self):
+        self.committed_fixture()
+        os.symlink("test_a.py", str(self.test_dir / "test_link.py"))
+        self.git("add", "test")
+        self.git("commit", "-q", "-m", "symlink")
+        with mock.patch.object(receipts, "ROOT", self.root):
+            with self.assertRaisesRegex(ValueError, "non-regular entry: test/test_link.py"):
+                receipts.check_receipts(self.receipt, commit=self.git("rev-parse", "HEAD"))
+            self.git("rm", "-q", "-r", "test")
+            (self.root / "keep").write_text("", encoding="utf-8")
+            self.git("add", "keep")
+            self.git("commit", "-q", "-m", "no tests")
+            with self.assertRaisesRegex(ValueError, "Committed test tree contains no test modules"):
+                receipts.check_receipts(self.receipt, commit=self.git("rev-parse", "HEAD"))
+
+    def test_names_unittest_discovery_skips_are_not_expected(self):
+        # unittest's VALID_MODULE_NAME refuses these test_*.py names.
+        for name in ("test_case.extra.py", "test_dash-x.py"):
+            (self.test_dir / name).write_text("", encoding="utf-8")
+        self.assertEqual(receipts.check_receipts(self.receipt, self.test_dir), 2)
+        commit = self.committed_fixture()
+        self.assertIn("test/test_case.extra.py", self.git("ls-files", "test"))
+        with mock.patch.object(receipts, "ROOT", self.root):
+            self.assertEqual(receipts.check_receipts(self.receipt, commit=commit), 4)
+
     def test_deeply_nested_receipt_fails_cleanly(self):
         proc = self.run_cli("[" * 200000 + "]" * 200000)
         self.assertEqual(proc.returncode, 1)
@@ -208,22 +272,17 @@ class PythonReceiptsTest(unittest.TestCase):
         self.assertIn("exceeds 16 MiB", proc.stderr)
 
     def test_hostile_names_and_keys_are_escaped(self):
+        # Inventory names are valid module names, so hostile text can only
+        # come from the receipt: an unexpected module or a duplicate key.
         name = "test/test_bad\n::error::x\r\x1b\u2028.py"
-        entry = dict(self.receipt["modules"]["test/test_a.py"])
-        self.receipt["modules"][name] = entry
+        self.receipt["modules"][name] = dict(self.receipt["modules"]["test/test_a.py"])
         unexpected = self.run_cli(json.dumps(self.receipt))
         self.assertIn("Unexpected modules:", unexpected.stderr)
-        (self.test_dir / name[len("test/"):]).write_text("", encoding="utf-8")
-        entry["status"] = "failed"
-        per_module = self.run_cli(json.dumps(self.receipt))
-        self.assertIn("must have passed", per_module.stderr)
-        del self.receipt["modules"][name]
-        missing = self.run_cli(json.dumps(self.receipt))
-        self.assertIn("Missing modules:", missing.stderr)
         key = json.dumps("bad\n::error::x\r")
         duplicate = self.run_cli("{%s: 1, %s: 2}" % (key, key))
         self.assertIn("Duplicate receipt entry:", duplicate.stderr)
-        for proc in (unexpected, per_module, missing, duplicate):
+        self.assertEqual(receipts._safe("a\n::error::x\r\u2028"), "a\\n::error::x\\r\\u2028")
+        for proc in (unexpected, duplicate):
             self.assertEqual(proc.returncode, 1)
             self.assertEqual(len(proc.stderr.splitlines()), 1, repr(proc.stderr))
             self.assertIn(r"\n::error::x\r", proc.stderr)
