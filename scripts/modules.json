@@ -236,6 +236,7 @@
         "myflames/schema_snapshot.py",
         "myflames/sessions_text.py",
         "myflames/sftp.py",
+        "myflames/shell_guard.py",
         "myflames/ssh_connections.py",
         "myflames/ssh_tunnel.py",
         "myflames/variable_ops.py",

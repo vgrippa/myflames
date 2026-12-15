@@ -222,6 +222,16 @@ from .connection_groups import grouped_read
 from .connector import ConnectorError, terminal_text
 from .perf_common import PREFLIGHT_VARIABLES, Reader, Server, _LOST_SQL, _number, denied, now, reason, show_variables
 from .server_info import galera_enabled, galera_provider_loaded, product_name, server_label
+from .shell_guard import (
+    SHELL_CLUSTERSET_MIN_VERSION,
+    SHELL_MIN_VERSION,
+    _ADDRESS,
+    _clusterset_call,
+    _clusterset_shell_version,
+    _py,
+    _shell_check_clusterset,
+    _split_address,
+)
 
 SCHEMA_VERSION = "cluster-1.1"
 CLUSTER_TAG = "/*myflames:cluster*/ "
@@ -485,22 +495,6 @@ def _on(value):
 
 def _worse(a, b):
     return a if _RANK[a] >= _RANK[b] else b
-
-
-def _split_address(address):
-    """('host', port or None) from 'host:port', '[v6]:port' or 'host'."""
-    address = (address or "").strip()
-    if not address:
-        return None, None
-    match = re.match(r"^\[([^\]]+)\](?::(\d+))?$", address)
-    if match:
-        return match.group(1), (_number(match.group(2)) or None) if match.group(2) else None
-    if address.count(":") == 1:
-        host, port = address.rsplit(":", 1)
-        # Port 0 means the node did not know its client port when it
-        # registered the address (see PORT_ZERO_NOTE).
-        return host or None, (_number(port) or None) if port.isdigit() else None
-    return address, None
 
 
 def join_address(host, port):
@@ -4244,27 +4238,12 @@ def _group_ready(report):
 #: bracketed), a cluster name in the characters MySQL Shell allows (letters,
 #: digits, _ - ., not starting with a digit: Sh/modules/adminapi/common/
 #: common.cc validate_name). Anything else is not offered.
-_ADDRESS = re.compile(r"(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9_.-]+):[0-9]{1,5}")
 _CLUSTER_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,62}")
 #: The actions MySQL Shell runs; ids with a cluster name end in ":<name>".
 CLUSTERSET_ACTIONS = ("set_primary_cluster", "force_primary_cluster", "rejoin_cluster", "repair_cluster",
                       "remove_cluster", "remove_cluster_keep", "set_routing_option", "create_replica_cluster",
                       "dissolve_clusterset", "check_clusterset")
 SHELL_ACTIONS = ("rejoin_instance",) + CLUSTERSET_ACTIONS
-#: All three topology methods first appear in Shell 8.0.14 (absent in
-#: 8.0.13): mysql-shell tag 8.0.14, modules/adminapi/mod_dba_cluster.cc:132-142.
-#: The session server and every group member need MySQL 8.0.13:
-#: modules/adminapi/cluster/topology_configuration_command.cc:49-54, 231-245;
-#: mysql-server tag mysql-8.0.13, plugin/group_replication/src/udf/
-#: udf_multi_primary.cc:87-94 registers the UDF (absent in mysql-8.0.12).
-# Option-file loading first appears in Shell 8.0.32 (shell_options.cc:
-# 205-214,887-891 at that tag). Earlier methods cannot use our credentials.
-SHELL_MIN_VERSION = (8, 0, 32)
-# Capability gates are independent of the credential-file floor above.
-# Untagged mysql-shell source citations below refer to commit 9104d2f0b.
-# mysql-shell @8.0.27 modules/adminapi/mod_dba_cluster_set.cc:90-115;
-# @9.0.0 modules/adminapi/mod_dba_cluster_set.cc:91 and cluster_set/api_options.cc:195-202.
-SHELL_CLUSTERSET_MIN_VERSION = (8, 0, 27)
 CLUSTERSET_METHOD_MINIMUM = dict((name, SHELL_CLUSTERSET_MIN_VERSION) for name in CLUSTERSET_ACTIONS)
 CLUSTERSET_METHOD_MINIMUM.update(remove_cluster_keep=(9, 0, 0), dissolve_clusterset=(9, 0, 0))
 # mysql-shell common/router.h at tags 8.0.27:35-47, 8.0.31:45-51,
@@ -6245,17 +6224,6 @@ def _via_shell(report, action):
     return base == "switchover" and (report.get("clusterset") or {}).get("local_role") == "REPLICA"
 
 
-def _py(value):
-    """Strict JSON-compatible value as a single-line pure-ASCII Python literal."""
-    from .cluster_shell import py_literal
-    return py_literal(value)
-
-
-def _clusterset_shell_version(version, minimum):
-    if tuple(version or ()) < minimum:
-        raise ValueError("This MySQL Shell call needs version %s or later." % ".".join(str(n) for n in minimum))
-
-
 def _clusterset_shell_options(options, allowed, version, gates=None):
     if not isinstance(options, dict) or any(not isinstance(key, str) for key in options):
         raise ValueError("MySQL Shell options must be an object.")
@@ -6281,13 +6249,6 @@ def _clusterset_shell_options(options, allowed, version, gates=None):
             # ambiguous automatic recovery fails with --no-wizard.
             raise ValueError("Choose recoveryMethod clone or incremental explicitly.")
     return dict(options)
-
-
-def _clusterset_call(method, arguments, options=None):
-    values = [_py(value) for value in arguments]
-    if options:
-        values.append(_py(options))
-    return "myflames_cluster_set.%s(%s)" % (method, ", ".join(values))
 
 
 def _shell_set_primary_cluster(name, options, version):
@@ -6369,15 +6330,6 @@ def _shell_dissolve_clusterset(options, version):
     _clusterset_shell_version(version, (9, 0, 0))
     options = _clusterset_shell_options(options, ("force", "timeout"), version)
     return _clusterset_call("dissolve", [], options)
-
-
-def _shell_check_clusterset(version):
-    # mysql-shell/modules/adminapi/cluster_set/api_options.cc:207, status.cc:340,423:
-    # extended level 1 includes topology, channel and GTID consistency detail.
-    _clusterset_shell_version(version, SHELL_CLUSTERSET_MIN_VERSION)
-    call = _clusterset_call("status", [], {"extended": 1})
-    return ('print(__import__("json").dumps(%s, indent=2, allow_nan=False, '
-            'default=lambda v: dict(v.items()) if hasattr(v, "items") else list(v)))' % call)
 
 
 def _clusterset_plan_parameters(base, parameters):
