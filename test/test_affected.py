@@ -11,6 +11,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import stat
@@ -264,6 +265,40 @@ class AffectedSafetySuiteTests(unittest.TestCase):
     def _select_real(self, changed):
         return affected.select_affected(
             REPO, module_map.load(REPO), [changed], affected._load_suite_manifest(REPO))
+
+    def test_receipt_checker_changes_select_all_tests_and_suites(self):
+        manifest = affected._load_suite_manifest(REPO)
+        all_tests = module_map.discover_test_files(REPO)
+        all_suites = sorted(name for name, kind in manifest.items() if kind == "suite")
+        live_suites = sorted(name for name, kind in manifest.items() if kind == "live")
+        for changed in ("scripts/check_python_receipts.py", "scripts/check_workspace_receipts.mjs"):
+            with self.subTest(changed=changed):
+                data = self._select_real(changed)
+                self.assertTrue(data["full_python"])
+                self.assertTrue(data["full_suites"])
+                self.assertEqual([entry["test"] for entry in data["python"]], all_tests)
+                self.assertEqual([entry["suite"] for entry in data["suites"]], all_suites)
+                self.assertEqual(data["live_suites"], live_suites)
+
+    def test_required_workflow_scripts_have_full_run_rules(self):
+        mmap = module_map.load(REPO)
+        required = set()
+        for workflow in ("test.yml", "workspace.yml"):
+            text = (REPO / ".github/workflows" / workflow).read_text(encoding="utf-8")
+            # Steps have six spaces in these workflows. Limit extraction to
+            # run values, including block continuations, and ignore soft gates.
+            for step in re.split(r"(?m)^      - ", text)[1:]:
+                if re.search(r"(?m)^        continue-on-error:\s*true\s*$", step):
+                    continue
+                run = re.search(r"(?m)^(?:        )?run:\s*([^\n]*)(?:\n((?:          [^\n]*\n|\n)*))?", step)
+                if run:
+                    required.update(re.findall(r"scripts/[A-Za-z0-9_.-]+", run.group(0)))
+        self.assertTrue({"scripts/check_python_receipts.py", "scripts/check_workspace_receipts.mjs",
+                         "scripts/module_graph.py"}.issubset(required), required)
+        for script in sorted(required):
+            with self.subTest(script=script):
+                self.assertTrue(affected._first_matching_glob(script, mmap.full_run),
+                                "Required workflow script lacks full_run coverage: " + script)
 
     def test_connections_grid_selects_every_real_manifest_safety_suite(self):
         manifest = json.loads((REPO / "scripts/workspace-suites.json").read_text(encoding="utf-8"))

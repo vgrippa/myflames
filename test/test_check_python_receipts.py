@@ -1,4 +1,7 @@
 """Coverage and malformed-input checks for the required Python receipt gate."""
+import contextlib
+import io
+import os
 import copy
 import importlib.util
 import json
@@ -7,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/check_python_receipts.py"
 SPEC = importlib.util.spec_from_file_location("check_python_receipts", str(SCRIPT))
@@ -33,7 +37,9 @@ class PythonReceiptsTest(unittest.TestCase):
         self.result.write_text(content, encoding="utf-8")
         return subprocess.run([sys.executable, str(SCRIPT), str(self.result), str(self.test_dir)],
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              universal_newlines=True, timeout=10)
+                              universal_newlines=True, timeout=10,
+                              env=dict((key, value) for key, value in os.environ.items()
+                                       if key not in ("GITHUB_SHA", "GITHUB_ACTIONS")))
 
     def test_complete(self):
         proc = self.run_cli(json.dumps(self.receipt))
@@ -120,3 +126,105 @@ class PythonReceiptsTest(unittest.TestCase):
         empty_dir.mkdir()
         with self.assertRaisesRegex(ValueError, "contains no test modules"):
             receipts.check_receipts(self.receipt, empty_dir)
+
+
+    def git(self, *args):
+        return subprocess.check_output(["git"] + list(args), cwd=str(self.root),
+                                       stderr=subprocess.PIPE, timeout=10).decode().strip()
+
+    def committed_fixture(self):
+        for name in ("pkg/__init__.py", "pkg/test_nested.py",
+                     "pkg/deeper/__init__.py", "pkg/deeper/test_deep.py",
+                     "plain/test_ignored.py", "plain/pkg/__init__.py",
+                     "plain/pkg/test_also_ignored.py"):
+            path = self.test_dir / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("", encoding="utf-8")
+        self.git("init")
+        self.git("config", "user.name", "Receipt Test")
+        self.git("config", "user.email", "receipt@example.com")
+        self.git("config", "commit.gpgsign", "false")
+        self.git("add", "test")
+        self.git("commit", "-m", "test inventory")
+        commit = self.git("rev-parse", "HEAD")
+        self.receipt["commit"] = commit
+        for name in ("test/pkg/test_nested.py", "test/pkg/deeper/test_deep.py"):
+            self.receipt["modules"][name] = dict(self.receipt["modules"]["test/test_a.py"])
+        return commit
+
+    def test_commit_binding_and_committed_inventory(self):
+        commit = self.committed_fixture()
+        # Neither deletion of a test nor deletion of package markers shrinks coverage.
+        (self.test_dir / "test_b.py").unlink()
+        (self.test_dir / "pkg/__init__.py").unlink()
+        with mock.patch.object(receipts, "ROOT", self.root):
+            self.assertEqual(receipts.check_receipts(self.receipt, commit=commit), 4)
+            for value in ("a" * 40, None):
+                changed = copy.deepcopy(self.receipt)
+                if value is None:
+                    del changed["commit"]
+                else:
+                    changed["commit"] = value
+                with self.subTest(value=value), self.assertRaisesRegex(ValueError, "commit does not match"):
+                    receipts.check_receipts(changed, commit=commit)
+            del self.receipt["modules"]["test/test_b.py"]
+            with self.assertRaisesRegex(ValueError, "Missing modules: test/test_b.py"):
+                receipts.check_receipts(self.receipt, commit=commit)
+
+    def test_git_failure_is_closed(self):
+        with mock.patch.object(receipts, "ROOT", self.root):
+            with self.assertRaisesRegex(ValueError, "Cannot inventory committed tests"):
+                receipts.check_receipts(self.receipt, commit="a" * 40)
+
+    def test_actions_requires_valid_sha(self):
+        for sha in (None, "", "short", "g" * 40, "a" * 40 + "\n"):
+            env = {"GITHUB_ACTIONS": "true"}
+            if sha is not None:
+                env["GITHUB_SHA"] = sha
+            with self.subTest(sha=sha), mock.patch.dict(os.environ, env, clear=True):
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(receipts.main([str(self.result)]), 1)
+                self.assertIn("GITHUB_SHA", err.getvalue())
+
+    def test_cli_commit_and_test_dir_usage(self):
+        commit = self.committed_fixture()
+        self.result.write_text(json.dumps(self.receipt), encoding="utf-8")
+        with mock.patch.object(receipts, "ROOT", self.root), mock.patch.dict(
+                os.environ, {"GITHUB_ACTIONS": "true", "GITHUB_SHA": commit}, clear=True):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(receipts.main([str(self.result)]), 0)
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(receipts.main([str(self.result), str(self.test_dir)]), 2)
+
+    def test_deeply_nested_receipt_fails_cleanly(self):
+        proc = self.run_cli("[" * 200000 + "]" * 200000)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("nested too deeply", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
+    def test_oversize_receipt_is_refused(self):
+        proc = self.run_cli(" " * (receipts.MAX_RECEIPT_BYTES + 1))
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("exceeds 16 MiB", proc.stderr)
+
+    def test_hostile_names_and_keys_are_escaped(self):
+        name = "test/test_bad\n::error::x\r\x1b\u2028.py"
+        entry = dict(self.receipt["modules"]["test/test_a.py"])
+        self.receipt["modules"][name] = entry
+        unexpected = self.run_cli(json.dumps(self.receipt))
+        self.assertIn("Unexpected modules:", unexpected.stderr)
+        (self.test_dir / name[len("test/"):]).write_text("", encoding="utf-8")
+        entry["status"] = "failed"
+        per_module = self.run_cli(json.dumps(self.receipt))
+        self.assertIn("must have passed", per_module.stderr)
+        del self.receipt["modules"][name]
+        missing = self.run_cli(json.dumps(self.receipt))
+        self.assertIn("Missing modules:", missing.stderr)
+        key = json.dumps("bad\n::error::x\r")
+        duplicate = self.run_cli("{%s: 1, %s: 2}" % (key, key))
+        self.assertIn("Duplicate receipt entry:", duplicate.stderr)
+        for proc in (unexpected, per_module, missing, duplicate):
+            self.assertEqual(proc.returncode, 1)
+            self.assertEqual(len(proc.stderr.splitlines()), 1, repr(proc.stderr))
+            self.assertIn(r"\n::error::x\r", proc.stderr)
+            self.assertTrue(all(32 <= ord(ch) <= 126 for ch in proc.stderr.rstrip("\n")))

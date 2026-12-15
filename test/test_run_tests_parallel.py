@@ -13,6 +13,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -83,6 +84,56 @@ class ParallelRunnerTests(unittest.TestCase):
                     print('PASS OUTPUT MUST STAY CAPTURED')
                     self.assertEqual(2 + 2, 4)
         ''')
+
+    def test_receipt_records_repository_head_and_null_without_git(self):
+        # Copy the runner so provenance is resolved in the fixture's repository,
+        # even though its invocation directory is elsewhere.
+        scripts = self.root / "scripts"
+        scripts.mkdir()
+        script = scripts / SCRIPT.name
+        shutil.copyfile(str(SCRIPT), str(script))
+        self.passing_module()
+        result = self.root / "result.json"
+
+        # Git must not find a repository above the fixture (a temporary
+        # directory inside a checkout); the runner also checks the top level.
+        env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(self.root.parent))
+
+        def run():
+            proc = subprocess.run(
+                [sys.executable, str(script), "--jobs", "2", "--start-dir", str(self.tests),
+                 "--result-json", str(result)], cwd=str(ROOT), env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+            self.assertEqual(proc.returncode, 0, proc.stdout.decode())
+            return json.loads(result.read_text(encoding="utf-8"))["commit"]
+
+        self.assertIsNone(run())
+        for args in (("init",), ("config", "user.name", "Runner Test"),
+                     ("config", "user.email", "runner@example.com"),
+                     ("config", "commit.gpgsign", "false"), ("add", "scripts", "cases"),
+                     ("commit", "-m", "runner fixture")):
+            subprocess.check_output(["git"] + list(args), cwd=str(self.root),
+                                    stderr=subprocess.PIPE, timeout=10)
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(self.root),
+                                         timeout=10).decode().strip()
+        self.assertEqual(run(), commit)
+        # A runner copy below the repository's top level records no commit.
+        nested = self.root / "nested" / "scripts"
+        nested.mkdir(parents=True)
+        shutil.copyfile(str(SCRIPT), str(nested / SCRIPT.name))
+        script = nested / SCRIPT.name
+        self.assertIsNone(run())
+
+    def test_source_commit_rejects_bad_git_output_and_failures(self):
+        top = str(runner.ROOT)
+        for output in ("A" * 40, "a" * 39, "a" * 40 + "\nextra"):
+            outputs = iter((top, output))
+            with mock.patch.object(runner.subprocess, "run", side_effect=lambda *a, **k:
+                                   subprocess.CompletedProcess([], 0, stdout=next(outputs))):
+                self.assertIsNone(runner.source_commit())
+        for error in (FileNotFoundError("no git"), subprocess.TimeoutExpired("git", 5)):
+            with mock.patch.object(runner.subprocess, "run", side_effect=error):
+                self.assertIsNone(runner.source_commit())
 
     def test_passes_capture_output_and_write_fresh_durations(self):
         self.passing_module()
@@ -620,7 +671,7 @@ class ParallelRunnerTests(unittest.TestCase):
         self.assertIn("0 test modules selected", output)
         self.assertNotIn("MUST NOT BE IMPORTED", output)
         self.assertEqual(json.loads(result.read_text(encoding="utf-8")),
-                         {"version": 1, "exit": 0, "modules": {}, "run_errors": []})
+                         {"version": 1, "commit": runner.source_commit(), "exit": 0, "modules": {}, "run_errors": []})
 
     def test_new_flags_need_parallel_mode(self):
         self.passing_module("test_one")

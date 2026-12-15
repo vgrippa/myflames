@@ -7,6 +7,7 @@ exercises the real impact-download shell step against a canned `gh` shim.
 Run:
   python3 -m unittest discover -s test -p "test_ci_selection_workflow.py" -v
 """
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -402,19 +403,27 @@ class SelectionWorkflowInvariantsTest(unittest.TestCase):
         # starts so, and run_tests_parallel refuses abbreviations as well.
         self.assertNotRegex("\n".join(lines), r"--o(?:n|(?![A-Za-z0-9_-]))")
 
+    # Jobs that run the whole Python suite, with the step that runs it.
+    RECEIPT_JOBS = (
+        ("test", "Run Python tests"),
+        ("live", "Run Python tests with live servers required"),
+    )
+
     def _assert_python_receipts_required(self, text):
         name = "Check Python receipts"
-        steps, receipt = self._named_step(text, "test", name)
-        _, run = self._named_step(text, "test", "Run Python tests")
-        self.assertEqual(steps.index(receipt), steps.index(run) + 1)
-        self._assert_full_test_run(
-            text, "test", name,
-            "python3 scripts/check_python_receipts.py local/py-results.json",
-        )
-        self.assertNotRegex(receipt, r"(?m)^\s+continue-on-error:")
-        self.assertNotRegex(receipt, r"(?m)^\s+if:")
+        for job, run_name in self.RECEIPT_JOBS:
+            steps, receipt = self._named_step(text, job, name)
+            _, run = self._named_step(text, job, run_name)
+            self.assertEqual(steps.index(receipt), steps.index(run) + 1, job)
+            self._assert_full_test_run(
+                text, job, name,
+                "python3 -I scripts/check_python_receipts.py local/py-results.json",
+            )
+            self.assertNotRegex(receipt, r"(?m)^\s+continue-on-error:", job)
+            self.assertNotRegex(receipt, r"(?m)^\s+if:", job)
+        jobs = dict(self.RECEIPT_JOBS)
         for job, body in _split_jobs(text).items():
-            if job != "test":
+            if job not in jobs:
                 self.assertNotIn("scripts/check_python_receipts.py", body)
 
     # The steps that run every test and prove it, pinned whole: a selection
@@ -433,7 +442,18 @@ class SelectionWorkflowInvariantsTest(unittest.TestCase):
          '          ./run-tests.sh --result-json local/py-results.json'),
         ("test_yml", "test", "Check Python receipts",
          '      - name: Check Python receipts\n'
-         '        run: python3 scripts/check_python_receipts.py local/py-results.json'),
+         '        run: python3 -I scripts/check_python_receipts.py local/py-results.json'),
+        ("test_yml", "live", "Run Python tests with live servers required",
+         '      - name: Run Python tests with live servers required\n'
+         '        env:\n'
+         '          MYFLAMES_REQUIRE_LIVE: "1"\n'
+         '          MYFLAMES_SKIP_BUDGET: "1"\n'
+         '        run: |\n'
+         '          mkdir -p local\n'
+         '          ./run-tests.sh --result-json local/py-results.json'),
+        ("test_yml", "live", "Check Python receipts",
+         '      - name: Check Python receipts\n'
+         '        run: python3 -I scripts/check_python_receipts.py local/py-results.json'),
         ("workspace_yml", "shard", "Run workspace suites",
          '      - name: Run workspace suites\n'
          '        working-directory: apps/workspace\n'
@@ -461,6 +481,7 @@ class SelectionWorkflowInvariantsTest(unittest.TestCase):
     # Job-level guards allowed on the jobs that hold those steps.
     GATING_JOBS = (
         ("test_yml", "test", []),
+        ("test_yml", "live", []),
         ("workspace_yml", "shard", []),
         ("workspace_yml", "suites", ["    if: always()"]),
     )
@@ -475,6 +496,56 @@ class SelectionWorkflowInvariantsTest(unittest.TestCase):
          "        shard: [1, 2, 3, 4, 5, 6]\n"
          "    env:\n"),
     )
+
+    # SHA-256 of each gating job's whole text and of each workflow's text
+    # before jobs: (name, triggers, concurrency, permissions). An added step,
+    # env:, container:, needs:, services:, a checkout option or a trigger
+    # filter changes one of these, so any edit of the required test gate is a
+    # deliberate edit of this table. The failure prints the new digest.
+    GATING_TEXT_SHA256 = (
+        ("test_yml", "header", "ae5d1e42e2b32fcdc6bdb80cef1f23994902505a9b516c2169c08a0a18ddf5b8"),
+        ("test_yml", "test", "97cc37a8b82ca575192d25a88ec6895558abf88ba544b33614efc9f433bf32a9"),
+        ("test_yml", "live", "d8a9cacd587e7e1411e3ae3c5f58042dd37a935acad91ff2c64984e5a1679f19"),
+        ("workspace_yml", "header", "3d685598a7721faf2c7b77f194b31833f4cf80647a9679f1b456407083ace536"),
+        ("workspace_yml", "shard", "fb3a8cf8f0154d2d2be5695eaf34b46eb551b6fb3c9862871d3f7d98023b0753"),
+        ("workspace_yml", "suites", "016490daba0cc1b5ccfbf08d2007848632bf763d4f2462f19cfa3b9ac9a84361"),
+    )
+
+    @staticmethod
+    def _gating_text(text, part):
+        if part == "header":
+            return text.partition("\njobs:\n")[0]
+        return _split_jobs(text).get(part, "")
+
+    def _assert_gating_text_pinned(self, texts):
+        for attr in ("test_yml", "workspace_yml"):
+            text = texts[attr]
+            # jobs: is the last top-level key, so nothing after the jobs can
+            # add workflow env:, defaults: or a second jobs: mapping.
+            top = re.findall(r"(?m)^[^\s#].*$", text)
+            self.assertEqual(top[-1:], ["jobs:"], attr)
+            self.assertEqual(top.count("jobs:"), 1, attr)
+        for attr, part, digest in self.GATING_TEXT_SHA256:
+            text = texts[attr]
+            if part != "header":
+                ids = re.findall(r"(?m)^  [\"']?%s[\"']?\s*:" % re.escape(part), text)
+                self.assertEqual(len(ids), 1, "%s %s: one job with this id" % (attr, part))
+            actual = hashlib.sha256(self._gating_text(text, part).encode("utf-8")).hexdigest()
+            self.assertEqual(
+                actual, digest,
+                "%s %s changed: a change to the required test gate needs a security review; "
+                "then set its GATING_TEXT_SHA256 entry to %s" % (attr, part, actual))
+
+    def _texts(self):
+        return {"test_yml": self.test_yml, "workspace_yml": self.workspace_yml}
+
+    def _assert_shadow_mode(self, texts, pinned_text=True):
+        self._assert_gating_steps_pinned(texts)
+        self._assert_gating_jobs_unguarded(texts)
+        self._assert_no_selection_flags(texts["test_yml"])
+        self._assert_no_selection_flags(texts["workspace_yml"])
+        if pinned_text:
+            self._assert_gating_text_pinned(texts)
 
     @staticmethod
     def _without_trailing_comments(step):
@@ -509,18 +580,19 @@ class SelectionWorkflowInvariantsTest(unittest.TestCase):
             self.assertEqual(body.count(block), 1, "%s %s: %r" % (attr, job, block))
 
     def test_shadow_mode_runs_every_python_test_and_workspace_suite(self):
-        texts = {"test_yml": self.test_yml, "workspace_yml": self.workspace_yml}
-        self._assert_gating_steps_pinned(texts)
-        self._assert_gating_jobs_unguarded(texts)
-        self._assert_no_selection_flags(self.test_yml)
-        self._assert_no_selection_flags(self.workspace_yml)
+        self._assert_shadow_mode(self._texts())
 
     def test_python_receipts_are_required_after_tests(self):
         self._assert_python_receipts_required(self.test_yml)
 
-    def test_shadow_mode_checks_catch_selection_and_receipt_regressions(self):
-        from unittest import mock
+    def _assert_mutant_caught(self, attr, mutant, pinned_text=False):
+        texts = self._texts()
+        self.assertNotEqual(texts[attr], mutant)
+        texts[attr] = mutant
+        with self.assertRaises(AssertionError):
+            self._assert_shadow_mode(texts, pinned_text=pinned_text)
 
+    def test_shadow_mode_checks_catch_selection_and_receipt_regressions(self):
         # Exercise the exact workflow mutants reported by the security gate.
         for attr, old, new in (
             ("test_yml", "./run-tests.sh --result-json local/py-results.json",
@@ -528,13 +600,9 @@ class SelectionWorkflowInvariantsTest(unittest.TestCase):
             ("workspace_yml", "npm run test:suites -- --jobs 1 --retries 1 --shard",
              "npm run test:suites -- --jobs 1 --retries 1 --only-from local/selection/suites.txt --shard"),
         ):
-            original = getattr(self, attr)
-            mutant = original.replace(old, new, 1)
-            self.assertNotEqual(original, mutant)
+            mutant = getattr(self, attr).replace(old, new, 1)
             with self.subTest(workflow=attr):
-                with mock.patch.object(self, attr, mutant):
-                    with self.assertRaises(AssertionError):
-                        self.test_shadow_mode_runs_every_python_test_and_workspace_suite()
+                self._assert_mutant_caught(attr, mutant)
                 with self.assertRaises(AssertionError):
                     self._assert_no_selection_flags(mutant)
         test_step = dict((n, e) for _, _, n, e in self.GATING_STEPS)
@@ -563,7 +631,8 @@ class SelectionWorkflowInvariantsTest(unittest.TestCase):
         ) + tuple(
             # Job-level guards after the last step (YAML keys are unordered).
             (attr, body, body.rstrip("\n") + "\n" + guard)
-            for attr, job in (("test_yml", "test"), ("workspace_yml", "shard"), ("workspace_yml", "suites"))
+            for attr, job in (("test_yml", "test"), ("test_yml", "live"),
+                              ("workspace_yml", "shard"), ("workspace_yml", "suites"))
             for body in [_split_jobs(getattr(self, attr))[job]]
             for guard in ("    if: false", "    continue-on-error: true")
         ) + tuple(
@@ -572,13 +641,9 @@ class SelectionWorkflowInvariantsTest(unittest.TestCase):
             for attr, job in (("test_yml", "test"), ("workspace_yml", "shard"))
             for body in [_split_jobs(getattr(self, attr))[job]]
         ):
-            original = getattr(self, attr)
-            mutant = original.replace(old, new, 1)
-            self.assertNotEqual(original, mutant, new)
+            mutant = getattr(self, attr).replace(old, new, 1)
             with self.subTest(mutant=new):
-                with mock.patch.object(self, attr, mutant):
-                    with self.assertRaises(AssertionError):
-                        self.test_shadow_mode_runs_every_python_test_and_workspace_suite()
+                self._assert_mutant_caught(attr, mutant)
         for flag in ("--only x", "--only=x", "--only-from x", "--only-from=x",
                      "--only; echo x", "--only-from; echo x", "--only-f x", "--onl x", "--o x"):
             with self.subTest(flag=flag):
@@ -589,16 +654,79 @@ class SelectionWorkflowInvariantsTest(unittest.TestCase):
                     self._assert_no_selection_flags('run: echo "#" ' + flag)
         steps, receipt = self._named_step(self.test_yml, "test", "Check Python receipts")
         _, run = self._named_step(self.test_yml, "test", "Run Python tests")
+        live = _split_jobs(self.test_yml)["live"]
+        _, live_receipt = self._named_step(self.test_yml, "live", "Check Python receipts")
         for mutant in (
             self.test_yml.replace(receipt, "", 1),
             self.test_yml.replace(receipt, receipt + "\n        continue-on-error: true", 1),
             self.test_yml.replace(receipt, receipt + "\n        if: false", 1),
+            self.test_yml.replace(live, live.replace(live_receipt, ""), 1),
+            self.test_yml.replace(live, live.replace(live_receipt, live_receipt + "\n        if: false"), 1),
+            self.test_yml.replace(live, live.replace(" -I scripts/", " scripts/"), 1),
         ):
             with self.assertRaises(AssertionError):
                 self._assert_python_receipts_required(mutant)
         swapped = self.test_yml.replace(run, "__TEST_STEP__", 1).replace(receipt, run, 1).replace("__TEST_STEP__", receipt, 1)
         with self.assertRaises(AssertionError):
             self._assert_python_receipts_required(swapped)
+
+    def test_gating_text_pins_catch_job_and_workflow_edits(self):
+        test_jobs = _split_jobs(self.test_yml)
+        live = test_jobs["live"]
+        bash_env = "      BASH_ENV: ./local/env.sh\n"
+        for attr, old, new in (
+            # Job and workflow env:, before or after the jobs.
+            ("test_yml", "  test:\n    runs-on: ubuntu-24.04\n",
+             "  test:\n    runs-on: ubuntu-24.04\n    env:\n" + bash_env),
+            ("test_yml", "\njobs:\n", "\nenv:\n  BASH_ENV: ./local/env.sh\njobs:\n"),
+            ("workspace_yml", "\njobs:\n", "\nenv:\n  BASH_ENV: ./local/env.sh\njobs:\n"),
+            # An added step before the tests (GITHUB_ENV, deleted test files,
+            # a rewritten checker, an edited package.json).
+            ("test_yml", "      - name: Run Python tests\n",
+             '      - run: echo "BASH_ENV=./local/env.sh" >> "$GITHUB_ENV"\n      - name: Run Python tests\n'),
+            ("test_yml", "      - name: Run Python tests\n",
+             "      - run: rm test/test_ui*.py\n      - name: Run Python tests\n"),
+            ("workspace_yml", "      - name: Run workspace suites\n",
+             "      - run: sed -i 's/suites.mjs/suites.mjs --only-from x/' apps/workspace/package.json\n"
+             "      - name: Run workspace suites\n"),
+            ("workspace_yml", "      - name: Prove complete suite coverage\n",
+             "      - run: echo 'process.exit(0)' > scripts/check_workspace_receipts.mjs\n"
+             "      - name: Prove complete suite coverage\n"),
+            # Checkout options, a container, needs: and trigger filters.
+            ("test_yml", "          fetch-depth: 2\n",
+             "          fetch-depth: 2\n          sparse-checkout: myflames\n"),
+            ("test_yml", "  test:\n    runs-on: ubuntu-24.04\n",
+             "  test:\n    runs-on: ubuntu-24.04\n    container: python:3.14\n"),
+            ("test_yml", "  test:\n    runs-on: ubuntu-24.04\n",
+             "  test:\n    runs-on: ubuntu-24.04\n    needs: module-map\n"),
+            ("workspace_yml", "\n  shard:\n", "\n  shard:\n    needs: gate\n"),
+            ("test_yml", "  pull_request:\n    branches: [master]\n",
+             "  pull_request:\n    branches: [master]\n    paths: ['docs/**']\n"),
+            # The live job: a shell-split selection flag.
+            ("test_yml", live, live.replace(
+                "./run-tests.sh --result-json", "./run-tests.sh --''only-from local/s.txt --result-json")),
+        ):
+            mutant = getattr(self, attr).replace(old, new, 1)
+            with self.subTest(mutant=new):
+                texts = self._texts()
+                texts[attr] = mutant
+                self.assertNotEqual(texts[attr], getattr(self, attr))
+                with self.assertRaises(AssertionError):
+                    self._assert_gating_text_pinned(texts)
+        # Keys after the jobs, a second jobs: mapping or a second job with a
+        # gating id.
+        for attr, tail in (
+            ("test_yml", "env:\n  BASH_ENV: ./local/env.sh\n"),
+            ("test_yml", "defaults:\n  run:\n    shell: true {0}\n"),
+            ("workspace_yml", "jobs:\n  other:\n    runs-on: ubuntu-24.04\n"),
+            ("test_yml", "  test:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: true\n"),
+            ("test_yml", '  "live":\n    runs-on: ubuntu-24.04\n    steps:\n      - run: true\n'),
+        ):
+            with self.subTest(tail=tail):
+                texts = self._texts()
+                texts[attr] = texts[attr].rstrip("\n") + "\n" + tail
+                with self.assertRaises(AssertionError):
+                    self._assert_gating_text_pinned(texts)
 
     def test_triggers_use_pull_request_and_never_pull_request_target(self):
         self._assert_pr_trigger_safe(self.test_yml, "test.yml")
