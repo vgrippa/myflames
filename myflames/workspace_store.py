@@ -4262,8 +4262,8 @@ _SKIP_UNKNOWN_ERRNO = 1064
 
 def _stored_error_text(text, number):
     """*text*, an applier error as a 3.7.0 audit row stored it, projected as
-    replication.display_error projects a raw text: the error number and
-    replication.TEXT_HIDDEN when the rule hides the text (TEXT_HIDDEN alone
+    applier_errors.display_error projects a raw text: the error number and
+    applier_errors.TEXT_HIDDEN when the rule hides the text (TEXT_HIDDEN alone
     for a number the row does not hold), else None (the text stays). The
     stored copy went through dbops.redact, so [redacted] stands where a
     credential was; a same-length stand-in puts one back for the rule."""
