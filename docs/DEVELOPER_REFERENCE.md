@@ -14922,10 +14922,15 @@ six-shard strategy with no `include` or `exclude`, and refuses `--only`,
 the SHA-256 of the whole text of the `test`, `live`, `shard` and `suites` jobs
 (without the comments at job-id depth that introduce the next job) and of each
 workflow's text before `jobs:`, requires `jobs:` to be the last top-level key,
-and requires every line at job-id depth to be a plain key naming a known job,
-so an added step, `env:`, `container:`, `needs:`, checkout option, trigger
-filter or job on the required gate is a deliberate edit of that test (its
-failure prints the new digest). Both receipt checkers are in the
+requires every line at job-id depth to be a plain key naming a known job, and
+keeps both files printable ASCII with LF line ends (YAML also breaks lines at
+U+0085, U+2028 and U+2029), so an added step, `env:`, `container:`, `needs:`,
+checkout option, trigger filter or job on the required gate is a deliberate
+edit of that test (its failure prints the new digest). In every workflow, only
+the jobs behind the required checks (`test`, `live` and `windows` in
+`test.yml`, `changelog` in `docs-sync.yml`, `integration` in
+`integration.yml`) may use those ids, and no `name:` may start with one of them
+or with an expression. Both receipt checkers are in the
 module map's `rules.full_run`. In
 `.github/workflows/test.yml` (the `test` job, passing
 `--result-json local/py-results.json` to `./run-tests.sh`) and

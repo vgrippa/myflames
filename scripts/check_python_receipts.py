@@ -62,7 +62,7 @@ def _git_inventory(commit):
         raise ValueError("Commit must be a full 40-character lowercase hex SHA")
     try:
         result = subprocess.run(
-            ["git", "ls-tree", "-r", "-z", "--full-tree", commit, "--", "test"],
+            ["git", "--no-replace-objects", "ls-tree", "-r", "-z", "--full-tree", commit, "--", "test"],
             cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5,
             env=_git_environment())
     except (OSError, subprocess.TimeoutExpired) as exc:

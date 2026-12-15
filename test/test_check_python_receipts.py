@@ -248,6 +248,13 @@ class PythonReceiptsTest(unittest.TestCase):
         with mock.patch.object(receipts, "ROOT", self.root):
             with self.assertRaisesRegex(ValueError, "non-regular entry: test/test_link.py"):
                 receipts.check_receipts(self.receipt, commit=self.git("rev-parse", "HEAD"))
+            # A submodule (gitlink, mode 160000) fails the same way.
+            self.git("rm", "-q", "--cached", "test/test_link.py")
+            self.git("update-index", "--add", "--cacheinfo",
+                     "160000,%s,test/sub" % self.git("rev-parse", "HEAD"))
+            self.git("commit", "-q", "-m", "gitlink")
+            with self.assertRaisesRegex(ValueError, "non-regular entry: test/sub"):
+                receipts.check_receipts(self.receipt, commit=self.git("rev-parse", "HEAD"))
             self.git("rm", "-q", "-r", "test")
             (self.root / "keep").write_text("", encoding="utf-8")
             self.git("add", "keep")

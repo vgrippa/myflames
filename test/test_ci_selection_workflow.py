@@ -526,6 +526,10 @@ class SelectionWorkflowInvariantsTest(unittest.TestCase):
         for attr, ids in (("test_yml", ["test", "live", "windows", "module-map"]),
                           ("workspace_yml", ["shard", "suites"])):
             text = texts[attr]
+            # Printable ASCII and LF only: YAML also breaks lines at U+0085,
+            # U+2028 and U+2029, which would hide keys from these line-based
+            # checks (read_text already turns CRLF into LF).
+            self.assertNotRegex(text, r"[^\n\x20-\x7e]", attr)
             # jobs: is the last top-level key, so nothing after the jobs can
             # add workflow env:, defaults: or a second jobs: mapping.
             top = re.findall(r"(?m)^[^\s#].*$", text)
@@ -746,6 +750,14 @@ class SelectionWorkflowInvariantsTest(unittest.TestCase):
             ("test_yml", '  "live":\n    runs-on: ubuntu-24.04\n    steps:\n      - run: true\n'),
             ("test_yml", '  "bypass":\n    runs-on: ubuntu-24.04\n    permissions: write-all\n'),
             ("test_yml", "  ? extra\n  : runs-on: ubuntu-24.04\n"),
+            ("test_yml", '  "test (3.14)":\n    runs-on: ubuntu-24.04\n    steps:\n      - run: true\n'),
+        ) + tuple(
+            # Keys hidden behind a comment and a Unicode line separator.
+            (attr, "# note" + sep + "env:" + sep + "  BASH_ENV: ./local/env.sh\n")
+            for attr in ("test_yml", "workspace_yml") for sep in ("\u2028", "\u2029", "\u0085")
+        ) + tuple(
+            (attr, '# note\u2028"defaults": {run: {shell: "true {0}"}}\n')
+            for attr in ("test_yml", "workspace_yml")
         ):
             with self.subTest(tail=tail):
                 texts = self._texts()
@@ -761,6 +773,18 @@ class SelectionWorkflowInvariantsTest(unittest.TestCase):
             "  test:\n    runs-on: ubuntu-24.04\n",
             "  test:\n    runs-on: ubuntu-24.04\n    env:\n" + bash_env, 1)
         self._assert_shadow_mode(texts, pinned_text=False)
+
+    def test_line_separators_inside_a_pinned_step_are_refused(self):
+        from unittest import mock
+
+        # U+2028 in place of a line break: the job split sees the same lines
+        # (so the digest holds), while bash would read one line.
+        old = 'finished with: $SHARD_RESULT"\n            exit 1'
+        mutant = self.workspace_yml.replace(old, old.replace("\n", "\u2028"), 1)
+        self.assertNotEqual(mutant, self.workspace_yml)
+        with mock.patch.object(self, "workspace_yml", mutant):
+            with self.assertRaises(AssertionError):
+                self.test_shadow_mode_runs_every_python_test_and_workspace_suite()
 
     def test_jobs_block_refuses_keys_the_job_split_would_miss(self):
         from unittest import mock
@@ -788,6 +812,69 @@ class SelectionWorkflowInvariantsTest(unittest.TestCase):
             self.assertEqual(texts[attr].count(intro), 1, intro)
             texts[attr] = texts[attr].replace(intro, intro + " (edited)\n  # another comment line", 1)
         self._assert_gating_text_pinned(texts)
+
+    # The jobs whose checks branch protection requires, by job id (a matrix
+    # adds its values: "test (3.14)", "integration (mysql, ...)"). No other job
+    # in any workflow may take one of these ids or a name that starts with one.
+    REQUIRED_CHECK_OWNERS = (
+        ("test.yml", "test"), ("test.yml", "live"), ("test.yml", "windows"),
+        ("docs-sync.yml", "changelog"), ("integration.yml", "integration"),
+    )
+
+    def _assert_required_check_owners(self, workflows):
+        ids = set(job for _, job in self.REQUIRED_CHECK_OWNERS)
+        seen = []
+        for name, text in sorted(workflows.items()):
+            for number, line in enumerate(text.split("\n"), 1):
+                code = re.split(r"\s#", line, maxsplit=1)[0]
+                where = "%s:%d: %r" % (name, number, line)
+                for key in re.findall(r"(?:^\s*|[{,]\s*)[\"']?([A-Za-z0-9_ ()-]+?)[\"']?\s*:(?:\s|$)", code):
+                    if key.split(" (")[0].strip().lower() in ids:
+                        self.assertRegex(line, r"^  [a-z]+:$", where)
+                        seen.append((name, key))
+                # Every name: key on the line, flow mappings included, except
+                # the workflow's own name at column 0 (not a check name).
+                for value in re.findall(
+                        r"(?:^\s+|[{,\s-])[\"']?name[\"']?\s*:\s*(\"[^\"]*\"|'[^']*'|[^,}]*)", code):
+                    value = value.strip().strip("\"'")
+                    self.assertNotIn(value.split(" (")[0].strip().lower(), ids, where)
+                    self.assertFalse(value.startswith("${{"), where)
+        self.assertEqual(sorted(seen), sorted(self.REQUIRED_CHECK_OWNERS))
+
+    def _workflow_texts(self):
+        return dict((path.name, path.read_text(encoding="utf-8"))
+                    for path in sorted(TEST_YML.parent.glob("*.y*ml")))
+
+    def test_required_check_names_have_one_owner(self):
+        workflows = self._workflow_texts()
+        self.assertIn("integration.yml", workflows)
+        self._assert_required_check_owners(workflows)
+        module_map = "  module-map:\n    runs-on: ubuntu-24.04\n"
+        self.assertEqual(workflows["test.yml"].count(module_map), 1)
+        for name, old, new in (
+            # A later job named like the required check, after the real one.
+            ("test.yml", module_map,
+             "  module-map:\n    name: test (3.14)\n    needs: [test]\n    if: always()\n    runs-on: ubuntu-24.04\n"),
+            ("test.yml", module_map, "  module-map:\n    name: 'Test (3.14)'\n    runs-on: ubuntu-24.04\n"),
+            ("test.yml", module_map, "  module-map:\n    name: ${{ 'test (3.14)' }}\n    runs-on: ubuntu-24.04\n"),
+            ("docs-sync.yml", "\njobs:\n", "\njobs:\n  live:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: true\n"),
+            ("integration.yml", "\njobs:\n", '\njobs:\n  x: {"name": "changelog", runs-on: ubuntu-24.04}\n'),
+        ) + tuple(
+            # Another workflow defines a job with a required id.
+            ("impact.yml", "\njobs:\n", "\njobs:\n" + job)
+            for job in ("  test:\n    runs-on: ubuntu-24.04\n", '  "windows":\n    runs-on: ubuntu-24.04\n',
+                        "  other: {test: {runs-on: ubuntu-24.04}}\n")
+        ):
+            changed = dict(workflows)
+            changed[name] = workflows[name].replace(old, new, 1)
+            with self.subTest(workflow=name, new=new):
+                self.assertNotEqual(changed[name], workflows[name])
+                with self.assertRaises(AssertionError):
+                    self._assert_required_check_owners(changed)
+        # A new workflow file is scanned too.
+        changed = dict(workflows, **{"extra.yml": "jobs:\n  smoke:\n    name: test (3.14)\n"})
+        with self.assertRaises(AssertionError):
+            self._assert_required_check_owners(changed)
 
     def test_triggers_use_pull_request_and_never_pull_request_target(self):
         self._assert_pr_trigger_safe(self.test_yml, "test.yml")
