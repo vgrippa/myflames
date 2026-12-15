@@ -237,8 +237,13 @@ class PythonReceiptsTest(unittest.TestCase):
 
     def test_symlinks_and_empty_trees_fail_closed(self):
         self.committed_fixture()
-        os.symlink("test_a.py", str(self.test_dir / "test_link.py"))
-        self.git("add", "test")
+        # Stage the link through the index, so no symlink privilege is needed
+        # (Windows without Developer Mode refuses os.symlink).
+        blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=str(self.root),
+                              input=b"test_a.py", stdout=subprocess.PIPE, check=True, timeout=10,
+                              env=dict(_clean_environment(),
+                                       GIT_CEILING_DIRECTORIES=str(self.root.parent))).stdout.decode().strip()
+        self.git("update-index", "--add", "--cacheinfo", "120000,%s,test/test_link.py" % blob)
         self.git("commit", "-q", "-m", "symlink")
         with mock.patch.object(receipts, "ROOT", self.root):
             with self.assertRaisesRegex(ValueError, "non-regular entry: test/test_link.py"):
