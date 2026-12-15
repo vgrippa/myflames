@@ -57,7 +57,7 @@ import time
 import uuid
 
 from . import dbops, privileges, dump_options
-from .client_tools import COMMON_BIN_DIRS, _clean_env
+from .client_tools import _clean_env
 from .connector import ConnectorError, MySQLConnection, bundled_client_dir, terminal_text
 from .perf_common import Reader, ident, literal, now, system_schemas
 # Public compatibility export, including MariaDB tool banner precedence.
