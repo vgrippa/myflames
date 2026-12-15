@@ -834,11 +834,20 @@ class SelectionWorkflowInvariantsTest(unittest.TestCase):
                         seen.append((name, key))
                 # Every name: key on the line, flow mappings included, except
                 # the workflow's own name at column 0 (not a check name).
+                # A job's name (four spaces under its id, or inside a flow job
+                # line) also keeps expressions out of the part before " (",
+                # which becomes the check name: "suites (${{ matrix.shard }}/6)"
+                # is fine, "t${{ 'est (3.14)' }}" is not.
+                job_level = (re.match(r"^    [\"']?name[\"']?\s*:", code)
+                             or re.match(r"^  [^\s#].*\{", code))
                 for value in re.findall(
                         r"(?:^\s+|[{,\s-])[\"']?name[\"']?\s*:\s*(\"[^\"]*\"|'[^']*'|[^,}]*)", code):
                     value = value.strip().strip("\"'")
-                    self.assertNotIn(value.split(" (")[0].strip().lower(), ids, where)
+                    base = value.split(" (")[0].strip()
+                    self.assertNotIn(base.lower(), ids, where)
                     self.assertFalse(value.startswith("${{"), where)
+                    if job_level:
+                        self.assertTrue(base and "${{" not in base, where)
         self.assertEqual(sorted(seen), sorted(self.REQUIRED_CHECK_OWNERS))
 
     def _workflow_texts(self):
@@ -857,6 +866,10 @@ class SelectionWorkflowInvariantsTest(unittest.TestCase):
              "  module-map:\n    name: test (3.14)\n    needs: [test]\n    if: always()\n    runs-on: ubuntu-24.04\n"),
             ("test.yml", module_map, "  module-map:\n    name: 'Test (3.14)'\n    runs-on: ubuntu-24.04\n"),
             ("test.yml", module_map, "  module-map:\n    name: ${{ 'test (3.14)' }}\n    runs-on: ubuntu-24.04\n"),
+            ("test.yml", module_map, "  module-map:\n    name: t${{ 'est (3.14)' }}\n    runs-on: ubuntu-24.04\n"),
+            ("test.yml", module_map, "  module-map:\n    name: t${{ matrix.suffix }}\n    runs-on: ubuntu-24.04\n"),
+            ("test.yml", module_map, "  module-map:\n    name: ${{ matrix.check }} (3.14)\n    runs-on: ubuntu-24.04\n"),
+            ("integration.yml", "\njobs:\n", '\njobs:\n  x: {name: "t${{ matrix.s }}", runs-on: ubuntu-24.04}\n'),
             ("docs-sync.yml", "\njobs:\n", "\njobs:\n  live:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: true\n"),
             ("integration.yml", "\njobs:\n", '\njobs:\n  x: {"name": "changelog", runs-on: ubuntu-24.04}\n'),
         ) + tuple(
