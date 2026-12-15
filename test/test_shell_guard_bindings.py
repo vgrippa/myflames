@@ -73,37 +73,107 @@ def _module(node, aliases):
     return text if text.startswith('myflames.') else None
 
 
-def patched_targets(source):
-    """(module, name) pairs that mock.patch, patch.object, patch.multiple,
-    setattr or an attribute assignment in *source* replace on a myflames
-    module."""
+_MOCK_KEYWORDS = ('target', 'attribute', 'new', 'spec', 'create', 'spec_set',
+                  'autospec', 'new_callable', 'unsafe', 'kwargs')
+_FIXTURES = ('setUp', 'setUpClass', 'asyncSetUp')
+
+
+def _argument(node, index, keyword):
+    """A call's argument by position or by keyword."""
+    if len(node.args) > index:
+        return node.args[index]
+    for kw in node.keywords:
+        if kw.arg == keyword:
+            return kw.value
+    return None
+
+
+def _replaced(node, aliases):
+    """The (module, name) pairs one call or assignment replaces on a
+    myflames module."""
+    found = set()
+    if isinstance(node, ast.Assign):
+        for target in node.targets:
+            if isinstance(target, ast.Attribute):
+                module = _module(target.value, aliases)
+                if module:
+                    found.add((module, target.attr))
+        return found
+    if not isinstance(node, ast.Call):
+        return found
+    func = _dotted(node.func) or ''
+    if func == 'patch' or func.endswith('.patch'):
+        target = _string(_argument(node, 0, 'target'))
+        if target and '.' in target:
+            found.add(tuple(target.rsplit('.', 1)))
+    elif func.endswith('patch.object') or func == 'setattr':
+        target, name = _argument(node, 0, 'target'), _string(_argument(node, 1, 'attribute'))
+        module = _module(target, aliases) if target is not None else None
+        if module and name:
+            found.add((module, name))
+    elif func.endswith('patch.multiple'):
+        target = _argument(node, 0, 'target')
+        module = _module(target, aliases) if target is not None else None
+        if module:
+            found.update((module, kw.arg) for kw in node.keywords
+                         if kw.arg and kw.arg not in _MOCK_KEYWORDS)
+    return found
+
+
+def patch_scopes(source):
+    """Map each scope of *source* to the (module, name) pairs replaced in it
+    and the scopes whose replacements also apply there. A test function is
+    its own scope (its decorators and nested code included); setUp-style
+    fixtures and class decorators belong to the class; the rest of the file
+    belongs to the module."""
     tree = ast.parse(source)
     aliases = _aliases(tree)
-    found = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Attribute):
-                    module = _module(target.value, aliases)
-                    if module:
-                        found.add((module, target.attr))
-            continue
-        if not isinstance(node, ast.Call) or not node.args:
-            continue
-        func = _dotted(node.func) or ''
-        if func == 'patch' or func.endswith('.patch'):
-            target = _string(node.args[0])
-            if target and '.' in target:
-                found.add(tuple(target.rsplit('.', 1)))
-        elif func.endswith('patch.object') or func == 'setattr':
-            module, name = _module(node.args[0], aliases), (_string(node.args[1]) if len(node.args) > 1 else None)
-            if module and name:
-                found.add((module, name))
-        elif func.endswith('patch.multiple'):
-            module = _module(node.args[0], aliases)
-            if module:
-                found.update((module, kw.arg) for kw in node.keywords if kw.arg)
-    return found
+    scopes = {'module': set()}
+    parents = {'module': ()}
+
+    def visit(node, scope, class_scope):
+        if isinstance(node, ast.ClassDef) and not scope.startswith('function'):
+            key = 'class %s:%d' % (node.name, node.lineno)
+            scopes[key], parents[key] = set(), (scope,) + parents[scope]
+            for child in node.decorator_list + node.body:
+                visit(child, key, key)
+            return
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not scope.startswith('function'):
+            if node.name in _FIXTURES and class_scope:
+                key = class_scope
+            else:
+                key = 'function %s:%d' % (node.name, node.lineno)
+                scopes[key], parents[key] = set(), (scope,) + parents[scope]
+            for child in node.decorator_list + node.body:
+                visit(child, key, class_scope)
+            return
+        scopes[scope].update(_replaced(node, aliases))
+        for child in ast.iter_child_nodes(node):
+            visit(child, scope, class_scope)
+
+    for statement in tree.body:
+        visit(statement, 'module', None)
+    return scopes, parents
+
+
+def patched_targets(source):
+    """Every (module, name) pair *source* replaces, in any scope."""
+    scopes, _ = patch_scopes(source)
+    return set().union(*scopes.values())
+
+
+def old_module_only(source, names):
+    """'scope: module.name' for each shell_guard name replaced on an old
+    module in a scope where neither that scope nor an enclosing one also
+    replaces it on shell_guard."""
+    scopes, parents = patch_scopes(source)
+    problems = []
+    for scope in sorted(scopes):
+        covering = set().union(scopes[scope], *(scopes[p] for p in parents[scope]))
+        for module, name in sorted(scopes[scope]):
+            if module in OLD_MODULES and name in names and (NEW_MODULE, name) not in covering:
+                problems.append('%s: %s.%s' % (scope, module, name))
+    return problems
 
 
 class ShellGuardBindingsTest(unittest.TestCase):
@@ -143,11 +213,9 @@ class ShellGuardBindingsTest(unittest.TestCase):
         names = shell_guard_names()
         problems = []
         for path in sorted(TEST_DIR.glob('*.py')):
-            pairs = patched_targets(path.read_text(encoding='utf-8'))
-            for module, name in sorted(pairs):
-                if module in OLD_MODULES and name in names and (NEW_MODULE, name) not in pairs:
-                    problems.append('%s replaces %s.%s but not %s.%s, which the guard reads'
-                                    % (path.name, module, name, NEW_MODULE, name))
+            for problem in old_module_only(path.read_text(encoding='utf-8'), names):
+                problems.append('%s %s is replaced without shell_guard, which the guard reads'
+                                % (path.name, problem))
         self.assertEqual(problems, [])
 
     def test_the_scan_sees_every_way_a_test_replaces_a_name(self):
@@ -163,27 +231,53 @@ class ShellGuardBindingsTest(unittest.TestCase):
             'C._ADDRESS = None',
             'self.store = None',
             "mock.patch.object(SG, 'py_literal')",
+            "mock.patch(target='myflames.cluster._clusterset_call', new=None)",
+            "mock.patch.object(target=C, attribute='_clusterset_shell_version', new=None)",
+            "mock.patch.object(cluster_shell, attribute='_instance_target')",
+            "mock.patch.multiple(target='myflames.cluster', SHELL_CLUSTERSET_MIN_VERSION=(9,), autospec=True)",
         ))
         self.assertEqual(patched_targets(source), {
             ('myflames.cluster', '_split_address'), ('myflames.cluster', 'SHELL_MIN_VERSION'),
             ('myflames.cluster_shell', 'py_literal'), ('myflames.cluster_shell', 'target_session_guard'),
             ('myflames.cluster', '_py'), ('myflames.cluster', '_ADDRESS'),
             ('myflames.shell_guard', 'py_literal'),
+            ('myflames.cluster', '_clusterset_call'), ('myflames.cluster', '_clusterset_shell_version'),
+            ('myflames.cluster_shell', '_instance_target'), ('myflames.cluster', 'SHELL_CLUSTERSET_MIN_VERSION'),
         })
 
-    def test_a_patch_on_the_old_module_alone_is_reported_and_one_on_both_is_not(self):
+    def test_each_test_needs_its_own_shell_guard_patch(self):
         names = shell_guard_names()
-
-        def report(source):
-            pairs = patched_targets(source)
-            return sorted('%s.%s' % pair for pair in pairs
-                          if pair[0] in OLD_MODULES and pair[1] in names and (NEW_MODULE, pair[1]) not in pairs)
-
-        alone = "from unittest import mock\nmock.patch('myflames.cluster.SHELL_MIN_VERSION', (8, 0, 0))\n"
-        both = alone + "mock.patch('myflames.shell_guard.SHELL_MIN_VERSION', (8, 0, 0))\n"
-        self.assertEqual(report(alone), ['myflames.cluster.SHELL_MIN_VERSION'])
-        self.assertEqual(report(both), [])
-
+        head = 'import unittest\nfrom unittest import mock\n'
+        old = "mock.patch('myflames.cluster.SHELL_MIN_VERSION', (8, 0, 0))"
+        new = "mock.patch('myflames.shell_guard.SHELL_MIN_VERSION', (8, 0, 0))"
+        cases = (
+            # One test patches only the old module, another only shell_guard.
+            ("class T(unittest.TestCase):\n"
+             "    def test_a(self):\n        %s\n"
+             "    def test_b(self):\n        %s\n" % (old, new),
+             ['function test_a:4: myflames.cluster.SHELL_MIN_VERSION']),
+            # Both in the same test, including as stacked decorators.
+            ("class T(unittest.TestCase):\n"
+             "    def test_a(self):\n        %s\n        %s\n" % (old, new), []),
+            ("class T(unittest.TestCase):\n"
+             "    @%s\n    @%s\n    def test_a(self, *mocks):\n        pass\n" % (old, new), []),
+            # setUp and class decorators cover every test of the class.
+            ("class T(unittest.TestCase):\n"
+             "    def setUp(self):\n        %s\n"
+             "    def test_a(self):\n        %s\n" % (new, old), []),
+            ("@%s\nclass T(unittest.TestCase):\n"
+             "    def test_a(self):\n        %s\n" % (new, old), []),
+            # A test's patch never covers its class or a sibling.
+            ("@%s\nclass T(unittest.TestCase):\n"
+             "    def test_a(self):\n        %s\n" % (old, new),
+             ['class T:4: myflames.cluster.SHELL_MIN_VERSION']),
+            # Module level covers the module.
+            ("%s\n%s\n" % (old, new), []),
+            ("%s\n" % old, ['module: myflames.cluster.SHELL_MIN_VERSION']),
+        )
+        for source, expected in cases:
+            with self.subTest(source=source):
+                self.assertEqual(old_module_only(head + source, names), expected)
 
 if __name__ == '__main__':
     unittest.main()
