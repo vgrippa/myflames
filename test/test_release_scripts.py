@@ -1179,29 +1179,116 @@ class DocsSyncWorkflowTest(unittest.TestCase):
         "      - name: Windows environment tests",
     })
 
+    ALLOWED_USES = frozenset({
+        "./.github/actions/selection",
+        "actions/cache@v6",
+        "actions/checkout@v6",
+        "actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803",
+        "actions/download-artifact@v7",
+        "actions/setup-node@v7",
+        "actions/setup-python@v6",
+        "actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1",
+        "actions/upload-artifact@v7",
+        "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+    })
+    USES_LINES = frozenset({
+        "          # sync of an older tag uses the selected branch's current notes.",
+    })
+
     @staticmethod
-    def _tripwire_text(raw):
-        r"""A workflow's text with every spelling flattened, for a word check.
+    def _tripwire_views(raw, approved_lines=(), approved_indexes=()):
+        r"""Return raw, joined and decoded views, all case-folded, without YAML parsing.
 
         No YAML parsing: a scanner that tracks quotes, comments or block
         scalars can be desynchronized by valid YAML (three review rounds found
-        such bypasses). Instead backslash-newline continuations are joined,
-        \x, \u and \U escapes are decoded wherever they appear, and the text is
-        lowercased (GitHub resolves contexts, secret and environment names
-        case-insensitively). Comments are scanned too: GitHub expands
-        expressions in them.
+        such bypasses). Keep all three views: joining or decoding can consume
+        a real key's first letter after a comment or plain scalar. Comments
+        are scanned too: GitHub expands expressions in them.
         """
+        # Blank only exact approved source lines (by text, or by position for
+        # lines whose meaning depends on their neighbours), before joining or
+        # decoding. Separators stay until normalization, including CRLF and
+        # YAML's Unicode line breaks; splitlines() also accepts unrelated ones.
+        if approved_lines or approved_indexes:
+            parts = re.split(r"(\r\n|[\r\n\u0085\u2028\u2029])", raw)
+            for position in range(0, len(parts), 2):
+                if parts[position] in approved_lines or position // 2 in approved_indexes:
+                    parts[position] = ""
+            raw = "".join(parts)
         # Every line break YAML 1.1 knows (CRLF, CR, NEL, LS, PS) becomes \n
         # first, so no continuation spelling escapes the join.
         text = re.sub("\r\n|\r|\u0085|\u2028|\u2029", "\n", raw)
-        text = re.sub(r"\\\n[ \t]*", "", text)
+        joined = re.sub(r"\\\n[ \t]*", "", text)
 
         def decode(match):
             value = int(next(group for group in match.groups() if group is not None), 16)
             return chr(value) if value <= 0x10FFFF else match.group(0)
 
-        text = re.sub(r"\\x([0-9a-fA-F]{2})|\\u([0-9a-fA-F]{4})|\\U([0-9a-fA-F]{8})", decode, text)
-        return text.lower()
+        flattened = re.sub(r"\\x([0-9a-fA-F]{2})|\\u([0-9a-fA-F]{4})|\\U([0-9a-fA-F]{8})", decode, joined)
+        # upper() before lower() also folds characters whose uppercase is
+        # ASCII (U+017F long s, U+0131 dotless i), as a case-insensitive
+        # ordinal comparison does; lower() maps the Kelvin sign to k.
+        return tuple(view.upper().lower() for view in (text, joined, flattened))
+
+    @staticmethod
+    def _source_lines(raw):
+        """Source lines split at every YAML line break, as _tripwire_views counts them."""
+        return re.split(r"\r\n|[\r\n\u0085\u2028\u2029]", raw)
+
+    def _approved_uses_indexes(self, raw):
+        """Positions of source lines that are exactly an allowed action in a block step.
+
+        Matching is case-sensitive (action paths and refs are). The line must
+        be a block mapping entry: '- uses:' itself, or a key under a '- key:'
+        step line whose siblings are plain block keys (not a flow mapping).
+        The next line holding anything but spaces must be a comment, a plain
+        key or a step line no deeper than the key, so no plain-scalar
+        continuation (block or flow) can extend the value.
+        """
+        allowed = re.compile(r"( *)(- )?uses: (?:%s)(?: # v\d+)? *" % "|".join(
+            re.escape(value) for value in sorted(self.ALLOWED_USES)))
+        key = r" *[a-z][a-z0-9_-]*:(?: .*)?"
+        lines = self._source_lines(raw)
+
+        def indent(line):
+            return len(line) - len(line.lstrip(" "))
+
+        def ignorable(line):
+            return not line.strip() or line.lstrip(" ").startswith("#")
+
+        approved = set()
+        for index, line in enumerate(lines):
+            match = allowed.fullmatch(line)
+            if match is None:
+                continue
+            column = len(match.group(1)) + (2 if match.group(2) else 0)
+            if not match.group(2):
+                step = False
+                for previous in reversed(lines[:index]):
+                    if ignorable(previous) or indent(previous) > column:
+                        continue
+                    if indent(previous) == column and re.fullmatch(key, previous):
+                        continue
+                    step = (indent(previous) == column - 2
+                            and re.fullmatch(r" *- [a-z][a-z0-9_-]*:(?: .*)?", previous) is not None)
+                    break
+                if not step:
+                    continue
+            # The next line holding anything but spaces is a comment, a plain
+            # key or a step line, never deeper than the key: in block context
+            # the value then ends on its line, and in flow context such a line
+            # is a comment (the value ends) or a YAML error.
+            following = next((value for value in lines[index + 1:] if value.strip(" ")), None)
+            if following is not None and (indent(following) > column or not re.fullmatch(
+                    r" *(?:#.*|(?:- )?[a-z][a-z0-9_-]*:(?: .*)?)", following)):
+                continue
+            approved.add(index)
+        return frozenset(approved)
+
+    @classmethod
+    def _tripwire_text(cls, raw):
+        """The decoded view, for the existing store-job spelling check."""
+        return cls._tripwire_views(raw)[-1]
 
     def test_only_store_submit_names_an_environment_or_reads_a_secret(self):
         directory = REPO / ".github" / "workflows"
@@ -1209,32 +1296,82 @@ class DocsSyncWorkflowTest(unittest.TestCase):
         # Relative paths expose new extensions, hidden files and nested workflows.
         self.assertEqual({path.relative_to(directory).as_posix() for path in paths}, self.WORKFLOW_NAMES)
         for path in paths:
-            raw = path.read_text(encoding="utf-8")
-            text = self._tripwire_text(raw)
+            raw = path.read_bytes().decode("utf-8")
+            views = self._tripwire_views(raw)
             name = path.relative_to(directory).as_posix()
-            self.assertFalse("pull_request_target" in text, name + " uses pull_request_target")
+            for text in views:
+                self.assertNotIn("pull_request_target", text, name + " uses pull_request_target")
             if path.name == "store-submit.yml":
                 # Its complete bytes are pinned in StoreSubmitWorkflowInvariantsTest.
                 continue
-            for word in ("secrets", "myflames_store_", "microsoft-store"):
-                self.assertFalse(word in text, "Only store-submit.yml may mention %r: %s" % (word, name))
+            for text in views:
+                for word in ("secrets", "myflames_store_", "microsoft-store"):
+                    self.assertNotIn(word, text, "Only store-submit.yml may mention %r: %s" % (word, name))
             # Approved whole lines go before flattening; then the word itself,
             # not only a key, is refused (an alias or tag can make any
             # occurrence of the word a key).
-            kept = "\n".join("" if line in self.ENVIRONMENT_LINES else line for line in raw.split("\n"))
-            self.assertFalse("environment" in self._tripwire_text(kept),
-                             "Only store-submit.yml may name an environment: " + name)
+            for text in self._tripwire_views(raw, self.ENVIRONMENT_LINES):
+                self.assertNotIn("environment", text,
+                                 "Only store-submit.yml may name an environment: " + name)
+            # Approve exact source lines only, by position and in context. A
+            # quoted, escaped, case-changed or continued key never matches.
+            approved = self._approved_uses_indexes(raw)
+            for text in self._tripwire_views(raw, self.USES_LINES, approved):
+                for line in text.split("\n"):
+                    self.assertIsNone(re.search(r"(?<![a-z0-9_-])uses(?![a-z0-9_-])", line),
+                                      "%s: a new action or reusable workflow needs a security "
+                                      "review and an ALLOWED_USES update: %s" % (name, line))
+
+    def test_checkout_steps_never_persist_credentials(self):
+        # Every checkout step has one exact shape, checked line by line in all
+        # three views with no YAML parsing:
+        #   - uses: actions/checkout@<ref>
+        #     with:
+        #       <key>: <single-line value>     (persist-credentials: false among them)
+        # No other step key, nested value, block scalar, multi-line quote or
+        # flow mapping, so no decoy text can stand in for the real setting.
+        # Comment lines are skipped (they never end a YAML block).
+        directory = REPO / ".github/workflows"
+        value = r"(?:[^\s|>&*!%@`\"'{\[#,?:-][^#]*?|\"[^\"\\]*\"|'[^']*')"
+        for path in sorted(path for path in directory.rglob("*") if path.is_file()):
+            for text in self._tripwire_views(path.read_bytes().decode("utf-8")):
+                lines = text.split("\n")
+                for index, line in enumerate(lines):
+                    if "actions/checkout" not in line:
+                        continue
+                    where = "%s:%d: " % (path.name, index + 1)
+                    step = re.fullmatch(r"( *)- uses: actions/checkout@[0-9a-z._-]+(?: # v\d+)? *", line)
+                    self.assertIsNotNone(step, where + "a checkout step is exactly "
+                                         "'- uses: actions/checkout@<ref>' followed by a with: mapping")
+                    column = len(step.group(1)) + 2
+                    content = [(i, lines[i]) for i in range(index + 1, len(lines))
+                               if lines[i].strip() and not lines[i].lstrip(" ").startswith("#")]
+                    self.assertTrue(content, where + "checkout needs a with: mapping")
+                    self.assertRegex(content[0][1], r"^ {%d}with:(?: +#.*)?$" % column,
+                                     where + "checkout's only step key is with:")
+                    keys = {}
+                    for _, child in content[1:]:
+                        if len(child) - len(child.lstrip(" ")) <= column:
+                            self.assertLess(len(child) - len(child.lstrip(" ")), column,
+                                            where + "checkout's only step key is with:")
+                            break
+                        entry = re.fullmatch(r" {%d}([a-z][a-z0-9_-]*): (%s)(?: +#.*)? *" % (column + 2, value), child)
+                        self.assertIsNotNone(entry, where + "checkout inputs are single-line keys: " + child)
+                        self.assertNotIn(entry.group(1), keys, where + "duplicate checkout input " + entry.group(1))
+                        keys[entry.group(1)] = entry.group(2).strip()
+                    self.assertEqual(keys.get("persist-credentials"), "false",
+                                     where + "checkout needs persist-credentials: false")
 
     def _store_job_bytes(self):
         data = (REPO / ".github/workflows/docs-sync.yml").read_bytes()
         starts = list(re.finditer(rb"(?m)^  store:\r?\n", data))
         self.assertEqual(len(starts), 1, "Expected exactly one docs-sync.yml store job")
         start = starts[0].start()
-        # A sibling job has exactly two leading spaces. Preserve all bytes,
-        # including comments and the final newline, up to that sibling or EOF.
+        # A sibling job has exactly two leading spaces. Store must be last,
+        # so its pin covers every byte through EOF, including the final newline.
         sibling = re.search(rb"(?m)^  [^\s#]", data[starts[0].end():])
-        end = starts[0].end() + sibling.start() if sibling else len(data)
-        return data[start:end]
+        self.assertIsNone(sibling, "docs-sync.yml store must be the last job")
+        return data[start:]
 
     def test_store_job_bytes_require_security_review(self):
         job = self._store_job_bytes()
@@ -1246,7 +1383,13 @@ class DocsSyncWorkflowTest(unittest.TestCase):
         self.assertEqual(actual, self.STORE_JOB_SHA256,
                          "docs-sync.yml's store job changed: obtain security review, then update "
                          "DocsSyncWorkflowTest.STORE_JOB_SHA256 to the SHA-256 of the bytes from "
-                         "'  store:' through the next sibling job (exclusive) or EOF. Actual: " + actual)
+                         "'  store:' through EOF. Actual: " + actual)
+
+    def test_docs_sync_uses_plain_line_breaks_and_store_is_last_job(self):
+        data = (REPO / ".github/workflows/docs-sync.yml").read_bytes()
+        for separator in ("\r", "\u0085", "\u2028", "\u2029"):
+            self.assertNotIn(separator.encode("utf-8"), data, "docs-sync.yml needs plain LF line breaks")
+        self._store_job_bytes()
 
     def test_workflow_header_bytes_require_security_review(self):
         data = (REPO / ".github/workflows/docs-sync.yml").read_bytes()
@@ -1311,18 +1454,180 @@ class DocsSyncWorkflowTest(unittest.TestCase):
             "allowed line with a suffix": ("impact.yml", "\n        if: runner.environment == 'github-hosted'\n    environment: production\n"),
             "continuation over a line separator": ("impact.yml", '\n  env:\n    X: "${{ secr\\     ets.OTHER }}"\n'),
             "continuation over a next-line character": ("impact.yml", '\n  env:\n    X: "${{ secr\\\u0085    ets.OTHER }}"\n'),
+            "continuation over a paragraph separator": ("impact.yml", '\n  env:\n    X: "${{ secr\\\u2029    ets.OTHER }}"\n'),
             "continuation over a bare carriage return": ("impact.yml", '\n  env:\n    X: "${{ secr\\\r    ets.OTHER }}"\n'),
+            "external reusable workflow": ("impact.yml", "\n  delegated:\n    uses: other/repo/.github/workflows/x.yml@main\n"),
+            "same-repo reusable workflow at branch": ("impact.yml", "\n  delegated:\n    uses: vgrippa/myflames/.github/workflows/test.yml@some-branch\n"),
+            "local reusable workflow": ("impact.yml", "\n  delegated:\n    uses: ./.github/workflows/test.yml\n"),
+            "unreviewed action": ("impact.yml", "\n  delegated:\n    steps:\n      - uses: evil/action@v1\n"),
+            "unreviewed checkout SHA": ("impact.yml", "\n      - uses: actions/checkout@" + "a" * 40 + "\n"),
+            "quoted uses key": ("impact.yml", '\n      - "uses": actions/cache@v6\n'),
+            "explicit uses key": ("impact.yml", "\n    ? uses\n    : x\n"),
+            "space before uses colon": ("impact.yml", "\n    uses : actions/cache@v6\n"),
+            "folded uses value": ("impact.yml", "\n    uses: >-\n      actions/cache@v6\n"),
+            "aliased uses value": ("impact.yml", "\n    uses: *action\n"),
+            "flow uses key": ("impact.yml", "\n    step: {uses: actions/cache@v6}\n"),
+            "escaped uses key": ("impact.yml", '\n    "u\\x73es": actions/cache@v6\n'),
+            "continued uses key": ("impact.yml", '\n    u\\\n    ses: actions/cache@v6\n'),
+            "uses boundary lost on joining": ("impact.yml", "\n    ref\\\n    uses: evil/action@v1\n"),
+            "escape consumes uses prefix": ("impact.yml", "\n    # note \\xa\\\n    uses: other/repo/.github/workflows/x.yml@main\n"),
         }
         for label, (name, addition) in mutations.items():
-            with self.subTest(mutant=label), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                shutil.copytree(str(REPO / ".github/workflows"), str(root / ".github/workflows"))
-                path = root / ".github/workflows" / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                original = path.read_text(encoding="utf-8") if path.exists() else ""
-                path.write_text(original + addition, encoding="utf-8")
-                with mock.patch(__name__ + ".REPO", root), self.assertRaises(AssertionError):
-                    self.test_only_store_submit_names_an_environment_or_reads_a_secret()
+            path = REPO / ".github/workflows" / name
+            original = path.read_bytes() if path.exists() else b""
+            self._assert_workflow_mutant_refused(name, original + addition.encode("utf-8"),
+                                               self.test_only_store_submit_names_an_environment_or_reads_a_secret,
+                                               label)
+
+    def _assert_workflow_mutant_refused(self, name, data, check, label):
+        """Run the real guard against an isolated workflow tree, without subTest."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copytree(str(REPO / ".github/workflows"), str(root / ".github/workflows"))
+            path = root / ".github/workflows" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            original = path.read_bytes() if path.exists() else b""
+            self.assertNotEqual(data, original, label)
+            path.write_bytes(data)
+            with mock.patch(__name__ + ".REPO", root), self.assertRaises(AssertionError, msg=label):
+                check()
+
+    def test_tripwire_refuses_escape_prefix_mutants(self):
+        # The raw view catches an escape consuming the 'e' after joining;
+        # the joined view catches the same prefix before a continued key.
+        for ending in ("\n", "\r\n", "\u2028"):
+            for prefix in ("# note \\xa\\", "# note \\u00a\\", "# note \\U000000a\\", "name: build \\xa\\"):
+                for key in ("environment", "environ\\" + ending + "    ment"):
+                    value = "x" if prefix.startswith("name:") else "${{ format('{0}-{1}', 'microsoft', 'store') }}"
+                    setting = "    " + prefix + ending + "    " + key + ": " + value + ending
+                    for name in ("impact.yml", "test.yml"):
+                        original = (REPO / ".github/workflows" / name).read_bytes()
+                        if name == "impact.yml":
+                            # A new job in the scheduled workflow.
+                            data = original + ("\n  escape_prefix:\n    runs-on: ubuntu-latest\n" + setting
+                                               + "    steps:\n      - run: echo harmless\n").encode("utf-8")
+                        else:
+                            # Insert in the existing test job, before its steps.
+                            data = original.replace(b"    steps:\n", setting.encode("utf-8") + b"    steps:\n", 1)
+                        self._assert_workflow_mutant_refused(
+                            name, data, self.test_only_store_submit_names_an_environment_or_reads_a_secret,
+                            "%s: %r before %r over %r" % (name, prefix, key, ending))
+
+    def test_tripwire_refuses_case_and_continuation_mutants(self):
+        # Allowlist approval once was case-insensitive and by text, and a
+        # plain scalar could continue an approved uses: line, also from a flow
+        # mapping behind a quoted decoy step line. Each mutant must fail the
+        # real check.
+        job = "\n  extra:\n    runs-on: ubuntu-latest\n    steps:\n"
+        mutants = {
+            "case-changed local action": job + "      - uses: ./.github/actions/SELECTION\n",
+            "case-changed tag": job + "      - uses: actions/cache@V6\n",
+            "Kelvin sign in an action": job + "      - uses: actions/chec\u212aout@v6\n        with:\n          persist-credentials: false\n",
+            "long s in the uses key": job + "      - u\u017fes: evil/action@v1\n",
+            "long s in secrets": job + "      - run: echo ${{ \u017fecrets.OTHER }}\n",
+            "dotless i in environment": "\n  extra:\n    runs-on: ubuntu-latest\n    env\u0131ronment: x\n",
+            "plain scalar continues an approved line": job + "      - uses: ./.github/actions/selection\n          evil\n",
+            "continued after a blank line": job + "      - uses: actions/cache@v6\n\n          extra\n",
+            "flow step continues an approved line": job + "      - {\n          uses: ./.github/actions/selection\n        evil }\n",
+            "job-level continuation": "\n  extra:\n    uses: ./.github/actions/selection\n      /../workflows/evil.yml\n",
+            "approved text reused out of context": job + "      - {\n        uses: actions/cache@v6\n        }\n",
+            # The same text as impact.yml's real checkout lines, so only
+            # position-based approval refuses it.
+            "approved text continued elsewhere": job + ("      - uses: actions/checkout@v6\n          /../../evil\n"
+                                                        "        with:\n          persist-credentials: false\n"),
+            "flow job behind a quoted decoy step line": ("\n  helper: {name: \"\n  - x: y\",\n"
+                                                         "    uses: ./.github/actions/selection\n  x/y.yml }\n"),
+            "flow step behind a quoted decoy step line": job + ("      - {name: \"\n      - x: y\",\n"
+                                                                "        uses: actions/cache@v6\n      extra }\n"),
+            "continuation holding only a no-break space": job + ("      - uses: ./.github/actions/selection\n           \u00a0\n"
+                                                                 "        with:\n          x: y\n"),
+            "approved environment line as a comment tail": ("\n  helper:\n    runs-on: ubuntu-latest\n"
+                                                            "    environment: production #      - name: Windows environment tests\n"),
+            "approved uses prose as a comment tail": ("\n  helper:\n    uses: other/repo/.github/workflows/x.yml@main #"
+                                                      "          # sync of an older tag uses the selected branch's current notes.\n"),
+        }
+        for label, addition in mutants.items():
+            original = (REPO / ".github/workflows/impact.yml").read_bytes()
+            self._assert_workflow_mutant_refused(
+                "impact.yml", original + addition.encode("utf-8"),
+                self.test_only_store_submit_names_an_environment_or_reads_a_secret, label)
+
+    def test_checkout_shape_refuses_decoy_mutants(self):
+        # Decoy text in a block scalar, a bare '-' step, a duplicate with: or
+        # a comment-separated duplicate passed an earlier step-block search.
+        # Each must fail the exact-shape check.
+        original = (REPO / ".github/workflows/docs-sync.yml").read_bytes()
+        step = (b"      - uses: actions/checkout@v6\n        with:\n"
+                b"          # Read the generator and page from this run's commit, so a manual\n"
+                b"          # sync of an older tag uses the selected branch's current notes.\n"
+                b"          ref: ${{ github.sha }}\n          persist-credentials: false\n")
+        self.assertEqual(original.count(step), 1)
+        decoy = b"            with:\n              persist-credentials: false\n"
+        replacements = {
+            "decoy in an env block scalar": (b"      - uses: actions/checkout@v6\n        with:\n"
+                                             b"          ref: ${{ github.sha }}\n        env:\n          FAKE: |\n" + decoy),
+            "decoy in a name block scalar": (b"      - name: |\n" + decoy + b"        uses: actions/checkout@v6\n"),
+            "decoy in a quoted name": (b"      - name: \"checkout\n          with:\n            persist-credentials: false\n          \"\n"
+                                       b"        uses: actions/checkout@v6\n"),
+            "bare dash step": (b"      - name: decoy\n        run: |\n" + decoy + b"      -\n        uses: actions/checkout@v6\n"),
+            "duplicate with": (b"      - uses: actions/checkout@v6\n        with:\n          persist-credentials: false\n"
+                               b"        with:\n          fetch-depth: 0\n"),
+            "comment-separated duplicate": (b"      - uses: actions/checkout@v6\n        with:\n          persist-credentials: false\n"
+                                            b"      # ends nothing\n          persist-credentials: true\n"),
+            "quoted value": (b"      - uses: actions/checkout@v6\n        with:\n          persist-credentials: \"false\"\n"),
+            "only an env: mapping": (b"      - uses: actions/checkout@v6\n        env:\n          persist-credentials: false\n"),
+            "duplicate input, last false": (b"      - uses: actions/checkout@v6\n        with:\n"
+                                            b"          persist-credentials: true\n          persist-credentials: false\n"),
+            "nested value": (b"      - uses: actions/checkout@v6\n        with:\n          persist-credentials: false\n"
+                             b"          ref:\n            x: y\n"),
+        }
+        for label, replacement in replacements.items():
+            self._assert_workflow_mutant_refused("docs-sync.yml", original.replace(step, replacement, 1),
+                                               self.test_checkout_steps_never_persist_credentials, label)
+
+    def test_docs_sync_store_job_count_refuses_hidden_duplicates(self):
+        original = (REPO / ".github/workflows/docs-sync.yml").read_bytes()
+        store = b"\n  store:\n"
+        self.assertEqual(original.count(store), 1)
+        decoy = b"    runs-on: ubuntu-latest\n    steps:\n      - run: echo decoy\n"
+        mutants = {
+            "explicit key": b"\n  ? store\n  :\n" + decoy + b"  store:\n",
+            "quoted duplicate before a comment continuation": b'\n  "store":\n' + decoy + b"  # \\\n  store:\n",
+            "anchored duplicate": b"\n  &s store:\n" + decoy + b"  store:\n",
+            "tagged duplicate": b"\n  !!str store:\n" + decoy + b"  store:\n",
+            "alias duplicate": b"\n  later: &s store\n  *s :\n" + decoy + b"  store:\n",
+        }
+        for label, replacement in mutants.items():
+            self._assert_workflow_mutant_refused("docs-sync.yml", original.replace(store, replacement, 1),
+                                               self.test_docs_sync_has_one_store_job_in_any_quoting, label)
+
+    def test_checkout_credential_guard_refuses_mutants(self):
+        setting = b"          persist-credentials: false\n"
+        for name in ("fixtures-drift.yml", "integration.yml", "macos-desktop.yml", "store-submit.yml"):
+            original = (REPO / ".github/workflows" / name).read_bytes()
+            replacements = {
+                "deleted setting": b"",
+                "true setting": b"          persist-credentials: true\n",
+                "duplicate true setting": setting + b"          persist-credentials: true\n",
+                "quoted duplicate setting": setting + b'          "persist-credentials": true\n',
+                "setting in the next step": b"      - run: echo harmless\n" + setting,
+                "continued duplicate setting": setting + b"          persist-\\\n            credentials: true\n",
+                "escaped duplicate setting": setting + b"          persist-credent\\x69als: true\n",
+                "setting under env": b"        env:\n" + setting,
+            }
+            for label, replacement in replacements.items():
+                self._assert_workflow_mutant_refused(name, original.replace(setting, replacement, 1),
+                                                   self.test_checkout_steps_never_persist_credentials,
+                                                   name + ": " + label)
+
+    def test_docs_sync_refuses_nonplain_breaks_and_jobs_after_store(self):
+        original = (REPO / ".github/workflows/docs-sync.yml").read_bytes()
+        mutants = {"job after store": original + b"  later:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo harmless\n"}
+        for separator in ("\r", "\u0085", "\u2028", "\u2029"):
+            mutants["line break " + repr(separator)] = original.replace(b"\n", separator.encode("utf-8"), 1)
+        for label, data in mutants.items():
+            self._assert_workflow_mutant_refused("docs-sync.yml", data,
+                                               self.test_docs_sync_uses_plain_line_breaks_and_store_is_last_job, label)
 
     def test_tripwire_allows_known_prose_and_shell_text(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1337,14 +1642,37 @@ class DocsSyncWorkflowTest(unittest.TestCase):
                              "  run: |\n"
                              "    echo 'a shell quote spanning\n"
                              "    several lines' # test_secret_store.py\n"
-                             "    printf '\\x1b[0m'\n")
+                             "    printf '\\x1b[0m'\n"
+                             "  name: Refuses and reuses are ordinary words\n"
+                             "      - uses: actions/checkout@v6 # v6\n"
+                             "        with: # inputs\n"
+                             "        # a comment at the with: indent\n"
+                             "          # persist-credentials stays false\n"
+                             "          persist-credentials: false # never keep the token\n"
+                             "\n"
+                             "          fetch-depth: 0\n"
+                             "      - name: Named step\n"
+                             "        id: cache\n"
+                             "        uses: actions/cache@v6\n"
+                             "        with:\n          path: x\n")
             with mock.patch(__name__ + ".REPO", root):
                 self.test_only_store_submit_names_an_environment_or_reads_a_secret()
+                self.test_checkout_steps_never_persist_credentials()
 
     def test_docs_sync_has_one_store_job_in_any_quoting(self):
-        text = (REPO / ".github/workflows/docs-sync.yml").read_text(encoding="utf-8")
-        jobs = re.findall(r"(?mi)^  [\"']?store[\"']?[ \t]*:", self._tripwire_text(text))
-        self.assertEqual(len(jobs), 1, "docs-sync.yml must have exactly one store job")
+        raw = (REPO / ".github/workflows/docs-sync.yml").read_bytes().decode("utf-8")
+        for text in self._tripwire_views(raw):
+            jobs = re.findall(r"(?m)^  [\"']?store[\"']?[ \t]*:", text)
+            self.assertEqual(len(jobs), 1, "docs-sync.yml must have exactly one store job")
+            self.assertNotRegex(text, r"(?m)^ *\?(?:[ \t]|$)", "docs-sync.yml explicit keys need security review")
+            # Every line at job depth is a plain key naming a known job, in
+            # order, so no anchor, tag, alias or quoting adds a second store.
+            body = text.split("\njobs:\n", 1)
+            self.assertEqual(len(body), 2, "docs-sync.yml has one jobs: mapping")
+            depth = [line for line in body[1].split("\n")
+                     if line.startswith("  ") and not line.startswith("   ") and not line.lstrip(" ").startswith("#")]
+            self.assertEqual(depth, ["  changelog:", "  release:", "  store:"],
+                             "docs-sync.yml jobs are changelog, release and store, as plain keys")
 
     def test_store_job_pin_refuses_guard_and_shell_mutants(self):
         path = REPO / ".github/workflows/docs-sync.yml"
@@ -1384,9 +1712,13 @@ class DocsSyncWorkflowTest(unittest.TestCase):
                 self.assertNotEqual(data, original)
                 path.write_bytes(data)
                 with mock.patch(__name__ + ".REPO", root):
-                    # Each changes inherited settings while preserving the
-                    # existing Store job byte pin, demonstrating the gap.
-                    self.test_store_job_bytes_require_security_review()
+                    # Header-only changes preserve the Store job byte pin.
+                    # Later settings now also fail the last-job invariant.
+                    if label == "settings after jobs":
+                        with self.assertRaisesRegex(AssertionError, "last job"):
+                            self.test_store_job_bytes_require_security_review()
+                    else:
+                        self.test_store_job_bytes_require_security_review()
                     with self.assertRaises(AssertionError):
                         self.test_workflow_header_bytes_require_security_review()
 

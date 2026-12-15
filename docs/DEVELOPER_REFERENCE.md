@@ -2079,20 +2079,45 @@ so the client secret stays in reviewed stdlib code.
   text (one shell step, no action, only the `GH_TOKEN` and `TAG` expressions)
   and the SHA-256 of its bytes (`STORE_JOB_SHA256`) and of the workflow header
   before `jobs:` (`WORKFLOW_HEADER_SHA256`), refusing later top-level settings
-  and aliases or merge keys in the Store job, and
+  and aliases or merge keys in the Store job. `docs-sync.yml` permits only
+  plain LF line breaks, and `store` must be its last job, with the job's byte
+  pin covering everything through EOF.
   `StoreSubmitWorkflowInvariantsTest` pins the SHA-256 of `store-submit.yml`
   (`WORKFLOW_SHA256`): changing any pin needs a security review before the pin
   is updated. A tripwire test lists the exact set of files under
   `.github/workflows` (any extension or folder) and keeps every workflow but
   `store-submit.yml` free of `secrets`, the word `environment` (except
   `runner.environment` and two step-name phrases), `MYFLAMES_STORE_`,
-  `microsoft-store` and `pull_request_target`. It parses no YAML: it joins
-  backslash-newline continuations, decodes `\x`, `\u` and `\U` escapes
-  anywhere, lowercases the text and checks every line, comments included
-  (GitHub expands expressions in them). So only `store-submit.yml`'s `store`
-  job can read the Store credential. `docs-sync.yml` has exactly one `store`
-  job in any quoting. A new workflow file is added to that set in the same
-  change.
+  `microsoft-store` and `pull_request_target` (the last is refused in every
+  workflow, including `store-submit.yml`). It parses no YAML: it checks three
+  case-folded views (uppercased, then lowercased, so the long s and dotless i
+  fold to ASCII as in a case-insensitive comparison), with line breaks
+  normalized to LF: raw text, text with backslash-newline continuations
+  joined, and joined text with `\x`, `\u` and `\U` escapes decoded
+  anywhere. Exact approved prose lines are blanked before normalization for
+  their respective word checks. Every view includes comments (GitHub expands
+  expressions in them), because joining or decoding can consume a real key's
+  first letter. Outside `store-submit.yml`, every occurrence of the word
+  `uses` must be an approved action line or the one approved prose line. A
+  line is approved by its position, case-sensitively, when it is exactly
+  `uses: <value>` with a value from `ALLOWED_USES` (optionally ending in a
+  `# vN` comment), it sits in a block step (`- uses:` itself, or under a
+  `- key:` step line whose siblings are plain block keys), and the next line
+  holding anything but spaces is a comment, a plain key or a step line no
+  deeper than the key, so no plain-scalar continuation (block or flow) can
+  extend the value. A new action, a new
+  action version or a reusable workflow needs a security review and an
+  `ALLOWED_USES` update. In all workflow files, including `store-submit.yml`,
+  every line that names `actions/checkout` is a step of one exact shape:
+  `- uses: actions/checkout@<ref>` followed only by a `with:` mapping of
+  single-line keys (no other step key, nested value, block scalar, multi-line
+  quote or duplicate key), one of which is `persist-credentials: false`;
+  comment lines are skipped. So only `store-submit.yml`'s `store` job can
+  read the Store credential. `docs-sync.yml` has exactly one `store` job in
+  any quoting, in each of the three views, no explicit (`? `) keys, and its
+  job-depth lines are exactly `changelog:`, `release:` and `store:` in that
+  order (no anchor, tag, alias or quoted key). A new
+  workflow file is added to that set in the same change.
 - **WACK job (`store-wack` in `.github/workflows/windows-desktop.yml`).** Runs
   after `installer` (which uploads `myflames-windows-x64-store`), on `push` to
   `master` and `workflow_dispatch` only (never on `pull_request`), with
@@ -3719,7 +3744,8 @@ Saved connections and their saved passwords are managed in the Connections UI
   request, while a `ValueError` (missing saved password, consent refusal or
   membership refusal) and a `ClientMissingError` (no usable `mysql` or
   `mariadb` client, `ClientAuthPluginError` included, which fails every member
-  alike) still fail it. When the
+  alike; also when a wrapping error carries it as its cause, as
+  `client_missing_error` finds it) still fail it. When the
   active member fails with
   `allow_unreachable: true` and `probe_members: true` is set, the first member
   in saved order that answered becomes the active member
