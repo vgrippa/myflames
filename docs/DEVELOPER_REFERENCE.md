@@ -14905,7 +14905,8 @@ prove the full suites (`Run Python tests`, `Check Python receipts`,
 `Run workspace suites`, `Prove complete suite coverage`,
 `Require every shard to succeed`), refuses `if:`, `continue-on-error:`,
 `defaults:` and `shell:` on their jobs other than the `suites` job's
-`if: always()`, pins the six-shard matrix, and refuses `--only`,
+`if: always()` (anywhere in the job, since YAML keys are unordered), pins the
+six-shard strategy with no `include` or `exclude`, and refuses `--only`,
 `--only-from` and any abbreviation of them in `test.yml` and `workspace.yml`;
 `scripts/run_tests_parallel.py` refuses abbreviated flags. In
 `.github/workflows/test.yml` (the `test` job, passing

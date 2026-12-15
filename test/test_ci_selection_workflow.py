@@ -464,9 +464,16 @@ class SelectionWorkflowInvariantsTest(unittest.TestCase):
         ("workspace_yml", "shard", []),
         ("workspace_yml", "suites", ["    if: always()"]),
     )
-    GATING_JOB_LINES = (
-        ("workspace_yml", "shard", "    name: suites (${{ matrix.shard }}/6)"),
-        ("workspace_yml", "shard", "        shard: [1, 2, 3, 4, 5, 6]"),
+    # Exact text each job holds once: the shard job's name and its whole
+    # six-shard strategy (no include or exclude can drop a shard).
+    GATING_JOB_BLOCKS = (
+        ("workspace_yml", "shard", "    name: suites (${{ matrix.shard }}/6)\n"),
+        ("workspace_yml", "shard",
+         "    strategy:\n"
+         "      fail-fast: false\n"
+         "      matrix:\n"
+         "        shard: [1, 2, 3, 4, 5, 6]\n"
+         "    env:\n"),
     )
 
     @staticmethod
@@ -488,14 +495,18 @@ class SelectionWorkflowInvariantsTest(unittest.TestCase):
             self.assertNotRegex(texts[attr], r"(?m)^[\"']?defaults[\"']?\s*:", attr)
         for attr, job, allowed in self.GATING_JOBS:
             body = _split_jobs(texts[attr])[job]
-            header = body.split("\n    steps:\n", 1)[0]
+            label = "%s %s" % (attr, job)
+            # Job keys sit at four spaces wherever they appear, after steps:
+            # included (YAML mappings are unordered); step keys sit deeper.
             guards = re.findall(
-                r"(?m)^ {4}[\"']?(?:if|continue-on-error|defaults)[\"']?\s*:.*$", header)
-            self.assertEqual(guards, allowed, "%s %s" % (attr, job))
-            self.assertNotRegex(body, r"(?m)^\s*[\"']?(?:shell|defaults)[\"']?\s*:", "%s %s" % (attr, job))
-        for attr, job, line in self.GATING_JOB_LINES:
-            header = _split_jobs(texts[attr])[job].split("\n    steps:\n", 1)[0]
-            self.assertIn(line, header.split("\n"), "%s %s" % (attr, job))
+                r"(?m)^ {4}[\"']?(?:if|continue-on-error|defaults)[\"']?\s*:.*$", body)
+            self.assertEqual(guards, allowed, label)
+            self.assertNotRegex(body, r"(?m)^\s*[\"']?(?:shell|defaults)[\"']?\s*:", label)
+            self.assertNotRegex(body, r"(?m)^\s*-?\s*[\"']?(?:include|exclude)[\"']?\s*:", label)
+            self.assertLessEqual(len(re.findall(r"(?m)^ {4}[\"']?strategy[\"']?\s*:", body)), 1, label)
+        for attr, job, block in self.GATING_JOB_BLOCKS:
+            body = _split_jobs(texts[attr])[job] + "\n"
+            self.assertEqual(body.count(block), 1, "%s %s: %r" % (attr, job, block))
 
     def test_shadow_mode_runs_every_python_test_and_workspace_suite(self):
         texts = {"test_yml": self.test_yml, "workspace_yml": self.workspace_yml}
@@ -545,6 +556,21 @@ class SelectionWorkflowInvariantsTest(unittest.TestCase):
             ("workspace_yml", coverage_pin, coverage_pin + "\n        continue-on-error: true"),
             ("workspace_yml", "        shard: [1, 2, 3, 4, 5, 6]", "        shard: [1]"),
             ("workspace_yml", "    needs: shard\n    if: always()", "    needs: shard\n    if: false"),
+            ("workspace_yml", "        shard: [1, 2, 3, 4, 5, 6]\n",
+             "        shard: [1, 2, 3, 4, 5, 6]\n        exclude:\n          - shard: 6\n"),
+            ("workspace_yml", "        shard: [1, 2, 3, 4, 5, 6]\n",
+             "        shard: [1, 2, 3, 4, 5, 6]\n        include:\n          - extra: 1\n"),
+        ) + tuple(
+            # Job-level guards after the last step (YAML keys are unordered).
+            (attr, body, body.rstrip("\n") + "\n" + guard)
+            for attr, job in (("test_yml", "test"), ("workspace_yml", "shard"), ("workspace_yml", "suites"))
+            for body in [_split_jobs(getattr(self, attr))[job]]
+            for guard in ("    if: false", "    continue-on-error: true")
+        ) + tuple(
+            # A second strategy after the steps would replace the pinned one.
+            (attr, body, body.rstrip("\n") + "\n    strategy:\n      matrix:\n        shard: [1]")
+            for attr, job in (("test_yml", "test"), ("workspace_yml", "shard"))
+            for body in [_split_jobs(getattr(self, attr))[job]]
         ):
             original = getattr(self, attr)
             mutant = original.replace(old, new, 1)
