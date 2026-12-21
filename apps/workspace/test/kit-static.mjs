@@ -74,7 +74,7 @@ try {
   assert.match(rowMenu, /aria-disabled="true" title="This connection is read-only"/);
   assert.ok(rowMenu.indexOf('Kill query…') < rowMenu.indexOf('Copy cell'), 'copy follows the custom action');
   assert.doesNotMatch(rowMenu, / disabled=""/, 'explained disabled actions remain keyboard focusable');
-  const appBundle = await build({ stdin: { contents: 'export * from "./Connections"; export * from "./Home"; export { normalizeLab } from "./session";',
+  const appBundle = await build({ stdin: { contents: 'export * from "./Connections"; export * from "./ConnectionsView"; export * from "./Home"; export { normalizeLab } from "./session";',
       resolveDir: path.join(here, '../src'), loader: 'tsx' }, bundle: true, platform: 'node', format: 'cjs', write: false,
     loader: { '.css': 'empty' }, external: ['react', 'react-dom'], jsx: 'automatic' });
   const appOutput = path.join(directory, 'home.cjs');

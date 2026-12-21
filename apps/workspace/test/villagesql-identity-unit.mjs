@@ -45,7 +45,7 @@ for (const vector of releaseVectors) {
 
 const { engineName } = declarations("OpsShared.tsx", ["engineName"], identity);
 const { engineLabel } = declarations("PerfShared.tsx", ["engineLabel"], identity);
-const { testedServer } = declarations("Connections.tsx", ["testedServer"], identity);
+const { testedServer } = declarations("ConnectionsView.tsx", ["testedServer"], identity);
 const { memberEngine } = declarations("ClusterTopology.tsx", ["memberEngine"], { engineName });
 const { documentationLink } = declarations("Config.tsx", ["DOC_HOSTS", "documentationLink"]);
 const { readinessLine, factsOf } = declarations("readiness.tsx", ["readinessLine", "factsOf"], identity);
