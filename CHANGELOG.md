@@ -9,7 +9,7 @@ This file lists the changes merged since the last release. Add an entry under [U
 ### New features
 
 - Home > **Connections** has a right-click menu on every topology, database, server and SSH connection in List, Grid and Stack (also with Shift+F10 or the menu key): the item's key facts, then its actions, with **Show details** last. A single click only selects; a double click still uses the connection.
-- Adds right-click menus (also with Shift+F10 or the menu key) to **Locks** and plan chart operators (**Visual Explain**, **Flame graph**, **Execution tree**, **Bar chart**). Right-clicking selected text keeps the browser's **Copy** menu.
+- Adds right-click menus (also with Shift+F10 or the menu key) to **Locks**, plan chart operators (**Visual Explain**, **Flame graph**, **Execution tree**, **Bar chart**) and **Users and roles**. Right-clicking selected text keeps the browser's **Copy** menu.
 
 ### Improvements
 
