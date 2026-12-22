@@ -50,7 +50,7 @@ type TileProps = {
   children?: ReactNode;
 };
 
-/** One saved connection. Click or Space/Enter selects (the inspector opens); double click uses or opens it. */
+/** One saved connection. Click or Space/Enter selects; double click uses or opens it; right click (ConnectionsHub) shows its menu. */
 export function Tile({ item, role, icon, name, target, label, selected, inUse, inUseLabel = "In use", memberInUse, related, lead, onSelect, onOpen, children }: TileProps) {
   return (
     <button

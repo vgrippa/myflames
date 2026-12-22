@@ -1,4 +1,4 @@
-// Connections area wiring (ConnectionsHub.tsx, Connections.tsx, ConnectionsGrid.tsx,
+// Connections area wiring (ConnectionsHub.tsx, ConnectionsView.tsx, ConnectionsGrid.tsx,
 // ConnectionsStack.tsx): Grid is the default view, a stored "map" opens Grid, and
 // the view choice is remembered; Grid and List offer "All connections" while Stack
 // shows one topology at a time and never offers "All connections"; the last scope
@@ -6,19 +6,22 @@
 // it; linked SSH hosts fold behind a toggle in Grid, show while searched, and
 // unfold when selected from the inspector; cluster suggestions appear above Grid
 // and Stack; Cluster actions buttons appear only for cluster kinds and open the
-// Topology place on its Cluster actions tab; List keeps the four areas in order;
-// selecting a tile opens the inspector; deleting an SSH connection confirms first;
+// Topology place on its Cluster actions tab; List shows one area at a time;
+// a click only selects, double click uses, right click shows the item menu
+// (Escape, Shift+F10, Show details opens the inspector); deleting an SSH connection confirms first;
 // a failed server-connection read says so with Retry; the topology editor lists
 // database and SSH connections apart and sends ssh_ids.
 // Saved metadata only: no database or SSH session is opened until an explicit action.
 // Run after npm run build: node test/connections-hub.mjs
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
-import { fileURLToPath } from "node:url";
+import path from "node:path";
+import os from "node:os";
 import { layoutMatrix } from "./chrome-helpers.mjs";
+import { showHomeList } from "./connection-helpers.mjs";
 import { open, pause } from "./perf-harness.mjs";
 
-const RMUICN_SHOTS_DIR = fileURLToPath(new URL("../../../local/rel371/shots-rmuicn", import.meta.url));
+const RMUICN_SHOTS_DIR = path.join(os.tmpdir(), "myflames-connections-hub-shots");
 
 const clickAddMenu = async (page, label) => {
   await page.locator(".connections-add button").click();
@@ -26,8 +29,18 @@ const clickAddMenu = async (page, label) => {
   await page.locator(`.popover[role="menu"][aria-label="Add"] button[role="menuitem"] ::-p-text(${label})`).click();
 };
 
+// A click only selects; right click > Show details opens the side panel (the inspector).
+const MENU = '.context-menu.has-facts[role="menu"]';
+const showDetails = async (page, sel) => {
+  await page.locator(sel).click({ button: "right" });
+  await page.waitForSelector(MENU, { visible: true });
+  await page.locator(`${MENU} [role="menuitem"] ::-p-text(Show details)`).click();
+  await page.waitForFunction((m) => !document.querySelector(m), {}, MENU);
+  await page.waitForSelector(".connections-inspector");
+};
+
 const selectServerFromGrid = async (page, dbId, expectedName) => {
-  await page.locator(`.connections .cgrid [data-ckey='database:${dbId}']`).click();
+  await showDetails(page, `.connections .cgrid [data-ckey='database:${dbId}']`);
   await page.waitForFunction((n) => {
     const el = document.querySelector(".connections-inspector");
     return el?.getAttribute("data-kind") === "database" && (el.querySelector(".conn-inspector-name")?.textContent || "").includes(n);
@@ -194,12 +207,51 @@ try {
   await page.locator(`${prodGroupSel} .cgrid-empty button ::-p-text(Clear search)`).click();
   await page.waitForFunction(() => document.querySelectorAll(".connections .cgrid [data-ckey^='database:']").length === 2);
 
-  // 4. Selecting a tile shows the inspector beside Grid, which stays.
+  // 4a. A click only selects: the side panel stays closed.
+  const db1 = `.connections .cgrid [data-ckey='database:${profileIds[0]}']`;
+  await page.locator(db1).click();
+  await page.waitForFunction((sel) => document.querySelector(sel)?.getAttribute("aria-pressed") === "true", {}, db1);
+  await pause(150);
+  assert.equal(await page.$(".connections-inspector"), null, "a click selects without opening the side panel");
+  // Right click: one menu with the item's key facts, then its actions, Show details last.
+  await page.locator(db1).click({ button: "right" });
+  await page.waitForSelector(MENU, { visible: true });
+  const menuFacts = await page.$eval(`${MENU} .context-menu-header`, (e) => [...e.children].map((c) => c.textContent.trim()));
+  assert.deepEqual(menuFacts, ["Conn 1", "dba@db1.example:3306", "Database connection, Production", "Topology: Prod", "SSH: Bastion"], "the menu header lists the key facts");
+  const menuItems = await page.$$eval(`${MENU} [role="menuitem"]`, (els) => els.map((e) => e.textContent.trim()));
+  assert.deepEqual(menuItems, ["Use", "Edit…", "Remove link…", "Show in Stack", "Copy address", "Delete…", "Show details"]);
+  assert.equal(await page.$eval(MENU, (e) => e.getAttribute("aria-label")), "Database connection Conn 1 actions");
+  // Escape closes the menu (nothing else) and focus returns to the tile.
+  await page.keyboard.press("Escape");
+  await page.waitForFunction((m) => !document.querySelector(m), {}, MENU);
+  await page.waitForFunction((sel) => document.activeElement === document.querySelector(sel), {}, db1);
+  assert.equal(await page.$(".connections-inspector"), null, "Escape closes only the menu");
+  // Shift+F10 on the focused tile opens the same menu; Show details opens the side panel.
+  await page.keyboard.down("Shift");
+  await page.keyboard.press("F10");
+  await page.keyboard.up("Shift");
+  await page.waitForSelector(MENU, { visible: true });
+  await page.locator(`${MENU} [role="menuitem"] ::-p-text(Show details)`).click();
+  await page.waitForSelector('.connections-inspector[data-kind="database"]');
+  // While the side panel is open it follows the selection.
+  await page.locator(".connections .cgrid [data-ckey='topology:Prod']").click();
+  await page.waitForSelector('.connections-inspector[data-kind="topology"]');
+  // A topology header's menu offers the topology's actions.
+  await page.locator(".connections .cgrid [data-ckey='topology:Prod']").click({ button: "right" });
+  await page.waitForSelector(MENU, { visible: true });
+  assert.deepEqual(await page.$$eval(`${MENU} [role="menuitem"]`, (els) => els.map((e) => e.textContent.trim())),
+    ["Use topology", "Open Topology place", "Show in Stack", "Edit topology…", "Delete topology…", "Show details"]);
+  await page.keyboard.press("Escape");
+  await page.waitForFunction((m) => !document.querySelector(m), {}, MENU);
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".connections-inspector"));
+
+  // 4. Show details on a tile shows the inspector beside Grid, which stays.
   if (!(await page.$(`${prodGroupSel} [data-ckey='ssh:ssh-1']`))) {
     await page.locator(`${prodGroupSel} button.cgrid-ssh-fold`).click();
     await page.waitForSelector(`${prodGroupSel} [data-ckey='ssh:ssh-1']`);
   }
-  await page.locator(".connections .cgrid [data-ckey='ssh:ssh-1']").click();
+  await showDetails(page, ".connections .cgrid [data-ckey='ssh:ssh-1']");
   await page.waitForSelector(".conn-inspector-actions");
   assert.ok(await page.$(".connections .cgrid"), "Grid stays beside the inspector");
 
@@ -219,7 +271,7 @@ try {
     await page.locator(`${prodGroupSel} button.cgrid-ssh-fold`).click();
   }
   await page.waitForSelector(".connections .cgrid [data-ckey='ssh:ssh-1']");
-  await page.locator(".connections .cgrid [data-ckey='ssh:ssh-1']").click();
+  await showDetails(page, ".connections .cgrid [data-ckey='ssh:ssh-1']");
   await page.waitForSelector(".conn-inspector-actions");
 
   // 5. Deleting an SSH connection asks first and sends nothing until confirmed.
@@ -237,7 +289,7 @@ try {
   assert.deepEqual(calls.delete.map((b) => b.id), ["ssh-1"]);
 
   // The next confirmation does not show the previous result.
-  await page.locator(".connections .cgrid [data-ckey='ssh:ssh-1']").click();
+  await showDetails(page, ".connections .cgrid [data-ckey='ssh:ssh-1']");
   await page.locator(".conn-inspector-actions button ::-p-text(Delete…)").click();
   await page.waitForSelector("dialog.confirm-sheet[open]");
   assert.doesNotMatch(await page.$eval("dialog.confirm-sheet", (e) => e.textContent), /deleted\./, "a fresh confirmation carries no old notice");
@@ -245,20 +297,43 @@ try {
   await page.waitForFunction(() => !document.querySelector("dialog.confirm-sheet[open]"));
 
   // 6. List: scope starts at All connections, the four areas in order, remembered across a reload.
-  await page.locator('.connections-view-switch button[data-value="list"]').click();
-  await page.waitForSelector("#connections-table");
+  await showHomeList(page, "databases");
   assert.equal(await page.evaluate(() => localStorage.getItem("myflames.connections.view")), "list");
   assert.deepEqual(await options(), ["All connections", "Lab", "Prod", "Not in a topology"]);
   assert.equal(await page.$eval(".connections-filter select", (e) => e.value), "all");
-  const order = await page.$$eval(".connections .view-main section[aria-label], .connections .view-main #connections-table", (els) => els
-    .map((e) => e.getAttribute("aria-label")));
-  assert.deepEqual(order, ["Topologies", "Server connections", "Connections table", "SSH connections"]);
+  const chooseList = (kind) => showHomeList(page, kind);
+  assert.deepEqual(await page.$$eval('[aria-label="Connection lists"] button', (els) => els.map((e) => e.textContent.trim())), ["Topologies (2)", "Servers (1)", "Databases (4)", "SSH (4)"]);
+  assert.equal(await page.$('[aria-label="Server connections table"]'), null);
+  assert.equal(await page.$('[data-testid="home-group-connections"]'), null);
   assert.ok(await page.$$eval(".connections h3", (els) => els.some((e) => e.textContent.trim() === "Database connections")));
   assert.equal(await page.$$eval("#connections-table tbody [data-row-key]", (r) => r.filter((e) => e.dataset.rowKey !== "active").length), 4);
   // RL1: the count is the saved database connections; while the unsaved connection in use has a row, the count names it apart.
   const dbCount = () => page.$eval(".connections-table-toolbar .connections-count", (e) => e.textContent);
   assert.equal(await page.$$eval('#connections-table tbody [data-row-key="active"]', (r) => r.length), 1, "the unsaved connection in use has its row");
   assert.equal(await dbCount(), "4 connections · 1 not saved", "saved database connections, plus the unsaved row shown");
+  // Search can offer the only other list with a match.
+  await page.type('.connections-filter input[type="search"]', "spare.example");
+  await page.locator('.connections .view-main button ::-p-text(Show SSH)').click();
+  await page.waitForSelector('[aria-label="SSH connections table"] [data-row-key="ssh-2"]');
+  await page.click('.connections-filter input[type="search"]', { count: 3 });
+  await page.keyboard.press("Backspace");
+  await page.reload({ waitUntil: "networkidle0" });
+  await page.waitForSelector('[aria-label="SSH connections table"]');
+  assert.equal(await page.evaluate(() => localStorage.getItem("myflames.connections.list")), "ssh");
+  await page.screenshot({ path: path.join(os.tmpdir(), "connections-list-1440.png") });
+  await page.setViewport({ width: 720, height: 900 });
+  await page.screenshot({ path: path.join(os.tmpdir(), "connections-list-720.png") });
+  await page.setViewport({ width: 1440, height: 900 });
+  await chooseList("servers");
+  await page.locator(`[aria-label="Server connections table"] tbody [data-row-key="${profileIds[0]}"]`).click({ button: "right" });
+  await page.waitForSelector(MENU, { visible: true });
+  assert.ok(await page.$(`${MENU} .context-menu-header`));
+  await page.keyboard.press("Escape");
+  await chooseList("databases");
+  await page.locator(`#connections-table tbody [data-row-key="${profileIds[0]}"]`).click({ button: "right" });
+  await page.waitForSelector(MENU, { visible: true });
+  assert.ok(await page.$(`${MENU} .context-menu-header`));
+  await page.keyboard.press("Escape");
   // FX-D item 6: at 1440 px every column of the Database connections table stays and the table fits its frame (no sideways scroll).
   if (await page.$(".conn-inspector-actions")) {
     await page.focus("#connections-table");
@@ -279,18 +354,21 @@ try {
   await page.waitForFunction(() => !!document.querySelector('#connections-table tbody [data-row-key="active"]'));
   // N1: in the List a server connection shown through one side keeps both names.
   await page.type('.connections-filter input[type="search"]', "bastion");
+  await chooseList("servers");
   await page.waitForFunction(() => document.querySelectorAll('[aria-label="Server connections table"] tbody [data-row-key]').length === 1);
   const serverRow = await page.$eval('[aria-label="Server connections table"] tbody [data-row-key]', (e) => e.textContent);
   assert.ok(serverRow.includes("Conn 1") && serverRow.includes("Bastion") && !/Deleted/.test(serverRow), "list row names both sides");
   await page.click('.connections-filter input[type="search"]', { count: 3 });
   await page.keyboard.press("Backspace");
+  await chooseList("databases");
   await page.waitForFunction(() => document.querySelectorAll("#connections-table tbody [data-row-key]:not([data-row-key=active])").length === 4);
   // The List's scope and search narrow the Topologies list, the database table and the SSH table.
   await pick("Lab");
   await page.waitForFunction(() => document.querySelectorAll("#connections-table tbody [data-row-key]").length === 1);
-  assert.equal(await page.$$eval(".group-connection-row", (r) => r.length), 1);
+
+  await chooseList("databases");
   assert.match(await page.$eval(".connections-table-toolbar .connections-count", (e) => e.textContent), /^1 connection$/, "M is the Lab scope total");
-  assert.equal(await page.$$eval('[aria-label="SSH connections table"] tbody [data-row-key]', (r) => r.length), 1);
+
   await page.type('.connections-filter input[type="search"]', "nothing-here");
   await page.waitForFunction(() => document.querySelector(".connections-table-toolbar + * .empty-small, #connections-table .empty-small"));
   assert.match(await page.$eval("#connections-table .empty-small", (e) => e.textContent), /No matches\./);
@@ -300,49 +378,149 @@ try {
   await pick("All connections");
   await page.waitForFunction(() => document.querySelectorAll("#connections-table tbody [data-row-key]:not([data-row-key=active])").length === 4);
 
-  // A Topologies row selects (click), shows the inspector, and Escape returns focus to the row.
+  await chooseList("topologies");
+  // A Topologies row selects on click without opening the side panel; right click shows its menu,
+  // Escape closes it and focus returns to the row; Show details opens the inspector.
   await page.locator('[data-group="Prod"] .group-connection-name').click();
+  await page.waitForFunction(() => document.querySelector('[data-group="Prod"]')?.classList.contains("is-selected"));
+  await pause(150);
+  assert.equal(await page.$(".conn-inspector-actions"), null, "a List row click only selects");
+  await page.locator('[data-group="Prod"] .group-connection-name').click({ button: "right" });
+  await page.waitForSelector(MENU, { visible: true });
+  assert.ok((await page.$eval(`${MENU} .context-menu-header`, (e) => e.textContent)).startsWith("Prod"), "the menu header names the topology");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction((m) => !document.querySelector(m), {}, MENU);
+  await page.waitForFunction(() => document.activeElement?.getAttribute("data-group") === "Prod");
+  await showDetails(page, '[data-group="Prod"] .group-connection-name');
   await page.waitForSelector(".conn-inspector-actions");
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => !document.querySelector(".conn-inspector-actions"));
   await page.waitForFunction(() => document.activeElement?.getAttribute("data-group") === "Prod");
-  // Enter on a focused row selects it too; "Show inspector" with a selection never opens the Add form.
+  // Enter on a focused row selects it too (no side panel); Shift+F10 opens its menu; "Show inspector" never opens the Add form.
   await page.focus('[data-group="Lab"]');
   await page.keyboard.press("Enter");
-  await page.waitForSelector(".conn-inspector-actions");
-  assert.equal(await page.$("#connection-form-title"), null);
+  await page.waitForFunction(() => document.querySelector('[data-group="Lab"]')?.classList.contains("is-selected"));
+  assert.equal(await page.$(".conn-inspector-actions"), null);
+  await page.keyboard.down("Shift");
+  await page.keyboard.press("F10");
+  await page.keyboard.up("Shift");
+  await page.waitForSelector(MENU, { visible: true });
   await page.keyboard.press("Escape");
-  await page.waitForFunction(() => !document.querySelector(".conn-inspector-actions"));
+  await page.waitForFunction((m) => !document.querySelector(m), {}, MENU);
+  assert.equal(await page.$("#connection-form-title"), null);
+  await chooseList("ssh");
+  // A List table row (DataTable rowContextMenu): the same facts and actions above Copy cell.
+  await page.locator('[aria-label="SSH connections table"] tbody [data-row-key="ssh-3"]').click({ button: "right" });
+  await page.waitForSelector(MENU, { visible: true });
+  assert.ok((await page.$eval(`${MENU} .context-menu-header`, (e) => e.textContent)).startsWith("Lab host"));
+  assert.deepEqual(await page.$$eval(`${MENU} [role="menuitem"]`, (els) => els.map((e) => e.textContent.trim())),
+    ["Edit…", "Open in File transfer", "Show in Stack", "Copy address", "Delete…", "Show details", "Copy cell"]);
+  await page.keyboard.press("Escape");
+  await page.waitForFunction((m) => !document.querySelector(m), {}, MENU);
 
   // 7. A failed server-connection read (the reload reads again) says so, and Retry reads again.
   linksFail = true;
   await page.reload({ waitUntil: "networkidle0" });
-  await page.waitForSelector("#connections-table");
+  await page.waitForSelector('[aria-label="SSH connections table"]');
+  assert.equal(await page.evaluate(() => localStorage.getItem("myflames.connections.list")), "ssh");
   await page.waitForSelector('[data-testid="connections-read-error"]');
   assert.match(await page.$eval('[data-testid="connections-read-error"]', (e) => e.textContent), /Server connections could not be read\./);
   const before = calls.links;
   linksFail = false;
+  // DataTable closes its row context menu when its row leaves the current rows
+  // and moves focus to a surviving row instead of leaving the menu open on Copy cell.
+  let heldSshReq = null;
+  sshListHold = (req) => { heldSshReq = req; };
   await page.locator('[data-testid="connections-read-error"] button ::-p-text(Retry)').click();
+  for (let i = 0; i < 60 && !heldSshReq; i += 1) await pause(25);
+  assert.ok(heldSshReq, "Retry started an SSH connections reload");
+  await page.locator('[aria-label="SSH connections table"] tbody [data-row-key="ssh-2"]').click({ button: "right" });
+  await page.waitForSelector(MENU, { visible: true });
+  await page.waitForFunction((m) => !!document.activeElement?.closest(m), {}, MENU);
+  const ssh2Idx = ssh.findIndex((c) => c.id === "ssh-2");
+  assert.ok(ssh2Idx >= 0, "ssh-2 is in the list before reload");
+  const expectedAfterDrop = ssh.length - 1;
+  const [removedSsh] = ssh.splice(ssh2Idx, 1);
+  await heldSshReq.respond({ status: 200, contentType: "application/json", body: JSON.stringify({ connections: ssh, known_hosts_file: "" }) });
+  await page.waitForFunction((m) => !document.querySelector(m), {}, MENU);
+  await page.waitForFunction((n) => document.querySelectorAll('[aria-label="SSH connections table"] tbody [data-row-key]').length === n, {}, expectedAfterDrop);
+  const survivingFocus = await page.evaluate(() => document.activeElement?.closest('[aria-label="SSH connections table"] tbody tr[data-row-key]')?.getAttribute("data-row-key") || null);
+  assert.ok(survivingFocus && survivingFocus !== "ssh-2", `focus moved to a surviving SSH row, got ${survivingFocus}`);
+  ssh.splice(ssh2Idx, 0, removedSsh);
   await page.waitForFunction(() => !document.querySelector('[data-testid="connections-read-error"]'));
   assert.ok(calls.links > before);
 
+  await chooseList("databases");
+  // Navigation menu actions ("Open Topology place" and "Open in File transfer")
+  // follow the inspector's busy rules while a profile save is in flight.
+  await page.locator(`#connections-table tbody [data-row-key="${profileIds[1]}"]`).click({ button: "right" });
+  await page.waitForSelector(MENU, { visible: true });
+  const editItem = (await page.$$(`${MENU} [role="menuitem"]`))[1];
+  assert.equal(await editItem.evaluate((el) => el.textContent), "Edit…");
+  await editItem.click();
+  await page.waitForSelector("#connection-form-title");
+  let heldSaveReq = null;
+  profileSaveHold = (req) => { heldSaveReq = req; };
+  await page.locator(".connection-panel button ::-p-text(Save connection)").click();
+  for (let i = 0; i < 60 && !heldSaveReq; i += 1) await pause(25);
+  assert.ok(heldSaveReq, "Save connection request is in flight");
+  // Return to the list while the save is still running (busy stays true).
+  await page.locator(".connections .detail-back").click();
+  await page.waitForFunction(() => !document.querySelector("#connection-form-title"));
+  await chooseList("topologies");
+  await page.locator('[data-group="Prod"] .group-connection-name').click({ button: "right" });
+  await page.waitForSelector(MENU, { visible: true });
+  const openTopoBusy = await page.$$eval(`${MENU} [role="menuitem"]`, (els) => els.find((e) => e.textContent.trim() === "Open Topology place")?.disabled ?? null);
+  assert.equal(openTopoBusy, true, "Open Topology place is disabled while busy");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction((m) => !document.querySelector(m), {}, MENU);
+  await chooseList("ssh");
+  await page.locator('[aria-label="SSH connections table"] tbody [data-row-key="ssh-3"]').click({ button: "right" });
+  await page.waitForSelector(MENU, { visible: true });
+  const openFilesBusy = await page.$$eval(`${MENU} [role="menuitem"]`, (els) => els.find((e) => e.textContent.trim() === "Open in File transfer")?.disabled ?? null);
+  assert.equal(openFilesBusy, true, "Open in File transfer is disabled while busy");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction((m) => !document.querySelector(m), {}, MENU);
+  await heldSaveReq.continue();
+  await page.waitForFunction(() => !document.querySelector(".connections-add button:disabled"));
+  await chooseList("topologies");
+  await page.locator('[data-group="Prod"] .group-connection-name').click({ button: "right" });
+  await page.waitForSelector(MENU, { visible: true });
+  assert.equal(await page.$$eval(`${MENU} [role="menuitem"]`, (els) => els.find((e) => e.textContent.trim() === "Open Topology place")?.disabled ?? null), false, "Open Topology place re-enables once idle");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction((m) => !document.querySelector(m), {}, MENU);
+  await chooseList("ssh");
+  await page.locator('[aria-label="SSH connections table"] tbody [data-row-key="ssh-3"]').click({ button: "right" });
+  await page.waitForSelector(MENU, { visible: true });
+  assert.equal(await page.$$eval(`${MENU} [role="menuitem"]`, (els) => els.find((e) => e.textContent.trim() === "Open in File transfer")?.disabled ?? null), false, "Open in File transfer re-enables once idle");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction((m) => !document.querySelector(m), {}, MENU);
+
   // Z6 F1: one denominator. In List under Lab (1 database, 1 SSH, no server connection) every area counts inside the scope.
   await pick("Lab");
-  await page.waitForFunction(() => document.querySelectorAll("#connections-table tbody [data-row-key]").length === 1);
+  await chooseList("servers");
   const areaCount = (label) => page.$eval(`section[aria-label="${label}"] .connections-section-count, section[aria-label="${label}"] .connections-count`, (e) => e.textContent.trim());
   assert.equal(await areaCount("Server connections"), "0 connections", "no 'of M' against the global total");
+  await chooseList("ssh");
   assert.equal(await areaCount("SSH connections"), "1 connection");
+  await chooseList("topologies");
   assert.equal(await areaCount("Topologies"), "1");
+  await chooseList("databases");
   assert.match(await page.$eval(".connections-table-toolbar .connections-count", (e) => e.textContent), /^1 connection$/, "databases: scope total, not 1 of 4");
+  await chooseList("servers");
   assert.match(await page.$eval('section[aria-label="Server connections"] .connections-section-empty', (e) => e.textContent), /Nothing in this topology matches\./, "an empty scope says so, not 'No server connections yet'");
 
   // Z6 F5: only the search hides an item of the scope: keep the scope, clear the search.
   await pick("Prod");
+  await chooseList("databases");
   await page.type('.connections-filter input[type="search"]', "Conn 1");
   await page.waitForFunction(() => document.querySelectorAll("#connections-table tbody [data-row-key]").length === 1);
-  await page.locator('[data-group="Prod"] .group-connection-name').click();
+  await chooseList("topologies");
+  await showDetails(page, '[data-group="Prod"] .group-connection-name');
   await page.waitForSelector(".conn-inspector-actions");
   await page.locator(".conn-inspector-rel-button ::-p-text(Conn 2)").click();
+  await page.waitForSelector(`#connections-table tbody [data-row-key="${profileIds[1]}"]`);
+  assert.equal(await page.evaluate(() => localStorage.getItem("myflames.connections.list")), "databases");
   await page.waitForFunction(() => document.querySelector('.connections-filter input[type="search"]').value === "");
   assert.equal(await page.$eval(".connections-filter select", (e) => e.selectedOptions[0].textContent.startsWith("Prod")), true, "the scope stays");
   assert.equal(await page.$eval('[data-testid="connections-scope-note"]', (e) => e.textContent), "Search cleared to show Conn 2.");
@@ -389,6 +567,7 @@ try {
   await page.keyboard.press("Escape");
   await page.setCacheEnabled(true);
   await page.locator('.connections-view-switch button[data-value="list"]').click();
+  await chooseList("topologies");
   await page.waitForSelector('[data-group="Prod"]');
 
   // 8. The topology editor: two lists with their own headings; ssh_ids are sent.
@@ -405,6 +584,17 @@ try {
   assert.equal(calls.groupSave.length, 1);
   assert.deepEqual([...calls.groupSave[0].ssh_ids].sort(), ["ssh-1", "ssh-2"]);
   assert.equal(calls.groupSave[0].profile_ids.length, 2, "a topology still sends its database connections");
+
+  // Double click on a database tile uses it (its tile shows In use); no side panel opens.
+  await page.locator('.connections-view-switch button[data-value="grid"]').click();
+  await page.waitForSelector(".connections .cgrid");
+  await pick("All connections");
+  const db3 = `.connections .cgrid [data-ckey='database:${profileIds[2]}']`;
+  await page.waitForSelector(db3);
+  await page.locator(db3).click({ count: 2 });
+  await page.waitForFunction(() => document.body.textContent.includes('Using "Conn 3" in the Query editor and Server.'));
+  await page.waitForFunction((sel) => document.querySelector(sel)?.classList.contains("is-in-use"), {}, db3);
+  assert.equal(await page.$(".connections-inspector"), null, "double click opens no side panel");
 
   assert.deepEqual(h.errors, []);
   console.log("Connections hub base checks passed.");
@@ -582,7 +772,7 @@ try {
     "Grid header shows Cluster actions button for InnoDB Cluster",
   );
   // Topology inspector shows kind, member roles, Last read, and Router host vs SSH host.
-  await page.locator(".connections .cgrid [data-ckey='topology:ProdIC']").click();
+  await showDetails(page, ".connections .cgrid [data-ckey='topology:ProdIC']");
   await page.waitForSelector('[data-testid="conn-inspector-topology-kind"]');
   assert.equal(await page.$eval('[data-testid="conn-inspector-topology-kind"]', (e) => e.textContent.trim()), "InnoDB Cluster · prod");
   assert.equal(await page.$eval('[data-testid="conn-inspector-topology-kind"] bdi', (e) => e.textContent.trim()), "prod", "Topology inspector wraps cluster name in <bdi>");
@@ -590,10 +780,10 @@ try {
   assert.ok(icInspectorText.includes("Router host") && icInspectorText.includes("SSH host"), `Topology inspector SSH labels: ${icInspectorText}`);
   assert.ok(icInspectorText.includes("primary") && icInspectorText.includes("secondary") && icInspectorText.includes("Last read"), `Topology inspector roles: ${icInspectorText}`);
   // SSH inspector shows Role in topology.
-  await page.locator(".connections .cgrid [data-ckey='ssh:ssh-rtr']").click();
+  await showDetails(page, ".connections .cgrid [data-ckey='ssh:ssh-rtr']");
   await page.waitForFunction(() => document.querySelector(".conn-inspector-name")?.textContent.trim() === "Router Box");
   assert.equal(await page.$eval('[data-testid="conn-inspector-ssh-role"]', (e) => e.textContent.trim()), "Router host");
-  await page.locator(".connections .cgrid [data-ckey='ssh:ssh-ops']").click();
+  await showDetails(page, ".connections .cgrid [data-ckey='ssh:ssh-ops']");
   await page.waitForFunction(() => document.querySelector(".conn-inspector-name")?.textContent.trim() === "Ops Box");
   assert.equal(await page.$eval('[data-testid="conn-inspector-ssh-role"]', (e) => e.textContent.trim()), "SSH host");
 
@@ -625,7 +815,7 @@ try {
   assert.equal(await page.$(`${galeraGroupSel} [data-ckey="ssh:ssh-g1"]`), null, "linked SSH host 1 is folded");
   assert.equal(await page.$(`${galeraGroupSel} [data-ckey="ssh:ssh-g2"]`), null, "linked SSH host 2 is folded");
   // Selecting an unlinked SSH tile keeps the group's linked hosts folded.
-  await page.locator(`${galeraGroupSel} [data-ckey="ssh:ssh-g-ops"]`).click();
+  await showDetails(page, `${galeraGroupSel} [data-ckey="ssh:ssh-g-ops"]`);
   await page.waitForFunction(() => document.querySelector(".conn-inspector-name")?.textContent.trim() === "Galera Jump");
   assert.equal(await page.$eval(`${galeraGroupSel} button.cgrid-ssh-fold`, (b) => b.textContent.trim()), "Show 2 linked hosts", "selecting unlinked SSH tile keeps linked hosts folded");
   assert.equal(await page.$eval(`${galeraGroupSel} button.cgrid-ssh-fold`, (b) => b.getAttribute("aria-expanded")), "false");
@@ -647,17 +837,17 @@ try {
   await page.locator('.connections .cgrid button[aria-label="Show ShopGalera as a stack"]').click();
   await page.waitForSelector(`.connections .cstack [data-ckey='server:${cIds.g1}']`);
   assert.ok(await page.$('.connections .cstack .cstack-banner [data-action="topology-cluster-actions"]'), "Stack banner shows Cluster actions button for Galera");
-  await page.locator(`.connections .cstack [data-ckey='server:${cIds.g1}']`).click();
+  await showDetails(page, `.connections .cstack [data-ckey='server:${cIds.g1}']`);
   await page.waitForFunction(() => document.querySelector(".conn-inspector-name")?.textContent.includes("Galera 1"));
   assert.match(await page.$eval('[data-testid="conn-inspector-galera-note"]', (e) => e.textContent), /Galera node SSH settings.*no Remote management link/);
   assert.ok(await page.$('[data-testid="conn-inspector-galera-note"] [data-action="fix-galera-link"]'), "Galera-only server offers link fix button");
   // Stale Galera node access vs linked Remote management shows warning + link to open topology.
-  await page.locator(`.connections .cstack [data-ckey='server:${cIds.g2}']`).click();
+  await showDetails(page, `.connections .cstack [data-ckey='server:${cIds.g2}']`);
   await page.waitForFunction(() => document.querySelector(".conn-inspector-name")?.textContent.includes("Galera 2"));
   assert.match(await page.$eval('[data-testid="conn-inspector-galera-note"]', (e) => e.textContent), /Cluster node operations do not use them; Remote management uses Galera Host 2/);
   assert.equal(await page.$eval('[data-testid="conn-inspector-galera-note"] [data-action="fix-galera-cluster"]', (e) => e.textContent.trim()), "Open topology ShopGalera", "H5: Open topology button has no ellipsis");
   // Both-stale (endpoint edited): never claims Remote management uses the SSH connection; offers link fix.
-  await page.locator(`.connections .cstack [data-ckey='server:${cIds.g3}']`).click();
+  await showDetails(page, `.connections .cstack [data-ckey='server:${cIds.g3}']`);
   await page.waitForFunction(() => document.querySelector(".conn-inspector-name")?.textContent.includes("Galera 3"));
   const g3Note = await page.$eval('[data-testid="conn-inspector-galera-note"]', (e) => e.textContent);
   assert.doesNotMatch(g3Note, /Remote management uses/, `Both-stale note must not claim Remote management applies: ${g3Note}`);
@@ -692,7 +882,7 @@ try {
     "Cluster actions",
     "Grid group header shows Cluster actions for Galera with an unnamed member",
   );
-  await page.locator(".connections .cgrid [data-ckey='topology:GaleraProxy']").click();
+  await showDetails(page, ".connections .cgrid [data-ckey='topology:GaleraProxy']");
   await page.waitForSelector('[data-testid="conn-inspector-topology-kind"]');
   assert.equal(await page.$eval('[data-testid="conn-inspector-topology-kind"]', (e) => e.textContent.trim()), "Kind not read yet");
   assert.equal(
@@ -713,7 +903,7 @@ try {
   assert.equal(await page.$eval(`.connections .cgrid [data-ckey='database:${cIds.r1}'] .ctile-role`, (e) => e.textContent.trim()), "Source");
   assert.equal(await page.$eval(`.connections .cgrid [data-ckey='database:${cIds.r2}'] .ctile-role`, (e) => e.textContent.trim()), "Replica");
   assert.equal(await page.$('.connections .cgrid section.cgrid-group[aria-label="Topology Repl"] [data-action="topology-cluster-actions"]'), null, "Grid hides Cluster actions for replication");
-  await page.locator(`.connections .cgrid [data-ckey='database:${cIds.r2}']`).click();
+  await showDetails(page, `.connections .cgrid [data-ckey='database:${cIds.r2}']`);
   await page.waitForFunction(() => document.querySelector(".conn-inspector-name")?.textContent.trim() === "Repl Replica");
   assert.equal(await page.$eval('[data-testid="conn-inspector-cluster"]', (e) => e.textContent.trim()), "Replication");
   assert.equal(await page.$eval('[data-testid="conn-inspector-role"]', (e) => e.textContent.trim()), "replica");
@@ -759,7 +949,7 @@ try {
   await page.waitForSelector(`.connections .cgrid [data-ckey='database:${cIds.u1}']`);
 
   // Same action from the database inspector opens the editor pre-filled too.
-  await page.locator(`.connections .cgrid [data-ckey='database:${cIds.u1}']`).click();
+  await showDetails(page, `.connections .cgrid [data-ckey='database:${cIds.u1}']`);
   await page.waitForSelector('[data-testid="conn-inspector-suggestion"]');
   assert.equal(await page.$eval('[data-testid="conn-inspector-suggestion"] bdi', (e) => e.textContent.trim()), "billing", "Inspector suggestion wraps cluster name in <bdi>");
   assert.equal(await page.$eval('[data-testid="conn-inspector-cluster"] bdi', (e) => e.textContent.trim()), "billing", "Database inspector wraps cluster name in <bdi>");
@@ -773,13 +963,13 @@ try {
   await page.waitForFunction(() => !document.querySelector("dialog.group-editor-sheet[open]"));
 
   // 9f. List view: SSH Router/SSH host pills and Server connections Galera/mismatch cues.
-  await page.locator('.connections-view-switch button[data-value="list"]').click();
-  await page.waitForSelector('[aria-label="SSH connections table"]');
+  await showHomeList(page, "ssh");
   const rtrRowText = await page.$eval('[aria-label="SSH connections table"] [data-row-key="ssh-rtr"]', (e) => e.textContent);
   const opsRowText = await page.$eval('[aria-label="SSH connections table"] [data-row-key="ssh-ops"]', (e) => e.textContent);
   assert.ok(rtrRowText.includes("Router host"), `List SSH router row: ${rtrRowText}`);
   assert.ok(opsRowText.includes("SSH host"), `List SSH non-router row: ${opsRowText}`);
   await pick2("All connections");
+  await showHomeList(page, "servers");
   await page.waitForSelector(`[aria-label="Server connections table"] [data-row-key="${cIds.g5}"]`);
   const g1RowText = await page.$eval(`[aria-label="Server connections table"] [data-row-key="${cIds.g1}"]`, (e) => e.textContent);
   const g2RowText = await page.$eval(`[aria-label="Server connections table"] [data-row-key="${cIds.g2}"]`, (e) => e.textContent);
@@ -787,6 +977,31 @@ try {
   assert.ok(g1RowText.includes("Galera node SSH"), `List Galera-only row shows pill: ${g1RowText}`);
   assert.ok(g2RowText.includes("Node access differs"), `List mismatched row shows Node access differs: ${g2RowText}`);
   assert.ok(g5RowText.includes("Needs review") && !g5RowText.includes("Address changed"), `List stale Galera-only row shows Needs review: ${g5RowText}`);
+
+  // Right-click menus match ConnectionsInspector's source checks: Galera-only
+  // records never offer Remove link and offer Link SSH instead; stale Remote
+  // management links offer both Link SSH and Remove link; linked Remote records
+  // offer Remove link only.
+  const menuLabelsOf = async (sel) => {
+    await page.locator(sel).click({ button: "right" });
+    await page.waitForSelector(MENU, { visible: true });
+    const labels = await page.$$eval(`${MENU} [role="menuitem"]`, (els) => els.map((e) => e.textContent.trim()));
+    await page.keyboard.press("Escape");
+    await page.waitForFunction((m) => !document.querySelector(m), {}, MENU);
+    return labels;
+  };
+  const g1ServerMenu = await menuLabelsOf(`[aria-label="Server connections table"] tbody [data-row-key="${cIds.g1}"]`);
+  assert.ok(g1ServerMenu.includes("Link SSH…"), `Galera-only server offers Link SSH: ${g1ServerMenu}`);
+  assert.ok(!g1ServerMenu.includes("Remove link…"), `Galera-only server omits Remove link: ${g1ServerMenu}`);
+  await showHomeList(page, "databases");
+  const g1DbMenu = await menuLabelsOf(`#connections-table tbody [data-row-key="${cIds.g1}"]`);
+  assert.ok(g1DbMenu.includes("Link SSH…"), `Galera-only database offers Link SSH: ${g1DbMenu}`);
+  assert.ok(!g1DbMenu.includes("Remove link…"), `Galera-only database omits Remove link: ${g1DbMenu}`);
+  await showHomeList(page, "servers");
+  const g2ServerMenu = await menuLabelsOf(`[aria-label="Server connections table"] tbody [data-row-key="${cIds.g2}"]`);
+  assert.ok(g2ServerMenu.includes("Remove link…") && !g2ServerMenu.includes("Link SSH…"), `Remote-linked server offers Remove link only: ${g2ServerMenu}`);
+  const g3ServerMenu = await menuLabelsOf(`[aria-label="Server connections table"] tbody [data-row-key="${cIds.g3}"]`);
+  assert.ok(g3ServerMenu.includes("Link SSH…") && g3ServerMenu.includes("Remove link…"), `Stale Remote server offers both Link SSH and Remove link: ${g3ServerMenu}`);
 
   // 9g. Out-of-order / superseded remoteAccessList reply is aborted and never overwrites newer state.
   let firstReq = null;
@@ -811,6 +1026,7 @@ try {
     };
   };
   const saveQuickProfile = async (name, host) => {
+    await showHomeList(page, "databases");
     await page.locator(".connections button ::-p-text(Add connection)").click();
     await page.waitForSelector("#connection-form-title");
     await page.waitForFunction(() => document.activeElement?.closest(".connection-fields label.field")?.textContent.startsWith("Connection name"));
@@ -829,6 +1045,7 @@ try {
     await saveQuickProfile("Race check 2", "race2.example");
   }
   assert.ok(listCalls >= 2, "a newer remoteAccessList request superseded the first");
+  await showHomeList(page, "servers");
   await page.waitForFunction(
     (id) => {
       const row = document.querySelector(`[aria-label="Server connections table"] [data-row-key="${id}"]`);
@@ -858,7 +1075,7 @@ try {
 // 10. Connections area remote management actions (ServerInspector, TopologyInspector
 // Cluster actions navigation to the Topology place, RemoteSettings revision refresh
 // after Check, metadata-only no-request-on-open, and 1440/720 light/dark layout
-// screenshots under local/rel371/shots-rmuicn/).
+// screenshots under the temporary directory).
 const remoteSeed = `from myflames.workspace_store import WorkspaceStore
 import json, sys
 s = WorkspaceStore(sys.argv[1]); ids = {}
@@ -1179,7 +1396,7 @@ const remoteExtra = {
 
 // Select a server connection via Stack's HostPlate and wait for its inspector.
 const selectServer3 = async (page, id, name) => {
-  await page.locator(`.connections .cstack [data-ckey='server:${id}']`).click();
+  await showDetails(page, `.connections .cstack [data-ckey='server:${id}']`);
   await page.waitForFunction((n) => (document.querySelector(".connections-inspector")?.textContent || "").includes(n), {}, name);
   await page.waitForSelector('[data-testid="conn-inspector-service-actions"]');
 };
@@ -1203,7 +1420,7 @@ try {
   // 10a. Metadata-only on open and selection: select topologies and servers, assert zero check/plan/run/connect calls.
   await pick3("GaleraProd");
   await page.waitForSelector(".connections .cgrid [data-ckey='topology:GaleraProd']");
-  await page.locator(".connections .cgrid [data-ckey='topology:GaleraProd']").click();
+  await showDetails(page, ".connections .cgrid [data-ckey='topology:GaleraProd']");
   await page.waitForSelector('[data-testid="conn-inspector-cluster-actions"]');
   await selectServerFromGrid(page, rIds.g1, "Galera 1");
   await page.waitForSelector('[data-testid="conn-inspector-service-actions"]');
@@ -1349,7 +1566,7 @@ try {
   const runsBefore10d = rCalls.run.length;
   const connectsBefore10d = rCalls.connect.length;
 
-  await page.locator(".connections .cgrid [data-ckey='topology:GaleraProd']").click();
+  await showDetails(page, ".connections .cgrid [data-ckey='topology:GaleraProd']");
   await page.waitForSelector('[data-testid="conn-inspector-cluster-actions"]');
   assert.equal(await page.$(".connections-inspector .review-actions"), null, "TopologyInspector lists no inline command buttons");
   assert.equal(await page.$(".connections-inspector [data-member-actions]"), null, "TopologyInspector lists no per-member command buttons");
@@ -1386,7 +1603,7 @@ try {
   // Return to Home: GaleraProd is now already in use -> hint drops "uses the topology first" and clicking sends no new /api/connect.
   await page.click('.main-nav button[data-place="home"]');
   await page.waitForSelector(".connections .cgrid [data-ckey='topology:GaleraProd']", { visible: true });
-  await page.locator(".connections .cgrid [data-ckey='topology:GaleraProd']").click();
+  await showDetails(page, ".connections .cgrid [data-ckey='topology:GaleraProd']");
   await page.waitForSelector('[data-testid="conn-inspector-cluster-actions"]', { visible: true });
   const galHintActive = await page.$eval('[data-testid="conn-inspector-cluster-actions"] .hint', (e) => e.textContent.trim());
   assert.equal(galHintActive, "Service commands, rolling restarts and recovery run from the Topology place.");
@@ -1409,7 +1626,7 @@ try {
   await page.waitForSelector(".connections .cgrid", { visible: true });
   await pick3("IcProd");
   await page.waitForSelector(".connections .cgrid [data-ckey='topology:IcProd']", { visible: true });
-  await page.locator(".connections .cgrid [data-ckey='topology:IcProd']").click();
+  await showDetails(page, ".connections .cgrid [data-ckey='topology:IcProd']");
   await page.waitForSelector('[data-testid="conn-inspector-cluster-actions"]', { visible: true });
   assert.equal(await page.$(".connections-inspector [data-member-actions]"), null, "IC TopologyInspector lists no inline member command buttons");
   assert.equal(
@@ -1450,7 +1667,7 @@ try {
   // open of another topology is superseded.
   await page.click('.main-nav button[data-place="home"]');
   await page.waitForSelector(".connections", { visible: true });
-  await page.locator('.connections-view-switch button[data-value="list"]').click();
+  await showHomeList(page, "topologies");
   const icRefreshSel = 'button[aria-label="Refresh topology IcProd"]';
   if (!(await page.$(icRefreshSel))) await page.select(".connections-filter select", "all");
   await page.waitForSelector(icRefreshSel, { visible: true });
@@ -1614,7 +1831,7 @@ try {
   assert.ok(gridHint.includes("reported the same InnoDB Cluster"), `Suggestion hint must say reported the same without hostile name: ${gridHint}`);
   assert.ok(!gridHint.includes(gateHtml), `Suggestion hint must not carry hostile cluster_name: ${gridHint}`);
 
-  await page.locator(`.connections .cgrid [data-ckey='database:${ids.evil}']`).click();
+  await showDetails(page, `.connections .cgrid [data-ckey='database:${ids.evil}']`);
   await page.waitForSelector('[data-testid="conn-inspector-suggestion"]');
   const inspHint = await page.$eval('[data-testid="conn-inspector-suggestion"]', (e) => e.textContent);
   assert.ok(inspHint.includes("reported the same InnoDB Cluster"), `Inspector hint must say reported the same: ${inspHint}`);
@@ -1649,7 +1866,7 @@ try {
   await page.waitForSelector(".connections .cstack");
   await pick4("Not in a topology");
   await page.waitForSelector(`.connections .cstack [data-ckey='server:${ids.mv}']`);
-  await page.locator(`.connections .cstack [data-ckey='server:${ids.mv}']`).click();
+  await showDetails(page, `.connections .cstack [data-ckey='server:${ids.mv}']`);
   await page.waitForSelector(".conn-inspector-warning.is-stale");
   const mvWarning = await page.$eval("p.conn-inspector-warning.is-stale", (e) => e.textContent.trim());
   assert.equal(mvWarning, "The database connection's address changed after this link was saved; link it again.");
@@ -1679,7 +1896,7 @@ try {
   await page.waitForFunction(() => !document.querySelector(".server-link-sheet"));
 
   // CLRG-D: stale link after SSH host/port change explains the SSH change, not a database address change.
-  await page.locator(`.connections .cstack [data-ckey='server:${ids.ssh_mv}']`).click();
+  await showDetails(page, `.connections .cstack [data-ckey='server:${ids.ssh_mv}']`);
   await page.waitForFunction(() => document.querySelector(".conn-inspector-name")?.textContent.includes("SSH Moved DB"));
   const sshMvWarning = await page.$eval("p.conn-inspector-warning.is-stale", (e) => e.textContent.trim());
   assert.equal(sshMvWarning, "The SSH connection's host or port changed. Link it again.");
@@ -1705,7 +1922,7 @@ try {
   // H5: Open topology has no ellipsis; Remove link confirmation warns about clearing the Galera node's SSH connection and sudo opt-in.
   await pick4("ShopGalera");
   await page.waitForSelector(`.connections .cstack [data-ckey='server:${ids.g1}']`);
-  await page.locator(`.connections .cstack [data-ckey='server:${ids.g1}']`).click();
+  await showDetails(page, `.connections .cstack [data-ckey='server:${ids.g1}']`);
   await page.waitForSelector('[data-testid="conn-inspector-galera-note"] [data-action="fix-galera-cluster"]');
   const g1Note = await page.$eval('[data-testid="conn-inspector-galera-note"]', (e) => e.textContent);
   assert.match(g1Note, /belong to an earlier address or topology/, `Real topology/endpoint stale note kept: ${g1Note}`);
@@ -1714,7 +1931,7 @@ try {
   assert.ok(!openTopoLabel.includes("…"));
 
   // CLRG-D Galera both-stale after SSH host change: both inspector warning and Galera note cite SSH host/port change.
-  await page.locator(`.connections .cstack [data-ckey='server:${ids.g2}']`).click();
+  await showDetails(page, `.connections .cstack [data-ckey='server:${ids.g2}']`);
   await page.waitForFunction(() => document.querySelector(".conn-inspector-name")?.textContent.includes("Galera 2"));
   const g2Warning = await page.$eval("p.conn-inspector-warning.is-stale", (e) => e.textContent.trim());
   assert.equal(g2Warning, "The SSH connection's host or port changed. Link it again.");
@@ -1723,14 +1940,14 @@ try {
   assert.doesNotMatch(g2Note, /database connection's address changed|earlier address or topology|Remote management uses/, `Both-stale SSH note must not blame DB address or claim Remote management applies: ${g2Note}`);
 
   // CLRG-D Galera stale after SSH host change with Remote management already re-linked: Galera note cites SSH change and offers Open topology.
-  await page.locator(`.connections .cstack [data-ckey='server:${ids.g3}']`).click();
+  await showDetails(page, `.connections .cstack [data-ckey='server:${ids.g3}']`);
   await page.waitForFunction(() => document.querySelector(".conn-inspector-name")?.textContent.includes("Galera 3"));
   const g3SshNote = await page.$eval('[data-testid="conn-inspector-galera-note"]', (e) => e.textContent);
   assert.ok(g3SshNote.includes("The SSH connection's host or port changed. Link it again."), `Galera-only stale SSH note: ${g3SshNote}`);
   assert.doesNotMatch(g3SshNote, /earlier address or topology/, `Galera-only stale SSH note must not blame DB address/topology: ${g3SshNote}`);
   assert.ok(await page.$('[data-testid="conn-inspector-galera-note"] [data-action="fix-galera-cluster"]'), "Galera-only stale SSH note offers Open topology");
 
-  await page.locator(`.connections .cstack [data-ckey='server:${ids.g1}']`).click();
+  await showDetails(page, `.connections .cstack [data-ckey='server:${ids.g1}']`);
   await page.waitForFunction(() => document.querySelector(".conn-inspector-name")?.textContent.includes("Galera 1"));
   await page.locator('.conn-inspector-actions [data-action="remove-link"]').click();
   await page.waitForSelector("dialog.confirm-sheet[open]");
