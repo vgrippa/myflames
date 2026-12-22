@@ -343,6 +343,25 @@ export async function waitText(page, selector, pattern, timeout = 8000) {
     throw Error(`no ${selector} matching ${pattern}; saw ${JSON.stringify(seen)}`);
   });
 }
+async function checkRefreshWidths(page, state) {
+  const longText = await page.$eval(`.server-place .refresh-all-status .refresh-all-${state === "running" ? "progress" : "finished"}-long`, (e) => e.textContent);
+  const match = state === "running" ? /^Refreshing (\d+) of (\d+)$/.exec(longText) : /^(\d+) of (\d+) refreshed(?: · (\d+) failed)?(?: · (stopped))?$/.exec(longText);
+  assert.ok(match, `unexpected refresh status: ${longText}`);
+  const shortText = state === "running" ? `${match[1]}/${match[2]}` : match[3] ? `${match[3]} failed` : match[4] ? "Stopped" : `${match[1]}/${match[2]}`;
+  for (const width of [1440, 1040, 720]) {
+    await page.setViewport({ width, height: 900 });
+    const status = await page.$eval(".server-place .refresh-all-status", (button) => ({
+      text: [...button.querySelectorAll(":is(.refresh-all-progress-long, .refresh-all-progress-short, .refresh-all-finished-long, .refresh-all-finished-short)")]
+        .filter((span) => getComputedStyle(span).display !== "none").map((span) => span.textContent),
+      width: button.clientWidth, scroll: button.scrollWidth, title: button.title,
+    }));
+    assert.deepEqual(status.text, [width >= 1280 ? longText : shortText]);
+    assert.ok(status.scroll <= status.width, `${width}px refresh status fits`);
+    if (state === "running") assert.match(status.title, /Health/);
+    if (state === "error") assert.match(status.title, /Health/);
+  }
+  await page.setViewport({ width: 1440, height: 900 });
+}
 /** Wait until no element for *selector* is aria-busy. */
 export async function waitNotBusy(page, selector, timeout = 8000) {
   await page.waitForFunction((sel) => ![...document.querySelectorAll(sel)].some((e) => e.getAttribute("aria-busy") === "true"),
@@ -478,24 +497,28 @@ export const SCENARIOS = [
     target: ".server-place [data-action=refresh-all]",
     afterClick: async ({ page, ctx }) => {
       assert.ok(await page.$(".server-place .refresh-all-stop"), "a double click on Refresh all keeps it running (Stop is not armed yet)");
-      await waitText(page, ".server-place .refresh-all-status", /^Refreshing 1 of \d+ · /);
+      await waitText(page, ".server-place .refresh-all-status .refresh-all-progress-long", /^Refreshing 1 of \d+$/);
+      await checkRefreshWidths(page, "running");
       void ctx;
     },
     ok: async ({ page, ctx }) => {
       ctx.hold.clear();
       for (const h of ctx.held.splice(0)) answer(ctx, h.path, h.body, h.request);
-      await waitText(page, ".server-place .refresh-all-status", /^\d+ of \d+ views refreshed$/, 20000);
+      await waitText(page, ".server-place .refresh-all-status .refresh-all-finished-long", /^\d+ of \d+ refreshed$/, 20000);
+      await checkRefreshWidths(page, "ok");
     },
     error: async ({ page, ctx }) => {
       ctx.hold.clear();
       for (const h of ctx.held.splice(0)) respond(h.request, 400, { error: failure(h.path) });
       for (const p of LIVE_VIEWS) ctx.mocks[p] = () => ({ __status: 400, body: { error: failure(p) } });
-      await waitText(page, ".server-place .refresh-all-status", /failed$/, 20000);
+      await waitText(page, ".server-place .refresh-all-status .refresh-all-finished-long", /failed$/, 20000);
+      await checkRefreshWidths(page, "error");
     },
     hang: async ({ page }) => {
       await waitText(page, ".server-place .refresh-all-status .action-elapsed", /^\d{2,} s so far$/);
       await page.click(".server-place .refresh-all-stop");
-      await waitText(page, ".server-place .refresh-all-status", /stopped$/);
+      await waitText(page, ".server-place .refresh-all-status .refresh-all-finished-long", /stopped$/);
+      await checkRefreshWidths(page, "stopped");
     },
     skipAnswer: true,
   },

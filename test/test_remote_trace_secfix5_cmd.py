@@ -490,7 +490,7 @@ class Secfix5RemoteTraceTests(TraceHarness):
             else (_ for _ in ()).throw(OSError('missing'))
         )
 
-        ready = remote_trace.readiness({'connection': self._conn_dict()}, self.workspace)
+        ready = remote_trace.readiness({'connection': self._conn_dict(), 'open': True}, self.workspace)
         self.assertEqual(ready['ssh']['user'], self.ssh['user'])
         self.assertEqual(
             ready['ebpf']['sudo']['sudoers_line'],

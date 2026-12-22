@@ -4339,13 +4339,22 @@ kbd {
   gap: var(--space-1);
 }
 .workspace:is([data-place="server"], [data-place="workload"]) .refresh-all-status {
-  max-width: 120px;
+  display: inline-block;
+  max-width: 176px;
 }
-/* Wide windows have room for the whole "16 of 16 views refreshed". */
+/* Wide windows show the full status, including failures and a stopped run. */
 @media (min-width: 1280px) {
   .workspace:is([data-place="server"], [data-place="workload"]) .refresh-all-status {
-    max-width: 176px;
+    max-width: 260px;
   }
+  .workspace:is([data-place="server"], [data-place="workload"]) .refresh-all-progress-long {
+    display: inline;
+  }
+  .workspace:is([data-place="server"], [data-place="workload"]) .refresh-all-progress-short {
+    display: none;
+  }
+  .workspace:is([data-place="server"], [data-place="workload"]) .refresh-all-finished-long { display: inline; }
+  .workspace:is([data-place="server"], [data-place="workload"]) .refresh-all-finished-short { display: none; }
 }
 .workspace .editor-heading {
   display: none;
@@ -4795,6 +4804,9 @@ kbd {
   }
   .workspace:is([data-place="server"], [data-place="workload"]) .refresh-all-status {
     max-width: 72px;
+  }
+  .workspace:is([data-place="server"], [data-place="workload"]) .refresh-all-status .action-elapsed {
+    display: none;
   }
 }
 /* The 720 px window: Server and Workload draw their own actions into the top

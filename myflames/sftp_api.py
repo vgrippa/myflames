@@ -6,6 +6,7 @@ and never descends through links. No database passwords or SQL policy apply.
 """
 import atexit
 import contextlib
+import hashlib
 import os
 import posixpath
 import re
@@ -16,19 +17,64 @@ import threading
 import time
 
 from . import request_secrets, secret_store, sftp, sftp_jobs, ssh_connections, ssh_tunnel
-from .sftp import _CACHE_LOCK, _SESSIONS, _close_entry, drop
+from .sftp import (
+    _CACHE_LOCK, _SESSIONS, SessionCacheKey, SessionRecordKey,
+    _close_entry, drop, session_connection_id,
+)
 
 IDLE_SECONDS = 120.0
 MAX_SESSIONS = 8
 MAX_REMOVE_ENTRIES = 10000
 MAX_REMOVE_DEPTH = 64
 LOCAL_LIST_MAX_ENTRIES = 100000
+KNOWN_HOSTS_MAX_BYTES = 1 << 20
+
+
+class SessionChanged(ValueError):
+    """A checked SSH record was replaced before its lease was acquired."""
+
+
+def _known_hosts_digest(path):
+    digest = hashlib.sha256()
+    total = 0
+    try:
+        fd, _ = secret_store._open_private_file(path, os.O_RDONLY)
+        try:
+            stream = os.fdopen(fd, 'rb')
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        with stream:
+            while True:
+                chunk = stream.read(min(65536, KNOWN_HOSTS_MAX_BYTES + 1 - total))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > KNOWN_HOSTS_MAX_BYTES:
+                    raise ValueError('The trusted host keys could not be read: the file exceeds 1 MiB.')
+                digest.update(chunk)
+    except OSError:
+        raise ValueError('The trusted host keys could not be read.') from None
+    return digest.digest()
 
 
 def _cache_key(record):
     spec = ssh_connections.session_spec(record)
-    return (record['id'], tuple(sorted(spec['spec'].items())), spec['auth'], spec['key_path'],
-            spec['known_hosts'], record.get('secret_ref'), record.get('updated_at'))
+    # Bind file contents too: replacing workspace trust outside the trust API
+    # must not make a connection authenticated against old keys reusable.
+    return SessionRecordKey(
+        connection_id=record['id'],
+        spec=tuple(sorted(spec['spec'].items())),
+        auth=spec['auth'],
+        key_path=spec['key_path'],
+        known_hosts=spec['known_hosts'],
+        secret_ref=record.get('secret_ref'),
+        updated_at=record.get('updated_at'),
+        known_hosts_digest=_known_hosts_digest(spec['known_hosts']),
+    )
 
 
 def _expire(key, entry):
@@ -46,35 +92,55 @@ def _session(store, key):
 
 
 @contextlib.contextmanager
-def cached_session(store, ssh_connection_id, open_new):
+def cached_session(store, ssh_connection_id, open_new, *, expected_record=None,
+                   before_login=None, host_key_alias=None, pin_known_hosts=False):
     """Yield the cached open SFTP session of an SSH connection, or None.
 
     With ``open_new`` false this never signs in: it yields the session an
     earlier click already opened (alive, not expired) or None, and leaves the
     cache untouched when there is none. With ``open_new`` true it behaves
     exactly like ``_session`` (opens and caches the session). Both share one
-    lock and idle-timer implementation.
+    lock and idle-timer implementation. A checked opener binds the record
+    and passes its consent/trust guard through to the SSH spawn boundary.
     """
-    with _lease(store, ssh_connection_id, bool(open_new)) as session:
+    with _lease(store, ssh_connection_id, bool(open_new), expected_record=expected_record,
+                before_login=before_login, host_key_alias=host_key_alias,
+                pin_known_hosts=pin_known_hosts) as session:
         yield session
 
 
 @contextlib.contextmanager
-def _lease(store, key, open_new):
-    # The cache lock covers only lookup and bookkeeping, so one slow server
-    # never blocks Files browsing or SSH connection edits of the others. The
-    # sign-in and the remote operation run under the entry's own lock, which
-    # serializes callers sharing one session. Fetch under the cache lock so an
-    # edit's drop cannot miss an older opener.
+def _lease(store, key, open_new, *, expected_record=None, before_login=None,
+           host_key_alias=None, pin_known_hosts=False):
+    # The cache lock covers lookup, the bounded trust-file digest and
+    # bookkeeping, so an edit's drop() or trust()'s drop_known_hosts() cannot
+    # miss an opener reading older state. Sign-in and remote operations run
+    # outside it under the entry's own lock.
     with _CACHE_LOCK:
-        record = ssh_connections.get(store, key)
-        cache_key, now = _cache_key(record), time.monotonic()
+        try:
+            record = ssh_connections.get(store, key)
+        except secret_store.SecretStoreError:
+            raise
+        except ValueError:
+            if expected_record is not None:
+                raise SessionChanged('The SSH connection changed. Review again; nothing was run.') from None
+            raise
+        if expected_record is not None and record != expected_record:
+            raise SessionChanged('The SSH connection changed. Review again; nothing was run.')
+        if pin_known_hosts and host_key_alias is None:
+            host, port = record['host'].lower(), record.get('port') or 22
+            host_key_alias = '[%s]:%s' % (host, port) if port != 22 else host
+        # Trust modes coexist; an unpinned Files session can never satisfy a
+        # Remote management lookup, nor can a different lookup alias.
+        cache_key = SessionCacheKey(_cache_key(record), pin_known_hosts, host_key_alias)
+        now = time.monotonic()
         closing = []
         for old_key, old in list(_SESSIONS.items()):
             old_session = old['session']
             if (now - old['idle'] >= IDLE_SECONDS
                     or (old_session is not None and not old_session.alive())
-                    or (old_key[0] == key and old_key != cache_key)):
+                    or (session_connection_id(old_key) == key
+                        and (not isinstance(old_key, SessionCacheKey) or old_key.record != cache_key.record))):
                 del _SESSIONS[old_key]
                 closing.append(old)
         entry = _SESSIONS.get(cache_key)
@@ -117,12 +183,21 @@ def _lease(store, key, open_new):
             # Dropped, expired or evicted while waiting for the lock.
             raise sftp.SftpError('The SSH connection changed while it was opened. Try again.')
         try:
+            # Also guard reuse after waiting for another caller's lease.
+            # New sessions run this guard again immediately before SSH spawn.
+            if before_login is not None:
+                before_login()
             if entry['session'] is None and not open_new:
                 # The opener failed or closed while this caller waited.
                 yield None
                 return
             if entry['session'] is None:
-                session = ssh_connections.open_session(record)
+                if before_login is not None or pin_known_hosts or host_key_alias is not None:
+                    session = ssh_connections.open_session(
+                        record, before_login=before_login, host_key_alias=host_key_alias,
+                        pin_known_hosts=pin_known_hosts)
+                else:
+                    session = ssh_connections.open_session(record)
                 with _CACHE_LOCK:
                     kept = _SESSIONS.get(cache_key) is entry
                     if kept:

@@ -325,6 +325,7 @@ function RecordingsFor({ connection, disabled, onBack, hostReadiness, onOpenRemo
   const [own, setOwn] = useState<TraceReadiness | null>(null);
   const readiness = own || hostReadiness || null;
   const [recordings, setRecordings] = useState<Recording[]>([]);
+  const [listState, setListState] = useState<"pending" | "ready" | "error">("pending");
   const [selected, setSelected] = useState("");
   const [values, setValues] = useState<Record<string, Record<string, number | boolean>>>({});
   const [planning, setPlanning] = useState("");
@@ -356,13 +357,18 @@ function RecordingsFor({ connection, disabled, onBack, hostReadiness, onOpenRemo
   const loadList = useCallback(async () => {
     try {
       const answer = await traceList(connection);
-      if (mounted.current) setRecordings((old) => {
+      if (!mounted.current) return;
+      setListState("ready");
+      setRecordings((old) => {
         const fresh = new Map(answer.recordings.map((r) => [r.recording_id, r]));
         // Keep a result already fetched; the list may carry only the summary.
         return answer.recordings.map((r) => ({ ...(old.find((o) => o.recording_id === r.recording_id) || {}), ...fresh.get(r.recording_id)! }));
       });
     } catch (e) {
-      if (mounted.current) setError(errorText(e, "Could not list the recordings."));
+      if (mounted.current) {
+        setListState("error");
+        setError(errorText(e, "Could not list the recordings."));
+      }
     }
   }, [connection]);
   useEffect(() => {
@@ -393,7 +399,7 @@ function RecordingsFor({ connection, disabled, onBack, hostReadiness, onOpenRemo
     checking.current = true;
     recheck();
     try {
-      await reads.run("recordings:readiness", "Checking the host over SSH…", (c, signal) => traceReadiness(c, signal),
+      await reads.run("recordings:readiness", "Checking the host over SSH…", (c, signal) => traceReadiness(c, signal, true),
       (b) => {
         setOwn(b.report); setBusyUntil(b.report.busy_until); setError("");
         setPlanErrors((all) => Object.fromEntries(Object.entries(all).filter(([, e]) => !e?.needsCheck)));
@@ -511,6 +517,18 @@ function RecordingsFor({ connection, disabled, onBack, hostReadiness, onOpenRemo
     const t = r.started_at ? Date.parse(r.started_at) : NaN;
     return Number.isFinite(t) ? Math.max(0, Math.round((Date.now() - t) / 1000)) : null;
   };
+  const recordingStatus = active.length ? active.map((r) => {
+    const name = entryOf(r.catalog_id)?.title || r.catalog_id.replace(/_/g, " ");
+    const elapsed = elapsedOf(r);
+    if (r.state === "planned") return `${name}: waiting to start.`;
+    if (r.state === "resolving") return `${name}: recording finished, resolving symbols.`;
+    const remaining = elapsed !== null && r.duration_s !== undefined ? Math.max(0, r.duration_s - elapsed) : null;
+    return `${name}: recording on this host, ${remaining === null ? "time left unavailable" : `${remaining} s left`}.`;
+  }).join(" ") : hostBusy ? busyText
+    : listState === "error" ? "Recording status is unavailable. The local recording list could not be read."
+    : listState === "ready" ? "No recording is running on this host."
+    : gateLink ? "Recording status is unavailable until this connection has a valid SSH link."
+    : "Checking recording status on this host…";
 
   return (
     <ViewLayout
@@ -521,6 +539,7 @@ function RecordingsFor({ connection, disabled, onBack, hostReadiness, onOpenRemo
       info={
         <>
           <p>Short recordings of mysqld on the database host with eBPF: where CPU goes, how long fsync takes, which syscalls run. They answer questions the server's own counters cannot.</p>
+          <p>Check this host and Refresh all never start a recording. Use Record and confirm its review to start one.</p>
           <p>Each recording shows its exact program and command before it runs, ends by itself, and is logged in the audit. Nothing is installed on the host.</p>
         </>
       }
@@ -532,6 +551,9 @@ function RecordingsFor({ connection, disabled, onBack, hostReadiness, onOpenRemo
       status={<ViewStatus loading={reads.loading} error={reads.error || error} errorCode={reads.errorCode} onStop={reads.stop}
         onRetry={reads.error ? () => void check() : undefined} doneAt={reads.doneAt} />}
     >
+      <p className="hint" role="status" data-recording-status>
+        {recordingStatus}
+      </p>
       {gateLink && (
         <div data-recordings-state="no_link">
           <PrerequisiteGate action={linkButton}>{linkGate(link)}</PrerequisiteGate>
@@ -540,13 +562,18 @@ function RecordingsFor({ connection, disabled, onBack, hostReadiness, onOpenRemo
       {!gateLink && !readiness && !loading && (
         <EmptyState icon="run" title="Check this host first"
           action={<button type="button" className="button primary" disabled={disabled} onClick={() => void check()}>Check this host</button>}>
-          Checking opens the linked SSH connection and looks for bpftrace and passwordless sudo. It changes nothing.
+          Clicking Check this host opens the linked SSH connection and looks for bpftrace and passwordless sudo. It changes nothing on the host.
         </EmptyState>
       )}
       {notReady && (
         <div data-recordings-state={readiness.state}>
-          <PrerequisiteGate action={readiness.state === "no_link" || readiness.state === "invalid_link" || readiness.state === "not_proved" ? linkButton : undefined}>
-            {readiness.reason || "Recordings need a proved Remote management link for this connection."}
+          <PrerequisiteGate action={readiness.state === "no_session" ? (
+            <button type="button" className="button primary" data-action="open-ssh-session"
+              disabled={disabled || gateLink || loading} onClick={() => void check()}>Open SSH session</button>
+          ) : readiness.state === "no_link" || readiness.state === "invalid_link" || readiness.state === "not_proved" ? linkButton : undefined}>
+            {readiness.state === "no_session"
+              ? "The SSH session for this host is not open. myflames opens SSH only when you ask."
+              : readiness.reason || "Recordings need a proved Remote management link for this connection."}
           </PrerequisiteGate>
         </div>
       )}

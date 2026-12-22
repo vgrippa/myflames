@@ -36,6 +36,14 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.refresh-all-progress-long {
+  display: none;
+}
+.refresh-all-progress-short {
+  display: inline;
+}
+.refresh-all-finished-long { display: none; }
+.refresh-all-finished-short { display: inline; }
 .refresh-all-status.has-failures {
   color: var(--warn-text);
 }

@@ -92,7 +92,7 @@ class UiHostSecfixTests(TraceHarness):
         self.assertEqual(refused.get('code'), 'needs_check')
 
     def _establish_session_proof(self):
-        ready = remote_trace.readiness({'connection': self._conn_dict()}, self.workspace)
+        ready = remote_trace.readiness({'connection': self._conn_dict(), 'open': True}, self.workspace)
         self.assertEqual(ready['state'], 'ready')
         self.ro_cmds.clear()
         self.session_opener.reset_mock()

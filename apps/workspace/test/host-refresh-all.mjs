@@ -137,6 +137,9 @@ async function readRefreshMenuCount() {
 
 async function runRefreshAll() {
   const beforeConfig = configCalls;
+  holdNextHealth = true;
+  heldHealthRequest = null;
+  heldHealthBody = null;
   await page.evaluate(() => window.scrollTo(0, 0));
   await openRefreshMenu(page);
   const hint = await page.$eval('.view-refresh-menu [data-action="refresh-all"] .hint', (e) => e.textContent.trim());
@@ -144,6 +147,35 @@ async function runRefreshAll() {
   assert.ok(match, `unexpected Refresh all count text: ${hint}`);
   const menuCount = Number(match[1]);
   await page.click('.view-refresh-menu [data-action="refresh-all"]');
+  await waitFor(() => heldHealthRequest !== null, "Refresh all Health request to start");
+  for (const width of [1440, 1040, 720]) {
+    await page.setViewport({ width, height: width === 720 ? 560 : 1000 });
+    const state = await page.$eval(".server-place .refresh-all-status", (e) => ({
+      longText: e.querySelector(".refresh-all-progress-long").textContent.trim(),
+      longDisplay: getComputedStyle(e.querySelector(".refresh-all-progress-long")).display,
+      shortText: e.querySelector(".refresh-all-progress-short").textContent.trim(),
+      shortDisplay: getComputedStyle(e.querySelector(".refresh-all-progress-short")).display,
+      width: e.clientWidth,
+      scrollWidth: e.scrollWidth,
+      title: e.title,
+    }));
+    const expanded = width >= 1280;
+    assert.equal(state.longDisplay, expanded ? "inline" : "none", `${width}px selects the matching long progress form`);
+    assert.equal(state.shortDisplay, expanded ? "none" : "inline", `${width}px selects the matching short progress form`);
+    const visibleText = expanded ? state.longText : state.shortText;
+    const progress = /^Refreshing (\d+) of (\d+)$/.exec(state.longText);
+    assert.ok(progress);
+    assert.equal(Number(progress[2]), menuCount);
+    assert.equal(visibleText, expanded ? state.longText : `${progress[1]}/${menuCount}`, `${width}px running status uses its progress form`);
+    assert.ok(state.scrollWidth <= state.width, `${width}px running status fits without clipping`);
+    assert.ok(state.title.length > visibleText.length, "trigger title retains current view names");
+  }
+  await heldHealthRequest.respond({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify(heldHealthBody),
+  });
+  heldHealthRequest = null;
   await waitFor(
     async () =>
       configCalls > beforeConfig &&
@@ -151,8 +183,22 @@ async function runRefreshAll() {
       Boolean(await page.$(".server-place .refresh-all-status")),
     "Refresh all to complete",
   );
-  const statusText = await page.$eval(".server-place .refresh-all-status", (e) => e.textContent.trim());
-  const statusMatch = /of\s+(\d+)\s+views?\s+refreshed/.exec(statusText);
+  const finishedLong = await page.$eval(".server-place .refresh-all-finished-long", (e) => e.textContent);
+  const finishedParts = /^(\d+) of (\d+) refreshed(?: · (\d+) failed)?$/.exec(finishedLong);
+  assert.ok(finishedParts, `unexpected completed status: ${finishedLong}`);
+  const finishedShort = finishedParts[3] ? `${finishedParts[3]} failed` : `${finishedParts[1]}/${finishedParts[2]}`;
+  for (const width of [1440, 1040, 720]) {
+    await page.setViewport({ width, height: 1000 });
+    const result = await page.$eval(".server-place .refresh-all-status", (button) => ({
+      text: [...button.querySelectorAll(":is(.refresh-all-finished-long, .refresh-all-finished-short)")]
+        .filter((span) => getComputedStyle(span).display !== "none").map((span) => span.textContent),
+      width: button.clientWidth, scroll: button.scrollWidth,
+    }));
+    assert.deepEqual(result.text, [width >= 1280 ? finishedLong : finishedShort]);
+    assert.ok(result.scroll <= result.width, `${width}px completed status fits`);
+  }
+  const statusText = await page.$eval(".server-place .refresh-all-status .refresh-all-finished-long", (e) => e.textContent.trim());
+  const statusMatch = /of\s+(\d+)\s+refreshed/.exec(statusText);
   assert.ok(statusMatch, `unexpected Refresh all status text: ${statusText}`);
   const statusTotal = Number(statusMatch[1]);
   assert.equal(statusTotal, menuCount, "Refresh all status total matches menu section count");

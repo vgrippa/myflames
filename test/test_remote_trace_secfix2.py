@@ -223,7 +223,7 @@ class RemoteTraceSecfix2Tests(TraceHarness):
         for secret_kind, leaked_id in (('ssh', SSH_SECRET + '.service'), ('sql', SQL_SECRET + '.service')):
             with self.subTest(secret_kind=secret_kind):
                 self.show_text = _show_block(unit=leaked_id, pid=104, started='@1700000000')
-                ready = remote_trace.readiness({'connection': self._conn_dict()}, self.workspace)
+                ready = remote_trace.readiness({'connection': self._conn_dict(), 'open': True}, self.workspace)
                 self.assertEqual(ready['state'], 'unproved')
                 self._assert_no_leaks(ready, SSH_SECRET, SQL_SECRET)
                 with self.assertRaises(remote_actions.RemoteActionRefusal) as caught:
@@ -447,7 +447,7 @@ class RemoteTraceSecfix2Tests(TraceHarness):
 
     def test_g5_in_session_proof_refuses_hostile_pid_and_never_reads_pid_file_automatically(self):
         # Establish an in-session proof via Check this host (pid=104, start_time=333).
-        ready = remote_trace.readiness({'connection': self._conn_dict()}, self.workspace)
+        ready = remote_trace.readiness({'connection': self._conn_dict(), 'open': True}, self.workspace)
         self.assertEqual(ready['state'], 'ready')
         self.sftp_reads.clear()
         self.session_opener.reset_mock()

@@ -112,9 +112,12 @@ def known_hosts_file(store):
     directory = os.path.dirname(os.path.abspath(str(store.path)))
     path = os.path.join(directory, 'ssh_known_hosts')
     sftp.quoted_path(path)
-    secret_store._ensure_private_directory(directory)
-    fd, _ = secret_store._open_private_file(path, os.O_RDWR, create=True)
-    os.close(fd)
+    try:
+        secret_store._ensure_private_directory(directory)
+        fd, _ = secret_store._open_private_file(path, os.O_RDWR, create=True)
+        os.close(fd)
+    except OSError:
+        raise secret_store.SecretStoreError('The trusted host keys could not be read.') from None
     return path
 
 
@@ -226,7 +229,8 @@ def session_spec(record):
             'auth': record['auth'], 'key_path': record['key_path'], 'known_hosts': record['_known_hosts']}
 
 
-def open_session(record_or_draft, secret=None):
+def open_session(record_or_draft, secret=None, *, before_login=None,
+                 host_key_alias=None, pin_known_hosts=False):
     record = record_or_draft
     if secret is None and record.get('secret_ref'):
         if not _bound(record):
@@ -238,7 +242,9 @@ def open_session(record_or_draft, secret=None):
         if secret is None:
             raise ValueError('The saved SSH secret is missing. Save it again or forget the saved secret.')
     request_secrets.capture(secret)
-    return sftp.SftpSession(secret=secret, **session_spec(record))
+    return sftp.SftpSession(secret=secret, before_login=before_login,
+                            host_key_alias=host_key_alias, pin_known_hosts=pin_known_hosts,
+                            **session_spec(record))
 
 
 def _target(store, payload):
@@ -443,6 +449,10 @@ def trust(store, token):
                 stream.flush()
                 os.fsync(stream.fileno())
         del _TOKENS[token]
+    if added:
+        # The file is shared by saved connections and lookup aliases. Retire
+        # both Files and Remote management sessions authenticated before it.
+        sftp.drop_known_hosts(path)
     return {'trusted': True, 'host': record['host']}
 
 

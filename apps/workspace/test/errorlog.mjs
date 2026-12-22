@@ -60,6 +60,7 @@ try {
   assert.match(await text("#server-nav-errorlog"), /2 errors this run, Watch/);
   assert.ok(await page.$("#server-nav-errorlog .count-badge.is-neutral") && await page.$("#server-nav-errorlog .status-dot.is-watch"), "a watch dot beside a neutral count");
   assert.match(await h.notes(), /expired 120 older events/);
+  assert.match(await h.popover("About Error log"), /MariaDB reads the error log file only when the server runs on this computer/);
   // One toolbar row at 1440 px: the filters and Export are in the row above the list.
   assert.ok(await page.$eval(`${view} .view-toolbar`, (e) => e.getBoundingClientRect().height) <= 48, "the toolbar keeps one row");
   for (const sel of ['[aria-label="Error log grouping"]', '[aria-label="Log level"]', 'input[aria-label="Filter error log"]', 'button[aria-label="Export error log"]'])

@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Reviewed, bounded host recordings. Programs come only from ebpf_catalog.
 
-Plans and results belong to one workspace. Host and the explicit Record
-review/run flow may open SFTP; readiness only uses an existing session.
+Plans and results belong to one workspace. Only explicit Host, readiness
+and Record clicks may open SFTP; automatic reads use an existing session.
 Host commands use the pinned SSH transport; a review never authorizes replacement program text.
 """
 import contextlib
@@ -30,7 +30,7 @@ CANCEL_MESSAGE = ('The local SSH process was stopped. The host recording ends by
                   'until that time passes.')
 FIELDS = {
     '/api/remote/host': frozenset(('connection', 'interval', 'open')),
-    '/api/remote/trace/readiness': frozenset(('connection',)),
+    '/api/remote/trace/readiness': frozenset(('connection', 'open')),
     '/api/remote/trace/plan': frozenset(('connection', 'catalog_id', 'options')),
     '/api/remote/trace/run': frozenset(('token',)),
     '/api/remote/trace/list': frozenset(('connection',)),
@@ -38,6 +38,7 @@ FIELDS = {
 for _operation in ('cancel', 'get', 'save', 'delete'):
     FIELDS['/api/remote/trace/' + _operation] = frozenset(('recording_id',))
 PATHS = tuple(FIELDS)
+OPTIONAL_FIELDS = {'/api/remote/trace/readiness': frozenset(('open',))}
 _LOCK = threading.RLock()
 # Across workspaces in this process as well as across profiles on one host.
 _BUSY = {}
@@ -52,10 +53,21 @@ def _refuse(message, code='review'):
     raise remote_actions.RemoteActionRefusal(message, code=code)
 
 
+def validate_request(path, payload):
+    """Shared HTTP/direct-call validation, before credentials or host access."""
+    optional = OPTIONAL_FIELDS.get(path, frozenset())
+    required = FIELDS[path] - optional
+    if not isinstance(payload, dict) or not required <= set(payload) or set(payload) - FIELDS[path]:
+        if optional:
+            _refuse('Send connection and optionally open.', 'invalid_request')
+        _refuse('Send exactly these fields: %s.' % ', '.join(sorted(FIELDS[path])), 'invalid_request')
+    if 'open' in FIELDS[path] and type(payload.get('open', False)) is not bool:
+        _refuse('open must be true or false.', 'invalid_request')
+
+
 def _check(payload, operation):
     path = '/api/remote/' + ('host' if operation == 'host' else 'trace/' + operation)
-    if not isinstance(payload, dict) or set(payload) != FIELDS[path]:
-        _refuse('Send exactly these fields: %s.' % ', '.join(sorted(FIELDS[path])), 'invalid_request')
+    validate_request(path, payload)
 
 
 def _registry(workspace):
@@ -641,9 +653,8 @@ def _readiness(workspace, target, remote, conn, secret, extra_secrets=(), shown=
     return ready
 
 
-def _cached_readiness(workspace, target, remote, conn, extra_secrets=()):
-    """Reuse the proof and eBPF readiness from the last explicit check without
-    calling galera_host.run. Rechecks PID from SQL and start time over SFTP."""
+def _readiness_proof(workspace, target):
+    """Check the in-memory proof before a passive read opens SQL or a tunnel."""
     with _LOCK:
         cached = copy.deepcopy(_registry(workspace)['proofs'].get(target['profile_id']))
     if (not isinstance(cached, dict)
@@ -658,6 +669,13 @@ def _cached_readiness(workspace, target, remote, conn, extra_secrets=()):
             or not isinstance(cached.get('checked_at'), str)
             or not cached['checked_at']):
         _refuse('Read host to check this host again.', 'needs_check')
+    return cached
+
+
+def _cached_readiness(workspace, target, remote, conn, extra_secrets=()):
+    """Reuse the proof and eBPF readiness from the last explicit check without
+    calling galera_host.run. Rechecks PID from SQL and start time over SFTP."""
+    cached = _readiness_proof(workspace, target)
     # With Performance Schema off the click proved the PID from the server's
     # pid file; a refresh never reads that server-chosen path again (see
     # _refresh_pid), and the /proc start time below still pins the process.
@@ -681,6 +699,7 @@ def _cached_readiness(workspace, target, remote, conn, extra_secrets=()):
 def readiness(payload, workspace):
     from . import host_metrics
     _check(payload, 'readiness')
+    open_new = payload.get('open', False)
     known = []
     if isinstance(payload.get('connection'), dict):
         session_pw = payload['connection'].get('password')
@@ -688,22 +707,47 @@ def readiness(payload, workspace):
             known.append(session_pw)
     try:
         target = _target(workspace, payload['connection'])
-        # Readiness is read on view open and refresh: never a sign-in.
-        with host_metrics.session_for(workspace.store, target['profile_id']) as remote:
+        if not open_new:
+            try:
+                _readiness_proof(workspace, target)
+            except remote_actions.RemoteActionRefusal:
+                _refuse('Check this host to open SSH and verify recording readiness.', 'no_session')
+        # Capture the SSH secret before an explicit sign-in so failures are
+        # redacted too. Automatic checks keep their look-only session lease.
+        secret = remote_service._secret(target['ssh']) if open_new else None
+        if secret:
+            known.append(secret)
+        session = (_plan_session(workspace, target) if open_new else
+                   host_metrics.session_for(workspace.store, target['profile_id']))
+        with session as remote:
             if remote is None:
-                return {'state': 'no_session', 'reason': 'Read host to open its SSH session.',
+                return {'state': 'no_session', 'reason': 'The SSH session for this host is not open. myflames opens SSH only when you ask.',
                         'proof': None, 'ssh': None, 'ebpf': None, 'busy_until': None, 'catalog': []}
-            secret = remote_service._secret(target['ssh'])
-            if secret:
-                known.append(secret)
-            with _sql(workspace, target, secrets_out=known, extra_secrets=known) as conn:
-                ready = _readiness(workspace, target, remote, conn, secret, known)
-            shown = _redact_value(ready, known)
-            _restore_readiness_facts(shown, ready, known)
-            return shown
+            refusal = None
+            try:
+                with _sql(workspace, target, secrets_out=known, extra_secrets=known) as conn:
+                    if open_new:
+                        ready = _readiness(workspace, target, remote, conn, secret, known)
+                    else:
+                        ready = _cached_readiness(workspace, target, remote, conn, known)
+            except remote_actions.RemoteActionRefusal as exc:
+                if open_new:
+                    raise
+                # A stale proof is not a broken transport. Release the lease
+                # normally so another reader keeps its live session.
+                refusal = exc
+        if refusal is not None:
+            if refusal.code == 'needs_check':
+                _refuse('Check this host to open SSH and verify recording readiness.', 'no_session')
+            raise refusal
+        shown = _redact_value(ready, known)
+        _restore_readiness_facts(shown, ready, known)
+        return shown
     except remote_actions.RemoteActionRefusal as exc:
         return {'state': exc.code, 'reason': _redact_text(str(exc), known), 'proof': None, 'ssh': None,
                 'ebpf': None, 'busy_until': None, 'catalog': []}
+    except (ValueError, ConnectorError) as exc:
+        _reraise_redacted(exc, known)
 
 
 def host(payload, workspace):
@@ -716,8 +760,6 @@ def host(payload, workspace):
     from . import health, host_metrics, host_rules
     from .health import _check_interval
     _check(payload, 'host')
-    if type(payload['open']) is not bool:
-        _refuse('open must be true or false.', 'invalid_request')
     interval = _check_interval(payload['interval'])
     known = []
     if isinstance(payload.get('connection'), dict):
@@ -734,7 +776,9 @@ def host(payload, workspace):
             known.append(secret)
         _current(workspace, target)
         with _sql(workspace, target, secrets_out=known, extra_secrets=known) as conn:
-            with host_metrics.session_for(workspace.store, target['profile_id'], open_new=payload['open']) as remote:
+            session = (_plan_session(workspace, target) if payload['open'] else
+                       host_metrics.session_for(workspace.store, target['profile_id']))
+            with session as remote:
                 if remote is None:
                     if payload['open']:
                         _refuse('Link an SSH connection in Remote management.', 'no_link')
@@ -829,14 +873,20 @@ def _options(entry, options):
 
 @contextlib.contextmanager
 def _plan_session(workspace, target):
-    from . import host_metrics
-    # Plan is the explicit Record click, not a refresh or readiness poll, so
-    # it may open the session; the link and key are checked first.
+    from . import host_metrics, sftp_api
+    # Host, Record and explicit readiness clicks share the checked opener.
+    # Keep the snapshot and recheck it at the final pre-authentication boundary.
     _current(workspace, target)
-    with host_metrics.session_for(workspace.store, target['profile_id'], open_new=True) as remote:
-        if remote is None:
-            _refuse('Link an SSH connection in Remote management.', 'no_link')
-        yield remote
+    try:
+        with host_metrics.session_for(
+                workspace.store, target['profile_id'], open_new=True, expected_ssh=target['ssh'],
+                before_login=lambda: _current(workspace, target),
+                host_key_alias=remote_service._host_key_alias(target['ssh'])) as remote:
+            if remote is None:
+                _refuse('Link an SSH connection in Remote management.', 'no_link')
+            yield remote
+    except sftp_api.SessionChanged as exc:
+        _refuse(str(exc), 'ssh_changed')
 
 
 def plan(payload, workspace):

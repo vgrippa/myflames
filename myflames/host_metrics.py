@@ -1812,22 +1812,35 @@ def readiness(remote, run, clock=time.time, user=None):
 # ----------------------------------------------------------------- session
 
 @contextlib.contextmanager
-def session_for(store, profile_id, open_new=False):
+def session_for(store, profile_id, open_new=False, *, expected_ssh=None,
+                before_login=None, host_key_alias=None):
     """Yield the profile's Remote management SFTP session, or None.
 
     With ``open_new`` false (every automatic caller: Health, Refresh all, the
     report) a session is never opened: only one a user click already opened
     and that is still alive is yielded. ``open_new`` is true only for the
-    user's own click (Read host, Record).
+    user's own click (Read host, Record, explicit readiness). Checked callers
+    supply the SSH snapshot and a guard binding link, consent and host keys.
+    Sign-in failures propagate; only a missing link yields None on an opener.
     """
     from . import sftp_api
-    link = store.remote_access_effective(profile_id)
-    ssh_id = link.get('ssh_connection_id') if isinstance(link, dict) else None
+    if expected_ssh is not None:
+        # Never follow a replacement link after the caller checked its target.
+        ssh_id = expected_ssh['id']
+    else:
+        link = store.remote_access_effective(profile_id)
+        ssh_id = link.get('ssh_connection_id') if isinstance(link, dict) else None
     with contextlib.ExitStack() as stack:
         session = None
         if ssh_id:
             try:
-                session = stack.enter_context(sftp_api.cached_session(store, ssh_id, bool(open_new)))
+                options = dict(pin_known_hosts=True, host_key_alias=host_key_alias)
+                if expected_ssh is not None:
+                    options = dict(expected_record=expected_ssh, before_login=before_login,
+                                   host_key_alias=host_key_alias, pin_known_hosts=True)
+                session = stack.enter_context(sftp_api.cached_session(store, ssh_id, bool(open_new), **options))
             except ValueError:  # The linked SSH connection no longer exists.
+                if open_new:
+                    raise
                 session = None
         yield session

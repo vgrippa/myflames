@@ -192,8 +192,11 @@ class ReadinessCapabilityRestorationTests(TraceHarness):
         self.catalog.entries.side_effect = ebpf_catalog.entries
 
     def test_digit_and_single_alpha_secrets_preserve_facts_across_all_paths(self):
-        with mock.patch.object(remote_service, '_secret', return_value='1'):
-            r_digit = remote_trace.readiness({'connection': self._conn_dict()}, self.workspace)
+        with mock.patch.object(remote_service, '_secret', return_value='1') as get_secret:
+            r_passive = remote_trace.readiness({'connection': self._conn_dict()}, self.workspace)
+            self.assertEqual(r_passive['state'], 'no_session')
+            get_secret.assert_not_called()
+            r_digit = remote_trace.readiness({'connection': self._conn_dict(), 'open': True}, self.workspace)
             h_open = self._host_read(open_session=True)
             h_cached = self._host_read(open_session=False)
         self.assertEqual(r_digit['state'], 'ready')
@@ -206,7 +209,7 @@ class ReadinessCapabilityRestorationTests(TraceHarness):
             self.assertEqual(view['sudo']['detail'], 'allowed a [redacted]')
 
         with mock.patch.object(remote_service, '_secret', return_value='a'):
-            r_alpha = remote_trace.readiness({'connection': self._conn_dict()}, self.workspace)
+            r_alpha = remote_trace.readiness({'connection': self._conn_dict(), 'open': True}, self.workspace)
             h_alpha_open = self._host_read(open_session=True)
             h_alpha_cached = self._host_read(open_session=False)
             planned = self.planned()

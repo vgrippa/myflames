@@ -18,9 +18,12 @@ This file lists the changes merged since the last release. Add an entry under [U
 - Home > **Connections** **List** view shows one category at a time (**Topologies**, **Servers**, **Databases** or **SSH**) and remembers your choice, hiding empty categories other than **Databases** and linking to another category when search finds matches.
 - **Read members** on **Topology > Cluster actions** reads the members in place, replacing the **Read the Map** link that sent you to another screen.
 - After you switch connections, a view no longer shows the previous server's report: it says it was not read on the connection in use yet, offers the view's own read, and shows the old report only if you ask.
+- **Workload > Recordings** shows whether a recording is running on the host in one line, and opens SSH only when you click **Check this host** or **Open SSH session**.
+- **Refresh all** shows a short count in the top bar that is never cut off; the views being read and the failed views are in its tooltip and list.
 - The **In use** bar in Home > **Connections** scrolls with the list instead of floating over it.
 
 ### Bug fixes
 
 - Fixed an issue where the header of **Server > Health** for a group connection drew **Auto-refresh** over the member's name and cut off **Refresh**. The member picker now has its own row, and its label no longer repeats the address.
 - Fixed an issue where the **Connection in use** picker showed the topology or another member instead of the server the current place reads, repeated its address when already in the name, or offered the session password field for another member.
+- Fixed an issue where **Workload > Recordings** said "Read host to open its SSH session." for a connection whose SSH connection was already linked.

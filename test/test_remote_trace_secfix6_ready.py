@@ -123,7 +123,7 @@ class ReadinessFactsTests(TraceHarness):
         self.catalog.entries.side_effect = ebpf_catalog.entries
         conn = dict(self._conn_dict(), password='1')
         with mock.patch.object(remote_trace, '_prove', return_value={'status': 'proved', 'pid': 104, 'start_time': 333}):
-            shown = remote_trace.readiness({'connection': conn}, self.workspace)
+            shown = remote_trace.readiness({'connection': conn, 'open': True}, self.workspace)
         self.assertEqual(shown['state'], 'ready')
         self.assertTrue(any(entry['enabled'] for entry in shown['catalog']))
         self.assertEqual(shown['ebpf']['bpftrace']['version'], '0.2[redacted].0')

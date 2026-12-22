@@ -2097,11 +2097,11 @@ GUIDES.push(
     await rec.caption("Server: starts on the primary");
     await h.server();
     await page.waitForSelector('.server-view[data-view="health"] .group-server-picker', { visible: true });
-    await page.waitForFunction(() => document.querySelector('.server-view[data-view="health"] .view-server-name')?.textContent.includes("db-2"));
+    await page.waitForFunction(() => (document.querySelector('.server-view[data-view="health"] .group-server-segmented button[aria-pressed="true"]')?.textContent || document.querySelector('.server-view[data-view="health"] .group-server-select')?.selectedOptions?.[0]?.textContent || "").includes("db-2"));
     await rec.caption("");
     await rec.hold(3400);
   }],
-  ["group-edit", ["apps/workspace/src/GroupEditorSheet.tsx", "apps/workspace/src/group-connections.css", "apps/workspace/src/Connections.tsx"], async (h, rec) => {
+  ["group-edit", ["apps/workspace/src/GroupEditorSheet.tsx", "apps/workspace/src/group-connections.css", "apps/workspace/src/Connections.tsx", "apps/workspace/src/ConnectionsView.tsx"], async (h, rec) => {
     const { page } = h;
     await page.click('.main-nav button[data-place="query"]');
     await page.waitForSelector(".window-toolbar .connection-pill", { visible: true });
@@ -2130,7 +2130,7 @@ GUIDES.push(
     await rec.caption("");
     await rec.hold(3600);
   }],
-  ["import-connections", ["apps/workspace/src/Connections.tsx", "apps/workspace/src/ImportConnections.tsx"], async (h, rec) => {
+  ["import-connections", ["apps/workspace/src/Connections.tsx", "apps/workspace/src/ConnectionsView.tsx", "apps/workspace/src/ImportConnections.tsx"], async (h, rec) => {
     const { page } = h;
     await rec.caption("Home: Connections menu");
     await page.click('.connections-header-actions button[aria-label="Connections menu"]');
@@ -2521,7 +2521,7 @@ async function g1OpenGroup(h) {
 }
 
 GUIDES.push(
-  ["topology-new-group", ["apps/workspace/src/Connections.tsx", "apps/workspace/src/GroupEditorSheet.tsx", "apps/workspace/src/group-connections.css"], async (h, rec) => {
+  ["topology-new-group", ["apps/workspace/src/Connections.tsx", "apps/workspace/src/ConnectionsView.tsx", "apps/workspace/src/GroupEditorSheet.tsx", "apps/workspace/src/group-connections.css"], async (h, rec) => {
     const { page } = h;
     await g1Home(h);
     await rec.restart();
@@ -5041,7 +5041,7 @@ GUIDES.push(
     await page.waitForSelector(`${host} .tile-grid`, { visible: true });
     await rec.caption("");
     await rec.hold(3000);
-    await rec.caption("open Recordings");
+    await rec.caption("Record CPU over time (eBPF)");
     await page.waitForSelector(`${host} [data-action="open-recordings"]`);
     await page.$eval(`${host} [data-action="open-recordings"]`, (b) => b.scrollIntoView({ block: "center" }));
     await rec.hold(1200);

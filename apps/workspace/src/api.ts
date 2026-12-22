@@ -2961,8 +2961,9 @@ export const previewConnections = (tool: ConnectionImportTool, choose = false) =
  * may sign in to SSH; Refresh all sends false and gets no_session instead. */
 export const hostRead = (connection: Connection, interval: number, open: boolean, signal?: AbortSignal) =>
   api<HostResponse>("remote/host", { connection, interval, open }, signal);
-export const traceReadiness = (connection: Connection, signal?: AbortSignal) =>
-  api<TraceReadiness>("remote/trace/readiness", { connection }, signal);
+/** Only an explicit host-check click may request an SSH sign-in. */
+export const traceReadiness = (connection: Connection, signal?: AbortSignal, open = false) =>
+  api<TraceReadiness>("remote/trace/readiness", { connection, ...(open ? { open: true } : {}) }, signal);
 export const tracePlan = (
   connection: Connection,
   catalog_id: string,
