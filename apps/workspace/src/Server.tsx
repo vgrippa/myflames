@@ -19,7 +19,7 @@ import type { SqlOpenOptions } from "./statementThread";
 // own Refresh (binding.ts sharedRead) and dropped when the connection changes
 // or a newer read of the view started. Stop or Escape ends it; a view that
 // failed keeps its previous report and is marked in the list of views.
-import { useUiPreferences } from "./uiPreferences";
+import { currentUiPreferences, subscribeUiPreferences, useUiPreferences } from "./uiPreferences";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AnalysisFinding,
@@ -92,15 +92,18 @@ import {
 import { Icon } from "./components";
 import { serverKind, loopMemberIds, type ServerKind, type SlowState } from "./session";
 import {
+  abortViewReads,
   connectionKey,
   connectionLabel,
   endpointKey,
+  hasRevealedConfigSecrets,
   keyGroupName,
   keyProfileId,
   lastViewRead,
   latestGeneration,
   nextGeneration,
   readRunning,
+  redactConfigReport,
   sharedRead,
   useConnectionReads,
   type Bound,
@@ -218,11 +221,11 @@ type RefreshItem = {
   at?: string;
   /** When this section started reading, rather than when it was queued. */
   startedAt?: number;
-  /** The view's report when this read failed, stopped or was replaced: a newer
-   * report (its own Refresh) means the view is no longer stale. */
-  report?: unknown;
-  /** A replaced read's answer: when the view shows it anyway (a joined read), it counts as refreshed. */
-  result?: unknown;
+  /** Identity token of the view's report when this read failed, stopped or was
+   * replaced: avoids retaining raw report objects (and secrets) in refresh state. */
+  report?: number | null;
+  /** Identity token of a replaced read's answer (joined read detection without retaining it). */
+  result?: number | null;
 };
 /** Stop in the progress strip takes clicks only after this long. */
 const STOP_ARM_MS = 600;
@@ -729,6 +732,27 @@ export function Server({
     setDiagramSelection({ key, defaultDatabase: latestConnection.current.database || "", database });
   }, []);
   const [config, setConfig] = useState<Bound<ConfigReport> | null>(null);
+  const acceptConfig = useCallback((next: Bound<ConfigReport>) => {
+    if (currentUiPreferences().hide_secret_parameter_values && hasRevealedConfigSecrets(next.report)) {
+      setConfig({ ...next, report: redactConfigReport(next.report) });
+      return;
+    }
+    setConfig(next);
+  }, []);
+  const lastHideSecrets = useRef(preferences.hide_secret_parameter_values);
+  useEffect(() => {
+    const scrub = (hide: boolean) => {
+      if (lastHideSecrets.current !== hide) {
+        lastHideSecrets.current = hide;
+        abortViewReads("config");
+      }
+      if (hide) {
+        setConfig((old) => (old && hasRevealedConfigSecrets(old.report) ? { ...old, report: redactConfigReport(old.report) } : old));
+      }
+    };
+    scrub(currentUiPreferences().hide_secret_parameter_values);
+    return subscribeUiPreferences((next) => scrub(next.hide_secret_parameter_values));
+  }, []);
   const [accounts, setAccounts] = useState<Bound<AccountsReport> | null>(null);
   const [instruments, setInstruments] = useState<Bound<InstrumentsReport> | null>(null);
   const [extensions, setExtensions] = useState<Bound<ExtensionsReport> | null>(null);
@@ -1157,34 +1181,47 @@ export function Server({
   const stopArmedAt = useRef(0);
   const [stopArmed, setStopArmed] = useState(true);
   const [clock, setClock] = useState(0);
-  /** The report object each view shows now (identity, never compared by value). */
-  const reportOf = (view: ServerKind): unknown =>
-    ({
-      health: health.report,
-      innodb: innodb?.report,
-      errorlog: errorlog?.report,
-      tuning: analysis?.report,
-      report: analysis?.report,
-      top: topStatements.top?.report,
-      sessions: sessions?.report,
-      replication: replication?.report,
-      cluster: cluster?.report,
-      memory: memory?.report,
-      waits: waits?.report,
-      io: io?.report,
-      host: host?.report,
-      recordings: null,
-      locks: locks?.report,
-      indexes: indexes?.report,
-      tables: tables?.report,
-      diagram: diagram?.diagram,
-      config: config?.report,
-      instruments: instruments?.report,
-      extensions: extensions?.report,
-      accounts: accounts?.report,
-      maintenance: maintenanceSection === "upgrade" ? maintenance.upgrade?.report : maintenance.tools?.report,
-      service: service?.report,
-    })[view] ?? null;
+  const reportTokens = useRef(new WeakMap<object, number>());
+  const nextReportToken = useRef(0);
+  const reportToken = (value: unknown): number | null => {
+    if (!value || typeof value !== "object") return null;
+    let token = reportTokens.current.get(value);
+    if (token === undefined) {
+      token = ++nextReportToken.current;
+      reportTokens.current.set(value, token);
+    }
+    return token;
+  };
+  /** Identity token of the report object each view shows now (never retains raw reports). */
+  const reportOf = (view: ServerKind): number | null =>
+    reportToken(
+      ({
+        health: health.report,
+        innodb: innodb?.report,
+        errorlog: errorlog?.report,
+        tuning: analysis?.report,
+        report: analysis?.report,
+        top: topStatements.top?.report,
+        sessions: sessions?.report,
+        replication: replication?.report,
+        cluster: cluster?.report,
+        memory: memory?.report,
+        waits: waits?.report,
+        io: io?.report,
+        host: host?.report,
+        recordings: null,
+        locks: locks?.report,
+        indexes: indexes?.report,
+        tables: tables?.report,
+        diagram: diagram?.diagram,
+        config: config?.report,
+        instruments: instruments?.report,
+        extensions: extensions?.report,
+        accounts: accounts?.report,
+        maintenance: maintenanceSection === "upgrade" ? maintenance.upgrade?.report : maintenance.tools?.report,
+        service: service?.report,
+      })[view] ?? null,
+    );
   const reportOfRef = useRef(reportOf);
   reportOfRef.current = reportOf;
   /** Host is in Refresh all whenever it was read successfully on this
@@ -1303,7 +1340,11 @@ export function Server({
       add("host", `host:${hostInterval}`, "remote/host", (c) => ({ connection: c, interval: hostInterval, open: false }), (b) => setHost(b as Bound<HostResponse>));
     }
     add("accounts", "accounts", "accounts/list", (c) => ({ connection: c }), (b) => setAccounts(b as Bound<AccountsReport>));
-    add("config", "config", "live/config", (c) => ({ connection: c }), (b) => setConfig(b as Bound<ConfigReport>));
+    add("config", `config:${currentUiPreferences().hide_secret_parameter_values}`, "live/config", (c) => ({ connection: c }), (b) => {
+      const bound = b as Bound<ConfigReport>;
+      if (currentUiPreferences().hide_secret_parameter_values && hasRevealedConfigSecrets(bound.report)) return false;
+      setConfig(bound);
+    });
     add("instruments", "instruments", "live/instruments", (c) => ({ connection: c }), (b) => setInstruments(b as Bound<InstrumentsReport>));
     if (villagesql) add("extensions", "extensions", "live/extensions", (c) => ({ connection: c }), (b) => setExtensions(b as Bound<ExtensionsReport>));
     // Replication status and detected maintenance tools refresh like the other
@@ -1378,9 +1419,9 @@ export function Server({
           if (connectionKey(currentConnection()) === readKey && latestGeneration(current.view) === generation) {
             const accepted = current.accept({ key: readKey, label: connectionLabel(current.connection), report: result as never });
             update(current.view, accepted === false
-              ? { state: "replaced", result, report: reportOfRef.current(current.view) }
+              ? { state: "replaced", result: reportToken(result), report: reportOfRef.current(current.view) }
               : { state: "ok", at: new Date().toISOString(), error: undefined });
-          } else update(current.view, { state: "replaced", result, report: reportOfRef.current(current.view) });
+          } else update(current.view, { state: "replaced", result: reportToken(result), report: reportOfRef.current(current.view) });
         } catch (e) {
           const stopped = controller.signal.aborted || (e as Error).name === "AbortError";
           const noSession = !stopped && current.view === "host" && e instanceof ApiError && e.code === "no_session";
@@ -2722,7 +2763,7 @@ export function Server({
                   <ViewSwitcherContext.Provider value={switcherFor("config")}>
                   <ViewOnScreenContext.Provider value={onScreen && kind === "config" && !(compact && showList)}>
                   <InspectorContext.Provider value={{...inspector, open: inspector.open && kind === "config"}}>
-                    <ConfigView {...common} selection={selection("config")} report={config} onReport={setConfig} onOpenSql={onOpenSql} />
+                    <ConfigView {...common} selection={selection("config")} report={config} onReport={acceptConfig} onOpenSql={onOpenSql} />
                   </InspectorContext.Provider>
                   </ViewOnScreenContext.Provider>
                   </ViewSwitcherContext.Provider>

@@ -167,6 +167,21 @@ try {
     await page.click('#sheet-form');
     await page.waitForFunction(() => document.activeElement?.id === 'sheet-field');
     assert.deepEqual(await page.$$eval('dialog .sheet-actions button', buttons => buttons.map(b => b.textContent)), ['Apply']);
+    const layout = await page.$eval(sheetClose, close => {
+      const heading = close.parentElement.getBoundingClientRect();
+      const button = close.getBoundingClientRect();
+      const title = close.parentElement.querySelector('h2').getBoundingClientRect();
+      const band = document.querySelector('#sheet-band').getBoundingClientRect();
+      return { width: button.width, height: button.height, top: button.top, headingTop: title.top,
+        right: button.right, headingRight: heading.right, titleRight: title.right, left: button.left,
+        bandBottom: band.bottom, titleHeight: title.height, title: close.title };
+    });
+    assert.ok(layout.width >= 28 && layout.height >= 28, 'close hit target');
+    assert.equal(layout.top, layout.headingTop, 'close aligns with the top of the title');
+    assert.equal(layout.right, layout.headingRight, 'close sits at the right edge');
+    assert.ok(layout.titleRight <= layout.left && layout.titleHeight > 28, 'long title wraps beside close');
+    assert.ok(layout.bandBottom <= layout.top, 'connection band stays above the heading');
+    assert.match(layout.title, /Escape/);
     await page.click(sheetClose);
     await page.waitForFunction(() => !document.querySelector('dialog[open]'));
   }
@@ -241,6 +256,19 @@ try {
   await page.setViewport({ width: 720, height: 520 });
   await page.click('#sheet-plain');
   await page.waitForSelector(sheetClose);
+  const plain = await page.$eval(sheetClose, close => {
+    const heading = close.parentElement.getBoundingClientRect();
+    const title = close.parentElement.querySelector('h2').getBoundingClientRect();
+    const button = close.getBoundingClientRect();
+    const confirm = [...document.querySelectorAll('dialog .sheet-actions button')].pop().getBoundingClientRect();
+    return { top: button.top, titleTop: title.top, right: button.right, headingRight: heading.right, titleRight: title.right,
+      left: button.left, eyebrow: !!document.querySelector('dialog .eyebrow'), confirmBottom: confirm.bottom, innerHeight: window.innerHeight };
+  });
+  assert.equal(plain.eyebrow, false);
+  assert.equal(plain.top, plain.titleTop, 'without an eyebrow, close aligns with the top of the title');
+  assert.equal(plain.right, plain.headingRight, 'without an eyebrow, close sits at the right edge');
+  assert.ok(plain.titleRight <= plain.left, 'without an eyebrow, the title wraps beside close');
+  assert.ok(plain.confirmBottom <= plain.innerHeight, 'the actions stay inside a 520 px window');
   await page.click(sheetClose);
   await page.waitForFunction(() => !document.querySelector('dialog[open]'));
   await page.setViewport({ width: 1000, height: 900 });

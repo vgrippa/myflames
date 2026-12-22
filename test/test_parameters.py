@@ -445,5 +445,5 @@ class TestParameterReads(unittest.TestCase):
         with mock.patch("myflames.connector.MySQLConnection", FakeFactory(conn)), \
                 mock.patch("myflames.config_review.config_report", return_value={}) as report:
             self.assertEqual(ui.api_response("/api/live/config", {"connection": {"host": "localhost"}},
-                                             workspace=object()), {})
-        report.assert_called_once_with(conn, parameters=True)
+                                             workspace=mock.Mock(store=mock.Mock(ui_preferences=lambda: {"hide_secret_parameter_values": True}))), {"secrets_shown": False})
+        report.assert_called_once_with(conn, parameters=True, secret_values={})

@@ -901,3 +901,251 @@ print(time.monotonic() - began)
                         topology_change.plan(store, 'G', 'a', name, secret, 'global', ['a'])
                     self.assertNotIn(secret, str(refused.exception))
                     self.assertEqual(store.mock_calls, [])
+
+
+class ScreenRedactionTest(unittest.TestCase):
+    """Live screen evidence must never become a saved or exported credential."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        patch = mock.patch.dict(os.environ, {'HOME': tmp.name, 'USERPROFILE': tmp.name,
+                                            'MYFLAMES_SECRET_BACKEND': 'vault'})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.store = WorkspaceStore()
+
+    def screen_connection(self, password='screen-secret'):
+        from _perf_replay import replay
+        from myflames.config_review import CONFIG_TAG
+        _, recording = replay('config', 'mysql-8.4')
+        extra = [[CONFIG_TAG + 'SHOW GLOBAL VARIABLES', batch([
+            ['report_password', password], ['wsrep_sst_auth', 'sst:screen-secret'],
+            ['wsrep_start_position', '00000000-0000-0000-0000-000000000000:-1']])],
+                 [CONFIG_TAG + parameters.MYSQL_INFO_SQL, ''],
+                 [CONFIG_TAG + parameters.MYSQL_PERSISTED_SQL, '']]
+        return ReplayConn(recording['calls'] + extra)
+
+    def test_replication_identifiers_are_not_credential_pairs(self):
+        uuid = '00000000-0000-0000-0000-000000000000'
+        other = 'abcdef12-3456-7890-abcd-1234567890ab'
+        for value in (uuid, uuid + ':-1', uuid + ':0', uuid + ':123',
+                      uuid + ':1-20', uuid + ':1-20:30-40',
+                      uuid + ':1-20,\n' + other + ':1:3-9', '0-1-123,1-2-456'):
+            with self.subTest(value=value):
+                clean = P.validate_snapshot(snapshot([item('wsrep_start_position', value, 'string')]))
+                self.assertEqual(clean['items'][0]['value'], value)
+                self.assertFalse(clean['items'][0].get('redacted'))
+                self.assertEqual(P.compare(clean, clean)['items'][0]['status'], 'identical')
+                for name in ('wsrep_sst_auth', 'report_password'):
+                    clean = P.validate_snapshot(snapshot([item(name, value, 'string')]))
+                    self.assertEqual(clean['items'][0]['value'], '[redacted]')
+        for value in (uuid + ':not-a-seqno', uuid + ':1-20password', 'alice:secret',
+                      'mysql://' + uuid + ':secret@db', uuid + ':1-20@db'):
+            with self.subTest(secret=value):
+                self.assertNotEqual(P._redact_parameter_value(value), value)
+
+    def test_multiline_multi_uuid_gtid_executed_survives_capture_and_compare(self):
+        from _perf_replay import replay
+        from myflames.config_review import CONFIG_TAG
+        gtid_a = ('88303115-cd79-11f1-9f1a-d68c201aa1d9:1-47:50-60,\n'
+                  'abcdef12-3456-7890-abcd-1234567890ab:1-5')
+        gtid_b = ('88303115-cd79-11f1-9f1a-d68c201aa1d9:1-47:50-60,\n'
+                  'abcdef12-3456-7890-abcd-1234567890ab:1-9,\n'
+                  '11111111-2222-3333-4444-555555555555:1')
+
+        def capture_with_gtid(gtid, host):
+            _, recording = replay('config', 'mysql-8.4')
+            extra = [[CONFIG_TAG + 'SHOW GLOBAL VARIABLES', batch([
+                ['gtid_executed', gtid], ['report_password', 'screen-secret']])],
+                     [CONFIG_TAG + parameters.MYSQL_INFO_SQL, ''],
+                     [CONFIG_TAG + parameters.MYSQL_PERSISTED_SQL, '']]
+            return P.capture(ReplayConn(recording['calls'] + extra), {'host': host, 'port': 3306})
+
+        snap_a = capture_with_gtid(gtid_a, 'db1')
+        snap_b = capture_with_gtid(gtid_b, 'db2')
+        for snap, expected in ((snap_a, gtid_a), (snap_b, gtid_b)):
+            row = next(i for i in snap['items'] if i['name'] == 'gtid_executed')
+            self.assertEqual(row['value'], expected)
+            self.assertFalse(row.get('redacted'))
+
+        same = P.compare(snap_a, copy.deepcopy(snap_a))
+        same_gtid = next(i for i in same['items'] if i['name'] == 'gtid_executed')
+        self.assertEqual(same_gtid['status'], 'identical')
+        self.assertEqual(same_gtid['source']['value'], gtid_a)
+        self.assertEqual([i['name'] for i in same['items'] if i['status'] == 'not_compared'],
+                         ['report_password'])
+
+        diff = P.compare(snap_a, snap_b)
+        diff_gtid = next(i for i in diff['items'] if i['name'] == 'gtid_executed')
+        self.assertEqual(diff_gtid['status'], 'different')
+        self.assertTrue(diff_gtid['identity'])
+        self.assertEqual(diff_gtid['source']['value'], gtid_a)
+        self.assertEqual(diff_gtid['target']['value'], gtid_b)
+        self.assertEqual([i['name'] for i in diff['items'] if i['status'] == 'not_compared'],
+                         ['report_password'])
+
+        screen = P.compare_screen(
+            P.ScreenSnapshot(snap_a, {'report_password': 'screen-secret'}),
+            P.ScreenSnapshot(snap_b, {'report_password': 'screen-secret'}),
+            hide_secrets=True,
+        )
+        screen_gtid = next(i for i in screen['items'] if i['name'] == 'gtid_executed')
+        self.assertEqual(screen_gtid['status'], 'different')
+        self.assertEqual(screen_gtid['source']['value'], gtid_a)
+        self.assertEqual(screen_gtid['target']['value'], gtid_b)
+
+    def test_screen_compare_uses_store_and_only_discloses_equality_when_hidden(self):
+        from myflames import compare_api
+        payload = {'source': {'live': {'connection': {'host': 'db1'}}},
+                   'target': {'live': {'connection': {'host': 'db2'}}},
+                   'hide_secret_parameter_values': False, 'screen': False}
+        for hide in (True, False, True):
+            self.store.set_ui_preferences({'hide_secret_parameter_values': hide})
+            with mock.patch.object(compare_api, 'MySQLConnection', side_effect=[
+                    self.screen_connection(), self.screen_connection('different-screen-secret')]):
+                result = compare_api.response('/api/config/compare', payload, self.store, lambda p: p)
+            rows = {r['name']: r for r in result['items']}
+            differs, same = rows['report_password'], rows['wsrep_sst_auth']
+            self.assertEqual(differs['status'], 'different')
+            self.assertEqual(same['status'], 'identical')
+            self.assertIs(differs['hidden_equal'], False)
+            self.assertIs(same['hidden_equal'], True)
+            self.assertEqual(differs['status_text'], 'Hidden · differs' if hide else 'Different')
+            self.assertEqual(same['status_text'], 'Hidden · same' if hide else 'Identical')
+            self.assertEqual(result['secrets_shown'], not hide)
+            if hide:
+                self.assertNotIn('screen-secret', json.dumps(result))
+            else:
+                self.assertEqual(differs['source']['value'], 'screen-secret')
+                self.assertEqual(differs['target']['value'], 'different-screen-secret')
+            validate(result, json.loads(Path('docs/schemas/parameter-compare-1.0.json').read_text()))
+
+    def test_config_screen_and_artifact_boundaries_with_setting_off(self):
+        from types import SimpleNamespace
+        from myflames import compare_api, config_review, report, ui
+        workspace = SimpleNamespace(store=self.store)
+        for hide in (False, True):
+            self.store.set_ui_preferences({'hide_secret_parameter_values': hide})
+            with mock.patch('myflames.connector.MySQLConnection', return_value=self.screen_connection()):
+                result = ui.api_response('/api/live/config', {
+                    'connection': {'host': 'db1'}, 'hide_secret_parameter_values': not hide}, workspace)
+            if hide:
+                self.assertNotIn('screen-secret', json.dumps(result))
+            else:
+                self.assertEqual(next(i for i in result['parameters']['items']
+                                      if i['name'] == 'report_password')['value'], 'screen-secret')
+        self.store.set_ui_preferences({'hide_secret_parameter_values': False})
+        private = {}
+        captured = P.capture(self.screen_connection(), secret_values=private)
+        self.assertEqual(private['report_password'], 'screen-secret')
+        self.assertNotIn('screen-secret', json.dumps(captured))
+        direct = config_review.config_report(self.screen_connection(), parameters=True)
+        self.assertNotIn('screen-secret', json.dumps(direct))
+        with mock.patch.object(compare_api, 'MySQLConnection', return_value=self.screen_connection()):
+            saved = compare_api.response('/api/config/snapshots/save', {
+                'connection': {'host': 'db1'}}, self.store, lambda p: p)
+        exported = compare_api.response('/api/config/snapshots/get', {'id': saved['id']}, self.store)
+        self.assertNotIn('screen-secret', json.dumps(exported))
+        self.assertNotIn('screen-secret', json.dumps(P.compare(captured, captured)))
+        analysis = json.loads(Path('apps/workspace/test/fixtures/report-mysql-8.4.json').read_text())
+        analysis['findings'][0]['settings'] = [{'name': 'report_password', 'value': 'screen-secret'}]
+        for fmt in ('json', 'html', 'text', 'markdown'):
+            self.assertNotIn('screen-secret', report.export(analysis, fmt))
+
+    def test_snapshots_masked_reads_and_incomplete_secret_evidence_stay_unknown(self):
+        a = P.ScreenSnapshot(P.validate_snapshot(snapshot([item('report_password', 'secret', 'string')])),
+                             {'report_password': 'secret'})
+        b = P.validate_snapshot(snapshot([item('report_password', 'other', 'string')]))
+        for hide in (True, False):
+            row = P.compare_screen(a, b, hide)['items'][0]
+            self.assertEqual(row['status'], 'not_compared')
+            self.assertIsNone(row['hidden_equal'])
+            self.assertEqual(row['target']['value'], '[redacted]')
+        for value in (None, '[redacted]', '********', 's' * 1024):
+            private = {}
+            parameters.compute_parameters('mysql', (8, 4, 10), rows=[['report_password', value]],
+                                          info_rows=[], persisted_rows=[], secret_values=private)
+            self.assertEqual(private, {})
+
+    def test_parameter_privacy_setting_is_strict_persistent_and_defaults_on(self):
+        self.assertTrue(self.store.ui_preferences()['hide_secret_parameter_values'])
+        self.store.set_ui_preferences({'hide_secret_parameter_values': False})
+        self.assertFalse(WorkspaceStore(self.store.path).ui_preferences()['hide_secret_parameter_values'])
+        for invalid in (0, 1, None, 'false', [], {}):
+            with self.assertRaises(ValueError):
+                self.store.set_ui_preferences({'hide_secret_parameter_values': invalid})
+        with self.store._connect() as conn:
+            conn.execute('UPDATE settings SET value = ? WHERE key = ?',
+                         ('null', 'ui.hide_secret_parameter_values'))
+        self.assertTrue(self.store.ui_preferences()['hide_secret_parameter_values'])
+
+    def test_setting_off_does_not_change_audit_or_request_log_redaction(self):
+        import contextlib
+        import io
+        from myflames import dbops, request_secrets, ui
+        self.store.set_ui_preferences({'hide_secret_parameter_values': False})
+        audit = dbops.AuditTrail(self.store, 'variable_change', 'ui')
+        audit.attempt(["SET GLOBAL report_password = 'screen-secret'"], target={'name': 'report_password'})
+        audit.complete('error', error=ConnectorError('server repeated screen-secret'))
+        for fmt in ('json', 'csv'):
+            self.assertNotIn('screen-secret', dbops.audit_export(self.store, fmt)['content'])
+        output = io.StringIO()
+        with request_secrets.scope(), contextlib.redirect_stderr(output):
+            P.capture(self.screen_connection(), secret_values={})
+            try:
+                raise ValueError('unexpected screen-secret')
+            except ValueError:
+                ui._log_unexpected_error('/api/live/config', sys.exc_info())
+        self.assertIn('[redacted]', output.getvalue())
+        self.assertNotIn('screen-secret', output.getvalue())
+        self.assertEqual(request_secrets.values(), set())
+
+    def test_hide_secrets_fails_closed_for_non_boolean_values(self):
+        from types import SimpleNamespace
+        from myflames import compare_api, ui
+        a = P.ScreenSnapshot(P.validate_snapshot(snapshot([item('report_password', 'secret-a', 'string')])),
+                             {'report_password': 'secret-a'})
+        b = P.ScreenSnapshot(P.validate_snapshot(snapshot([item('report_password', 'secret-b', 'string')])),
+                             {'report_password': 'secret-b'})
+        non_false = (0, 0.0, None, '', [], {}, 'false', '0', 1, True)
+        for bad in non_false:
+            with self.subTest(layer='compare_screen', value=bad):
+                res = P.compare_screen(a, b, hide_secrets=bad)
+                self.assertIs(res['secrets_shown'], False)
+                self.assertIs(res['items'][0]['hidden'], True)
+                self.assertEqual(res['items'][0]['status_text'], 'Hidden · differs')
+                self.assertNotIn('secret-a', json.dumps(res))
+                self.assertNotIn('secret-b', json.dumps(res))
+        revealed = P.compare_screen(a, b, hide_secrets=False)
+        self.assertIs(revealed['secrets_shown'], True)
+        self.assertEqual(revealed['items'][0]['source']['value'], 'secret-a')
+
+        payload = {'source': {'live': {'connection': {'host': 'db1'}}},
+                   'target': {'live': {'connection': {'host': 'db2'}}}}
+        bad_prefs = [{'hide_secret_parameter_values': bad} for bad in non_false] + [{}, None, 'bad']
+        for prefs in bad_prefs:
+            stub_store = SimpleNamespace(ui_preferences=lambda p=prefs: p)
+            with self.subTest(layer='compare_api', prefs=prefs):
+                with mock.patch.object(compare_api, 'MySQLConnection', side_effect=[
+                        self.screen_connection('secret-a'), self.screen_connection('secret-b')]):
+                    res = compare_api.response('/api/config/compare', payload, stub_store, lambda p: p)
+                self.assertIs(res['secrets_shown'], False)
+                self.assertNotIn('secret-a', json.dumps(res))
+                self.assertNotIn('secret-b', json.dumps(res))
+            with self.subTest(layer='ui_live_config', prefs=prefs):
+                workspace = SimpleNamespace(store=stub_store)
+                with mock.patch('myflames.connector.MySQLConnection', return_value=self.screen_connection('secret-a')):
+                    res = ui.api_response('/api/live/config', {'connection': {'host': 'db1'}}, workspace)
+                self.assertIs(res['secrets_shown'], False)
+                self.assertNotIn('secret-a', json.dumps(res))
+        for workspace in (SimpleNamespace(), SimpleNamespace(store=None)):
+            with self.subTest(layer='ui_missing_store', workspace=workspace):
+                with mock.patch('myflames.connector.MySQLConnection', return_value=self.screen_connection('secret-a')):
+                    res = ui.api_response('/api/live/config', {'connection': {'host': 'db1'}}, workspace)
+                self.assertIs(res['secrets_shown'], False)
+                self.assertNotIn('secret-a', json.dumps(res))
+        with mock.patch('myflames.connector.MySQLConnection', return_value=self.screen_connection('secret-a')):
+            res = ui._discover_response('/api/live/config', {'connection': {'host': 'db1'}}, workspace=None)
+        self.assertIs(res['secrets_shown'], False)
+        self.assertNotIn('secret-a', json.dumps(res))

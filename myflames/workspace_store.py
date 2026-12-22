@@ -151,7 +151,7 @@ UI_PREFERENCE_DEFAULTS = {'theme': 'system', 'inspector_width': 340, 'explain_fo
                           'files_show_hidden': False, 'files_transfers_open': True, 'sidebar_width': 208,
                           'server_nav_collapsed': True, 'health_auto_production': -1,
                           'health_auto_development': -1, 'diagram_zoom_speed': 100,
-                          'galera_host_commands': 'show',
+                          'galera_host_commands': 'show', 'hide_secret_parameter_values': True,
                           'ui_font': 'system', 'ui_text_size': 13,
                           'code_font': 'system', 'code_text_size': 13}
 
@@ -167,7 +167,8 @@ def _valid_ui_preference(key, value):
         return isinstance(value, str) and value in ('table', 'tree', 'json')
     if key == 'galera_host_commands':
         return isinstance(value, str) and value in ('show', 'ssh_after_review')
-    if key in ('server_nav_collapsed', 'files_show_hidden', 'files_transfers_open'):
+    if key in ('server_nav_collapsed', 'files_show_hidden', 'files_transfers_open',
+               'hide_secret_parameter_values'):
         return isinstance(value, bool)
     if key in ('health_auto_production', 'health_auto_development'):
         return type(value) is int and value in (-1, 0, 10, 30, 60)

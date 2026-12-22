@@ -222,7 +222,11 @@ class TestParameters(unittest.TestCase):
         self.assertGreater(result['counts']['only_in_target'], 100)
         self.assertGreater(result['counts']['only_in_source'], 10)
         self.assertEqual(sorted(i['name'] for i in result['items'] if i['status'] == 'not_compared'),
-                         ['gtid_executed', 'report_password'], 'only redacted values')
+                         ['report_password'], 'only redacted values')
+        gtid = next(i for i in result['items'] if i['name'] == 'gtid_executed')
+        self.assertEqual(gtid['status'], 'different')
+        self.assertFalse(gtid['target'].get('redacted'))
+        self.assertEqual(gtid['target']['value'], '88303115-cd79-11f1-9f1a-d68c201aa1d9:1-47')
 
     def test_compute_parameters_needs_no_details_on_5_7(self):
         result = parameters.compute_parameters('mysql', (5, 7, 44), rows=[['max_connections', '151']],

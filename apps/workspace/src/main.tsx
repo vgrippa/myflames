@@ -2847,6 +2847,11 @@ function App() {
   }
   const openSettingsRef = useRef(openSettings);
   openSettingsRef.current = openSettings;
+  useEffect(() => {
+    const open = () => openSettingsRef.current("workspace");
+    window.addEventListener("myflames-open-parameter-privacy", open);
+    return () => window.removeEventListener("myflames-open-parameter-privacy", open);
+  }, []);
   // Esc on the Settings page is Back: the previous history stop, or Home when
   // the page was the first one. A reload that restored the Settings page can
   // leave several Settings entries in a row; step past them.
@@ -2896,6 +2901,7 @@ function App() {
       )}
     </>
   ) : null;
+  const [focusConnections, setFocusConnections] = useState(0);
   function manageConnections() {
     go("home");
     window.setTimeout(() => {
@@ -2914,6 +2920,14 @@ function App() {
   // Open a saved (or active) connection's form at a specific section (e.g.
   // Remote management from Server > Setup > Service).
   const [editConnection, setEditConnection] = useState<{ profileId: string; section: "remote"; n: number } | null>(null);
+  // Requests belong to this visit to Home, including while its chunk is loading.
+  useEffect(() => {
+    if (mode !== "home") {
+      setFocusConnections(0);
+      setAddConnection(0);
+      setEditConnection(null);
+    }
+  }, [mode]);
   function openRemoteSetup(profileId?: string | null) {
     const back = linkOrigin();
     go("home");
@@ -3542,6 +3556,8 @@ function App() {
                     void run.finally(() => { if (clusterActionsOpening.current === token) clusterActionsOpening.current = null; });
                   }}
                   activeGroup={groupActive ? { name: groupActive.group_name, count: groupActive.members.length } : null}
+                  focusRequest={focusConnections}
+                  onFocusHandled={() => setFocusConnections(0)}
                   addRequest={addConnection}
                   onAddHandled={() => setAddConnection(0)}
                   editRequest={editConnection}

@@ -2,12 +2,21 @@
 import assert from 'node:assert/strict';
 import { build } from 'esbuild';
 import vm from 'node:vm';
+import { readFileSync } from 'node:fs';
+import ts from 'typescript';
 import { fileURLToPath } from 'node:url';
-const bundled = await build({stdin:{contents:'export * from "./src/uiPreferences"; export * from "./src/themes";',resolveDir:fileURLToPath(new URL('../',import.meta.url))},bundle:true,write:false,format:'iife',globalName:'Preferences',platform:'browser'});
-const defaults={theme:'system',sidebar_width:208,server_nav_collapsed:true,health_auto_production:-1,health_auto_development:-1,inspector_width:340,explain_format:'table',files_show_hidden:false,files_transfers_open:true,diagram_zoom_speed:100,ui_font:'system',ui_text_size:13,code_font:'system',code_text_size:13,galera_host_commands:'show'};
-function harness(timers = {setTimeout,clearTimeout}) {
-  const requests=[],style={},storage=new Map([['myflames.inspector.width','420'],['myflames.editor.explainFormat','json'],['myflames.files.showHidden','1'],['myflames.files.transfersOpen','0'],['myflames.serverNavCollapsed','false'],['myflames.health.auto.production','30'],['myflames.health.auto.development','0']]);
-  const sandbox={console,...timers,URLSearchParams,AbortController,window:{location:{hash:'',pathname:'/',search:''},history:{replaceState(){}},localStorage:{getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v)}},document:{documentElement:{dataset:{theme:'dark'},style:{setProperty:(k,v)=>style[k]=v}}}};
+const bundled = await build({stdin:{contents:'export * from "./src/uiPreferences"; export * from "./src/themes"; export { copyToClipboardResult } from "./src/clipboard";',resolveDir:fileURLToPath(new URL('../',import.meta.url))},bundle:true,write:false,format:'iife',globalName:'Preferences',platform:'browser'});
+const defaults={theme:'system',sidebar_width:208,server_nav_collapsed:true,health_auto_production:-1,health_auto_development:-1,inspector_width:340,explain_format:'table',files_show_hidden:false,hide_secret_parameter_values:true,files_transfers_open:true,diagram_zoom_speed:100,ui_font:'system',ui_text_size:13,code_font:'system',code_text_size:13,galera_host_commands:'show'};
+function harness(timers = {setTimeout,clearTimeout}, options = {}) {
+  const requests=[],style={},storage=options.storage ?? new Map([['myflames.inspector.width','420'],['myflames.editor.explainFormat','json'],['myflames.files.showHidden','1'],['myflames.files.transfersOpen','0'],['myflames.serverNavCollapsed','false'],['myflames.health.auto.production','30'],['myflames.health.auto.development','0']]);
+  if (options.pending) storage.set('myflames.parameterPrivacyPendingHide', '1');
+  const events = new Map();
+  const localStorage = {
+    getItem(key) { if (options.throwStorage) throw Error('storage blocked'); return storage.get(key) ?? null; },
+    setItem(key, value) { if (options.throwStorage) throw Error('storage blocked'); storage.set(key, value); },
+    removeItem(key) { if (options.throwStorage) throw Error('storage blocked'); storage.delete(key); },
+  };
+  const sandbox={console,...timers,URLSearchParams,AbortController,window:{location:{hash:'',pathname:'/',search:''},history:{replaceState(){}},localStorage,...(options.noEvents ? {} : {addEventListener:(type,listener)=>events.set(type,listener)})},document:{documentElement:{dataset:{theme:'dark'},style:{setProperty:(k,v)=>style[k]=v}}}};
   sandbox.localStorage=sandbox.window.localStorage;
   sandbox.fetch=async (url,options)=>{
     if (url==='/api/auth/session') return {ok:true,json:async()=>({token:'test-token'})};
@@ -15,7 +24,7 @@ function harness(timers = {setTimeout,clearTimeout}) {
     return new Promise(resolve=>requests.push({body:JSON.parse(options.body),reply:(preferences,ok=true)=>resolve({ok,status:ok?200:500,json:async()=>ok?{preferences}:{error:'failed'}})}));
   };
   vm.runInNewContext(bundled.outputFiles[0].text,sandbox);
-  return {store:sandbox.Preferences,requests,style,storage,root:sandbox.document.documentElement};
+  return {sandbox,store:sandbox.Preferences,requests,style,storage,root:sandbox.document.documentElement, storageEvent:event=>events.get("storage")?.(event)};
 }
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 {
@@ -241,3 +250,303 @@ console.log('Diagram zoom speed: Normal fallback, stored restore, live subscribe
   assert.equal(canceledFrames,2);
 }
 console.log('Wheel normalization, caps, speed, trackpad/pinch batching, current callbacks, conditional mounts and unmount cancellation passed.');
+
+// Controlled transport and timers cover privacy reconciliation without sleeps,
+// real storage, or a server. Run every case so independent regressions report.
+const pendingHideKey = 'myflames.parameterPrivacyPendingHide';
+function fakeTimers() {
+  let next = 0;
+  const pending = new Map();
+  return {
+    setTimeout(fn, delay) { const id = ++next; pending.set(id, {fn, delay}); return id; },
+    clearTimeout(id) { pending.delete(id); },
+    delays: () => [...pending.values()].map(timer => timer.delay),
+    fire() {
+      assert.equal(pending.size, 1, 'one retry timer at a time');
+      const [id, timer] = pending.entries().next().value;
+      pending.delete(id); timer.fn();
+    },
+  };
+}
+const privacyTests = [
+  ['minimal window imports without event APIs', async () => { harness(fakeTimers(), {noEvents:true}); }],
+  ...[false, true].map(throwStorage => [`pending hide refuses reveal (storage throwing: ${throwStorage})`, async () => {
+    const timers = fakeTimers();
+    const {store,requests} = harness(timers, {throwStorage});
+    const hide = store.setUiPreference('hide_secret_parameter_values', true);
+    const failed = assert.rejects(hide);
+    let rejection;
+    void store.setUiPreference('hide_secret_parameter_values', false).catch(error => { rejection = error; });
+    await tick();
+    assert.equal(rejection?.message, 'Hiding is not saved yet; try again when it is.', 'refuse immediately before queuing a reveal');
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].body.set.hide_secret_parameter_values, true);
+    requests.shift().reply(null, false); await failed; await tick();
+    assert.equal(store.currentUiPreferences().hide_secret_parameter_values, true);
+    assert.equal(store.pendingParameterHide(), true);
+    assert.deepEqual(timers.delays(), [1000], 'refused reveal preserves automatic retry');
+    timers.fire(); await tick();
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].body.set.hide_secret_parameter_values, true, 'only hiding is sent');
+    requests.shift().reply(defaults); await tick();
+    assert.equal(store.pendingParameterHide(), false);
+    assert.deepEqual(timers.delays(), []);
+  }]),
+  ['stored hide refuses reveal before the storage event arrives', async () => {
+    const timers = fakeTimers();
+    const {store,requests,storage} = harness(timers);
+    storage.set(pendingHideKey, '1');
+    let rejection;
+    void store.setUiPreference('hide_secret_parameter_values', false).catch(error => { rejection = error; });
+    await tick();
+    assert.equal(rejection?.message, 'Hiding is not saved yet; try again when it is.');
+    assert.equal(requests.length, 0, 'stale React state must not send a reveal');
+    assert.equal(store.currentUiPreferences().hide_secret_parameter_values, true);
+    assert.deepEqual(timers.delays(), [1000]);
+  }],
+  ['out-of-order pending-hide load cannot restore false', async () => {
+    const {store,requests} = harness(fakeTimers(), {pending:true});
+    const published = [];
+    store.subscribeUiPreferences(value => published.push(value.hide_secret_parameter_values));
+    const load = store.loadUiPreferences(); await tick();
+    const hide = requests.find(request => request.body.set?.hide_secret_parameter_values === true);
+    const read = requests.find(request => !request.body.set);
+    assert.ok(hide); assert.ok(read);
+    hide.reply(defaults); await tick();
+    assert.equal(store.pendingParameterHide(), false, 'hide acknowledgement reconciles first');
+    read.reply({...defaults,hide_secret_parameter_values:false}); await load;
+    assert.equal(store.currentUiPreferences().hide_secret_parameter_values, true, 'late read must not undo acknowledged hiding');
+    assert.ok(published.every(Boolean), 'no subscriber sees a transient reveal');
+  }],
+  ['automatic retry backs off, survives unavailable storage, and stops after acknowledgement', async () => {
+    const timers = fakeTimers();
+    const {store,requests} = harness(timers, {throwStorage:true});
+    const hide = store.setUiPreference('hide_secret_parameter_values', true);
+    const failed = assert.rejects(hide);
+    await tick(); requests.shift().reply(null, false); await failed;
+    for (const delay of [1000, 5000, 30000, 30000]) {
+      assert.deepEqual(timers.delays(), [delay]);
+      timers.fire(); await tick();
+      const retry = requests.shift();
+      assert.equal(retry.body.set.hide_secret_parameter_values, true);
+      retry.reply(null, false); await tick();
+      assert.equal(store.currentUiPreferences().hide_secret_parameter_values, true);
+    }
+    timers.fire(); await tick(); requests.shift().reply(defaults); await tick();
+    assert.equal(store.pendingParameterHide(), false);
+    assert.deepEqual(timers.delays(), [], 'acknowledgement cancels the automatic retry');
+    const again = assert.rejects(store.setUiPreference('hide_secret_parameter_values', true));
+    await tick(); requests.shift().reply(null, false); await again;
+    assert.deepEqual(timers.delays(), [1000], 'a new failure restarts the backoff');
+  }],
+  ['stale storage event hides once without restarting the cleared intent', async () => {
+    const timers = fakeTimers();
+    const {store,requests,storage,storageEvent} = harness(timers);
+    const load = store.loadUiPreferences(); await tick();
+    requests.shift().reply({...defaults,hide_secret_parameter_values:false}); await load;
+    // Another window has already acknowledged and removed the key by delivery.
+    storageEvent({key:pendingHideKey,newValue:'1'}); await tick();
+    assert.equal(store.currentUiPreferences().hide_secret_parameter_values, true);
+    assert.equal(store.pendingParameterHide(), false, 'delayed event does not resurrect a cleared hide');
+    assert.equal(storage.has(pendingHideKey), false, 'never writes the old event back to storage');
+    assert.equal(requests.length, 0, 'no cross-window write ping-pong');
+    assert.deepEqual(timers.delays(), []);
+  }],
+  ['storage removal cannot acknowledge a local failed hide', async () => {
+    const timers = fakeTimers();
+    const {store,requests,storage,storageEvent} = harness(timers);
+    const failed = assert.rejects(store.setUiPreference('hide_secret_parameter_values', true));
+    await tick(); requests.shift().reply(null, false); await failed;
+    assert.deepEqual(timers.delays(), [1000]);
+    storage.delete(pendingHideKey);
+    storageEvent({key:pendingHideKey,newValue:null});
+    assert.equal(store.pendingParameterHide(), true, 'remote acknowledgement cannot clear an unacknowledged local hide');
+    assert.equal(storage.get(pendingHideKey), '1', 'local intent is persisted again');
+    assert.deepEqual(timers.delays(), [1000], 'remote acknowledgement preserves the local retry');
+    timers.fire(); await tick(); requests.shift().reply(defaults); await tick();
+    assert.equal(store.pendingParameterHide(), false);
+    assert.deepEqual(timers.delays(), []);
+  }],
+  ['invalidated reveal repairs hiding after the other window acknowledged first', async () => {
+    const timersA = fakeTimers(), timersB = fakeTimers();
+    const a = harness(timersA);
+    const b = harness(timersB, {storage:a.storage});
+    const reveal = a.store.setUiPreference('hide_secret_parameter_values', false); await tick();
+    const hide = b.store.setUiPreference('hide_secret_parameter_values', true); await tick();
+    a.storageEvent({key:pendingHideKey,newValue:'1'});
+    b.requests.shift().reply(defaults); await hide;
+    a.storageEvent({key:pendingHideKey,newValue:null});
+    assert.equal(a.store.pendingParameterHide(), false, 'remote hide was acknowledged before the reveal');
+    a.requests.shift().reply({...defaults,hide_secret_parameter_values:false}); await reveal; await tick();
+    assert.equal(a.store.currentUiPreferences().hide_secret_parameter_values, true);
+    assert.equal(a.requests.length, 1, 'invalidated reveal must repair the backend with a hide write');
+    assert.deepEqual(a.requests[0].body.set, {hide_secret_parameter_values:true});
+    assert.equal(a.store.pendingParameterHide(), true, 'repair remains pending until acknowledged');
+    assert.equal(a.storage.get(pendingHideKey), '1', 'repair survives a reload');
+    b.storageEvent({key:pendingHideKey,newValue:'1'});
+    a.requests.shift().reply(defaults); await tick();
+    b.storageEvent({key:pendingHideKey,newValue:null});
+    for (const window of [a,b]) {
+      assert.equal(window.store.currentUiPreferences().hide_secret_parameter_values, true);
+      assert.equal(window.store.pendingParameterHide(), false);
+      assert.equal(window.requests.length, 0, 'repair does not cause cross-window write ping-pong');
+    }
+    assert.deepEqual(timersA.delays(), []); assert.deepEqual(timersB.delays(), []);
+  }],
+  ...[false, true].map(local => [`clear-all preserves pending hide (local: ${local})`, async () => {
+    const timers = fakeTimers();
+    const {store,requests,storage,storageEvent} = harness(timers);
+    if (local) {
+      const failed = assert.rejects(store.setUiPreference('hide_secret_parameter_values', true));
+      await tick(); requests.shift().reply(null, false); await failed;
+    } else {
+      storage.set(pendingHideKey, '1');
+      storageEvent({key:pendingHideKey,newValue:'1'});
+    }
+    storage.clear(); storageEvent({key:null,newValue:null});
+    assert.equal(store.pendingParameterHide(), true, 'clear-all is not a hide acknowledgement');
+    assert.equal(storage.get(pendingHideKey), '1', 'clear-all re-persists pending intent');
+    assert.deepEqual(timers.delays(), [1000], 'clear-all preserves the retry backoff');
+    await assert.rejects(store.setUiPreference('hide_secret_parameter_values', false));
+    timers.fire(); await tick();
+    assert.deepEqual(requests[0].body.set, {hide_secret_parameter_values:true});
+    requests.shift().reply(defaults); await tick();
+    assert.equal(store.pendingParameterHide(), false);
+    assert.deepEqual(timers.delays(), []);
+  }]),
+  ...[pendingHideKey].map(key => [`storage removal clears stale intent and timer (${key})`, async () => {
+    const timers = fakeTimers();
+    const {store,requests,storage,storageEvent} = harness(timers);
+    storage.set(pendingHideKey, '1');
+    storageEvent({key:pendingHideKey,newValue:'1'}); await tick();
+    assert.equal(store.pendingParameterHide(), true);
+    assert.equal(requests.length, 0, 'storage notification schedules a retry without writing immediately');
+    assert.deepEqual(timers.delays(), [1000]);
+    storage.delete(pendingHideKey);
+    storageEvent({key,newValue:null}); await tick();
+    assert.equal(store.pendingParameterHide(), false);
+    assert.deepEqual(timers.delays(), [], 'other window acknowledgement cancels this retry');
+    assert.equal(store.currentUiPreferences().hide_secret_parameter_values, true, 'clearing pending state never reveals');
+    // An older removal must not clear a newly stored hide.
+    storage.set(pendingHideKey, '1');
+    storageEvent({key:pendingHideKey,newValue:'1'});
+    storageEvent({key,newValue:null});
+    assert.equal(store.pendingParameterHide(), true);
+    assert.deepEqual(timers.delays(), [1000]);
+  }]),
+  ['unrelated preference writes stay ahead of their hide retry', async () => {
+    const {store,requests} = harness(fakeTimers(), {pending:true});
+    const zoom = store.setUiPreference('diagram_zoom_speed', 50); await tick();
+    assert.deepEqual(requests[0].body.set, {diagram_zoom_speed:50}, 'piggybacked hide cannot jump the queue');
+    requests.shift().reply({...defaults,diagram_zoom_speed:50,hide_secret_parameter_values:false});
+    await zoom; await tick();
+    assert.equal(store.currentUiPreferences().diagram_zoom_speed, 50);
+    assert.equal(requests[0].body.set.hide_secret_parameter_values, true);
+    requests.shift().reply({...defaults,diagram_zoom_speed:50}); await tick();
+    assert.equal(store.currentUiPreferences().diagram_zoom_speed, 50);
+    assert.equal(store.pendingParameterHide(), false);
+  }],
+];
+let privacyFailures = 0;
+for (const [name, run] of privacyTests) {
+  try { await run(); console.log(`Privacy: ${name} passed.`); }
+  catch (error) { privacyFailures++; console.error(`Privacy: ${name} FAILED: ${error.message}`); }
+}
+assert.equal(privacyFailures, 0, 'all privacy regression cases pass');
+console.log('UI preferences: pending-hide refusal, stale loads, retry backoff, unavailable storage, storage events and queued writes passed.');
+
+// The epoch covers local hides, another window, and hide/reveal round trips.
+const deferred = () => {
+  let resolve, reject;
+  const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+};
+async function privacyHarness() {
+  const h = harness({ setTimeout: () => 1, clearTimeout() {} });
+  const load = h.store.loadUiPreferences();
+  await tick(); h.requests.shift().reply({ ...defaults, hide_secret_parameter_values: false }); await load;
+  h.hide = async (otherWindow = false) => {
+    if (otherWindow) h.storageEvent({ key: 'myflames.parameterPrivacyPendingHide', newValue: '1' });
+    else {
+      const saving = h.store.setUiPreference('hide_secret_parameter_values', true);
+      await tick(); h.requests.shift().reply(defaults); await saving;
+    }
+  };
+  h.reveal = async () => {
+    const saving = h.store.setUiPreference('hide_secret_parameter_values', false);
+    await tick(); h.requests.shift().reply({ ...defaults, hide_secret_parameter_values: false }); await saving;
+  };
+  return h;
+}
+for (const otherWindow of [false, true]) {
+  const h = await privacyHarness();
+  assert.equal(h.store.currentParameterHideEpoch(), 0);
+  await h.hide(otherWindow);
+  assert.equal(h.store.currentParameterHideEpoch(), 1, 'each false to true transition advances the epoch');
+  await h.hide(otherWindow);
+  assert.equal(h.store.currentParameterHideEpoch(), 1, 'repeated hides do not advance the epoch');
+  await h.reveal();
+  assert.equal(h.store.currentParameterHideEpoch(), 1, 'revealing cannot erase a hide');
+  await h.hide(otherWindow);
+  assert.equal(h.store.currentParameterHideEpoch(), 2);
+}
+for (const otherWindow of [false, true]) for (const rejected of [false, true]) {
+  const h = await privacyHarness(), write = deferred(), notices = [], transports = [];
+  class Element {
+    style = {};
+    setAttribute() {}
+    select() {}
+    remove() {}
+  }
+  h.sandbox.HTMLElement = Element;
+  Object.assign(h.sandbox.document, {
+    body: { appendChild: node => notices.push(node) },
+    createElement: () => new Element(),
+    execCommand: () => { transports.push('fallback'); return true; },
+  });
+  h.sandbox.navigator = { clipboard: { writeText: text => { transports.push(text); return write.promise; } } };
+  const copying = h.store.copyToClipboardResult('source /tmp/private.sql');
+  assert.equal(transports.length, 1, 'the browser write starts before the hide');
+  await h.hide(otherWindow);
+  await h.reveal();
+  if (rejected) write.reject(Error('clipboard denied')); else write.resolve();
+  const result = await copying;
+  assert.equal(result.ok, false, 'a completed write is not acknowledged after hiding');
+  assert.equal(result.text, '', 'cancelled results do not retain revealed text');
+  assert.equal(result.note, '');
+  assert.equal(notices.length, 0, 'no late shared notice or fallback textarea');
+  assert.equal(transports.length, 1, 'a rejected write cannot start a fallback after hiding');
+}
+// Execute both real kit callers with a deferred loader and deferred writer.
+// Extraction keeps the module promise controllable without mocking privacy.
+const kitTree = ts.createSourceFile('kit.tsx', readFileSync(new URL('../src/kit.tsx', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+function findKit(node, predicate) {
+  if (predicate(node)) return node;
+  return ts.forEachChild(node, child => findKit(child, predicate));
+}
+function kitCopy(name, env) {
+  const node = findKit(kitTree, n => (ts.isFunctionDeclaration(n) && n.name?.text === name)
+    || (ts.isVariableDeclaration(n) && n.name.getText(kitTree) === name));
+  assert.ok(node, name);
+  const expression = ts.isVariableDeclaration(node) ? node.initializer.getText(kitTree) : node.getText(kitTree).replace(/^export /, '');
+  const code = ts.transpileModule(`(${expression})`, { compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.ESNext } }).outputText;
+  return new Function(...Object.keys(env), `return ${code}`)(...Object.values(env));
+}
+for (const caller of ['copyToClipboard', 'copyWithFeedback']) for (const stage of ['load', 'write']) for (const otherWindow of [false, true]) {
+  const h = await privacyHarness(), loader = deferred(), writer = deferred(), writes = [], toasts = [];
+  const copy = text => { writes.push(text); return writer.promise; };
+  const mod = { copyToClipboard: copy, copyToClipboardResult: copy, copyFeedback: () => 'Copied' };
+  const copying = kitCopy(caller, {
+    currentParameterHideEpoch: h.store.currentParameterHideEpoch,
+    loadClip: () => loader.promise, setContextMenu() {}, showToast: text => toasts.push(text),
+  })('private value');
+  if (stage === 'write') { loader.resolve(mod); await tick(); }
+  await h.hide(otherWindow);
+  await h.reveal();
+  loader.resolve(mod); writer.resolve(caller === 'copyToClipboard' ? true : { ok: true, removed: 0 });
+  const result = await copying;
+  assert.equal(writes.length, stage === 'load' ? 0 : 1, 'hiding during loading cancels the write');
+  assert.equal(toasts.length, 0, 'neither caller publishes late feedback');
+  if (caller === 'copyToClipboard') assert.equal(result, false);
+}
+console.log('Clipboard hide epochs: local and cross-window hides, delayed chunks, write completion and rejected-write fallback passed.');

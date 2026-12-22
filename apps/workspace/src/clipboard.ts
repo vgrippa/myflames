@@ -2,6 +2,7 @@
 // module with no top-level side effects so the entry chunk stays within its
 // bundle-split budget while every caller shares one sanitizer.
 import { clientCommandNote, withoutClientCommandNote } from "./sqlPasteSafety";
+import { currentParameterHideEpoch, registerCopyNoticeCleanup } from "./uiPreferences";
 
 const CLIPBOARD_CONTROLS = /[\0-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g;
 
@@ -106,7 +107,7 @@ export function withFrameCopySanitizer(html: string): string {
 let copyNotice: HTMLDivElement | null = null;
 let noticeTimer: ReturnType<typeof setTimeout> | undefined;
 
-function clearCopyNotice(): void {
+export function clearCopyNotice(): void {
   if (noticeTimer !== undefined) clearTimeout(noticeTimer);
   noticeTimer = undefined;
   copyNotice?.remove();
@@ -131,6 +132,7 @@ function noticeHost(): HTMLElement {
 function showCopyNotice(message: string): void {
   if (typeof document === "undefined" || !document.body) return;
   try {
+    registerCopyNoticeCleanup(clearCopyNotice);
     clearCopyNotice();
     const notice = document.createElement("div");
     notice.id = "myflames-copy-notice";
@@ -210,23 +212,126 @@ function selectedCopyText(event: ClipboardEvent): string | null {
   return null;
 }
 
+const SECRET_COPY_ATTR = "data-secret-copy";
+const SECRET_COPY_SELECTOR = `[${SECRET_COPY_ATTR}]`;
+const TRANSIENT_COPY_SELECTOR = ".context-menu, .popover, [popover]";
+
+function closestSecret(node: Node | null): Element | null {
+  if (!node || typeof Element === "undefined") return null;
+  const el = node instanceof Element ? node : node.parentElement;
+  return el?.closest?.(SECRET_COPY_SELECTOR) || null;
+}
+
+function isSingleSecretRange(range: Range, secretEl: Element): boolean {
+  if (secretEl.contains(range.commonAncestorContainer)) return true;
+  // Selecting the exact single cell or field holding only this revealed secret stays allowed.
+  const cell = secretEl.closest("td, dd");
+  if (!cell || !cell.contains(range.commonAncestorContainer)) return false;
+  const trimmed = (range.cloneContents().textContent || "").trim();
+  const secretText = (secretEl.textContent || "").trim();
+  return !!trimmed && trimmed === secretText;
+}
+
+function fragmentText(frag: DocumentFragment, inTable: boolean): string {
+  if (typeof document === "undefined" || !document.body) return frag.textContent || "";
+  const host = document.createElement("div");
+  host.style.cssText = "position:fixed;left:-99999px;top:0;opacity:0;white-space:pre-wrap;pointer-events:none";
+  if (inTable) {
+    const tag = frag.firstElementChild?.tagName;
+    if (tag === "TD" || tag === "TH") {
+      const table = document.createElement("table");
+      const tr = document.createElement("tr");
+      tr.appendChild(frag);
+      table.appendChild(tr);
+      host.appendChild(table);
+    } else if (tag === "TR") {
+      const table = document.createElement("table");
+      const tbody = document.createElement("tbody");
+      tbody.appendChild(frag);
+      table.appendChild(tbody);
+      host.appendChild(table);
+    } else if (tag === "TBODY" || tag === "THEAD" || tag === "TFOOT") {
+      const table = document.createElement("table");
+      table.appendChild(frag);
+      host.appendChild(table);
+    } else {
+      host.appendChild(frag);
+    }
+  } else {
+    host.appendChild(frag);
+  }
+  document.body.appendChild(host);
+  try {
+    return host.innerText;
+  } finally {
+    host.remove();
+  }
+}
+
+/** Redact revealed secret cells during any multi-cell, row, table or select-all copy,
+ * while keeping explicit single-value selections intact while shown on screen. */
+function bulkRedactedSelection(sel: Selection): string | null {
+  if (typeof document === "undefined" || sel.isCollapsed || sel.rangeCount === 0) return null;
+  const allSecrets = [...document.querySelectorAll(SECRET_COPY_SELECTOR)];
+  const transient = [...document.querySelectorAll(TRANSIENT_COPY_SELECTOR)];
+  const ranges: Range[] = [];
+  let hasSecret = false;
+  let hasTransient = false;
+  for (let i = 0; i < sel.rangeCount; i++) {
+    const r = sel.getRangeAt(i);
+    ranges.push(r);
+    if (allSecrets.some((el) => r.intersectsNode(el))) hasSecret = true;
+    if (transient.some((el) => r.intersectsNode(el))) hasTransient = true;
+  }
+  if (!hasSecret) return null;
+  if (hasSecret && !hasTransient && ranges.length === 1) {
+    const r = ranges[0];
+    const hit = allSecrets.filter((el) => r.intersectsNode(el));
+    if (hit.length === 1 && isSingleSecretRange(r, hit[0])) return null;
+  }
+  const parts: string[] = [];
+  for (const orig of ranges) {
+    const r = orig.cloneRange();
+    const startEl = r.startContainer instanceof Element ? r.startContainer : r.startContainer.parentElement;
+    const endEl = r.endContainer instanceof Element ? r.endContainer : r.endContainer.parentElement;
+    const startSecret = startEl?.closest(TRANSIENT_COPY_SELECTOR) || closestSecret(r.startContainer);
+    if (startSecret) r.setStartBefore(startSecret);
+    const endSecret = endEl?.closest(TRANSIENT_COPY_SELECTOR) || closestSecret(r.endContainer);
+    if (endSecret) r.setEndAfter(endSecret);
+    const frag = r.cloneContents();
+    for (const el of [...frag.querySelectorAll(TRANSIENT_COPY_SELECTOR)]) el.remove();
+    for (const el of [...frag.querySelectorAll(SECRET_COPY_SELECTOR)]) {
+      el.replaceWith(document.createTextNode(el.getAttribute(SECRET_COPY_ATTR) || "[redacted]"));
+    }
+    const anc = r.commonAncestorContainer;
+    const ancEl = anc instanceof Element ? anc : anc.parentElement;
+    parts.push(fragmentText(frag, !!ancEl?.closest?.("table")));
+  }
+  return parts.join("\n");
+}
+
 /** Sanitize manual selection copies (Cmd+C / Ctrl+C / Edit > Copy) outside CodeMirror. */
 export function handleSelectionCopy(event: ClipboardEvent): boolean {
   // The fallback textarea already contains sanitized text, and this helper
   // reports its result only after execCommand confirms that copying succeeded.
   if (fallbackCopyInProgress || event.defaultPrevented || !event.clipboardData) return false;
-  const raw = selectedCopyText(event);
-  if (!raw) return false;
-  const { text: clean, removed } = sanitizeClipboardText(raw);
+  const target = event.target ?? null;
+  const fromField = !isPasswordInput(target) && isTextField(target) && readFieldSelection(target) !== null;
+  const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
+  const inEditor = isInsideCodeMirror(target) || (!!sel && !sel.isCollapsed && isInsideCodeMirror(sel.anchorNode) && isInsideCodeMirror(sel.focusNode));
+  const bulkRedacted = !fromField && !inEditor && sel ? bulkRedactedSelection(sel) : null;
+  const raw = bulkRedacted !== null ? bulkRedacted : selectedCopyText(event);
+  if (!raw && bulkRedacted === null) return false;
+  const { text: clean, removed } = sanitizeClipboardText(raw ?? "");
   const note = clientCommandNote(clean);
   clearCopyNotice();
-  if (clean === raw) {
+  if (bulkRedacted === null && clean === raw) {
     if (note) showCopyNotice(copyFeedback("Copied.", 0, note));
     return false;
   }
   event.clipboardData.setData("text/plain", clean);
   event.preventDefault();
-  showCopyNotice(copyFeedback("Copied.", removed, note));
+  if (removed > 0 || note) showCopyNotice(copyFeedback("Copied.", removed, note));
   return true;
 }
 
@@ -245,10 +350,15 @@ export function installCopySanitizer(): () => void {
 }
 
 export async function copyToClipboardResult(text: string): Promise<CopyResult> {
+  const hideEpoch = currentParameterHideEpoch();
+  const cancelled = (): CopyResult => ({ ok: false, text: "", removed: 0, note: "" });
   const { text: clean, removed } = sanitizeClipboardText(text);
   // Compute against the actual clipboard bytes once, before either transport.
   const note = clientCommandNote(clean);
   const result = (ok: boolean): CopyResult => {
+    // An already dispatched browser write cannot be recalled. Never publish
+    // its text or feedback after hiding, or start the fallback transport.
+    if (hideEpoch !== currentParameterHideEpoch()) return cancelled();
     clearCopyNotice();
     if (ok && note) showCopyNotice(copyFeedback("Copied.", removed, note));
     return { ok, text: clean, removed, note };
@@ -257,6 +367,7 @@ export async function copyToClipboardResult(text: string): Promise<CopyResult> {
     await navigator.clipboard.writeText(clean);
     return result(true);
   } catch {
+    if (hideEpoch !== currentParameterHideEpoch()) return cancelled();
     let area: HTMLTextAreaElement | undefined;
     const prev = typeof document !== "undefined" && document.activeElement instanceof HTMLElement ? document.activeElement : null;
     try {

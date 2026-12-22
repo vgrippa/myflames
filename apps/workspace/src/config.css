@@ -178,6 +178,18 @@ ul.variable-problems {
   width: 100%;
   margin-bottom: var(--space-3);
 }
+.variable-mode-fact {
+  margin: 0 0 var(--space-3);
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+  color: var(--ink-muted);
+}
+.variable-option-file {
+  margin: 0 0 var(--space-3);
+}
+.variable-option-file .perf-sql {
+  margin-bottom: 0;
+}
 .variable-policy {
   margin: 0;
 }
@@ -255,6 +267,7 @@ ul.variable-problems {
 .parameter-finding-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .parameter-finding .hint { font-size: var(--text-sm); line-height: var(--leading-sm); color: var(--ink-muted); }
 .parameter-finding .perf-sql { max-width: 100%; }
+.parameter-finding-why .disclosure-body { display: grid; gap: var(--space-2); }
 /* Current value and Recommendation side by side only when both columns have
    room (the 720 px window leaves about 500 px: one column, the facts first). */
 @container view (max-width: 700px) {

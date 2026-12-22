@@ -2016,6 +2016,41 @@ details[open]:not([class]) > summary:not([class]):not(:has(> svg))::before {
   row-gap: 0;
   margin-bottom: var(--space-2);
 }
+.confirm-sheet .dialog-heading:has(> .dialog-close-button) > div {
+  display: contents;
+}
+.confirm-sheet .dialog-heading:has(> .dialog-close-button) :is(.eyebrow, h2, .dialog-title-row) {
+  grid-column: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.dialog-title-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+}
+.confirm-sheet .dialog-heading > .dialog-close-button {
+  grid-column: 2;
+  grid-row: 1;
+  align-self: start;
+}
+.confirm-sheet .dialog-heading:has(.eyebrow) > .dialog-close-button {
+  grid-row: 2;
+}
+.dialog-close-button {
+  flex: none;
+  min-width: 28px;
+  min-height: 28px;
+}
+.confirm-sheet .dialog-heading h2 {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.dialog-close-button[aria-disabled="true"] {
+  opacity: 0.5;
+  cursor: default;
+}
 /* Title, a body that scrolls, then the actions: whatever the sheet holds,
    the close control and action buttons never leave the window. */
 .confirm-sheet[open] {
@@ -2526,6 +2561,28 @@ details[open]:not([class]) > summary:not([class]):not(:has(> svg))::before {
   text-transform: uppercase;
   letter-spacing: 0.5px;
 }
+/* A header of key facts (one short line each), not a section title. */
+.context-menu.has-facts .context-menu-header {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 6px 10px 8px;
+  margin-bottom: var(--space-1);
+  border-bottom: 1px solid var(--line);
+  font-weight: 400;
+  text-transform: none;
+  letter-spacing: 0;
+}
+.context-menu.has-facts .context-menu-header > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.context-menu.has-facts .context-menu-header strong {
+  color: var(--ink);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
 .context-menu [role="menuitem"] {
   display: flex;
   align-items: center;
@@ -3003,15 +3060,18 @@ details[open]:not([class]) > summary:not([class]):not(:has(> svg))::before {
 /* Reduced motion: the spinners stand still (style.css stops every animation);
    the present-tense label and the seconds still say that it is working. */
 
-/* A Group connection: the Server: control and the member's name, address and
-   role in a single-server view's header (GroupServerPicker.tsx, provided
-   through ViewServerContext). Wraps under the title in a narrow toolbar. */
-.view-title {
-  flex-wrap: wrap;
-  row-gap: 0;
+/* A Group connection: the Server: control and the member's address and role
+   in a single-server view's header (GroupServerPicker.tsx, provided through
+   ViewServerContext). Takes its own full-width row directly under the title
+   row in both wide and narrow toolbars (before .toolbar-controls' order: 3). */
+.view-server-row {
+  order: 2;
+  flex: 1 0 100%;
+  min-width: 0;
+  max-width: 100%;
 }
 .group-server {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: var(--space-1) var(--space-2);
   min-width: 0;
@@ -3032,10 +3092,11 @@ details[open]:not([class]) > summary:not([class]):not(:has(> svg))::before {
   white-space: nowrap;
 }
 .group-server-segmented {
-  flex-wrap: wrap;
+  min-width: 0;
 }
 .group-server-select {
   max-width: 300px;
+  min-width: 0;
 }
 .view-server-name {
   color: var(--ink-muted);

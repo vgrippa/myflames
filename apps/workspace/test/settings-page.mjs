@@ -55,11 +55,29 @@ try {
   let releasePreferences;
   // Set at the end: the Start fresh sheet's chunk fails to load.
   let blockFresh = false;
+  // Parameter privacy abuse-case controls (Item 2): hold or fail /api/settings/ui.
+  let holdPrivacyWrite = false, releasePrivacyWrite = null, failSettingsUi = false;
+  let holdZoomWrite = false, releaseZoomWrite = null, failHide = false;
+  let holdHideWrite = false, releaseHideWrite = null;
+  const privacyPosts = [];
+  const configReads = [];
   await page.setRequestInterception(true);
   page.on("request", request => {
-    if (!releasePreferences && request.url().endsWith("/api/settings/ui") && request.postData() === "{}") {
+    const pathname = new URL(request.url()).pathname;
+    const post = request.postData() || "";
+    if (pathname === "/api/settings/ui" && post.includes("hide_secret_parameter_values")) privacyPosts.push(post);
+    if (pathname === "/api/live/config") configReads.push(post);
+    if (!releasePreferences && pathname === "/api/settings/ui" && post === "{}") {
       releasePreferences = () => { void request.continue(); };
-    } else if (blockFresh && /\/assets\/FreshWorkspaceSheet-[^/]*\.js$/.test(new URL(request.url()).pathname)) {
+    } else if (pathname === "/api/settings/ui" && (failSettingsUi || (failHide && post.includes('"hide_secret_parameter_values":true')))) {
+      void request.respond({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "settings unavailable" }) }).catch(() => {});
+    } else if (pathname === "/api/settings/ui" && holdPrivacyWrite && post.includes('"hide_secret_parameter_values":false')) {
+      releasePrivacyWrite = () => { void request.continue(); };
+    } else if (pathname === "/api/settings/ui" && holdHideWrite && post.includes('"hide_secret_parameter_values":true')) {
+      releaseHideWrite = () => { void request.continue(); };
+    } else if (pathname === "/api/settings/ui" && holdZoomWrite && post.includes('"diagram_zoom_speed"')) {
+      releaseZoomWrite = () => { void request.continue(); };
+    } else if (blockFresh && /\/assets\/FreshWorkspaceSheet-[^/]*\.js$/.test(pathname)) {
       void request.abort();
     } else void request.continue();
   });
@@ -499,6 +517,150 @@ try {
   }
   await page.evaluate(() => { delete document.documentElement.dataset.theme; });
   await page.setViewport({ width: 1440, height: 1000 });
+
+  // 7. Parameter privacy preference (hide_secret_parameter_values):
+  // disabling publishes false only after server acknowledgement, any write or
+  // reload failure keeps hiding on, while other preferences stay optimistic.
+  await openSection("Workspace");
+  const privacyCheckbox = () => page.$$eval(".settings-page label.checkbox", labels => {
+    const input = labels.find(e => e.textContent.trim() === "Hide secret parameter values")?.querySelector("input");
+    return input ? { checked: input.checked, disabled: input.disabled } : null;
+  });
+  const clickPrivacy = () => page.$$eval(".settings-page label.checkbox", labels => {
+    labels.find(e => e.textContent.trim() === "Hide secret parameter values").querySelector("input").click();
+  });
+  assert.deepEqual(await privacyCheckbox(), { checked: true, disabled: false }, "hide_secret_parameter_values defaults on");
+  // Hold the write to false: checkbox MUST stay checked until the server acknowledges.
+  holdPrivacyWrite = true;
+  releasePrivacyWrite = null;
+  await clickPrivacy();
+  for (let i = 0; i < 40 && !releasePrivacyWrite; i++) await new Promise(r => setTimeout(r, 25));
+  assert.ok(releasePrivacyWrite, "disable request reached /api/settings/ui");
+  assert.deepEqual(await privacyCheckbox(), { checked: true, disabled: true }, "disabling hiding does not publish false before server ack");
+  holdPrivacyWrite = false;
+  releasePrivacyWrite();
+  await page.waitForFunction(() => {
+    const input = [...document.querySelectorAll(".settings-page label.checkbox")]
+      .find(e => e.textContent.trim() === "Hide secret parameter values")?.querySelector("input");
+    return input && !input.disabled && input.checked === false;
+  });
+  // A normal hide immediately masks the screen but is not a failed write.
+  holdHideWrite = true;
+  await clickPrivacy();
+  for (let i = 0; i < 40 && !releaseHideWrite; i++) await new Promise(r => setTimeout(r, 25));
+  assert.ok(releaseHideWrite, "hide request reached /api/settings/ui");
+  assert.deepEqual(await privacyCheckbox(), { checked: true, disabled: true });
+  assert.equal(await page.$$eval('.settings-page [role="alert"]', alerts =>
+    alerts.some(e => e.textContent.includes("Not saved yet; retrying"))), false, "normal hide has no failure alert before its response");
+  holdHideWrite = false;
+  releaseHideWrite();
+  await page.waitForFunction(() => {
+    const input = [...document.querySelectorAll(".settings-page label.checkbox")]
+      .find(e => e.textContent.trim() === "Hide secret parameter values")?.querySelector("input");
+    return input && !input.disabled && input.checked === true;
+  });
+  // Another window records a hide before this window's React state catches up.
+  const beforeStaleReveal = privacyPosts.length;
+  await page.evaluate(() => {
+    localStorage.setItem("myflames.parameterPrivacyPendingHide", "1");
+    [...document.querySelectorAll('.settings-page label.checkbox')]
+      .find(e => e.textContent.trim() === "Hide secret parameter values").querySelector("input").click();
+  });
+  await page.waitForFunction(() => [...document.querySelectorAll('.settings-page [role="alert"]')]
+    .some(e => e.textContent.includes("Hiding is not saved yet; try again when it is.")));
+  assert.ok(privacyPosts.slice(beforeStaleReveal).every(body => !body.includes('"hide_secret_parameter_values":false')),
+    "stale Settings state never writes a reveal while hiding is pending");
+  await page.waitForFunction(() => localStorage.getItem("myflames.parameterPrivacyPendingHide") === null);
+  // Failed write to disable (and failed reload): front end MUST keep hiding.
+  failSettingsUi = true;
+  await clickPrivacy();
+  await page.waitForFunction(() => [...document.querySelectorAll('.settings-page [role="alert"]')]
+    .some(e => e.textContent.includes("Could not save; values stay hidden")));
+  assert.deepEqual(await privacyCheckbox(), { checked: true, disabled: false }, "failed disable write keeps hiding on");
+  // Re-enable succeeding write to false, then test failed write to true keeps hiding on.
+  failSettingsUi = false;
+  await clickPrivacy();
+  await page.waitForFunction(() => {
+    const input = [...document.querySelectorAll(".settings-page label.checkbox")]
+      .find(e => e.textContent.trim() === "Hide secret parameter values")?.querySelector("input");
+    return input && !input.disabled && input.checked === false;
+  });
+  failHide = true;
+  await clickPrivacy();
+  await page.waitForFunction(() => document.querySelector('.settings-page [role="alert"]')?.textContent.includes("Not saved yet; retrying"));
+  assert.deepEqual(await privacyCheckbox(), { checked: true, disabled: false }, "failed re-hide keeps hiding on");
+  const beforeRetry = privacyPosts.length;
+  await clickPrivacy();
+  await page.waitForFunction(() => !document.querySelector('.settings-page label.checkbox input:disabled'));
+  assert.ok(privacyPosts.slice(beforeRetry).some(body => body.includes('"hide_secret_parameter_values":true')), "checkbox retries hide");
+  assert.ok(privacyPosts.slice(beforeRetry).every(body => !body.includes('"hide_secret_parameter_values":false')), "retry never reveals");
+  assert.equal(await page.evaluate(() => localStorage.getItem("myflames.parameterPrivacyPendingHide")), "1");
+  const beforeReload = privacyPosts.length;
+  await page.reload({ waitUntil: "networkidle0" });
+  await page.waitForSelector(".settings-page");
+  await openSection("Workspace");
+  assert.deepEqual(await privacyCheckbox(), { checked: true, disabled: false }, "reload keeps pending hide");
+  assert.ok(privacyPosts.slice(beforeReload).some(body => body.includes('"hide_secret_parameter_values":true')), "reload resends hide");
+  failHide = false;
+  await page.evaluate(() => [...document.querySelectorAll(".settings-page button")].find(e => e.textContent.trim() === "Retry")?.click());
+  await page.waitForFunction(() => localStorage.getItem("myflames.parameterPrivacyPendingHide") === null);
+  assert.deepEqual(await privacyCheckbox(), { checked: true, disabled: false }, "successful retry remains hidden and clears pending state");
+  // A queued unrelated write cannot suppress the reveal acknowledgement.
+  holdPrivacyWrite = true; releasePrivacyWrite = null;
+  await clickPrivacy();
+  for (let i = 0; i < 40 && !releasePrivacyWrite; i++) await new Promise(r => setTimeout(r, 25));
+  assert.ok(releasePrivacyWrite);
+  await page.select("#diagram-zoom-speed", "50");
+  assert.equal((await privacyCheckbox()).checked, true, "reveal waits for its own acknowledgement");
+  holdPrivacyWrite = false; releasePrivacyWrite();
+  await page.waitForFunction(() => [...document.querySelectorAll(".settings-page label.checkbox")]
+    .find(e => e.textContent.trim() === "Hide secret parameter values")?.querySelector("input")?.checked === false);
+  // Other preferences keep optimistic display while a failed write + failed reload fails hiding closed.
+  failSettingsUi = false;
+  await page.reload({ waitUntil: "networkidle0" });
+  await page.waitForFunction(() => document.querySelector(".session-status")?.dataset.state !== "loading");
+  await page.waitForSelector(".settings-page");
+  await openSection("Workspace");
+  await page.waitForFunction(() => {
+    const input = [...document.querySelectorAll(".settings-page label.checkbox")]
+      .find(e => e.textContent.trim() === "Hide secret parameter values")?.querySelector("input");
+    return input && !input.disabled && input.checked === false;
+  });
+  // Hold a diagram_zoom_speed write: verify optimistic update before ack.
+  holdZoomWrite = true;
+  releaseZoomWrite = null;
+  await page.select("#diagram-zoom-speed", "50");
+  for (let i = 0; i < 40 && !releaseZoomWrite; i++) await new Promise(r => setTimeout(r, 25));
+  assert.ok(releaseZoomWrite, "diagram_zoom_speed write reached /api/settings/ui");
+  assert.equal(await page.$eval("#diagram-zoom-speed", e => e.value), "50", "other preferences keep optimistic display before server ack");
+  holdZoomWrite = false;
+  releaseZoomWrite();
+  await new Promise(r => setTimeout(r, 100));
+  // Now fail another preference write AND its recovery reload: hiding must fail closed to true.
+  failSettingsUi = true;
+  await page.select("#diagram-zoom-speed", "150");
+  await page.waitForFunction(() => {
+    const input = [...document.querySelectorAll(".settings-page label.checkbox")]
+      .find(e => e.textContent.trim() === "Hide secret parameter values")?.querySelector("input");
+    return input && input.checked === true;
+  });
+  // Restore defaults for clean finish.
+  failSettingsUi = false;
+  await page.reload({ waitUntil: "networkidle0" });
+  await page.waitForFunction(() => document.querySelector(".session-status")?.dataset.state !== "loading");
+  await page.waitForSelector(".settings-page");
+  await openSection("Workspace");
+  await page.waitForFunction(() => document.querySelector("#diagram-zoom-speed")?.disabled === false);
+  const currentHide = await privacyCheckbox();
+  if (!currentHide?.checked) {
+    await clickPrivacy();
+    await page.waitForFunction(() => {
+      const input = [...document.querySelectorAll(".settings-page label.checkbox")]
+        .find(e => e.textContent.trim() === "Hide secret parameter values")?.querySelector("input");
+      return input && !input.disabled && input.checked === true;
+    });
+  }
+  await page.select("#diagram-zoom-speed", "100");
 
   // Start fresh loads its sheet before opening it. When that chunk cannot
   // load, a dismissible error says so; no placeholder is left that only a

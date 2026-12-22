@@ -28,7 +28,7 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import { currentUiPreferences, setUiPreference, INSPECTOR_MIN, INSPECTOR_MAX, INSPECTOR_DEFAULT } from "./uiPreferences";
+import { currentParameterHideEpoch, currentUiPreferences, setUiPreference, INSPECTOR_MIN, INSPECTOR_MAX, INSPECTOR_DEFAULT } from "./uiPreferences";
 export { INSPECTOR_MIN, INSPECTOR_MAX, INSPECTOR_DEFAULT };
 import { Icon, isIconName, type IconName } from "./components";
 import { createPortal } from "react-dom";
@@ -1903,8 +1903,11 @@ export const loadClip = () => (clipMod ? Promise.resolve(clipMod) : import("./cl
 }).catch(() => null);
 
 export async function copyToClipboard(text: string): Promise<boolean> {
+  const hideEpoch = currentParameterHideEpoch();
   const m = await loadClip();
-  return m ? m.copyToClipboard(text).catch(() => false) : false;
+  if (!m || hideEpoch !== currentParameterHideEpoch()) return false;
+  const ok = await m.copyToClipboard(text).catch(() => false);
+  return hideEpoch === currentParameterHideEpoch() && ok;
 }
 
 export type TableContextAction =
@@ -2273,9 +2276,12 @@ export function DataTable<T>({
   }, [contextMenu, activeMenuRow]);
 
   const copyWithFeedback = async (text: string, msg?: string) => {
+    const hideEpoch = currentParameterHideEpoch();
     setContextMenu(null);
     const mod = await loadClip();
+    if (hideEpoch !== currentParameterHideEpoch()) return;
     const res = mod && await mod.copyToClipboardResult(text).catch(() => null);
+    if (hideEpoch !== currentParameterHideEpoch()) return;
     showToast(mod && res?.ok ? mod.copyFeedback(msg || "Copied to clipboard", res.removed) : "Could not copy to clipboard", res?.ok && res.removed > 0 ? 3200 : 1800);
   };
 
@@ -2620,8 +2626,17 @@ export function DataTable<T>({
   // A truncated cell shows its full text on hover.
   const lastHoverCell = useRef<HTMLElement | null>(null);
   function onHover(e: ReactPointerEvent<HTMLTableSectionElement>) {
-    if (performance.now() - lastScrollAt.current < 100) return;
     const td = (e.target as HTMLElement).closest?.("td");
+    // Secret text must never outlive its rendered value in a native tooltip.
+    // Clear a stale generated title even on the same cell or during scrolling.
+    if (td && (td.hasAttribute("data-secret-copy") || td.querySelector("[data-secret-copy]"))) {
+      if (td.dataset.autoTitle) {
+        td.removeAttribute("title");
+        delete td.dataset.autoTitle;
+      }
+      return;
+    }
+    if (performance.now() - lastScrollAt.current < 100) return;
     if (!td || td === lastHoverCell.current || (td.hasAttribute("title") && !td.dataset.autoTitle)) return;
     lastHoverCell.current = td;
     const clipped =
@@ -3202,6 +3217,8 @@ export function Disclosure({
 export function ConfirmSheet({
   eyebrow,
   title,
+  info,
+  infoLabel,
   description,
   busy,
   busyLabel,
@@ -3223,6 +3240,9 @@ export function ConfirmSheet({
 }: {
   eyebrow?: string;
   title: ReactNode;
+  /** Optional (i) popover beside the title for background notes and policy details. */
+  info?: ReactNode;
+  infoLabel?: string;
   description?: ReactNode;
   busy?: boolean;
   /** The confirm button's label while busy, present tense ("Sending…", "Deleting…"). */
@@ -3324,7 +3344,14 @@ export function ConfirmSheet({
       <div className="dialog-heading">
         <div>
           {eyebrow && <div className="eyebrow">{eyebrow}</div>}
-          <h2 id={titleId}>{title}</h2>
+          {info ? (
+            <span className="dialog-title-row">
+              <h2 id={titleId}>{title}</h2>
+              <InfoPopover label={infoLabel || "About this review"}>{info}</InfoPopover>
+            </span>
+          ) : (
+            <h2 id={titleId}>{title}</h2>
+          )}
         </div>
         <DialogCloseButton ref={close} blockedReason="unavailable while the request is pending" aria-disabled={pending && !canLeave || undefined}
           aria-describedby={canLeave ? leaveId : undefined} onClick={dismiss} />

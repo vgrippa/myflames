@@ -94,15 +94,13 @@ export function ObjectChanges({ connection, object, undo }: {
   }, [identity]);
   const current = result?.identity === identity ? result : null;
   const record = current?.record;
-  // Index history is meaningful only for a record naming this exact index:
-  // hide the section while reading and after an empty lookup, but keep a
-  // failed lookup visible so its error is not lost.
-  if (object.kind === "index" && !record && !current?.error) return null;
+  // Hide the section while reading and after an empty lookup, keeping a failed
+  // lookup visible so its error is not lost.
+  if (!record && !current?.error) return null;
   return <InspectorSection title="Changed through myflames">
     <div className="object-changes" data-object-changes={object.kind} aria-busy={!current}>
       <p className="hint">Kept on this computer.</p>
       <ViewStatus loading={!current ? "Reading local changes…" : undefined} error={current?.error} />
-      {current && !current.error && !record && <p className="hint">No matching changes kept.</p>}
       {record && <>
         <Fields rows={[
           ["When", <time dateTime={record.attempted_at} title={record.attempted_at}>{relativeChangeTime(record.attempted_at)}</time>],

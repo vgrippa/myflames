@@ -15,8 +15,9 @@ export type SideMetadata = { kind: "live" | "snapshot" | "file" | "unavailable";
   error?: string; number?: number; id?: string; saved_at?: string };
 export type Snapshot = { id: string; number: number; saved_at: string; source_key: string; label: string; server: CompareServer; captured_at: string; complete: boolean; count: number };
 export type ParameterValue = { name: string; value: string | number | boolean | null; default: string | number | boolean | null; source_label?: string | null; source?: string | null;
-  type?: string | null };
+  type?: string | null; sensitive?: boolean; redacted?: boolean };
 export type ParameterDifference = { name: string; status: CompareStatus; status_text: string; identity: boolean; group: string | null;
+  hidden?: boolean; hidden_equal?: boolean | null;
   source: ParameterValue | null; target: ParameterValue | null; source_at_default: boolean | null; target_at_default: boolean | null; reason?: string };
 export type CompareRole = { name: string; host: string; admin_option?: boolean };
 export type AccountValue = { name: string; host: string; role: boolean; exists: boolean; grants: string[]; roles: CompareRole[]; default_roles: CompareRole[];
@@ -27,7 +28,7 @@ export type AccountDifference = { name: string; host: string; account: string; s
   /** A built-in system account (mysql.sys, mariadb.sys…): never chosen for export by a quick choice. */
   system?: boolean;
   differences: { grants: SideChanges<string>; roles: SideChanges<CompareRole>; default_roles: SideChanges<CompareRole>; attributes: { name: string; source: unknown; target: unknown }[] } | null };
-export type Comparison<T> = { schema_version: string; compared_at: string; source: SideMetadata; target: SideMetadata; complete: boolean; identical: boolean;
+export type Comparison<T> = { secrets_shown?: boolean; schema_version: string; compared_at: string; source: SideMetadata; target: SideMetadata; complete: boolean; identical: boolean;
   counts: Record<CompareStatus, number>; notes: string[]; items: T[] };
 export type GrantsExport = { filename: string; text: string; side: SideMetadata };
 export const listSnapshots = (signal?: AbortSignal, source_key?: string) => api<{ schema_version: "parameter-snapshot-list-1.0"; items: Snapshot[] }>("config/snapshots/list", { limit: 5000, ...(source_key ? { source_key } : {}) }, signal);

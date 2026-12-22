@@ -1280,6 +1280,10 @@ try {
   await h.idle(view);
   await page.click(`${row("")} td[data-col=name]`, { button: "right" });
   await page.waitForSelector(ctx);
+  assert.deepEqual(await ctxHeaderFacts(), {
+    lines: ["Channel (default)", "State I/O Yes · SQL No", "Lag Not available"],
+    stacked: true,
+  });
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => !document.querySelector(".context-menu"));
 
@@ -1303,6 +1307,10 @@ try {
   assert.deepEqual(await ctxItems(), expectedFailingItems);
   assert.deepEqual(await page.$$eval(`${ctx} .context-menu-icon`, (els) => els.map((e) => e.textContent.trim()).filter(Boolean)), [], "icons never render literal names");
   assert.equal(await ctxDividers(), 2);
+  assert.deepEqual(await ctxHeaderFacts(), {
+    lines: ["Channel ch80", "State I/O Yes · SQL No", "Lag Not available"],
+    stacked: true,
+  });
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => !document.querySelector(".context-menu"));
 
@@ -1318,6 +1326,10 @@ try {
   await page.keyboard.up("Shift");
   await page.waitForSelector(ctx);
   assert.deepEqual(await ctxItems(), expectedFailingItems);
+  assert.deepEqual(await ctxHeaderFacts(), {
+    lines: ["Channel ch80", "State I/O Yes · SQL No", "Lag Not available"],
+    stacked: true,
+  });
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => !document.querySelector(".context-menu"));
   await page.waitForFunction((s) => document.activeElement?.matches(s), {}, row("ch80"));
@@ -1325,6 +1337,10 @@ try {
   // 3a. Healthy channel: both skip items disabled with the unavailability reason; Copy last error disabled.
   await page.click(`${row("")} td[data-col=name]`, { button: "right" });
   await page.waitForSelector(ctx);
+  assert.deepEqual(await ctxHeaderFacts(), {
+    lines: ["Channel (default)", "State I/O Yes · SQL Yes", "Lag 0 s"],
+    stacked: true,
+  });
   const healthyMenu = await ctxItems();
   assert.deepEqual(healthyMenu.slice(0, 2), [
     { label: "Skip this transaction…", off: true, nativeDisabled: false, danger: true, hint: "Nothing to skip: the applier reports no error." },

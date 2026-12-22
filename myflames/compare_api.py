@@ -36,7 +36,7 @@ def profile_connection(store, ref):
                 profile_id=profile['id'])
 
 
-def read_live(value, store, with_saved_password, kind='parameters'):
+def read_live(value, store, with_saved_password, kind='parameters', screen=False):
     if not isinstance(value, dict):
         raise ValueError('Choose a connection.')
     connection = _connection(value.get('connection'))
@@ -57,20 +57,23 @@ def read_live(value, store, with_saved_password, kind='parameters'):
                 server['profile_name'] = profile['name']
         module = account_compare if kind == 'accounts' else param_compare
         with MySQLConnection(**options) as conn:
-            return dbops.redact_value(module.capture(conn, server), password)
+            secrets = {} if screen and kind == 'parameters' else None
+            private = {'secret_values': secrets} if secrets is not None else {}
+            snapshot = dbops.redact_value(module.capture(conn, server, **private), password)
+            return param_compare.ScreenSnapshot(snapshot, secrets) if secrets is not None else snapshot
     except (ConnectorError, ValueError, OSError) as exc:
         message = dbops.redact(str(exc), password)
         raise ValueError(message) from None
 
 
-def side(value, store, with_saved_password, kind='parameters', source=None):
+def side(value, store, with_saved_password, kind='parameters', source=None, screen=False):
     if not isinstance(value, dict) or len(value) != 1:
         raise ValueError('Choose one live, profile, snapshot or file side.')
     if 'live' in value:
-        return read_live(value['live'], store, with_saved_password, kind), {'kind': 'live'}
+        return read_live(value['live'], store, with_saved_password, kind, screen), {'kind': 'live'}
     if 'profile' in value:
         connection = profile_connection(store, value['profile'])
-        return read_live({'connection': connection}, store, with_saved_password, kind), {'kind': 'live'}
+        return read_live({'connection': connection}, store, with_saved_password, kind, screen), {'kind': 'live'}
     if kind == 'parameters':
         if 'snapshot' in value:
             if not isinstance(value['snapshot'], str):
@@ -82,7 +85,7 @@ def side(value, store, with_saved_password, kind='parameters', source=None):
     raise ValueError('Accounts use live or profile sides; parameters also accept snapshot or file sides.')
 
 
-def read_pair(source, target, store, with_saved_password, kind='parameters'):
+def read_pair(source, target, store, with_saved_password, kind='parameters', screen=False):
     values = [source, target]
     if source == target == {'snapshot': 'latest'}:
         raise ValueError('Both sides cannot be latest; choose a snapshot, file or live side.')
@@ -97,7 +100,7 @@ def read_pair(source, target, store, with_saved_password, kind='parameters'):
         try:
             if values[i] == {'snapshot': 'latest'} and other and not endpoint:
                 raise ValueError('Choose a snapshot ID because the other side could not identify its server.')
-            resolved[i] = side(values[i], store, with_saved_password, kind, endpoint)
+            resolved[i] = side(values[i], store, with_saved_password, kind, endpoint, screen)
         except (ValueError, ConnectorError, OSError) as exc:
             resolved[i] = (param_compare.failed_side(str(exc)), {'kind': 'unavailable'})
     return resolved
@@ -120,8 +123,16 @@ def response(path, payload, store, with_saved_password=None):
         return store.parameter_snapshot_delete(item['id']) if path.endswith('/delete') else item
     if path in ('/api/config/compare', '/api/accounts/compare'):
         kind = 'accounts' if path == '/api/accounts/compare' else 'parameters'
-        pair = read_pair(payload.get('source'), payload.get('target'), store, with_saved_password, kind)
+        pair = read_pair(payload.get('source'), payload.get('target'), store, with_saved_password, kind,
+                         screen=kind == 'parameters')
         module = account_compare if kind == 'accounts' else param_compare
+        if kind == 'parameters':
+            prefs = store.ui_preferences()
+            value = prefs.get('hide_secret_parameter_values', True) if isinstance(prefs, dict) else True
+            hide_secrets = value is not False
+            return param_compare.compare_screen(pair[0][0], pair[1][0],
+                hide_secrets=hide_secrets,
+                source_meta=pair[0][1], target_meta=pair[1][1])
         return module.compare(pair[0][0], pair[1][0], pair[0][1], pair[1][1])
     if path == '/api/accounts/export':
         value, meta = side(payload.get('side'), store, with_saved_password, 'accounts')

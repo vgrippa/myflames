@@ -1936,6 +1936,7 @@ export type ConfigParameters = {
   items: ConfigParameter[];
 };
 export type ConfigReport = PerfBase & {
+  secrets_shown?: boolean;
   schema_version: "config-1.0";
   summary: HealthReport["summary"];
   groups: { key: string; label: string }[];
