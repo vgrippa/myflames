@@ -549,3 +549,36 @@ export function applyRemoteRevision(
   if (currentRevision === null) return report.revision;
   return report.revision > currentRevision ? report.revision : currentRevision;
 }
+
+/** Shared link action rules for ConnectionsInspector and ConnectionsHub menus:
+ * Galera-only records have no Remote management link to remove and offer
+ * linking instead; stale or missing Remote management links offer both. */
+export function serverLinkActionRules(
+  server: ConnServer | undefined,
+  hasDb: boolean,
+  galeraFix?: "link" | "cluster" | null,
+) {
+  const fromGalera = server?.source === "galera";
+  const canRemoveLink = Boolean(server && !fromGalera);
+  const canLinkSsh = !server || (hasDb && (fromGalera || server.state !== "linked"));
+  const showInspectorLinkButton = Boolean(server && server.state !== "linked" && hasDb && galeraFix !== "link");
+  return { fromGalera, canRemoveLink, canLinkSsh, showInspectorLinkButton };
+}
+
+export type ConnectionsNavActionId = "open-topology" | "open-files";
+
+/** Shared navigation action definition for ConnectionsInspector and
+ * ConnectionsHub menus so both follow the same busy rule. */
+export function connectionsNavAction(
+  id: ConnectionsNavActionId,
+  busy: boolean,
+  onClick: () => void,
+  label?: string,
+): { id: ConnectionsNavActionId; label: string; disabled: boolean; onClick: () => void } {
+  return {
+    id,
+    label: label ?? (id === "open-topology" ? "Open Topology place" : "Open in File transfer"),
+    disabled: busy,
+    onClick,
+  };
+}

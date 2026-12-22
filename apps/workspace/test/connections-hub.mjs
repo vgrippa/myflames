@@ -54,8 +54,18 @@ const ssh = [
 const calls = { delete: [], groupSave: [], links: 0 };
 let profileIds = [];
 let linksFail = false;
+let sshListHold = null;
+let profileSaveHold = null;
 const extra = {
-  "/api/ssh/connections/list": () => ({ status: 200, body: { connections: ssh, known_hosts_file: "" } }),
+  "/api/ssh/connections/list": (_body, req) => {
+    if (sshListHold) { sshListHold(req); sshListHold = null; return null; }
+    return { status: 200, body: { connections: ssh, known_hosts_file: "" } };
+  },
+  "/api/profiles/save": (_body, req) => {
+    if (profileSaveHold) { profileSaveHold(req); profileSaveHold = null; return null; }
+    req.continue();
+    return null;
+  },
   "/api/ssh/connections/save": (body) => {
     const c = { ...body.connection, id: "ssh-new", has_secret: false, updated: "2026-12-08T00:00:00Z", group: "" };
     ssh.push(c); return { status: 200, body: { connection: c } };

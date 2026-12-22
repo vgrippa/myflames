@@ -144,7 +144,7 @@ const copied = [];
 const customAction = { label: 'Custom action', onClick() {} };
 const menuRow = { id: 'one' }, col = { key: 'text' };
 for (const cellText of ['', 'value']) {
-  const actions = executable(actionExpression, kitTree, { contextMenu: { row: menuRow, col, cellText }, setContextMenu() {},
+  const actions = executable(actionExpression, kitTree, { contextMenu: { row: menuRow, col, cellText }, activeMenuRow: menuRow, copyCellText: undefined, setContextMenu() {},
     copyWithFeedback: (text, message) => { copied.push([text, message]); }, rowContextMenu: (given, helpers) => {
       assert.equal(given, menuRow); assert.equal(helpers.col, col); assert.equal(helpers.cellText, cellText);
       return [customAction];

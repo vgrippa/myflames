@@ -897,6 +897,15 @@ try {
   };
   assert.match(await text(`${view} .other-connection-empty`), /Not read on .* yet/, "the old report is replaced by an empty state");
   assert.equal(await page.$$eval(`${view} .report-first li`, (els) => els.some((e) => e.offsetParent !== null)), false, "the report of the other connection is not shown");
+  // Tuning wires its run handler and disabled rules into otherAction, so the
+  // empty-state Run full analysis button is enabled when idle and keeps the
+  // revealed note free of a duplicate button.
+  assert.deepEqual(
+    await page.$eval(`${view} [data-action=other-connection-load]`, (b) => ({ text: b.textContent.trim(), disabled: b.disabled })),
+    { text: "Run full analysis", disabled: false },
+    "Tuning empty state offers an enabled Run full analysis button",
+  );
+  assert.equal(await page.$(`${view} .other-connection-reason`), null, "wired load handler needs no unavailable explanation");
   await revealOther();
   assert.match(await text(`${view} .other-connection`), /From Local MySQL \(127\.0\.0\.1:3306\)\. Run full analysis to load this server\./);
   await page.click("#tuning-tab-scorecard");

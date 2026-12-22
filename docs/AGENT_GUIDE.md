@@ -220,7 +220,7 @@ cd apps/workspace && node test/datatable.mjs
 - **`ViewLayout`**: renders the toolbar, title/view switcher, `(i)` `InfoPopover`, `ViewStatus`, split `Refresh` (`refreshAll` / `refreshMenu`), `Inspector`, and cross-connection report hiding:
   - Passing `otherConnection` marks `.server-view.is-other-connection.is-other-hidden`, hides the previous connection's report behind `.other-connection-empty` (`[data-action=other-connection-load]`, `[data-action=other-connection-show]`), and dims revealed stale data (`kit.css`).
   - Add `data-current-connection` to any control bar or live warning belonging to the connection in use so it remains visible and un-dimmed.
-- **`DataTable` and `ContextMenu`**: always use `DataTable` (with `id`, `rowKey` and `rowContextMenu`) rather than custom tables or menus; it provides virtual windowing, sorting, persisted column widths, and `Shift+F10` / `ContextMenu` keyboard support.
+- **`DataTable` and `ContextMenu`**: always use `DataTable` (with `id`, `rowKey`, `rowContextMenu`, and `rowContextMenuHeader`) rather than custom tables or menus; it provides virtual windowing, sorting, persisted column widths, and `Shift+F10` / `ContextMenu` keyboard support.
 - **`ConfirmSheet`**: portals to `document.body`, focuses `Cancel`, closes on Escape through its focus scope, and allows `onLeave` after 10 s (`ACTION_SLOW_AFTER_MS`).
 - **`ActionButton`, `useAction`, and `ActionStatus`**: `ActionButton` uses `aria-busy` and `aria-disabled` (staying focusable while pending) and reserves label width via `data-reserve`. `useAction` plus `ActionStatus` enforce single-flight locking and separate `4xx` refusals (`failed`) from lost replies (`unknown`, never retried via `writeFailure`).
 

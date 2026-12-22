@@ -21,8 +21,10 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import puppeteer from "puppeteer";
+import { build, transformWithEsbuild } from "vite";
 import { seedUiPreferences } from "./perf-harness.mjs";
 
+const workspace = fileURLToPath(new URL("../", import.meta.url));
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const fixtures = fileURLToPath(new URL("./fixtures/", import.meta.url));
 const load = async (name) => JSON.parse(await fs.readFile(path.join(fixtures, name), "utf8"));
@@ -38,6 +40,7 @@ mariadb.server_identity = { server_id: "1", hostname: "binding-mariadb", version
 const locks = await load("locks-mysql-8.4.json");
 const io = await load("io-mysql-8.4.json");
 const schemas = await load("schemas-mysql-8.4.json");
+const replication = await load("replication-mysql-8.4-healthy.json");
 
 const directory = await fs.mkdtemp(path.join(os.tmpdir(), "myflames-binding-"));
 seedUiPreferences(path.join(directory, "workspace.sqlite3"), { server_nav_collapsed: false }, { onlyMissing: true });
@@ -98,6 +101,8 @@ const responders = {
   "/api/live/locks": () => [200, locks],
   "/api/live/io": () => [200, io],
   "/api/live/schemas": () => [200, schemas],
+  "/api/live/replication": () => [200, replication],
+  "/api/live/replication/skip-loop/status": () => [200, { schema_version: "replication-skip-loop-1.0", loops: [] }],
   "/api/live/kill": () => [200, killed],
   "/api/live/top": () => [200, top],
   "/api/live/start": (body) => {
