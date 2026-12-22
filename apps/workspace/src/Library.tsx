@@ -1,14 +1,14 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent as ReactMouseEvent } from "react";
 import {
   api, createPreview, download, getInvestigation, listInvestigations, safePreview,
-  type Bundle, type Comparison, type InvestigationCursor, type InvestigationEvidence, type InvestigationSummary,
+  type Bundle, type Comparison, type InvestigationCursor, type InvestigationEvidence, type InvestigationEvidenceSummary, type InvestigationSummary,
 } from "./api";
 import { Icon } from "./components";
 import { ImportDialog } from "./ImportPlanDialog";
 import { copyFeedback, copyToClipboardResult, withFrameCopySanitizer } from "./clipboard";
 import {
-  ActionButton, ActionStatus, ConfirmSheet, EmptyState, GroupedList, GroupedRow, Pill,
-  SearchField, errorText, moveRowFocus, useAction, useSince,
+  ActionButton, ActionStatus, ConfirmSheet, ContextMenu, EmptyState, GroupedList, GroupedRow, Pill,
+  SearchField, errorText, moveRowFocus, selectionInside, useAction, useSince, type TableContextAction,
 } from "./kit";
 import { relativeTime } from "./session";
 
@@ -85,7 +85,10 @@ export function Library({
   importingRef.current = importing;
   const comparisonRead = useRef<AbortController | null>(null);
   const deleteButton = useRef<HTMLButtonElement>(null);
+  const deleteOpener = useRef<HTMLElement | null>(null);
   const rows = useRef<HTMLDivElement>(null);
+  const [invMenu, setInvMenu] = useState<{ item: InvestigationSummary; x: number; y: number; opener: HTMLElement } | null>(null);
+  const [evidenceMenu, setEvidenceMenu] = useState<{ item: InvestigationEvidenceSummary; x: number; y: number; opener: HTMLElement } | null>(null);
   useEffect(() => {
     if (initialSelectedId) setSelectedId(initialSelectedId);
   }, [initialSelectedId]);
@@ -156,9 +159,13 @@ export function Library({
     setLoadedBundle(null);
     setLoadingEvidence(false);
     setEvidenceNote(null);
+    setEvidenceMenu(null);
     evidenceRead.current?.abort();
     return () => evidenceRead.current?.abort();
   }, [selected?.id]);
+  useEffect(() => {
+    if (invMenu && (busy || !filtered.some((b) => b.id === invMenu.item.id))) setInvMenu(null);
+  }, [invMenu, busy, filtered]);
 
   function openEvidenceItem(id: string) {
     if (!selected) return;
@@ -180,6 +187,32 @@ export function Library({
         if (!controller.signal.aborted) setLoadingEvidence(false);
       });
   }
+  async function resolveEvidence(ev: InvestigationEvidenceSummary): Promise<InvestigationEvidence | null> {
+    if (!selected) return null;
+    if (loadedBundle?.id === selected.id) {
+      const found = loadedBundle.evidence?.find((item) => item.id === ev.id) ?? null;
+      if (!found) setEvidenceNote({ error: true, text: "This evidence item is no longer in the investigation." });
+      return found;
+    }
+    evidenceRead.current?.abort();
+    const controller = new AbortController();
+    evidenceRead.current = controller;
+    setLoadingEvidence(true);
+    setEvidenceNote(null);
+    try {
+      const b = await getInvestigation(selected, controller.signal);
+      if (controller.signal.aborted) return null;
+      setLoadedBundle(b);
+      const found = b.evidence?.find((item) => item.id === ev.id) ?? null;
+      if (!found) setEvidenceNote({ error: true, text: "This evidence item is no longer in the investigation." });
+      return found;
+    } catch (e) {
+      if (!controller.signal.aborted) setEvidenceNote({ error: true, text: `Could not open the evidence: ${errorText(e)}` });
+      return null;
+    } finally {
+      if (!controller.signal.aborted) setLoadingEvidence(false);
+    }
+  }
   async function copyEvidenceText(ev: InvestigationEvidence) {
     const res = await copyToClipboardResult(ev.text);
     if (res.ok) {
@@ -193,6 +226,14 @@ export function Library({
     const file = `${safeTitle}-${ev.id}.txt`;
     download(ev.text, file, "text/plain;charset=utf-8");
     setEvidenceNote({ error: false, text: `Downloaded ${file}.` });
+  }
+  async function copyEvidenceFromRow(ev: InvestigationEvidenceSummary) {
+    const full = await resolveEvidence(ev);
+    if (full) await copyEvidenceText(full);
+  }
+  async function downloadEvidenceFromRow(ev: InvestigationEvidenceSummary) {
+    const full = await resolveEvidence(ev);
+    if (full) downloadEvidenceText(full);
   }
 
   function changeSearch(value: string) {
@@ -246,8 +287,8 @@ export function Library({
     try { await importPlan(await file.text(), file.name); }
     catch (e) { setError((e as Error).message); }
   }
-  async function compare() {
-    if (!selected || !baseline || !target || comparing) return;
+  async function compare(item: InvestigationSummary | undefined = selected, base = baseline, cand = target) {
+    if (!item || !base || !cand || comparing) return;
     comparisonRead.current?.abort();
     const controller = new AbortController();
     comparisonRead.current = controller;
@@ -255,9 +296,9 @@ export function Library({
     setComparison(null);
     setError("");
     try {
-      const bundle = await getInvestigation(selected, controller.signal);
-      const before = bundle.plans.find((p) => p.id === baseline.id);
-      const after = bundle.plans.find((p) => p.id === target.id);
+      const bundle = await getInvestigation(item, controller.signal);
+      const before = bundle.plans.find((p) => p.id === base.id);
+      const after = bundle.plans.find((p) => p.id === cand.id);
       if (!before || !after) throw new Error("This investigation changed after the list was loaded. Open Investigations again to see it.");
       if (controller.signal.aborted) return;
       const result = await api<Comparison>("compare", { before: before.raw, after: after.raw }, controller.signal);
@@ -290,7 +331,122 @@ export function Library({
   }
   function cancelDelete() {
     setDeleting(null);
-    window.requestAnimationFrame(() => deleteButton.current?.focus());
+    const back = deleteOpener.current;
+    deleteOpener.current = null;
+    window.requestAnimationFrame(() => (back?.isConnected ? back : deleteButton.current)?.focus());
+  }
+  const isMenuKey = (event: KeyboardEvent<HTMLElement>) =>
+    event.key === "ContextMenu" || (event.shiftKey && event.key === "F10");
+  function openInvMenu(
+    event: ReactMouseEvent<HTMLButtonElement> | KeyboardEvent<HTMLButtonElement>,
+    item: InvestigationSummary,
+  ) {
+    event.preventDefault();
+    event.stopPropagation();
+    if (busy) return;
+    setSelectedId(item.id!);
+    setTargetId("");
+    setError("");
+    const rect = event.currentTarget.getBoundingClientRect();
+    const pointer = "clientX" in event && (event.clientX || event.clientY);
+    setEvidenceMenu(null);
+    setInvMenu({
+      item,
+      x: pointer ? (event as ReactMouseEvent).clientX : rect.left + 24,
+      y: pointer ? (event as ReactMouseEvent).clientY : rect.bottom + 4,
+      opener: event.currentTarget,
+    });
+  }
+  function evidenceAt(targetEl: EventTarget | null) {
+    const row = (targetEl instanceof Element ? targetEl : null)?.closest<HTMLElement>("[data-evidence-id]");
+    const id = row?.dataset.evidenceId;
+    const ev = id ? evidenceList.find((x) => x.id === id) : undefined;
+    const opener = row?.querySelector<HTMLElement>("button.grouped-row") || row || null;
+    return ev && row && opener ? { ev, row, opener } : null;
+  }
+  function openEvidenceMenu(
+    event: ReactMouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>,
+    item: InvestigationEvidenceSummary,
+    opener: HTMLElement,
+  ) {
+    event.preventDefault();
+    event.stopPropagation();
+    const rect = opener.getBoundingClientRect();
+    const pointer = "clientX" in event && (event.clientX || event.clientY);
+    setInvMenu(null);
+    setEvidenceMenu({
+      item,
+      x: pointer ? (event as ReactMouseEvent).clientX : rect.left + 24,
+      y: pointer ? (event as ReactMouseEvent).clientY : rect.bottom + 4,
+      opener,
+    });
+  }
+  function invMenuActions(item: InvestigationSummary, opener: HTMLElement): TableContextAction[] {
+    const hasPlansSection = item.plans.length > 0 || !(item.evidence?.length);
+    const itemBaseline = item.plans.find((p) => p.id === item.baseline_id);
+    const itemCandidates = item.plans.filter((p) => p.id !== itemBaseline?.id);
+    const itemTarget = (item.id === selected?.id ? itemCandidates.find((p) => p.id === targetId) : undefined) || itemCandidates[0];
+    const openDisabled = busy || actionLock.current || item.plans.length === 0;
+    const openHint = item.plans.length === 0
+      ? "This investigation has no plans to open."
+      : busy ? "Another action is in progress." : undefined;
+    const compareDisabled = comparing || busy || !itemBaseline || !itemTarget;
+    const compareHint = !itemBaseline
+      ? "This investigation has no baseline."
+      : !itemTarget
+        ? "Add a second plan to compare."
+        : comparing
+          ? "Comparison in progress."
+          : busy ? "Another action is in progress." : undefined;
+    const blockedBusy = busy || actionLock.current;
+    return [
+      ...(hasPlansSection ? [
+        { label: "Open all", icon: "plan", disabled: openDisabled, hint: openHint, onClick: () => void open(item) },
+        {
+          label: "Compare to baseline",
+          icon: "compare",
+          disabled: compareDisabled,
+          hint: compareHint,
+          onClick: () => void compare(item, itemBaseline, itemTarget),
+        },
+        { divider: true as const },
+      ] : []),
+      {
+        label: "Export",
+        icon: "export",
+        disabled: blockedBusy,
+        hint: blockedBusy ? "Another action is in progress." : undefined,
+        onClick: () => void exportBundle(item),
+      },
+      { divider: true },
+      {
+        label: "Delete…",
+        icon: "trash",
+        danger: true,
+        disabled: blockedBusy,
+        hint: blockedBusy ? "Another action is in progress." : undefined,
+        onClick: () => {
+          if (busy || actionLock.current) return;
+          deleteOpener.current = opener;
+          setError("");
+          setDeleting(item);
+        },
+      },
+    ];
+  }
+  function invMenuHeader(item: InvestigationSummary) {
+    const countLabel = item.plans.length || !item.evidence?.length
+      ? `${item.plans.length} ${item.plans.length === 1 ? "plan" : "plans"}`
+      : `${item.evidence.length} evidence ${item.evidence.length === 1 ? "item" : "items"}`;
+    const tags = item.tags.join(", ");
+    return (
+      <>
+        <strong><bdi>{item.name}</bdi></strong>
+        <span>{countLabel}</span>
+        {item.updated_at && <span>Updated {relativeTime(item.updated_at)}</span>}
+        {tags && <span><bdi>{tags}</bdi></span>}
+      </>
+    );
   }
   async function remove() {
     if (!deleting || actionLock.current) return;
@@ -353,9 +509,14 @@ export function Library({
                 <button
                   key={b.id} className={`library-item${selected?.id === b.id ? " is-selected" : ""}`}
                   data-row-key={b.id} aria-current={selected?.id === b.id ? "true" : undefined}
-                  aria-controls="investigation-detail" tabIndex={selected?.id === b.id ? 0 : -1} disabled={busy}
+                  aria-controls="investigation-detail" aria-haspopup="menu" tabIndex={selected?.id === b.id ? 0 : -1} disabled={busy}
                   onClick={() => { setSelectedId(b.id!); setTargetId(""); setError(""); }}
+                  onContextMenu={(e) => {
+                    if (selectionInside(e.currentTarget)) return;
+                    openInvMenu(e, b);
+                  }}
                   onKeyDown={(e) => {
+                    if (isMenuKey(e)) { openInvMenu(e, b); return; }
                     const next = moveRowFocus(e);
                     if (next?.dataset.rowKey) { setSelectedId(next.dataset.rowKey); setTargetId(""); setError(""); }
                   }}
@@ -402,7 +563,7 @@ export function Library({
                 </>}
                 <ActionButton busy={busy && actKind === "export"} busyLabel="Exporting…" disabled={busy && actKind !== "export"}
                   onClick={() => void exportBundle(selected)}>Export</ActionButton>
-                <button className="text-button" ref={deleteButton} disabled={busy} onClick={() => { setError(""); setDeleting(selected); }}>Delete</button>
+                <button className="text-button" ref={deleteButton} disabled={busy} onClick={() => { deleteOpener.current = deleteButton.current; setError(""); setDeleting(selected); }}>Delete</button>
               </div>
               {/* Under the buttons, so its line never moves them: what Open all,
                   Export or Delete is doing and what it did. */}
@@ -427,7 +588,21 @@ export function Library({
               </GroupedList>
             </div>}
             {evidenceList.length > 0 && (
-              <section className="library-evidence" aria-labelledby="investigation-evidence-title" data-rows>
+              <section
+                className="library-evidence"
+                aria-labelledby="investigation-evidence-title"
+                data-rows
+                onContextMenu={(e) => {
+                  const hit = evidenceAt(e.target);
+                  if (!hit || selectionInside(hit.row)) return;
+                  openEvidenceMenu(e, hit.ev, hit.opener);
+                }}
+                onKeyDown={(e) => {
+                  if (!isMenuKey(e)) return;
+                  const hit = evidenceAt(e.target);
+                  if (hit) openEvidenceMenu(e, hit.ev, hit.opener);
+                }}
+              >
                 <GroupedList id="investigation-evidence-title" title="Evidence" count={evidenceList.length}
                   footer={activeEvidence ? undefined : "Select an evidence item to view its captured text."}>
                   {evidenceList.map((ev) => (
@@ -443,7 +618,11 @@ export function Library({
                   ))}
                 </GroupedList>
                 {loadingEvidence && <p className="empty-small" role="status">Loading evidence…</p>}
-                {evidenceNote?.error && !activeEvidence && <p className="error" role="alert">{evidenceNote.text}</p>}
+                {evidenceNote && !activeEvidence && (
+                  <p className={evidenceNote.error ? "error" : "muted"} role={evidenceNote.error ? "alert" : "status"}>
+                    {evidenceNote.text}
+                  </p>
+                )}
                 {activeEvidence && (
                   <div className="library-evidence-view" role="region" aria-label={`Evidence: ${activeEvidence.title}`}>
                     <div className="library-evidence-head">
@@ -500,6 +679,55 @@ export function Library({
       </ConfirmSheet>}
       {importing && <ImportDialog busy={busy} error={error} onClose={() => { setImporting(false); setError(""); }}
         onFile={(file) => void importFile(file)} onPaste={(raw, name) => void importPlan(raw, name)} />}
+      {invMenu && (
+        <ContextMenu
+          portal
+          x={invMenu.x}
+          y={invMenu.y}
+          label={`Investigation ${invMenu.item.name} actions`}
+          className="has-facts"
+          header={invMenuHeader(invMenu.item)}
+          opener={invMenu.opener}
+          actions={invMenuActions(invMenu.item, invMenu.opener)}
+          onClose={() => setInvMenu(null)}
+        />
+      )}
+      {evidenceMenu && (
+        <ContextMenu
+          portal
+          x={evidenceMenu.x}
+          y={evidenceMenu.y}
+          label={`Evidence ${evidenceMenu.item.title} actions`}
+          className="has-facts"
+          header={
+            <>
+              <strong><bdi>{evidenceMenu.item.title}</bdi></strong>
+              <span>{EVIDENCE_KIND[evidenceMenu.item.kind] || evidenceMenu.item.kind}</span>
+              <span>{formatEvidenceTimestamp(evidenceMenu.item.captured_at)}</span>
+            </>
+          }
+          opener={evidenceMenu.opener}
+          actions={[
+            { label: "Open", icon: "view", onClick: () => openEvidenceItem(evidenceMenu.item.id) },
+            { divider: true },
+            {
+              label: "Copy text",
+              icon: "copy",
+              disabled: loadingEvidence,
+              hint: loadingEvidence ? "Loading evidence…" : undefined,
+              onClick: () => void copyEvidenceFromRow(evidenceMenu.item),
+            },
+            {
+              label: "Download .txt",
+              icon: "export",
+              disabled: loadingEvidence,
+              hint: loadingEvidence ? "Loading evidence…" : undefined,
+              onClick: () => void downloadEvidenceFromRow(evidenceMenu.item),
+            },
+          ]}
+          onClose={() => setEvidenceMenu(null)}
+        />
+      )}
     </section>
   );
 }

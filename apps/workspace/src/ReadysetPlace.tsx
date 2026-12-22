@@ -34,6 +34,7 @@ import {
   type InspectorContent,
   type InspectorShared,
   type Selection,
+  type TableContextAction,
   type Tone,
 } from "./kit";
 import { MetricTile, TileGrid } from "./tiles";
@@ -100,6 +101,10 @@ type InputPromptState =
 const num = (v: number | null | undefined) => (typeof v === "number" && Number.isFinite(v) ? v : null);
 const numCell = (v: number | null | undefined) => (typeof v === "number" && Number.isFinite(v) ? <CompactNumber value={v} /> : "—");
 const fmtCount = (v: number | null | undefined) => (typeof v === "number" && Number.isFinite(v) ? v.toLocaleString() : "—");
+function menuFacts(lines: (string | false | null | undefined)[]): ReactNode {
+  const [name, ...rest] = lines;
+  return <>{name && <strong><bdi>{name}</bdi></strong>}{rest.filter(Boolean).map((l, i) => <span key={i}><bdi>{l as string}</bdi></span>)}</>;
+}
 
 function supportTone(v: ReadysetSupportVerdict): Tone {
   if (v === "yes" || v === "cached") return "ok";
@@ -736,6 +741,37 @@ function ReadysetView({
     [serverActions],
   );
   const reason = (a: ReadysetAction) => [...new Set([a.why_not, a.fix].filter(Boolean))].join(" ");
+  const catalogMenuAction = (
+    list: ReadysetAction[] | undefined,
+    id: string,
+    fallbackLabel: string,
+    icon: string,
+    run: (entry: ReadysetAction) => void,
+    { danger = false }: { danger?: boolean } = {},
+  ): TableContextAction => {
+    const entry = (list || []).find((a) => a.id === id);
+    const off = !!changeBlock || actions.busy || !entry || !entry.enabled;
+    const why = changeBlock
+      ? changeBlock
+      : actions.busy
+        ? "Another change is in progress."
+        : !entry
+          ? "Readyset did not offer this change in this report. Refresh first."
+          : !entry.enabled
+            ? reason(entry) || entry.description || "Unavailable."
+            : "";
+    return {
+      label: entry?.label || fallbackLabel,
+      icon,
+      danger: entry?.danger ?? danger,
+      disabled: off,
+      hint: off ? why : undefined,
+      onClick: () => {
+        if (changeBlock || actions.busy || !entry || !entry.enabled) return;
+        run(entry);
+      },
+    };
+  };
 
   // Invalidate an open Remove chip message when a refresh enables the chip,
   // removes its entry, or changes its reason text (same contract as ActionGroup).
@@ -1532,6 +1568,58 @@ function ReadysetView({
                     rows={report.caches}
                     rowKey={(r) => `cache:${r.name}`}
                     selection={selection}
+                    rowContextMenuHeader={(r) =>
+                      menuFacts([
+                        r.name,
+                        `${r.cache_type === "shallow" ? "Shallow" : "Deep"} cache · ${r.query_id}`,
+                        r.cache_type === "shallow"
+                          ? r.hit_rate_pct !== null
+                            ? `${r.hit_rate_pct}% hit rate`
+                            : undefined
+                          : "Materialized",
+                      ])
+                    }
+                    rowContextMenu={(r, { copy, close }) => [
+                      catalogMenuAction(r.actions, "flush_cache", "Flush entries…", "refresh", (a) => {
+                        close();
+                        void actions.review(a.id, (c) =>
+                          planReadysetAction(c, a.id, { kind: "cache", name: r.name, query_id: r.query_id }),
+                        );
+                      }),
+                      { divider: true },
+                      {
+                        label: "Copy SQL",
+                        icon: "copy",
+                        disabled: !r.query,
+                        hint: r.query ? undefined : "No SQL query reported.",
+                        onClick: () => {
+                          if (r.query) void copy(r.query, "SQL copied");
+                        },
+                      },
+                      {
+                        label: "Copy query ID",
+                        icon: "copy",
+                        disabled: !r.query_id,
+                        hint: r.query_id ? undefined : "No query ID reported.",
+                        onClick: () => {
+                          if (r.query_id) void copy(r.query_id, "Query ID copied");
+                        },
+                      },
+                      { divider: true },
+                      catalogMenuAction(
+                        r.actions,
+                        "drop_cache",
+                        "Drop cache…",
+                        "trash",
+                        (a) => {
+                          close();
+                          void actions.review(a.id, (c) =>
+                            planReadysetAction(c, a.id, { kind: "cache", name: r.name, query_id: r.query_id }),
+                          );
+                        },
+                        { danger: true },
+                      ),
+                    ]}
                     empty={
                       cachesFailed ? (
                         <EmptyState icon="readyset" title="Caches not read">
@@ -1586,6 +1674,44 @@ function ReadysetView({
                     rows={filteredProxied}
                     rowKey={(r) => `pq:${r.query_id}`}
                     selection={selection}
+                    rowContextMenuHeader={(r) =>
+                      menuFacts([
+                        r.query_id,
+                        r.already_cached ? "Already cached" : "Uncached proxied query",
+                        `Shallow: ${supportWord(r.shallow_support)} · Deep: ${supportWord(r.deep_support)}`,
+                      ])
+                    }
+                    rowContextMenu={(r, { copy, close }) => [
+                      catalogMenuAction(r.actions, "create_cache", "Create cache…", "plus", () => {
+                        close();
+                        const preferred: "shallow" | "deep" =
+                          r.shallow_support === "yes"
+                            ? "shallow"
+                            : r.deep_support === "yes"
+                              ? "deep"
+                              : "shallow";
+                        openCreateCache({ query_or_id: r.query_id, cache_type: preferred });
+                      }),
+                      { divider: true },
+                      {
+                        label: "Copy SQL",
+                        icon: "copy",
+                        disabled: !r.query,
+                        hint: r.query ? undefined : "No SQL query reported.",
+                        onClick: () => {
+                          if (r.query) void copy(r.query, "SQL copied");
+                        },
+                      },
+                      {
+                        label: "Copy query ID",
+                        icon: "copy",
+                        disabled: !r.query_id,
+                        hint: r.query_id ? undefined : "No query ID reported.",
+                        onClick: () => {
+                          if (r.query_id) void copy(r.query_id, "Query ID copied");
+                        },
+                      },
+                    ]}
                     empty={
                       <EmptyState icon="readyset" title="No matching proxied queries">
                         {report.proxied_queries.length === 0
@@ -1645,6 +1771,32 @@ function ReadysetView({
                     rows={report.tables}
                     rowKey={(r) => `tbl:${r.table}`}
                     selection={selection}
+                    rowContextMenuHeader={(r) => menuFacts([r.table, r.status, r.description || undefined])}
+                    rowContextMenu={(r, { copy, close }) => [
+                      catalogMenuAction(
+                        r.actions,
+                        "resnapshot_table",
+                        "Re-snapshot table…",
+                        "refresh",
+                        (a) => {
+                          close();
+                          void actions.review(a.id, (c) =>
+                            planReadysetAction(c, a.id, { kind: "table", table: r.table }),
+                          );
+                        },
+                        { danger: true },
+                      ),
+                      { divider: true },
+                      {
+                        label: "Copy table name",
+                        icon: "copy",
+                        disabled: !r.table,
+                        hint: r.table ? undefined : "No table name reported.",
+                        onClick: () => {
+                          if (r.table) void copy(r.table, "Table name copied");
+                        },
+                      },
+                    ]}
                     empty={
                       tablesReadFailed ? (
                         <EmptyState icon="readyset" title="Tables not read">

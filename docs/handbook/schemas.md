@@ -20,7 +20,7 @@ The **Diagram** and **Mermaid** views show the same diagram. Drag tables to arra
 
 ## Schema versions, lint checks and migration scripts
 
-In **Schema versions**, **Save version…** keeps a database's schema on this computer under **Saved versions**, and **Import…** reads a schema version file (JSON) back in. A saved version's actions are **Compare with the database now**, **Compare with…** (another saved version, a file or a database read now, on the same server or on different ones), **Export** (the version as a JSON file), **Export as SQL…**, **Rename…** and **Delete…**.
+In **Schema versions**, **Save version…** keeps a database's schema on this computer under **Saved versions**, and **Import…** reads a schema version file (JSON) back in. A saved version's actions (in the inspector and the row right-click menu) are **Compare with the database now**, **Compare with…** (another saved version, a file or a database read now, on the same server or on different ones), **Export** (the version as a JSON file), **Export as SQL…**, **Rename…** and **Delete…**; a difference row's right-click menu also copies the source or target definition.
 
 A saved version keeps each table definition exactly as the server prints it, so a FEDERATED, Spider or CONNECT link password inside a definition is stored with the version on this computer.
 

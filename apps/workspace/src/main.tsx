@@ -3235,9 +3235,16 @@ function App() {
         plans={plans}
         activeId={mode === "inspect" ? activeId : ""}
         baselineId={baseline}
+        beforeId={beforeId}
+        afterId={afterId}
         saveStatus={saveStatus}
         onGo={go}
         onOpenPlan={openPlan}
+        onSetCompare={(slot, id) => {
+          if (slot === "before") setBeforeId(id);
+          else setAfterId(id);
+          setMode("compare");
+        }}
         onRemovePlan={removePlan}
         onOpenSettings={() => openSettings()}
         onOpenUpdates={() => openSettings("updates")}

@@ -785,6 +785,43 @@ try {
   await page.locator(".plan-select ::-p-text(sample-plan.json)").click();
   await page.waitForFunction(() => document.querySelector(".plan-heading h1")?.textContent === "sample-plan.json");
   assert.deepEqual(await texts(".plan-item.selected strong"), ["sample-plan.json"]);
+  // Open plans right-click and Shift+F10 menu; Places nav gets no menu.
+  await page.locator(".plan-select ::-p-text(sample-plan.json)").click({ button: "right" });
+  await page.waitForSelector('.context-menu.has-facts[aria-label="Plan sample-plan.json actions"]');
+  assert.deepEqual(
+    await texts('.context-menu[aria-label="Plan sample-plan.json actions"] [role="menuitem"]'),
+    ["Open plan", "Set as Before in Compare", "Set as After in Compare", "Close plan"],
+  );
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".context-menu"));
+  assert.equal(await page.evaluate(() => document.activeElement?.querySelector("strong")?.textContent), "sample-plan.json",
+    "Escape returns focus to the plan row");
+  await page.keyboard.down("Shift");
+  await page.keyboard.press("F10");
+  await page.keyboard.up("Shift");
+  await page.waitForSelector('.context-menu[aria-label="Plan sample-plan.json actions"]');
+  await page.locator('.context-menu [role="menuitem"] ::-p-text(Set as Before in Compare)').click();
+  await page.waitForSelector(".compare-screen");
+  await page.locator(".plan-select ::-p-text(after.json)").click({ button: "right" });
+  await page.waitForSelector('.context-menu[aria-label="Plan after.json actions"]');
+  await page.locator('.context-menu [role="menuitem"] ::-p-text(Set as After in Compare)').click();
+  await page.waitForSelector(".comparison-row");
+  await page.locator(".plan-select ::-p-text(sample-plan.json)").click({ button: "right" });
+  await page.waitForSelector('.context-menu[aria-label="Plan sample-plan.json actions"]');
+  await page.locator('.context-menu [role="menuitem"] ::-p-text(Open plan)').click();
+  await page.waitForFunction(() => document.querySelector(".plan-heading h1")?.textContent === "sample-plan.json");
+  await page.focus('.plan-item:nth-child(2) .plan-select');
+  await page.keyboard.down("Shift");
+  await page.keyboard.press("F10");
+  await page.keyboard.up("Shift");
+  await page.waitForSelector('.context-menu[aria-label="Plan after.json actions"]');
+  await page.locator('.context-menu [role="menuitem"] ::-p-text(Close plan)').click();
+  await page.waitForFunction(() => document.querySelectorAll(".plan-item").length === 1);
+  await page.waitForFunction(() => document.activeElement?.matches(".plan-select") &&
+    document.activeElement.querySelector("strong")?.textContent === "sample-plan.json");
+  await page.click('.main-nav button[data-place="home"]', { button: "right" });
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(await page.$(".context-menu"), null, "Places nav gets no context menu");
   // Save investigation lives in the top bar with its own status words.
   assert.equal(await page.$(".topbar .save-state"), null, "viewing and importing plans does not edit an investigation");
   assert.match(await text(".window-statusbar-facts"), /Sample plan/);
