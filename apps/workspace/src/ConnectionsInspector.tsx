@@ -12,6 +12,8 @@ import { SafetyTags, TypeDot, useConnectionsRemote } from "./Connections";
 import { Icon } from "./components";
 import {
   applyRemoteRevision,
+  connectionsNavAction,
+  serverLinkActionRules,
   serverServiceActions,
   type ConnDatabase,
   type ConnKind,
@@ -581,15 +583,20 @@ function SshInspector({
         >
           Edit…
         </button>
-        <button
-          type="button"
-          className="button primary"
-          data-action="open-files"
-          disabled={busy}
-          onClick={() => actions.onOpenFiles(ssh.id)}
-        >
-          Open in File transfer
-        </button>
+        {(() => {
+          const openFiles = connectionsNavAction("open-files", busy, () => actions.onOpenFiles(ssh.id));
+          return (
+            <button
+              type="button"
+              className="button primary"
+              data-action={openFiles.id}
+              disabled={openFiles.disabled}
+              onClick={openFiles.onClick}
+            >
+              {openFiles.label}
+            </button>
+          );
+        })()}
         <button
           type="button"
           className="button"
@@ -637,10 +644,11 @@ function ServerInspector({
   const ssh = data.ssh.find((s) => s.id === server.ssh_connection_id);
   const topologyName = db?.topology.trim() || "";
   const topology = topologyName ? data.topologies.find((t) => t.name === topologyName) : undefined;
-  const fromGalera = server.source === "galera";
+  const galera = galeraNote(server, data);
+  const linkRules = serverLinkActionRules(server, !!db, galera?.fix);
+  const fromGalera = linkRules.fromGalera;
   const explanation = fromGalera ? "" : linkStateExplanation(server);
   const statePill = linkStatePill(server.state);
-  const galera = galeraNote(server, data);
   const serviceActions = serverServiceActions(server, db, ssh);
   const serverName = db ? dbDisplayName(db) : server.profile_id;
 
@@ -1014,7 +1022,7 @@ function ServerInspector({
         >
           Edit SSH connection…
         </button>
-        {server.state !== "linked" && db && galera?.fix !== "link" && (
+        {linkRules.showInspectorLinkButton && (
           <button
             type="button"
             className="button"
@@ -1025,7 +1033,7 @@ function ServerInspector({
             Link SSH connection…
           </button>
         )}
-        {!fromGalera && (
+        {linkRules.canRemoveLink && (
           <button
             type="button"
             className="button danger"
@@ -1203,15 +1211,20 @@ function TopologyInspector({
         )}
       </InspectorSection>
       <div className="conn-inspector-actions button-row" role="group" aria-label="Topology actions">
-        <button
-          type="button"
-          className="button primary"
-          data-action="open-topology"
-          disabled={busy}
-          onClick={() => actions.onOpenTopology(topology.name)}
-        >
-          Open
-        </button>
+        {(() => {
+          const openTopology = connectionsNavAction("open-topology", busy, () => actions.onOpenTopology(topology.name), "Open");
+          return (
+            <button
+              type="button"
+              className="button primary"
+              data-action={openTopology.id}
+              disabled={openTopology.disabled}
+              onClick={openTopology.onClick}
+            >
+              {openTopology.label}
+            </button>
+          );
+        })()}
         <button
           type="button"
           className="button"

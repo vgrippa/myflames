@@ -2070,6 +2070,8 @@ export function DataTable<T>({
   multiSelection,
   onActivate,
   rowContextMenu,
+  rowContextMenuHeader,
+  copyCellText,
   nativeRowMenu = true,
   onVisibleColumns,
 }: {
@@ -2111,6 +2113,10 @@ export function DataTable<T>({
       close: () => void;
     }
   ) => TableContextAction[];
+  /** Optional header of the row menu (a row's key facts above its actions). */
+  rowContextMenuHeader?: (row: T) => ReactNode;
+  /** Optional click-time transform for the standard "Copy cell" action. */
+  copyCellText?: (row: T, col: Column<T> | undefined, cellText: string) => string;
   /** False when the caller draws its own row menu (the Query editor results):
    * the table then opens no "Row actions" menu on right click, Shift+F10 or
    * the ContextMenu key, so only one menu ever opens. */
@@ -2197,6 +2203,7 @@ export function DataTable<T>({
     min: {},
     flags: {},
   });
+  const emptyEl = useRef<HTMLDivElement>(null);
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
@@ -2218,6 +2225,25 @@ export function DataTable<T>({
   useEffect(() => {
     if (contextMenu && !clipMod) void loadClip();
   }, [contextMenu]);
+  useEffect(() => {
+    if (contextMenu && !rows.includes(contextMenu.row)) setContextMenu(null);
+  }, [contextMenu, rows]);
+
+  const activeMenuIndex = contextMenu ? rowKeys.indexOf(contextMenu.key) : -1;
+  const activeMenuRow = activeMenuIndex >= 0 ? sorted[activeMenuIndex] : undefined;
+  useEffect(() => {
+    if (!contextMenu || activeMenuRow) return;
+    setContextMenu(null);
+    const active = document.activeElement as HTMLElement | null;
+    if (active && active !== document.body && active.isConnected) return;
+    const target =
+      table.current?.querySelector<HTMLElement>('tbody tr[data-row-key][tabindex="0"], tbody tr[data-row-key][tabindex]') ||
+      (wrap.current && wrap.current.tabIndex >= 0 ? wrap.current : null) ||
+      frameEl.current?.querySelector<HTMLElement>('button:not(:disabled), [tabindex="0"]') ||
+      emptyEl.current?.querySelector<HTMLElement>('button:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])') ||
+      emptyEl.current;
+    focusWithoutScroll(target);
+  }, [contextMenu, activeMenuRow]);
 
   const copyWithFeedback = async (text: string, msg?: string) => {
     setContextMenu(null);
@@ -2583,7 +2609,7 @@ export function DataTable<T>({
     }
   }
 
-  if (!rows.length && empty) return <div className="table-empty">{empty}</div>;
+  if (!rows.length && empty) return <div ref={emptyEl} className="table-empty" tabIndex={-1}>{empty}</div>;
   const focusKey = selection && rowKeys.includes(selection.key) ? selection.key : rowKeys[0];
   const focusShown = rowKeys.slice(first, first + shown.length).includes(focusKey);
   const cellClass = (c: Column<T>) => [c.num ? "num" : "", c.flex ? "cell-flex" : "", c.className || ""].join(" ").trim() || undefined;
@@ -2824,15 +2850,19 @@ export function DataTable<T>({
           </button>
         </Popover>
       </div>
-      {contextMenu && <ContextMenu x={contextMenu.x} y={contextMenu.y} label="Row actions"
+      {contextMenu && activeMenuRow && <ContextMenu x={contextMenu.x} y={contextMenu.y} label="Row actions"
+        header={rowContextMenuHeader?.(activeMenuRow)} className={rowContextMenuHeader ? "has-facts" : ""}
         opener={contextMenu.opener} onClose={() => setContextMenu(null)} actions={[
-          ...(rowContextMenu?.(contextMenu.row, {
+          ...(rowContextMenu?.(activeMenuRow, {
             col: contextMenu.col, cellText: contextMenu.cellText,
             copy: copyWithFeedback, close: () => setContextMenu(null),
           }) || []),
           ...(contextMenu.cellText !== undefined ? [{ divider: true } as const, {
             label: "Copy cell", icon: "copy",
-            onClick: () => void copyWithFeedback(contextMenu.cellText!, "Cell value copied"),
+            onClick: () => {
+              const text = copyCellText ? copyCellText(contextMenu.row, contextMenu.col, contextMenu.cellText!) : contextMenu.cellText!;
+              void copyWithFeedback(text, "Cell value copied");
+            },
           }] : []),
         ]} />}
       {toast && <div className="table-copy-toast" role="status">{toast}</div>}
@@ -3224,6 +3254,25 @@ export function ConfirmSheet({
   }, returnFocus });
   // Cancel leaves with the answer: focus moves to the button that closes.
   useEffect(() => { if (answered) done.current?.focus(); }, [answered]);
+  // The footer Cancel can appear or disappear on an open sheet (a form turns
+  // into a review, a variable turns out to be read-only). Focus never falls to
+  // the page, and never stays on a confirm button that just became destructive.
+  const hadCancel = useRef(cancelButton);
+  const wasDanger = useRef(confirmTone === "danger");
+  useLayoutEffect(() => {
+    const el = dialog.current;
+    const hadCancelBefore = hadCancel.current;
+    const wasDangerBefore = wasDanger.current;
+    hadCancel.current = cancelButton;
+    wasDanger.current = confirmTone === "danger";
+    if (!el || answered) return;
+    const active = document.activeElement;
+    if (!cancelButton && hadCancelBefore && !el.contains(active)) {
+      close.current?.focus();
+    } else if (cancelButton && confirmTone === "danger" && !wasDangerBefore && active === confirm.current) {
+      cancel.current?.focus();
+    }
+  }, [cancelButton, confirmTone, answered]);
   const busyText = busyLabel || (typeof confirmLabel === "string" ? confirmLabel : "");
   const reserve = pending ? (typeof confirmLabel === "string" ? confirmLabel : undefined) : busyLabel;
   // Retained list views can be hidden while their selected detail is open.

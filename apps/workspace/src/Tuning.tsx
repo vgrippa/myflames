@@ -381,7 +381,12 @@ export function TuningView({
       loading={running}
       otherConnection={tab === "scorecard" ? other : analysisOther}
       // Both tabs name the same read in the toolbar and the connection note.
-      otherAction={onRunReport ? { label: "Run full analysis" } : undefined}
+      otherAction={onRunReport ? {
+        label: "Run full analysis",
+        onClick: run,
+        disabled: disabled || !!runBlocked,
+        noteButton: false,
+      } : undefined}
       inspector={inspector}
       inspectorEmpty={
         <p>

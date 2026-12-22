@@ -2855,6 +2855,40 @@ Tuning has no generic Refresh. Database diagram uses its
 view Refresh for rebuilds. I/O keeps its view controls in the toolbar and
 its counters in the content, with no repeated action under a section heading.
 
+A report read on another connection is never shown as this server's
+(`ViewLayout.otherConnection`, `is-other-connection`). While `otherConnection`
+is set, `ViewLayout` keeps its children mounted but hidden
+(`.is-other-hidden`, so a view keeps its own state and selection), the shared
+inspector and the full-width detail page are not shown (a hidden sheet
+inspector deactivates its `useFocusScope` focus trap and moves focus from the
+hidden view or inspector to the empty state's first enabled control; toolbar
+controls stay visible while the report is hidden even with a retained detail
+page), and `.view-main` holds a compact empty state (`.other-connection-empty`):
+"Not read on <connection in use> yet" (the label is `connectionLabel` of
+`useConnectionInUse()`), a primary button (`data-action="other-connection-load"`:
+`otherAction` when given, else the view's Refresh; if no load handler exists, a
+`.other-connection-reason` note linked via `aria-describedby` explains why next
+to the disabled button) and a text button `data-action="other-connection-show"`,
+"Show the report from <other>". `otherAction.noteButton: false` keeps the
+primary button working in `.other-connection-empty` without repeating it in the
+revealed `.gate.other-connection` note when the toolbar already holds that
+button (Tuning's Run full analysis). The reveal shows the old report greyed
+with the note and its actions off, as before (`data-other-hidden` is on the
+section while it is hidden). It is local to the view and ends when the
+connection in use or `otherConnection` changes, or when the view starts a read
+(`loading`). The status line (loading, Stop, errors) stays visible in
+`ViewLayout.status`, so a view that reloads by itself or starts a comparison
+from the empty state (`ServerCompare` passes `loading={comparing.pending}` and
+its compare `ActionStatus` in `status`) shows its loading state, Stop and
+`data-current-connection` only when all its contents describe or control the
+connection in use independently of the retained report. These children stay
+visible and are not greyed. Topology's single-server lead uses the marker;
+Cluster supplies a separate marked topology bar from the current connection
+and saved profiles, without the old report's group, suggestions or read
+outcomes. Report-derived topology bars are omitted while another connection's
+report is retained. ClusterSet breadcrumbs and maps and database diagrams
+belong to the retained report and still require explicit reveal.
+Tests: `connection-binding.mjs`, `topology-place.mjs`, `topology-groups.mjs`,
 Investigations hides the empty list when nothing is saved and offers
 Save N open plans as an investigation… when plans are open, otherwise Import
 plan. Learn's shared 2D lesson wrapper hides Phases when no phase items exist
