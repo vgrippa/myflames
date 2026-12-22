@@ -1,7 +1,7 @@
 // Start fresh: loaded on demand, the first time the sheet opens
 // (docs/DEVELOPER_REFERENCE.md, "Bundle and lazy loading").
 import { useRef } from "react";
-import { useFocusScope } from "./kit";
+import { DialogCloseButton, useFocusScope } from "./kit";
 
 /** A deliberate workspace action, available even when nothing was restored. */
 export function FreshWorkspaceSheet({ backupAvailable, onClose, onStart }: {
@@ -11,7 +11,10 @@ export function FreshWorkspaceSheet({ backupAvailable, onClose, onStart }: {
   useFocusScope(dialog, { open: true, onClose });
   return <dialog ref={dialog} className="fresh-workspace-sheet notebook-sheet" tabIndex={-1}
     aria-labelledby="fresh-workspace-title" onCancel={(event) => { event.preventDefault(); onClose(); }}>
-    <div className="dialog-heading"><h2 id="fresh-workspace-title">Start fresh</h2></div>
+    <div className="dialog-heading">
+      <h2 id="fresh-workspace-title">Start fresh</h2>
+      <DialogCloseButton onClick={onClose} />
+    </div>
     <p>Close the open plans and query tabs and clear this workspace. Saved investigations and connections remain available.</p>
     {backupAvailable && <p>Download a backup of your unsaved plans before starting fresh? Query tab text is not included in this backup.</p>}
     <div className="dialog-actions sheet-actions">

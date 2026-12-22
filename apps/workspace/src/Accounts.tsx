@@ -319,7 +319,7 @@ function AccountsListView({ connection, disabled = false, onBack, selection, rep
       band={<ConnectionTypeBand connection={connection} />}
       title="Keep pending account changes?"
       description={`There are pending changes for ${selected ? accountLabel(selected) : "the selected account"}. Review them before choosing another account, or discard them.`}
-      confirmLabel="Review changes" confirmTone="primary" confirmDisabled={!currentDetail || !!blocked || !!review}
+      cancelButton confirmLabel="Review changes" confirmTone="primary" confirmDisabled={!currentDetail || !!blocked || !!review}
       busy={!!busy} onCancel={() => {
         const open = nextSelection.open;
         setNextSelection(null);

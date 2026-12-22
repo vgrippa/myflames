@@ -554,7 +554,7 @@ export const SCENARIOS = [
     hang: async ({ page }) => {
       await waitText(page, "dialog.confirm-sheet[open] .sheet-progress", /^No reply yet/);
       await waitText(page, "dialog.confirm-sheet[open] .sheet-leave-note", /^Still deleting\. Close does not stop it/);
-      await click(page, "Close", "dialog.confirm-sheet[open]");
+      await click(page, "Close", "dialog.confirm-sheet[open] .sheet-buttons");
       await page.waitForFunction(() => !document.querySelector("dialog.confirm-sheet[open]"));
       await waitText(page, ".connections-progress", /Deleting the chosen connections/);
     },
@@ -631,7 +631,9 @@ export const SCENARIOS = [
     ok: async ({ page }) => waitText(page, ".library-status", /Deleted “Checkout slowdown” from this computer\./),
     error: async ({ page }) => waitText(page, "dialog.confirm-sheet[open] [role=alert]", /Simulated failure/),
     hang: async ({ page }) => {
-      await click(page, "Close", "dialog.confirm-sheet[open]");
+      // Slow enough to leave: the heading Close works the same as the footer Close.
+      await waitText(page, "dialog.confirm-sheet[open] .sheet-leave-note", /./);
+      await click(page, "Close", "dialog.confirm-sheet[open] .dialog-heading");
       await page.waitForFunction(() => !document.querySelector("dialog.confirm-sheet[open]"));
       await waitText(page, ".library-status", /Deleting “Checkout slowdown”…/);
     },
@@ -749,7 +751,7 @@ export const SCENARIOS = [
       assert.equal(await page.$(".table-data-panel button ::-p-text(Check status)"), null, "no status check after a refusal");
     },
     hang: async ({ page }) => {
-      await click(page, "Close", "dialog.confirm-sheet[open]");
+      await click(page, "Close", "dialog.confirm-sheet[open] .sheet-buttons");
       await page.waitForFunction(() => !document.querySelector("dialog.confirm-sheet[open]"));
       await waitText(page, ".table-data-panel .table-data-step", /Applying the reviewed changes/);
     },
@@ -966,7 +968,7 @@ export const SCENARIOS = [
       assert.doesNotMatch(await page.$eval('.server-view[data-view="indexes"] [data-reviewed-status]', (e) => e.textContent), /unknown/i);
     },
     hang: async ({ page }) => {
-      await click(page, "Close", "dialog.confirm-sheet[open]");
+      await click(page, "Close", "dialog.confirm-sheet[open] .sheet-buttons");
       await page.waitForFunction(() => !document.querySelector("dialog.confirm-sheet[open]"));
       await waitText(page, '.server-view[data-view="indexes"] [data-reviewed-status]', /Sending the reviewed statements/);
     },

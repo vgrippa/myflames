@@ -11,7 +11,7 @@ const bundle = await build({ stdin: { resolveDir: path.join(here, '../src'), loa
   import React, { useState } from 'react';
   import { createRoot } from 'react-dom/client';
   import { SplitButton, SplitPane, FormGrid, FormRow, PendingBar, Fields, DataTable,
-    WindowStatusProvider, WindowStatusBar, useWindowStatus, Checkbox, IconButton, ContextMenu, Popover } from './kit';
+    WindowStatusProvider, WindowStatusBar, useWindowStatus, Checkbox, IconButton, ContextMenu, Popover, ConfirmSheet, DialogCloseButton } from './kit';
   import { SchemaPicker } from './PerfShared';
   import { TablePicker } from './DumpTables';
   function Status() {
@@ -26,7 +26,32 @@ const bundle = await build({ stdin: { resolveDir: path.join(here, '../src'), loa
     const [emptyMenu, setEmptyMenu] = useState(false);
     const [pickersDisabled, setPickersDisabled] = useState(false);
     const [menuPoint, setMenuPoint] = useState<{ x: number; y: number; tall: boolean } | null>(null);
+    const [sheet, setSheet] = useState('');
+    const [declines, setDeclines] = useState(0);
+    const dismissSheet = () => { setDeclines(n => n + 1); setSheet(''); };
+    const [flip, setFlip] = useState(false);
+    (window as unknown as { closeSheet: () => void; setFlip: (on: boolean) => void }).closeSheet = () => setSheet('');
+    (window as unknown as { setFlip: (on: boolean) => void }).setFlip = setFlip;
     return <WindowStatusProvider>
+      {['form', 'empty', 'danger', 'review', 'busy', 'busy-solo', 'plain', 'toggle-cancel', 'toggle-tone', 'done'].map(kind =>
+        <button key={kind} id={'sheet-' + kind} onClick={() => setSheet(kind)}>Open {kind}</button>)}
+      <output id="sheet-declines">{declines}</output>
+      {sheet && <ConfirmSheet eyebrow={sheet === 'plain' ? undefined : 'Review'} title={'A long title '.repeat(12) + 'n'.repeat(120)}
+        band={<div id="sheet-band">Development</div>}
+        confirmTone={sheet === 'danger' || (sheet === 'toggle-tone' && flip) ? 'danger' : 'primary'}
+        cancelButton={sheet === 'review' ? true : sheet === 'toggle-cancel' ? flip : undefined}
+        confirmLabel="Apply" busy={sheet === 'busy' || sheet === 'busy-solo' || sheet === 'done'}
+        doneLabel={sheet === 'done' ? 'Done' : undefined}
+        onLeave={sheet === 'busy-solo' ? undefined : () => setSheet('')} onCancel={dismissSheet} onConfirm={() => {}}>
+        {sheet === 'form' && <><input disabled aria-label="Unavailable" /><input id="sheet-field" /></>}
+      </ConfirmSheet>}
+
+      <dialog id="recovery-heading-fixture" className="cluster-recovery-review">
+        <div className="dialog-heading">
+          <span className="eyebrow">Run over SSH on {'n'.repeat(120)}</span>
+          <DialogCloseButton aria-disabled blockedReason="available when the rename finishes" />
+        </div>
+      </dialog>
       <section id="portal-fixture">
         <div id="portal-scroll" className="view-main" style={{ height: 260, overflow: 'auto',
           fontFamily: 'var(--font-sans)', '--text-sm': '17px', '--leading-sm': '25px',
@@ -95,7 +120,7 @@ const bundle = await build({ stdin: { resolveDir: path.join(here, '../src'), loa
   }
   createRoot(document.getElementById('root')).render(<Demo />);
 ` }, bundle: true, platform: 'browser', format: 'iife', write: false, jsx: 'automatic', loader: { '.css': 'empty' } });
-const css = (await Promise.all(['style.css', 'kit.css'].map(file => readFile(path.join(here, '../src', file), 'utf8')))).join('\n') + '\n#gutter-fixture { max-width: 1000px; }';
+const css = (await Promise.all(['kit.css', 'style.css', 'cluster.css'].map(file => readFile(path.join(here, '../src', file), 'utf8')))).join('\n') + '\n#gutter-fixture { max-width: 1000px; }';
 if (process.argv.includes('--compile-only')) { console.log('kit-primitives browser fixture compiled; interactions not run'); process.exit(0); }
 const browser = await puppeteer.launch({ headless: 'shell' });
 try {

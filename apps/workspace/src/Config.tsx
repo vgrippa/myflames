@@ -612,6 +612,7 @@ function VariableSheet({
       leaveText="The change may still be running. Close does not stop it; its outcome shows in Parameters."
       // Nothing to send (no mode): no privilege applies, so no gate on the label.
       confirmLabel={mode && mode !== "session" ? <PrivilegeConfirmLabel gate={gate} showStatus={false}>{confirmLabel}</PrivilegeConfirmLabel> : confirmLabel}
+      cancelButton={mode !== "session" && (!info || !!mode)}
       confirmTone={mode === "session" ? "primary" : tone}
       confirmDisabled={!ready || stale || (mode === "session" ? !onOpenSql : refused || !!blocked)}
       onCancel={cancel}
@@ -1143,7 +1144,7 @@ function ParameterBatchSheet({ request, activeKey, left, onLeave, onClose, onRem
     onLeave={() => onLeave(since ?? Date.now())}
     leaveText="The changes may still be running. Close does not stop them; their outcomes show in Parameters."
     confirmLabel={<PrivilegeConfirmLabel gate={gate} showStatus={false}>{`Apply ${rows.length} changes`}</PrivilegeConfirmLabel>}
-    confirmDisabled={!ready || stale || !!blocked} confirmTone={policyPlan?.policy?.tone || "danger"} onCancel={cancel} onConfirm={() => void confirm()}>
+    confirmDisabled={!ready || stale || !!blocked} cancelButton confirmTone={policyPlan?.policy?.tone || "danger"} onCancel={cancel} onConfirm={() => void confirm()}>
     <Fields rows={[["Server", request.via.label]]} />
     {persistable && rows.some(r => r.parameter.modifiable === "now") && <label className="parameter-persist">
       <input type="checkbox" checked={persist} disabled={busy} onChange={e => setPersist(e.target.checked)} /> Keep after restart

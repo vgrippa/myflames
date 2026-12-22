@@ -190,7 +190,7 @@ function RunHistory({
           eyebrow="History"
           title="Clear the run history?"
           description="This removes every entry on this computer. The Audit log keeps its records, and saved queries stay."
-          confirmLabel="Clear history"
+          cancelButton confirmLabel="Clear history"
           confirmTone="primary"
           busy={busy}
           onCancel={() => onClearing(false)}

@@ -3,7 +3,7 @@
 // chunk (docs/DEVELOPER_REFERENCE.md, "Bundle and lazy loading"). The shell
 // preloads it beside the first screen and awaits that preload before opening.
 import { useRef, useState } from "react";
-import { ActionButton, ActionStatus, useFocusScope, useSince } from "./kit";
+import { ActionButton, ActionStatus, DialogCloseButton, useFocusScope, useSince } from "./kit";
 import { Icon } from "./components";
 
 export function ImportDialog({
@@ -41,14 +41,7 @@ export function ImportDialog({
           <div className="eyebrow">ADD TO YOUR WORKSPACE</div>
           <h2 id="import-title">Import an execution plan</h2>
         </div>
-        <button
-          className="icon-button"
-          aria-label="Close import"
-          onClick={onClose}
-          disabled={busy}
-        >
-          <Icon name="close" />
-        </button>
+        <DialogCloseButton blockedReason="available when the import finishes" aria-disabled={busy || undefined} onClick={() => { if (!busy) onClose(); }} />
       </div>
       <p className="hint" id="import-format-hint">Paste or choose EXPLAIN ANALYZE FORMAT=JSON output, or a myflames capture .json.</p>
       {error && (

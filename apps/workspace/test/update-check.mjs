@@ -191,7 +191,7 @@ try {
   assert.equal(notes.img, 0, "HTML in the notes is text, never an element");
   assert.ok(!notes.text.includes("**") && !notes.text.includes("## "), "no raw Markdown marks");
   await page.screenshot({ path: path.join(shots, "update-dialog-light-1440.png") });
-  await page.locator("dialog.update-dialog button ::-p-text(Later)").click();
+  await page.click('dialog.update-dialog [aria-label="Close"]');
   await page.waitForFunction(() => !document.querySelector("dialog.update-dialog"));
   assert.equal(await page.evaluate(() => document.activeElement?.classList.contains("update-check-download")), true,
     "focus returns to Download");

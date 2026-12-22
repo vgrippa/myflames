@@ -12,6 +12,7 @@ import {
   ActionButton,
   Checkbox,
   ConfirmSheet,
+  DialogCloseButton,
   FormRow,
   Notice,
   StatusDot,
@@ -500,6 +501,7 @@ function NameSheet({ task, place, existing, submit, onClose, onDone }: {
           <div className="eyebrow">{place}</div>
           <h2 id={titleId}>{title}</h2>
         </div>
+        <DialogCloseButton blockedReason={rename ? "available when the rename finishes" : "available when folder creation finishes"} aria-disabled={busy || undefined} onClick={dismiss} />
       </div>
       <form id={formId} className="sheet-body" noValidate onSubmit={(e) => { e.preventDefault(); if (!busy) void confirm(); }}>
         <p className="sheet-lead">In <bdi>{task.dir}</bdi></p>
@@ -522,7 +524,6 @@ function NameSheet({ task, place, existing, submit, onClose, onDone }: {
         </FormRow>
       </form>
       <div className="dialog-actions sheet-actions">
-        <button type="button" className="button" disabled={busy} onClick={dismiss}>Cancel</button>
         <ActionButton type="submit" form={formId} primary busy={busy} busyLabel={rename ? "Renaming…" : "Creating…"}>
           {rename ? "Rename" : "Create folder"}
         </ActionButton>

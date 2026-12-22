@@ -186,7 +186,7 @@ export function batchC({ goPlace, goView, visible, named, click, confirmButton, 
       },
       hang: async ({ page, ctx }) => {
         await waitText(page, 'dialog.notebook-sheet .action-elapsed', /^\d{2,} s so far$/);
-        await click(page, 'Close', 'dialog.notebook-sheet');
+        await page.click('dialog.notebook-sheet [aria-label="Close"]');
         await noSheet(page, 'dialog.notebook-sheet[open]');
         await waitText(page, '#main .action-status[data-phase=pending]', /Saving the investigation/);
         ctx.hold.clear();

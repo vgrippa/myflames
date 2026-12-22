@@ -12,6 +12,7 @@ import {
   cloneElement,
   isValidElement,
   createContext,
+  forwardRef,
   useCallback,
   useContext,
   useEffect,
@@ -827,6 +828,16 @@ export function IconButton({
     </button>
   );
 }
+
+/** Shared dialog dismissal control; keeps the platform-independent Escape hint. */
+export const DialogCloseButton = forwardRef<HTMLButtonElement, ButtonHTMLAttributes<HTMLButtonElement> & { blockedReason?: string }>(
+  function DialogCloseButton({ className = "", blockedReason, ...rest }, ref) {
+    const blocked = rest.disabled || rest["aria-disabled"] === true || rest["aria-disabled"] === "true";
+    const label = blocked && blockedReason ? `Close (${blockedReason})` : "Close";
+    return <button {...rest} ref={ref} type="button" className={`icon-button dialog-close-button ${className}`.trim()}
+      aria-label={label} title={blocked && blockedReason ? label : "Close (Escape)"}><Icon name="close" size={16} /></button>;
+  }
+);
 
 // ---- Actions: immediate, honest feedback ----------------------------------------
 //
@@ -3115,12 +3126,11 @@ export function Disclosure({
 
 // ---- Confirmation sheet ---------------------------------------------------------
 
-/** A modal confirmation for a consequential action: what happens, Cancel
- * focused first, Escape cancels. While *busy* the confirm button shows a
- * spinner and *busyLabel* and keeps focus (aria-disabled), the action row
- * counts the seconds, and Cancel and Escape send nothing more. With
- * *onLeave*, after ACTION_SLOW_AFTER_MS without a reply Cancel becomes Close:
- * the sheet closes and the request goes on (the owner shows its outcome). */
+/** A modal sheet with a title-row close control. Consequential reviews keep
+ * Cancel focused first; forms focus their first enabled control. Close and
+ * Escape share Cancel's dismissal path. While busy, dismissal does nothing
+ * until onLeave is available after ACTION_SLOW_AFTER_MS; then the request
+ * continues and its owner shows the outcome. */
 export function ConfirmSheet({
   eyebrow,
   title,
@@ -3132,6 +3142,7 @@ export function ConfirmSheet({
   leaveText = "It may still be running on the server. Close does not stop it; the outcome shows in the view.",
   confirmLabel,
   confirmTone = "danger",
+  cancelButton = confirmTone === "danger",
   confirmDisabled = false,
   returnFocus,
   onCancel,
@@ -3155,6 +3166,8 @@ export function ConfirmSheet({
   leaveText?: string;
   confirmLabel: ReactNode;
   confirmTone?: "danger" | "primary";
+  /** Keep Cancel beside a server action or a destructive confirmation. */
+  cancelButton?: boolean;
   /** Keeps the confirm button off until the request is ready (a form inside the sheet). */
   confirmDisabled?: boolean;
   /** An asynchronous preflight may finish after focus moved from its opener. */
@@ -3173,23 +3186,36 @@ export function ConfirmSheet({
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
+  const close = useRef<HTMLButtonElement>(null);
   const done = useRef<HTMLButtonElement>(null);
   const titleId = useId();
   const descId = useId();
   const leaveId = useId();
-  const since = useSince(!!busy);
+  const confirm = useRef<HTMLButtonElement>(null);
+  // An answered sheet is never pending: busy is ignored once doneLabel is set.
+  const answered = !!doneLabel;
+  const pending = !!busy && !answered;
+  const since = useSince(pending);
   const elapsed = useElapsed(since);
-  const canLeave = !!busy && !!onLeave && elapsed * 1000 >= ACTION_SLOW_AFTER_MS;
+  const canLeave = pending && !!onLeave && elapsed * 1000 >= ACTION_SLOW_AFTER_MS;
   const dismiss = () => {
-    if (!busy) onCancel();
+    if (!pending) onCancel();
     else if (canLeave) onLeave?.();
   };
-  useFocusScope(dialog, { open: true, onClose: dismiss, initialFocus: () => cancel.current, returnFocus });
-  const answered = !!doneLabel;
+  useFocusScope(dialog, { open: true, onClose: dismiss, initialFocus: () => {
+    if (answered) return done.current;
+    if (cancelButton) return cancel.current;
+    const controls = dialog.current?.querySelectorAll<HTMLElement>(
+      '.sheet-body input, .sheet-body select, .sheet-body textarea, .sheet-body button, .sheet-body [role="combobox"]'
+    );
+    return Array.from(controls || []).find(el => !el.matches(':disabled, [aria-disabled="true"]') &&
+      el.tabIndex >= 0 && !el.closest('[hidden], [inert], [aria-hidden="true"]') &&
+      !!el.getClientRects().length && getComputedStyle(el).visibility !== "hidden") || close.current;
+  }, returnFocus });
   // Cancel leaves with the answer: focus moves to the button that closes.
   useEffect(() => { if (answered) done.current?.focus(); }, [answered]);
   const busyText = busyLabel || (typeof confirmLabel === "string" ? confirmLabel : "");
-  const reserve = busy ? (typeof confirmLabel === "string" ? confirmLabel : undefined) : busyLabel;
+  const reserve = pending ? (typeof confirmLabel === "string" ? confirmLabel : undefined) : busyLabel;
   // Retained list views can be hidden while their selected detail is open.
   // Keep consequential reviews outside those layout ancestors so the native
   // dialog remains visible and Cancel can receive focus.
@@ -3205,7 +3231,7 @@ export function ConfirmSheet({
         e.preventDefault();
         dismiss();
       }}
-      aria-busy={busy || undefined}
+      aria-busy={pending || undefined}
     >
       {band}
       <div className="dialog-heading">
@@ -3213,6 +3239,8 @@ export function ConfirmSheet({
           {eyebrow && <div className="eyebrow">{eyebrow}</div>}
           <h2 id={titleId}>{title}</h2>
         </div>
+        <DialogCloseButton ref={close} blockedReason="unavailable while the request is pending" aria-disabled={pending && !canLeave || undefined}
+          aria-describedby={canLeave ? leaveId : undefined} onClick={dismiss} />
       </div>
       {/* The body scrolls in a short window; the title and the actions stay
           in view (the 720x520 minimum window has 492 px of content). */}
@@ -3231,11 +3259,11 @@ export function ConfirmSheet({
             aloud only), then after 1 s a short line (what it waits for, then
             "No reply yet") with the seconds, drawn but never announced. It
             stays one line, so the buttons never move. */}
-        <span className="sheet-progress" role="status" aria-live="polite" data-busy={busy || undefined}>
-          {busy && elapsed * 1000 < ACTION_ELAPSED_AFTER_MS && busyText && (
+        <span className="sheet-progress" role="status" aria-live="polite" data-busy={pending || undefined}>
+          {pending && elapsed * 1000 < ACTION_ELAPSED_AFTER_MS && busyText && (
             <span className="visually-hidden">{busyText}</span>
           )}
-          {busy && elapsed * 1000 >= ACTION_ELAPSED_AFTER_MS && (
+          {pending && elapsed * 1000 >= ACTION_ELAPSED_AFTER_MS && (
             <>
               <span className="sheet-progress-text">{canLeave ? "No reply yet" : progress || "Waiting for the server"}</span>
               <span className="action-elapsed" aria-hidden="true">{elapsed} s so far</span>
@@ -3243,7 +3271,7 @@ export function ConfirmSheet({
             </>
           )}
         </span>
-        {/* The buttons share one box (display: contents), so the first is Cancel and the last confirms. */}
+        {/* The buttons share one box (display: contents), ending with confirm. */}
         <div className="sheet-buttons">
           {answered ? (
             <>
@@ -3258,16 +3286,17 @@ export function ConfirmSheet({
             </>
           ) : (
             <>
-              <button ref={cancel} type="button" className="button" disabled={busy && !canLeave} onClick={dismiss}
+              {cancelButton && <button ref={cancel} type="button" className="button" disabled={pending && !canLeave} onClick={dismiss}
                 aria-describedby={canLeave ? leaveId : undefined}>
                 {canLeave ? "Close" : "Cancel"}
-              </button>
+              </button>}
               {secondary && (
                 <button type="button" className="button" disabled={busy} onClick={secondary.onClick}>
                   {secondary.label}
                 </button>
               )}
               <button
+                ref={confirm}
                 type="button"
                 className={`button action-button ${confirmTone === "danger" ? "danger-solid" : "primary"}${busy ? " is-pending" : ""}`}
                 disabled={!busy && confirmDisabled}

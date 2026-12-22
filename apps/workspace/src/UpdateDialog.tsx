@@ -7,7 +7,7 @@
 import { useEffect, useRef, useState } from "react";
 import { appUpdateStatus, appVersion, downloadAppUpdate, type AppUpdateInfo } from "./api";
 import { Icon } from "./components";
-import { useFocusScope } from "./kit";
+import { DialogCloseButton, useFocusScope } from "./kit";
 import { ReleaseNotes } from "./releaseNotes";
 import { hasUnsavedWork } from "./unsavedWork";
 import {
@@ -104,6 +104,13 @@ export function UpdateDialog({
   const pageOnly = releasePageOnly(s.support);
   const percent = stagingPercent(s.staging);
   const downloadingNow = s.installing && s.staging?.state === "running";
+  const hasActions = Boolean(
+    updateInfo?.html_url
+    || unknownState
+    || (isNewer && !s.ready && !storeCopy && (inPlace === false || s.installError))
+    || (isNewer && !s.ready && inPlace !== false)
+    || s.ready
+  );
 
   return (
     <dialog
@@ -117,15 +124,7 @@ export function UpdateDialog({
     >
       <div className="dialog-heading">
         <h2 id="update-dialog-title">Software update</h2>
-        <button
-          ref={closeButton}
-          type="button"
-          className="icon-button"
-          aria-label="Close dialog"
-          onClick={onClose}
-        >
-          <Icon name="close" size={14} />
-        </button>
+        <DialogCloseButton ref={closeButton} onClick={onClose} />
       </div>
 
       <div className="update-body">
@@ -235,78 +234,77 @@ export function UpdateDialog({
         )}
       </div>
 
-      <div className="dialog-actions">
-        {updateInfo?.html_url && (
-          <a
-            href={updateInfo.html_url}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-button"
-          >
-            View on GitHub
-          </a>
-        )}
-        <div className="action-spacer" />
-        <button type="button" className="text-button" onClick={onClose}>
-          {isNewer ? "Later" : "Close"}
-        </button>
-        {unknownState && (
-          <button type="button" className="button primary" disabled={s.checking} onClick={() => void checkAgainInDialog()}>
-            {s.checking ? (<><span className="spinner" aria-hidden="true" /><span>Checking…</span></>) : <span>Check again</span>}
-          </button>
-        )}
-        {isNewer && !s.ready && !storeCopy && (inPlace === false || s.installError) && (
-          <button
-            type="button"
-            className={inPlace === false ? "button primary" : "text-button"}
-            disabled={downloading || s.installing}
-            onClick={handleDownload}
-          >
-            {downloading ? (
-              <>
-                <span className="spinner" aria-hidden="true" />
-                <span>{pageOnly ? "Opening…" : "Downloading…"}</span>
-              </>
-            ) : (
-              <span>{pageOnly ? "Open download page" : inPlace === false ? "Download update" : "Download instead"}</span>
-            )}
-          </button>
-        )}
-        {isNewer && !s.ready && inPlace !== false && (
-          <button
-            type="button"
-            className="button primary"
-            disabled={s.installing || inPlace === null}
-            onClick={() => void installUpdate(isNewer ? latest : null)}
-          >
-            {s.installing ? (
-              <>
-                <span className="spinner" aria-hidden="true" />
-                <span>Updating…</span>
-              </>
-            ) : (
-              <span>{s.installError ? "Try again" : "Update"}</span>
-            )}
-          </button>
-        )}
-        {s.ready && (
-          <button
-            type="button"
-            className="button primary"
-            aria-disabled={restarting || undefined}
-            onClick={() => void handleRestart(!!stops)}
-          >
-            {restarting ? (
-              <>
-                <span className="spinner" aria-hidden="true" />
-                <span>Restarting…</span>
-              </>
-            ) : (
-              <span>{stops ? "Restart anyway" : "Restart to update"}</span>
-            )}
-          </button>
-        )}
-      </div>
+      {hasActions && (
+        <div className="dialog-actions">
+          {updateInfo?.html_url && (
+            <a
+              href={updateInfo.html_url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-button"
+            >
+              View on GitHub
+            </a>
+          )}
+          <div className="action-spacer" />
+          {unknownState && (
+            <button type="button" className="button primary" disabled={s.checking} onClick={() => void checkAgainInDialog()}>
+              {s.checking ? (<><span className="spinner" aria-hidden="true" /><span>Checking…</span></>) : <span>Check again</span>}
+            </button>
+          )}
+          {isNewer && !s.ready && !storeCopy && (inPlace === false || s.installError) && (
+            <button
+              type="button"
+              className={inPlace === false ? "button primary" : "text-button"}
+              disabled={downloading || s.installing}
+              onClick={handleDownload}
+            >
+              {downloading ? (
+                <>
+                  <span className="spinner" aria-hidden="true" />
+                  <span>{pageOnly ? "Opening…" : "Downloading…"}</span>
+                </>
+              ) : (
+                <span>{pageOnly ? "Open download page" : inPlace === false ? "Download update" : "Download instead"}</span>
+              )}
+            </button>
+          )}
+          {isNewer && !s.ready && inPlace !== false && (
+            <button
+              type="button"
+              className="button primary"
+              disabled={s.installing || inPlace === null}
+              onClick={() => void installUpdate(isNewer ? latest : null)}
+            >
+              {s.installing ? (
+                <>
+                  <span className="spinner" aria-hidden="true" />
+                  <span>Updating…</span>
+                </>
+              ) : (
+                <span>{s.installError ? "Try again" : "Update"}</span>
+              )}
+            </button>
+          )}
+          {s.ready && (
+            <button
+              type="button"
+              className="button primary"
+              aria-disabled={restarting || undefined}
+              onClick={() => void handleRestart(!!stops)}
+            >
+              {restarting ? (
+                <>
+                  <span className="spinner" aria-hidden="true" />
+                  <span>Restarting…</span>
+                </>
+              ) : (
+                <span>{stops ? "Restart anyway" : "Restart to update"}</span>
+              )}
+            </button>
+          )}
+        </div>
+      )}
     </dialog>
   );
 }

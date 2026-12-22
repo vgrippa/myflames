@@ -1392,8 +1392,7 @@ the Add connection form ready (the command palette's **New connection** does the
 same). Account and privileges opens a sheet for the connection in use:
 the account new sessions connect as, the note that an editor tab can have
 different active roles, the active roles, the grants, the denied and
-unverified actions with their reasons, and **Refresh privileges**. Close is its
-default button, Escape closes it, and focus returns to the picker. The command
+unverified actions with their reasons, and **Refresh privileges**. Its top-right close button opens focused, Escape closes it, and focus returns to the picker. The command
 palette opens the same sheet as **Account and privileges** (keywords include
 privileges, grants and roles) from any place. Greyed actions keep their reasons
 where they appear, in their tooltips, descriptions and review dialogs. The sidebar keeps the same width across places at a given window size.

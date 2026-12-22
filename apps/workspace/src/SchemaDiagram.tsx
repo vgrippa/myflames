@@ -670,7 +670,7 @@ export function SchemaDiagramView({ connection, disabled = false, onBack, docume
           onStop={reads.stop} onRetry={loadFromEmpty} />}
       </>}>
       {emptyText}</EmptyState>}
-    {replacement&&<ConfirmSheet title="Replace this diagram?" confirmLabel={`Load ${replacement.database}`} confirmTone="primary"
+    {replacement&&<ConfirmSheet title="Replace this diagram?" cancelButton confirmLabel={`Load ${replacement.database}`} confirmTone="primary"
       description={`Read ${replacement.database} from ${connectionLabel(connection)} and replace the diagram on this screen. No database changes will be made.`}
       onCancel={()=>setReplacement(null)} onConfirm={()=>{const target=replacement;setReplacement(null);if(target.key===reads.currentKey()&&target.database===(database.trim()||target.database))void load(target.database);}}>
       <p>Export the current diagram first if you want to keep it. Its layout is kept only when rebuilding the same database on the same connection.</p>

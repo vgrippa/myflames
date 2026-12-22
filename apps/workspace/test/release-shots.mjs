@@ -570,7 +570,7 @@ try {
   });
   await sheetClick("Back");
   await page.waitForSelector(`${sheetSel} .rolling-members`, { visible: true });
-  await sheetClick("Cancel");
+  await page.click(`${sheetSel} .dialog-heading [aria-label="Close"]`);
   await until(() => !document.querySelector("dialog.rolling-change-sheet"));
   await backToList();
 
@@ -751,7 +751,7 @@ try {
       && !!document.querySelector(".update-notes-content code"));
     assert.equal(await page.$(".update-notes-content img"), null, "release-note HTML stays text");
   });
-  await clickButton("Later", "dialog.update-dialog ");
+  await page.click('dialog.update-dialog [aria-label="Close"]');
   await until(() => !document.querySelector("dialog.update-dialog"));
   await page.keyboard.press("Escape");
   await until(() => !document.querySelector(".settings-page"));

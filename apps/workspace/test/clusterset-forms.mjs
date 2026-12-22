@@ -109,7 +109,7 @@ const clickSetAction = (label) => page.evaluate((sel, text) => {
 }, view, label);
 
 const clickFormConfirm = () => page.$eval(formSelector, (d) => [...d.querySelectorAll(".sheet-buttons button")].pop().click());
-const cancelForm = () => page.$eval(formSelector, (d) => [...d.querySelectorAll(".sheet-buttons button")][0].click());
+const cancelForm = () => page.click(`${formSelector} .dialog-heading [aria-label="Close"]`);
 
 const closeReview = async () => {
   await page.keyboard.press("Escape");

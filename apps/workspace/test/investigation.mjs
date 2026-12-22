@@ -731,7 +731,7 @@ try {
   assert.equal(bundle.schema_version, "investigation-1.0");
   assert.equal(bundle.plans.length, 1);
   assert.equal(bundle.baseline_id, bundle.plans[0].id);
-  await button("Close", "dialog.notebook-sheet ");
+  await page.click('dialog.notebook-sheet [aria-label="Close"]');
   await page.waitForFunction(() => !document.querySelector("dialog.notebook-sheet"));
   await button("Import plan", ".plans-bar ");
   await page.waitForSelector("dialog");

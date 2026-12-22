@@ -85,7 +85,7 @@ void ImportDialog.preload().catch(() => {});
 // a visible stale state and Reload instead of silently freezing the snapshot.
 import type { DigestAction } from "./SlowQueries";
 import type { SettingsSection } from "./SettingsPage";
-import { ActionButton, ActionStatus, useAction, ColumnStoreContext, Popover, useColumnStore, useFocusScope, type ColumnPrefs } from "./kit";
+import { ActionButton, ActionStatus, DialogCloseButton, useAction, ColumnStoreContext, Popover, useColumnStore, useFocusScope, type ColumnPrefs } from "./kit";
 import {
   defaultLab,
   loadSession,
@@ -4126,13 +4126,13 @@ function NotebookSheet({ open, busy, error, action, onClose, onSave, onExport, c
     >
       <div className="dialog-heading">
         <h2 id="notebook-title">Save investigation</h2>
+        <DialogCloseButton onClick={onClose} />
       </div>
       {error && <div className="error" role="alert">{error}</div>}
       <fieldset disabled={busy}>{children}</fieldset>
       <ActionStatus state={action} slowText="No reply yet. Close keeps the save running; its outcome appears in the window." />
       <div className="dialog-actions sheet-actions">
         <button type="button" className="text-button notebook-export" onClick={onExport}>Export investigation bundle</button>
-        <button type="button" className="button" onClick={onClose}>Close</button>
         <ActionButton primary busy={busy} busyLabel="Saving…" onClick={onSave}>Save</ActionButton>
       </div>
     </dialog>

@@ -684,7 +684,7 @@ try {
   const preTicked = await page.$$eval("dialog.group-editor-sheet .group-editor-item", (els) =>
     els.filter((li) => li.querySelector("input[type=checkbox]").checked).map((li) => li.dataset.profileId).sort());
   assert.deepEqual(preTicked, [cIds.u1, cIds.u2].sort(), "Suggestion banner pre-fills both cluster connections");
-  await page.locator("dialog.group-editor-sheet button ::-p-text(Cancel)").click();
+  await page.locator('dialog.group-editor-sheet .dialog-heading [aria-label="Close"]').click();
   await page.waitForFunction(() => !document.querySelector("dialog.group-editor-sheet[open]"));
 
   // Suggestions also appear above Stack when the scope contains the cluster's connections.
@@ -706,7 +706,7 @@ try {
   const preTicked2 = await page.$$eval("dialog.group-editor-sheet .group-editor-item", (els) =>
     els.filter((li) => li.querySelector("input[type=checkbox]").checked).map((li) => li.dataset.profileId).sort());
   assert.deepEqual(preTicked2, [cIds.u1, cIds.u2].sort(), "Inspector action pre-fills both cluster connections");
-  await page.locator("dialog.group-editor-sheet button ::-p-text(Cancel)").click();
+  await page.locator('dialog.group-editor-sheet .dialog-heading [aria-label="Close"]').click();
   await page.waitForFunction(() => !document.querySelector("dialog.group-editor-sheet[open]"));
 
   // 9f. List view: SSH Router/SSH host pills and Server connections Galera/mismatch cues.
@@ -1575,7 +1575,7 @@ try {
   }));
   assert.deepEqual(xssState, { flag: null, imgs: 0, handlers: 0 }, "Hostile claim builds no element and runs no script");
 
-  await page.locator("dialog.group-editor-sheet button ::-p-text(Cancel)").click();
+  await page.locator('dialog.group-editor-sheet .dialog-heading [aria-label="Close"]').click();
   await page.waitForFunction(() => !document.querySelector("dialog.group-editor-sheet[open]"));
 
   // H3: stale Remote management link opens ServerLinkSheet with no SSH connection chosen and Save disabled.
@@ -1609,7 +1609,7 @@ try {
   await sshSel[1].select(bastion);
   const saveAfterSelect = await page.evaluate(() => [...document.querySelectorAll(".server-link-sheet button")].find((b) => b.textContent.trim() === "Save link")?.disabled);
   assert.equal(saveAfterSelect, false, "Choosing an SSH connection enables Save link");
-  await page.locator(".server-link-sheet button ::-p-text(Cancel)").click();
+  await page.locator('.server-link-sheet .dialog-heading [aria-label="Close"]').click();
   await page.waitForFunction(() => !document.querySelector(".server-link-sheet"));
 
   // CLRG-D: stale link after SSH host/port change explains the SSH change, not a database address change.
@@ -1633,7 +1633,7 @@ try {
   assert.equal(sshStaleSheet.ssh, "", "SSH-stale link must open with no SSH connection chosen");
   assert.equal(sshStaleSheet.saveDisabled, true, "Save link must stay disabled until an SSH connection is chosen");
   assert.equal(sshStaleSheet.note, "The SSH connection's host or port changed. Link it again.");
-  await page.locator(".server-link-sheet button ::-p-text(Cancel)").click();
+  await page.locator('.server-link-sheet .dialog-heading [aria-label="Close"]').click();
   await page.waitForFunction(() => !document.querySelector(".server-link-sheet"));
 
   // H5: Open topology has no ellipsis; Remove link confirmation warns about clearing the Galera node's SSH connection and sudo opt-in.

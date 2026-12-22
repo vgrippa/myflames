@@ -225,7 +225,7 @@ export function ReviewedSqlProvider({ connection, disabled, onComplete, children
       busy={active.phase !== "confirm"} busyLabel="Sending…"
       onLeave={active.sent ? leave : undefined}
       leaveText="It may still be running on the server. Close does not stop it; the outcome shows under the toolbar."
-      confirmLabel={active.label} confirmTone={active.confirmation.tone}
+      confirmLabel={active.label} cancelButton confirmTone={active.confirmation.tone}
       confirmDisabled={!compatible(active) || (active.confirmation.typed_target != null && typed !== active.confirmation.typed_target)}
       onConfirm={confirm} onCancel={decline}>
       <dl className="sheet-facts"><div><dt>Connection</dt><dd>{active.confirmation.connection.user}@{active.confirmation.connection.host}:{active.confirmation.connection.port}</dd></div>

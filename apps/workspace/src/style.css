@@ -841,13 +841,10 @@ details > p {
   min-height: 0;
   overflow-y: auto;
   display: flex;
-  flex: 1 1 auto;
   flex-direction: column;
   align-items: center;
-  min-height: 0;
-  overflow-y: auto;
   text-align: center;
-  padding: var(--space-6) var(--space-5) var(--space-1);
+  padding: var(--space-1) var(--space-5) var(--space-1);
 }
 .about-actions {
   display: flex;
@@ -898,9 +895,6 @@ details > p {
 }
 .about-actions a.button {
   text-decoration: none;
-}
-.about-close {
-  min-width: 80px;
 }
 
 
@@ -4712,7 +4706,7 @@ kbd {
    tighter spacing keeps the whole window, credits included, on screen. */
 @media (max-height: 600px) {
   .about-body {
-    padding-top: var(--space-4);
+    padding-top: 0;
   }
   .about-mark {
     width: 40px;

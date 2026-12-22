@@ -8,7 +8,7 @@ import { createPortal } from "react-dom";
 import type { SavedQuery } from "./api";
 import { deleteSavedQuery, listSavedQueries, moveSavedQuery, renameSavedQuery, saveQuery } from "./savedQueriesApi";
 import { Icon } from "./components";
-import { ActionButton, ActionStatus, ConfirmSheet, ContextMenu, FormGrid, FormRow, SearchField, Select, useAction, useFocusScope, useSince } from "./kit";
+import { ActionButton, ActionStatus, ConfirmSheet, ContextMenu, DialogCloseButton, FormGrid, FormRow, SearchField, Select, useAction, useFocusScope, useSince } from "./kit";
 import "./editor-panels.css";
 
 /** Folder choices: no folder, a new one typed in, or `f:` and an existing name. */
@@ -67,13 +67,13 @@ function FormSheet({
           <div className="eyebrow">{eyebrow}</div>
           <h2 id={titleId}>{title}</h2>
         </div>
+        <DialogCloseButton blockedReason="available when the change finishes" aria-disabled={busy || undefined} onClick={dismiss} />
       </div>
       <form id={formId} className="sheet-body" noValidate onSubmit={(e: FormEvent) => { e.preventDefault(); if (!busy) onConfirm(); }}>
         {children}
         {error && <p className="form-error saved-query-error" role="alert">{error}</p>}
       </form>
       <div className="dialog-actions sheet-actions">
-        <button type="button" className="button" disabled={busy} onClick={dismiss}>Cancel</button>
         <ActionButton type="submit" form={formId} primary busy={busy} busyLabel={busyLabel} data-action="saved-confirm">
           {confirmLabel}
         </ActionButton>
