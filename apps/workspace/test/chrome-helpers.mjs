@@ -10,19 +10,19 @@ export async function openConnectionPicker(page) {
 }
 export async function chooseConnection(page, id) {
   await openConnectionPicker(page);
-  await page.select('.window-toolbar select[aria-label="Connection"]', id);
+  await page.locator(`.window-toolbar .picker-choice[data-profile-id="${id}"]`).click();
   await page.keyboard.press('Escape');
   await page.waitForFunction(() => !document.querySelector('.window-toolbar .picker-panel'));
 }
 export async function connectionOption(page, name) {
   await openConnectionPicker(page);
-  return page.$$eval('.window-toolbar select[aria-label="Connection"] option',
-    (options, text) => options.find((e) => e.textContent === text || e.textContent.startsWith(`${text} (`)).value, name);
+  return page.$$eval('.window-toolbar .picker-choice[data-profile-id]',
+    (options, text) => options.find(e => e.querySelector('.picker-choice-name')?.textContent === text)?.dataset.profileId, name);
 }
-// Account and privileges: an item in the connection picker that opens a sheet.
+// Account and privileges: the picker's footer button.
 export async function openAccountSheet(page) {
   await openConnectionPicker(page);
-  await page.locator('.window-toolbar .picker-panel button ::-p-text(Account and privileges…)').click();
+  await page.click('.window-toolbar .picker-account-button');
   await page.waitForSelector('dialog.account-sheet[open]', { visible: true });
 }
 export async function closeAccountSheet(page) {

@@ -14,7 +14,7 @@ Every saved connection in **Home** > **Connections** has a **Type** (**Productio
 
 **Development** is not a read-only mode. Every unsaved connection is judged as **Production**, and editing a saved **Development** connection's host, port, user, TLS or SSH settings switches it back to **Production** until you choose **Development** again.
 
-The active policy stays visible in a colored strip along the top edge of the window, in words on the left side of the window status bar, in the **Connection in use** pill, and in the header band of every write-review sheet (including `via <ssh_host>` when connected through SSH). While saved connection settings are still loading or cannot be read, the status bar reports **Production assumed** and keeps write actions disabled.
+The active policy stays visible in a colored strip along the top edge of the window, in words on the left side of the window status bar, in the **Connection in use** pill (beside the member the current place uses), and in the header band of every write-review sheet (including `via <ssh_host>` when connected through SSH). While saved connection settings are still loading or cannot be read, the status bar reports **Production assumed** and keeps write actions disabled.
 
 ## Reviewed changes
 

@@ -33,7 +33,7 @@ import "./fonts";
 import "./themes";
 import type { WorkspaceCommand } from "./CommandPalette";
 import type { EditorState, QueryLabHandle, QueryNavigation } from "./QueryLab";
-import { Home } from "./Home";
+import { Home, ConnectionsPlaceholder } from "./Home";
 import { WORKLOAD_KINDS, ALL_SERVER_VIEWS } from "./serverViews";
 import { lazyComponent, preloadWhenIdle } from "./lazy";
 import { connectionKey, connectionLabel, endpointKey, keyGroupName, keyProfileId, latestGeneration, nextGeneration, sharedRead, type Bound } from "./binding";
@@ -63,7 +63,8 @@ import {
 } from "./Connections";
 import { groupConnectionLabel } from "./binding";
 import { unavailableMemberConnection } from "./queryConnection";
-const Connections = lazyComponent(() => import("./ConnectionsView").then((m) => m.Connections));
+// Preload the Home connections view beside the shell; policy and picker stay eager.
+const Connections = lazyComponent(() => import("./ConnectionsView").then((m) => m.Connections), undefined, ConnectionsPlaceholder);
 void Connections.preload().catch(() => {});
 const AccountPrivilegesSheet = lazyComponent(() => import("./AccountPrivilegesSheet").then((m) => m.AccountPrivilegesSheet));
 const GroupEditorSheet = lazyComponent(() => import("./GroupEditorSheet").then((m) => m.GroupEditorSheet));
@@ -796,7 +797,7 @@ function App() {
       setConnectionNote(
         gc.members.every((m) => m.reachable === false)
           ? `${groupConnectionLabel(gc.group_name, gc.members.length)} is open, but no member answered. Cluster actions and the Recovery advisor use its saved connections.`
-          : `${groupConnectionLabel(gc.group_name, gc.members.length)}: ${member?.profile_name || gc.active_member_profile_id} is the active member.`,
+          : "",
       );
       return true;
     } catch (e) {
@@ -3011,13 +3012,13 @@ function App() {
       importPlan(JSON.stringify(example), "sample-plan.json", undefined, { origin: "sample", signal })),
       { pending: "Analyzing the sample plan…" });
   };
-  // Account and privileges of the connection in use (picker and palette).
+  // Account and privileges follows the current place and opens from the palette.
   const [accountOpen, setAccountOpen] = useState(false);
   const picker = (
     <ConnectionPicker
       profiles={profiles}
       active={activeConnection}
-      safety={safety}
+      safety={{ ...safety, read_only: placeRequest.read_only === true }}
       onSwitch={switchConnection}
       onPassword={setActivePassword}
       onPasswordCommit={() => setPasswordRevision(value => value + 1)}
@@ -3025,11 +3026,8 @@ function App() {
       onAdd={newConnection}
       onAccount={() => setAccountOpen(true)}
       onOpenGroup={(name) => void openGroup(name, { probe: true })}
-      onEditGroup={(name) => setGroupEditor(name)}
       activeGroup={groupActive ? { name: groupActive.group_name, count: groupActive.members.length } : null}
-      note={[connectionNote, mode === "query" && !queryRequest
-        ? "This tab has no open connection. Account and privileges are unavailable."
-        : groupActive ? `Account and privileges shown for ${placeConnectionName}.` : ""].filter(Boolean).join(" ")}
+      current={{ ...placeRequest, name: placeConnectionName }}
     />
   );
   // Server owns its Refresh all state. Measure its existing action strip so
@@ -3417,6 +3415,12 @@ function App() {
               >
                 <Icon name="close" />
               </button>
+            </div>
+          )}
+          {connectionNote && (
+            <div className="notice connection-notice" role="status">
+              <span>{connectionNote}</span>
+              <button className="text-button" onClick={() => setConnectionNote("")}>Dismiss</button>
             </div>
           )}
           {notice && (

@@ -73,14 +73,14 @@ Related: [Topologies and consent](safety.md#topologies-and-consent).
 Use this when your saved connections belong to one cluster or replication group and you want to open the topology once, then pick which server each view or query tab works on.
 
 1. Open the **Connection in use** picker in the top bar.
-2. Under **Topologies**, click the topology you want to open (each row shows its server count and write-safety tags). You can also connect to or open a topology directly from **Home** (**Use topology**, **Open Topology place** or **Open** in the topology inspector or **List** view, which switches straight to the **Topology** place), or start a new topology there with **Add** > **Topology…** (**New topology…** in **List**; see [Create a topology from Home](howto-topology.md#create-a-topology-from-home)).
+2. Under **Topologies**, click the topology you want to open (each row shows its name and type). You can also connect to or open a topology directly from **Home** (**Use topology**, **Open Topology place** or **Open** in the topology inspector or **List** view, which switches straight to the **Topology** place), or start a new topology there with **Add** > **Topology…** (**New topology…** in **List**; see [Create a topology from Home](howto-topology.md#create-a-topology-from-home)).
 3. Open a single-server place such as **Server**, **Workload**, **Tuning**, **Database diagram** or **Query editor**.
 4. In the **Server:** picker in the view header or the **Query editor** tab bar, keep the default server (it starts on the primary or replication source, or the first member when none is marked primary or source) or choose another member of the topology.
 5. In **Query editor**, click **+** (**New query tab**) to open a tab bound to the member chosen in **Server:**; each tab shows ` · <connection>` after its name and keeps running on that server even if you later change **Server:** for new tabs.
 
 ![Open the Connection in use picker, choose a topology under Topologies to open it as one connection, open a single-server place or Query editor, and use the Server: picker and New query tab to work on individual members of the topology.](../screenshots/howto-group-open.gif)
 
-What you see: the top bar and window status bar show `Topology <topology> · <N> servers` under the strictest write safety of the topology's members, and every single-server view header shows **Server:** alongside the member it reads (`<connection> · <host>:<port> · <ROLE>` when the role is known). **Server** views and **Query editor** keep their own **Server:** choice while the topology stays open.
+What you see: the top bar names the member the current place uses, with a topology chip and the strictest write safety of the topology's members. Its address appears only when the name does not already contain it. The window status bar shows `Topology <topology> · <N> servers`, and every single-server view header puts the **Server:** control on its own row under the view title: a segmented control with the member's address and role beside it (`<host>:<port> · <ROLE>`, leaving out the address when the connection's name already contains it, and omitting the role until known), or a select menu (`<connection> · <host>:<port> · <ROLE>`) in narrow windows or with more than 4 members. **Server** views and **Query editor** keep their own **Server:** choice while the topology stays open.
 
 Good to know:
 
@@ -95,12 +95,12 @@ Related: [Edit a topology](howto-connections.md#edit-a-topology), [Topologies](s
 Close the topology editor without saving with **×** at the top right or `Escape`. Link and import forms use the same controls. Reviews that change a server or delete data also keep **Cancel** beside the action.
 Use this to rename a topology, add or remove saved connections, or delete the topology without deleting its saved connections.
 
-1. Open the topology editor from any of three places: click **Edit topology…** beside the topology under **Topologies** in the **Connection in use** picker, click **Edit topology…** in the window status bar while a topology is open, or open **Home** and select the topology to click **Edit topology…** in its inspector (or beside it under **Topologies** in **List** view).
+1. Click **Edit topology…** in the window status bar while a topology is open, or open **Home** and select the topology to click **Edit topology…** in its inspector (or beside it under **Topologies** in **List** view).
 2. In **Edit topology `<topology>`**, edit **Topology name** if you want to rename the topology.
 3. Check or uncheck saved connections in the list to add or remove members (a connection that belongs to another topology notes `Moves it from topology <other>`), then click **Save topology**. To add topology suggestions with the matching servers pre-ticked and their evidence shown, open **Topology** (its **Cluster** view), **Replication**, **ProxySQL** or **Readyset**, click **Review…** in the topology bar, and click **Add `<N>` to `<topology>`**.
 4. To remove the topology itself, click **Delete topology…** at the bottom of **Edit topology `<topology>`**, then click **Delete topology** in **Delete topology `<topology>`?**.
 
-![Open Edit topology… from Topologies in the Connection in use picker, the window status bar or Home, update Topology name or check and uncheck saved connections in the list, and choose Save topology or Delete topology….](../screenshots/howto-group-edit.gif)
+![Open Edit topology… from the window status bar or Home, update Topology name or check and uncheck saved connections in the list, and choose Save topology or Delete topology….](../screenshots/howto-group-edit.gif)
 
 What you see: saving updates the topology at once across the picker, **Home** and any open topology. Deleting the topology removes only the topology; its saved connections and their saved passwords stay on this computer, and if the topology was open, its active member stays in use as a plain connection.
 

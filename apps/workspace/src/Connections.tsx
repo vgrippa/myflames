@@ -1,21 +1,17 @@
 // Shared connection controls and connection policy for the workspace.
-import { createContext, useContext, useEffect, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { profileGroups, type Connection, type ConnectionType, type Profile } from "./api";
 import { Icon } from "./components";
-import { groupConnectionLabel, connectionLabel, sshKey, trimPasted, trimPastedEnd } from "./binding";
-import { Popover, Select, closePopovers } from "./kit";
+import { connectionLabel, sshKey, trimPasted, trimPastedEnd } from "./binding";
+import { Popover, closePopovers } from "./kit";
 import { usePrivileges } from "./privileges";
 import type { SessionConnection } from "./session";
-import { lazyComponent } from "./lazy";
-
-const PickerReadinessFacts = lazyComponent(() => import("./readiness").then((m) => m.ReadinessFacts));
 
 const SYSTEM_DATABASES = ["mysql", "sys", "performance_schema", "information_schema", "villagesql"];
 export function isSystemDatabase(name: string, flavor?: string) {
   const database = name.trim().toLowerCase();
   return SYSTEM_DATABASES.includes(database) && (database !== "villagesql" || flavor === "villagesql");
 }
-
 /** The connection the Query editor and Server send requests to. The password
  * is typed for this page only and is never part of the saved session. */
 export type ActiveConnection = {
@@ -313,11 +309,98 @@ export function requestConnection(active: ActiveConnection, safety?: Safety): Co
   }
   return active.id ? { ...c, profile_id: active.id } : c;
 }
-// The API has no usage history. Keep only observations from this page lifetime,
-// never substitute the profile's modification time for its last use.
+
+// Kept eager so uses recorded before Home loads remain visible.
 export const lastUsed = new Map<string, string>();
 export function recordConnectionUse(id: string) {
   if (id) lastUsed.set(id, new Date().toISOString());
+}
+
+/**
+ * Searchable connection choices inside the open picker popover. Lives in its
+ * own component so closing the popover unmounts it and clears the search text.
+ */
+function ConnectionPickerChoices({
+  groups,
+  profiles,
+  active,
+  safety,
+  activeGroup,
+  hasConnection,
+  unsaved,
+  unsavedName,
+  onSelect,
+  onOpenGroup,
+}: {
+  groups: ReturnType<typeof profileGroups>;
+  profiles: Profile[];
+  active: ActiveConnection;
+  safety: Safety;
+  activeGroup: { name: string; count: number } | null;
+  hasConnection: boolean;
+  unsaved: boolean;
+  unsavedName: string;
+  onSelect: (id: string) => void;
+  onOpenGroup?: (name: string) => void;
+}) {
+  const [search, setSearch] = useState("");
+  const showSearch = groups.length + profiles.length + Number(unsaved) > 8;
+  useEffect(() => { if (!showSearch && search) setSearch(""); }, [showSearch, search]);
+  const filter = showSearch ? search.trim().toLocaleLowerCase() : "";
+  const matches = (text: string) => !filter || text.toLocaleLowerCase().includes(filter);
+  const visibleGroups = groups.filter(g => matches(g.name));
+  const visibleProfiles = profiles.filter(p => matches(`${p.name} ${connectionTarget(p)} ${p.group || ""}`));
+  const showUnsaved = unsaved && matches(`${unsavedName} ${connectionTarget(active.fields)}`);
+  return (
+    <>
+      {showSearch && <label className="field">
+        Search connections
+        <input type="search" aria-label="Search connections" value={search} onChange={e => setSearch(e.target.value)} />
+      </label>}
+      <div className="picker-choices">
+        {visibleGroups.length > 0 && <section className="group-connections-section" aria-label="Topologies">
+          <h4 className="group-connections-title">Topologies</h4>
+          <ul className="group-connections-list">
+            {visibleGroups.map(g => <li key={g.name} className="group-connection-row" data-group={g.name}>
+              <button type="button" className="picker-choice group-connection-open"
+                aria-label={`${activeGroup?.name === g.name ? "Refresh" : "Open"} topology ${g.name}`}
+                aria-current={activeGroup?.name === g.name ? "true" : undefined}
+                onClick={() => { closePopovers(); setSearch(""); onOpenGroup?.(g.name); }}>
+                <span className="picker-choice-name">{g.name}</span>
+                <span className={`type-tag is-${g.type}`}>{TYPE_LABEL[g.type]}</span>
+                {activeGroup?.name === g.name && <span className="picker-in-use">In use</span>}
+              </button>
+            </li>)}
+          </ul>
+        </section>}
+        {visibleProfiles.length > 0 && <section aria-label="Database connections">
+          <h4 className="group-connections-title">Database connections</h4>
+          <ul className="picker-connection-list">
+            {visibleProfiles.map(p => <li key={p.id}>
+              <button type="button" className="picker-choice" data-profile-id={p.id}
+                aria-current={hasConnection && !activeGroup && p.id === active.id ? "true" : undefined}
+                onClick={() => { setSearch(""); onSelect(p.id); }}>
+                <span className="picker-choice-name">{p.name}</span>
+                <span className={`type-tag is-${p.type || "production"}`}>{TYPE_LABEL[p.type || "production"]}</span>
+                {hasConnection && !activeGroup && p.id === active.id && <span className="picker-in-use">In use</span>}
+              </button>
+            </li>)}
+          </ul>
+        </section>}
+        {showUnsaved && <section aria-label="Not saved">
+          <h4 className="group-connections-title">Not saved</h4>
+          <button type="button" className="picker-choice" data-profile-id={active.id} aria-current="true"
+            onClick={() => { setSearch(""); onSelect(active.id); }}>
+            <span className="picker-choice-name">{unsavedName}</span>
+            <span className={`type-tag is-${safety.type}`}>{TYPE_LABEL[safety.type]}</span>
+            <span className="picker-in-use">In use</span>
+          </button>
+        </section>}
+        {!visibleGroups.length && !visibleProfiles.length && !showUnsaved &&
+          <p className="hint" role="status">{filter ? "No matching connections." : "No saved connections."}</p>}
+      </div>
+    </>
+  );
 }
 
 /**
@@ -336,9 +419,8 @@ export function ConnectionPicker({
   onAdd,
   onAccount,
   onOpenGroup,
-  onEditGroup,
   activeGroup = null,
-  note,
+  current = { ...active.fields, profile_id: active.id || undefined },
 }: {
   profiles: Profile[];
   active: ActiveConnection;
@@ -350,23 +432,27 @@ export function ConnectionPicker({
   onManage: () => void;
   /** New connection…: Home's Add connection form. */
   onAdd?: () => void;
-  /** Opens Account and privileges for the connection in use. */
+  /** Account and privileges of the connection in use (its one visible entry besides Search). */
   onAccount?: () => void;
   /** Open a connection group as one Group connection (an explicit open). */
   onOpenGroup?: (name: string) => void;
-  /** Edit a group in the group editor sheet. */
-  onEditGroup?: (name: string) => void;
   /** The Group connection in use, or null for a plain connection. */
   activeGroup?: { name: string; count: number } | null;
-  /** A one-off remark, such as a connection that no longer exists. */
-  note?: string;
+  /** Endpoint the current place reads, which can differ from the topology default. */
+  current?: Connection;
 }) {
   const privileges = usePrivileges();
   const profile = profiles.find((p) => p.id === active.id);
   const groups = profileGroups(profiles);
   const saved = !!profile?.has_saved_password;
   const [override, setOverride] = useState(false);
-  const passwordField = useRef<HTMLInputElement>(null);
+  const [passwordFocused, setPasswordFocused] = useState(false);
+  const [passwordEdited, setPasswordEdited] = useState(false);
+  const passwordField = useRef<HTMLInputElement | null>(null);
+  const attachPasswordField = useCallback((el: HTMLInputElement | null) => {
+    passwordField.current = el;
+    if (!el) setPasswordFocused(false);
+  }, []);
   const committedPassword = useRef(active.password);
   useEffect(() => { committedPassword.current = active.password; }, [active.id]);
   function commitPassword(password = active.password) {
@@ -375,27 +461,40 @@ export function ConnectionPicker({
     onPasswordCommit?.();
   }
   useEffect(() => { if (override) passwordField.current?.focus(); }, [override]);
-  useEffect(() => setOverride(false), [active.id]);
-  const hasConnection = !!active.fields.host;
-  const showPassword = hasConnection && (!saved || override || !!active.password);
-  // A Group connection names the group; a plain connection names itself.
-  const name = activeGroup
-    ? groupConnectionLabel(activeGroup.name, activeGroup.count)
-    : active.fields.name || connectionTarget(active.fields);
-  const state = active.password
-    ? "Typed password"
-    : saved
-      ? passwordStatus(profile)
-      : "No password entered";
+  useEffect(() => {
+    setOverride(false);
+    setPasswordFocused(false);
+    setPasswordEdited(false);
+  }, [active.id]);
+  const hasConnection = !!current.host;
+  const target = connectionTarget(current);
+  const name = hasConnection ? current.name || target : "No connection";
+  const address = `${current.host}:${current.port || 3306}`;
+  const showTarget = hasConnection && !name.split(address).slice(1).some(suffix => !/^\d/.test(suffix));
+  // Password editing still applies to the window's active credential. Never
+  // offer it for a different member whose password comes from its saved profile.
+  const sameMember = (current.profile_id || "") === active.id && connectionTarget(active.fields) === target;
+  const refused = /access denied for user|authentication failed|password.*(?:incorrect|refused)/i.test(privileges?.error || "");
+  const needsPassword = hasConnection && sameMember && ((!saved && !active.password) || refused);
+  const showPassword = hasConnection && sameMember && (override || passwordFocused || passwordEdited || !saved || !!active.password);
+  const unsaved = !profile && !!active.fields.host;
+  const unsavedName = active.fields.name || connectionTarget(active.fields);
+  function selectConnection(id: string) {
+    onSwitch(id);
+    const chosen = profiles.find(p => p.id === id);
+    // Preserve the existing explicit-choice readiness check and its field allowlist.
+    if (chosen) void import("./readiness").then(m => m.checkReadiness({ ...connectionFields(chosen), type: chosen.type,
+      profile_id: chosen.id, password: id === active.id ? active.password : "" }).catch(() => {}));
+  }
   return (
     <div className="connection-picker" role="group" aria-label="Connection in use">
-      <Popover label={hasConnection ? `Connection in use: ${name} · ${connectionTarget(active.fields)} · ${safety.known ? `${TYPE_LABEL[safety.type]}${safety.read_only ? " · Read-only" : ""}` : "Production assumed · settings not loaded"}` : "No connection"}
+      <Popover label={hasConnection ? `Connection in use: ${name}${showTarget ? ` · ${target}` : ""} · ${safety.known ? `${TYPE_LABEL[safety.type]}${safety.read_only ? " · Read-only" : ""}` : "Production assumed · settings not loaded"}` : "No connection"}
         className="connection-popover" buttonClassName="connection-pill" wide
         trigger={<>
           {hasConnection && (safety.known ? <TypeDot type={safety.type} readOnly={safety.read_only} /> : <span className="status-dot is-unknown" aria-label="Policy unknown" role="img" />)}
           <span className="connection-pill-name">{name}</span>
-          {groupTag(activeGroup ? activeGroup.name : profile?.group)}
-          <span className="picker-target">{active.fields.name ? ` · ${connectionTarget(active.fields)}` : ""}</span>
+          {showTarget && <span className="picker-target"> · {target}</span>}
+          {hasConnection && groupTag(activeGroup ? activeGroup.name : profile?.group)}
           {/* The badges' space is reserved while the settings load (Production
               is assumed meanwhile, as the window footer says): they appear
               without moving the pill or the rest of the toolbar. */}
@@ -418,77 +517,38 @@ export function ConnectionPicker({
         </>}>
         <div className="picker-panel">
           <h3 className="popover-title">Connection in use</h3>
-          <label className="field">Connection
-            <Select label="Connection" value={activeGroup ? "group-connection" : active.id} onChange={id => {
-              if (id === "group-connection") return;
-              onSwitch(id);
-              const chosen = profiles.find(p => p.id === id);
-              // The probe sends the connection fields only (connectionFields):
-              // stored group metadata never leaves the profile list.
-              if (chosen) void import("./readiness").then((m) => m.checkReadiness({ ...connectionFields(chosen), type: chosen.type, profile_id: chosen.id,
-                password: id === active.id ? active.password : "" }).catch(() => {}));
-            }} options={[
-              ...(activeGroup ? [["group-connection", name] as [string, string]] : []),
-              ...(profile ? [] : [[active.id, hasConnection ? `${name} (not saved)` : "No connection"] as [string, string]]),
-              ...profiles.map((p): [string, string] => [p.id, p.group ? `${p.name} (${p.group})` : p.name]),
-            ]} />
-          </label>
-          {groups.length > 0 && (
-            <section className="group-connections-section" aria-label="Topologies">
-              <h4 className="group-connections-title">Topologies</h4>
-              <ul className="group-connections-list">
-                {groups.map((g) => {
-                  const isActive = activeGroup?.name === g.name;
-                  return (
-                    <li key={g.name} className={`group-connection-row${isActive ? " is-active" : ""}`} data-group={g.name}>
-                      <button type="button" className="group-connection-open"
-                        aria-label={isActive ? `Refresh topology ${g.name}` : `Open topology ${g.name}`}
-                        onClick={() => { closePopovers(); onOpenGroup?.(g.name); }}>
-                        <span className="group-connection-name">{g.name}</span>
-                        <span className="group-connection-count">· {g.count} {g.count === 1 ? "server" : "servers"}</span>
-                        <SafetyTags type={g.type} readOnly={g.read_only} />
-                      </button>
-                      <span className="group-connection-actions">
-                        {isActive && <span className="group-connection-active-note">In use</span>}
-                        <button type="button" className="button small" data-action="edit-group"
-                          aria-label={`Edit topology ${g.name}`}
-                          onClick={() => { closePopovers(); onEditGroup?.(g.name); }}>Edit topology…</button>
-                      </span>
-                    </li>
-                  );
-                })}
-              </ul>
-            </section>
-          )}
-          {hasConnection && <>
-          <p className="picker-endpoint">{connectionTarget(active.fields)}{active.fields.database ? ` · ${active.fields.database}` : ""}</p>
-          <PickerReadinessFacts connection={{ ...active.fields, profile_id: active.id || undefined, type: profile?.type }} details />
-          <p className="hint">TLS {active.fields.ssl_mode}</p>
-          {hasConnection && safety.known && <SafetyTags type={safety.type} readOnly={safety.read_only} />}
-          <p className={`picker-state${saved && !active.password ? " saved" : ""}`}>{state}</p>
+          <ConnectionPickerChoices
+            groups={groups}
+            profiles={profiles}
+            active={active}
+            safety={safety}
+            activeGroup={activeGroup}
+            hasConnection={hasConnection}
+            unsaved={unsaved}
+            unsavedName={unsavedName}
+            onSelect={selectConnection}
+            onOpenGroup={onOpenGroup}
+          />
           {showPassword ? <label className="field">Session password
             <span className="picker-password-row">
-              <input ref={passwordField} type="password" className="picker-password" aria-label={`Password for ${name}`}
+              <input ref={attachPasswordField} type="password" className="picker-password" aria-label={`Password for ${unsavedName}`}
                 placeholder={saved ? "Saved password" : "Password"} autoComplete="current-password"
-                value={active.password} onChange={(e) => onPassword(e.target.value)}
-                onBlur={() => commitPassword()}
+                value={active.password} onChange={(e) => { setPasswordEdited(true); onPassword(e.target.value); }}
+                onFocus={() => setPasswordFocused(true)}
+                onBlur={() => { setPasswordFocused(false); commitPassword(); }}
                 onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); commitPassword(); } }} />
               <button type="button" className="button picker-password-set" disabled={active.password === committedPassword.current}
                 title="Use this password for this window"
                 onClick={() => commitPassword()}>Set</button>
             </span>
-            <span className="hint">Set, Enter or leaving the field applies it for this window. It is never saved.</span>
-          </label> : <button className="button" onClick={() => setOverride(true)}>Use a different password</button>}
-          {saved && showPassword && <button className="button" onClick={() => { onPassword(""); commitPassword(""); setOverride(false); }}>Use saved password</button>}
-          </>}
-          {!hasConnection && <p className="hint">Choose a connection to work with a server.</p>}
-          {note && <p className="hint picker-note" role="status">{note}</p>}
-          {hasConnection && privileges?.report?.account && <p className="hint picker-account">Connected as {privileges.report.account}</p>}
+            <span className="hint">For this window only. Never saved.</span>
+          </label> : needsPassword && <button className="button" onClick={() => setOverride(true)}>Use a different password</button>}
+          {saved && showPassword && <button className="button" onClick={() => { onPassword(""); commitPassword(""); setOverride(false); setPasswordFocused(false); setPasswordEdited(false); }}>Use saved password</button>}
           <div className="picker-actions">
             {onAdd && <button type="button" className="button picker-new" onClick={() => { closePopovers(); onAdd(); }}>
               <Icon name="plus" size={14} /> New connection…</button>}
             <button type="button" className="button picker-manage" onClick={() => { closePopovers(); onManage(); }}>Manage connections…</button>
-            {hasConnection && privileges && onAccount && <button type="button" className="button picker-account-button" aria-haspopup="dialog"
+            {onAccount && <button type="button" className="button picker-account-button" aria-haspopup="dialog"
               onClick={() => { closePopovers(); onAccount(); }}>Account and privileges…</button>}
           </div>
         </div>

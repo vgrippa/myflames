@@ -1545,7 +1545,7 @@ try {
   await page.evaluate(() => { window.__zooms = []; window.addEventListener("myflames:cluster-zoom", (e) => window.__zooms.push(e.detail.profileId)); });
   await openConnectionPicker(page);
   await page.click('button[aria-label="Open topology production"]');
-  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology production"));
+  await page.waitForFunction(() => document.querySelector('.window-statusbar')?.textContent.includes("Topology production ·"));
   await openClusterTab(); // Changed: a Group connection opens Topology, so choose the Cluster tab
   await pause(300);
   // The group opens on its active member ("local"); Refresh makes its report
@@ -1714,7 +1714,7 @@ try {
     const openStart = state.seen.length;
     await openConnectionPicker(page);
     await page.click('button[aria-label="Open topology production"]');
-    await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology production"));
+    await page.waitForFunction(() => document.querySelector('.window-statusbar')?.textContent.includes("Topology production ·"));
     await openClusterTab();
     await showsLocal("mfcluster");
     assert.deepEqual(readsSince(openStart), ["production/local"], "opening the Cluster tab reads the active member once");
@@ -1959,7 +1959,7 @@ try {
   // The same action is enabled again once the topology is active.
   await openConnectionPicker(page);
   await page.click('button[aria-label="Open topology production"]');
-  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology production"));
+  await page.waitForFunction(() => document.querySelector('.window-statusbar')?.textContent.includes("Topology production ·"));
   await openClusterTab(); // Changed: a Group connection opens Topology, so choose the Cluster tab
   await pause(300);
   await refreshTo(R["ic-8.4-clusterset-replica"]);
@@ -2151,10 +2151,10 @@ try {
   // small form before the review, and the plan request carries `parameters`
   // only when the form set them.
   const openFormGroup = async () => {
-    if (await page.$eval(".window-toolbar .connection-pill", (e) => e.textContent.includes("Topology production"))) return;
+    if (await page.$eval(".window-statusbar", (e) => e.textContent.includes("Topology production ·"))) return;
     await openConnectionPicker(page);
     await page.click('button[aria-label="Open topology production"]');
-    await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology production"));
+    await page.waitForFunction(() => document.querySelector('.window-statusbar')?.textContent.includes("Topology production ·"));
     await openClusterTab(); // Changed: a Group connection opens Topology, so choose the Cluster tab
     await pause(300);
   };
@@ -2331,8 +2331,8 @@ try {
   await page.keyboard.press("Escape");
   const selectBehindForm = async (id) => {
     await page.$eval(".window-toolbar .connection-pill", (b) => b.click());
-    await page.waitForSelector('.window-toolbar select[aria-label="Connection"]');
-    await page.select('.window-toolbar select[aria-label="Connection"]', id);
+    await page.waitForSelector('.window-toolbar .picker-choice[data-profile-id]');
+    await page.$eval(`.window-toolbar .picker-choice[data-profile-id="${id}"]`, e => e.click());
     await page.waitForSelector(formSelector, { hidden: true });
     await page.keyboard.press("Escape");
   };
@@ -2709,7 +2709,7 @@ try {
     await answer(R["ic-8.4-clusterset-primary"]);
     await openConnectionPicker(page);
     await page.click('button[aria-label="Open topology production"]');
-    await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology production"));
+    await page.waitForFunction(() => document.querySelector('.window-statusbar')?.textContent.includes("Topology production ·"));
     await openClusterTab();
     await showsLocal("mfcluster");
     const allStart = state.seen.length;

@@ -256,9 +256,9 @@ if (html) {
   const entry = html.match(/<script type="module" crossorigin src="\/assets\/([^"]+\.js)"/)?.[1];
   assert.ok(entry, "index.html loads the entry chunk");
   const size = (await fs.stat(path.join(assets, "assets", entry))).size;
-  // The 474,000-byte limit is a ceiling, not a target. Home, the connections
-  // manager, startup theme handling and the shell's Stop stay eager; the
-  // Import form, loop pollers and Home's News pane stay lazy to preserve
+  // The 474,000-byte limit is a ceiling, not a target. Home, connection policy
+  // and picker, startup theme handling and the shell's Stop stay eager; the
+  // Connections view, Import form, loop pollers and Home's News pane stay lazy to preserve
   // release headroom.
   // A place or view belongs in a lazy chunk.
   assert.ok(size < 474_000, `entry chunk ${entry} is ${size} bytes; keep places and views out of it (lazy.tsx)`);

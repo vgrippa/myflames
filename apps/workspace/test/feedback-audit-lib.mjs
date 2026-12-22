@@ -400,10 +400,10 @@ export async function switchConnection(page) {
   if (!trigger) return "no connection picker on screen";
   await trigger.click();
   await page.waitForSelector(".window-toolbar .picker-panel", { visible: true, timeout: 4000 });
-  const value = await page.$$eval('.window-toolbar select[aria-label="Connection"] option', (os) =>
-    (os.find((o) => /Billing replica/.test(o.textContent)) || {}).value);
+  const value = await page.$$eval('.window-toolbar .picker-choice[data-profile-id]', (os) =>
+    os.find((o) => /Billing replica/.test(o.textContent))?.dataset.profileId);
   if (!value) return "no other connection to choose";
-  await page.select('.window-toolbar select[aria-label="Connection"]', value);
+  await page.$eval(`.window-toolbar .picker-choice[data-profile-id="${value}"]`, e => e.click());
   await page.keyboard.press("Escape");
   await pause(900);
   const s = await snapshot(page, null);

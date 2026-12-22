@@ -870,6 +870,141 @@ try {
   }
   assert.equal(saved.state.plans.some((p) => p.id === "broken-plan"), false, "Remove it drops it from the saved workspace");
 
+  // 15. Hidden sheet inspector releases its focus trap and moves focus to the
+  // empty state's first control; an empty state without a load handler explains
+  // why beside its disabled button and keeps toolbar controls reachable.
+  await page.setViewport({ width: 720, height: 800 });
+  await nav("Replication");
+  await page.waitForSelector(`${view("replication")} [aria-label="Replication sub-tabs"] button`);
+  await page.evaluate(() => {
+    const tab = [...document.querySelectorAll('[aria-label="Replication sub-tabs"] button')].find((b) => b.offsetParent && /^(Channels|Connections)/.test(b.textContent || ""));
+    if (tab) tab.click();
+  });
+  await page.waitForSelector(`${view("replication")} [data-row-key="channel:"]`);
+  await page.click(`${view("replication")} [data-row-key="channel:"]`);
+  await page.waitForSelector(`${view("replication")} .view-inspector.is-sheet`, { visible: true });
+  await page.waitForFunction((v) => !!document.activeElement?.closest(`${v} .view-inspector.is-sheet`), {}, view("replication"));
+  // While visible, the sheet inspector traps Tab inside itself.
+  await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate((v) => !!document.activeElement?.closest(`${v} .view-inspector.is-sheet`), view("replication")), true, "visible sheet inspector traps Tab");
+  // Switch connections via the picker without closing the sheet first.
+  await page.$eval(".window-toolbar .connection-pill", (b) => b.click());
+  await page.waitForSelector('.window-toolbar .picker-choice[data-profile-id="p1"]', { visible: true });
+  await page.$eval('.window-toolbar .picker-choice[data-profile-id="p1"]', (b) => b.click());
+  await page.keyboard.press("Escape");
+  await page.waitForSelector(`${view("replication")}[data-other-hidden="true"] .other-connection-empty`, { visible: true });
+  assert.equal(await page.$eval(`${view("replication")} .view-inspector.is-sheet`, (e) => e.offsetParent !== null), false, "sheet inspector is hidden");
+  // Tab is no longer trapped in the hidden sheet and reaches the empty-state buttons.
+  let reachedLoad = false, reachedShow = false;
+  for (let i = 0; i < 40 && !(reachedLoad && reachedShow); i++) {
+    await page.keyboard.press("Tab");
+    const action = await page.evaluate(() => document.activeElement?.getAttribute("data-action") || "");
+    if (action === "other-connection-load") reachedLoad = true;
+    if (action === "other-connection-show") reachedShow = true;
+  }
+  assert.ok(reachedLoad && reachedShow, `Tab must reach empty-state buttons after sheet hides (load=${reachedLoad}, show=${reachedShow})`);
+  await page.setViewport({ width: 1440, height: 1000 });
+
+  // Direct ViewLayout checks: (a) hiding an active sheet inspector moves focus
+  // from the hidden inspector directly to the empty state's first control;
+  // (b) a view without a load handler explains why next to the disabled button
+  // via aria-describedby and keeps toolbar controls visible with detailOpen.
+  const kitEntry = "virtual:viewlayout-other-hidden.tsx";
+  const kitSrc = JSON.stringify(path.join(workspace, "src/kit.tsx"));
+  const stylesSrc = JSON.stringify(path.join(workspace, "src/styles.ts"));
+  const compiledKit = await build({
+    root: workspace, configFile: false, publicDir: false, logLevel: "error",
+    plugins: [{
+      name: "viewlayout-fixture",
+      resolveId(id) { if (id === kitEntry) return id; },
+      async load(id) {
+        if (id !== kitEntry) return null;
+        const code = `
+          import React, { useState } from ${JSON.stringify(path.join(workspace, "node_modules/react/index.js"))};
+          import { createRoot } from ${JSON.stringify(path.join(workspace, "node_modules/react-dom/client.js"))};
+          import { InspectorContext, ViewLayout } from ${kitSrc};
+          import ${stylesSrc};
+          function Harness() {
+            const [mode, setMode] = useState("sheet");
+            const [other, setOther] = useState(null);
+            const [ranToolbar, setRanToolbar] = useState(0);
+            window.__setHarness = (nextMode, nextOther) => { setMode(nextMode); setOther(nextOther); };
+            const sheet = mode === "sheet";
+            return (
+              <InspectorContext.Provider value={{ open: true, setOpen: () => {}, width: 320, setWidth: () => {}, sheet }}>
+                <ViewLayout
+                  id="harness"
+                  title="Harness"
+                  detailBackLabel={sheet ? "" : "Back to list"}
+                  onRefresh={sheet ? () => {} : undefined}
+                  otherConnection={other}
+                  otherAction={sheet ? undefined : { label: "Run custom" }}
+                  controls={<button type="button" data-action="toolbar-custom" onClick={() => setRanToolbar((n) => n + 1)}>Run custom ({ranToolbar})</button>}
+                  inspector={{ key: "row-1", title: "Row 1", body: <button type="button" data-action="inside-inspector">Inside inspector</button> }}
+                >
+                  <p>Body</p>
+                </ViewLayout>
+              </InspectorContext.Provider>
+            );
+          }
+          createRoot(document.getElementById("root")).render(<Harness />);
+        `;
+        return (await transformWithEsbuild(code, "harness.tsx", { loader: "tsx", jsx: "automatic" })).code;
+      },
+    }],
+    build: { write: false, target: "es2020", rollupOptions: { input: kitEntry, output: { format: "iife", inlineDynamicImports: true } } },
+  });
+  const harnessPage = await browser.newPage();
+  const harnessErrors = [];
+  harnessPage.on("pageerror", (e) => harnessErrors.push(String(e)));
+  const harnessCss = compiledKit.output.filter((o) => o.type === "asset" && o.fileName.endsWith(".css")).map((o) => o.source).join("\n");
+  const harnessJs = compiledKit.output.find((o) => o.type === "chunk").code;
+  await harnessPage.setContent(`<!doctype html><html><head><style>${harnessCss}</style></head><body><div id="root"></div></body></html>`);
+  await harnessPage.addScriptTag({ content: harnessJs });
+  await harnessPage.waitForSelector('.view-inspector.is-sheet [data-action="inside-inspector"]', { visible: true });
+  await harnessPage.focus('.view-inspector.is-sheet [data-action="inside-inspector"]');
+  await harnessPage.evaluate(() => window.__setHarness("sheet", "Prod"));
+  await harnessPage.waitForSelector('.other-connection-empty [data-action="other-connection-load"]', { visible: true });
+  assert.equal(
+    await harnessPage.evaluate(() => document.activeElement?.getAttribute("data-action")),
+    "other-connection-load",
+    "hiding a focused sheet inspector moves focus directly to the empty state's first control",
+  );
+  await harnessPage.keyboard.press("Tab");
+  assert.equal(
+    await harnessPage.evaluate(() => document.activeElement?.getAttribute("data-action")),
+    "other-connection-show",
+    "Tab moves from the load button to the reveal button instead of trapping in the hidden sheet",
+  );
+  // Now test a view without a load handler and with a retained detail page.
+  await harnessPage.evaluate(() => window.__setHarness("detail", null));
+  await harnessPage.waitForSelector('.view-inspector.is-detail .detail-back', { visible: true });
+  await harnessPage.evaluate(() => window.__setHarness("detail", "Prod"));
+  await harnessPage.waitForSelector('.other-connection-empty .other-connection-reason', { visible: true });
+  const noLoadInfo = await harnessPage.evaluate(() => {
+    const btn = document.querySelector('[data-action="other-connection-load"]');
+    const reasonId = btn?.getAttribute("aria-describedby") || "";
+    const reason = reasonId ? document.getElementById(reasonId)?.textContent?.trim() : "";
+    const toolbar = document.querySelector(".toolbar-controls");
+    const toolbarBtn = document.querySelector('[data-action="toolbar-custom"]');
+    return {
+      disabled: btn?.disabled,
+      reason,
+      toolbarHidden: toolbar?.hidden,
+      toolbarVisible: !!toolbarBtn && toolbarBtn.offsetParent !== null,
+      activeAction: document.activeElement?.getAttribute("data-action"),
+    };
+  });
+  assert.equal(noLoadInfo.disabled, true, "load button without handler is disabled");
+  assert.match(noLoadInfo.reason, /Use Run custom in the toolbar/, "disabled load button explains why via aria-describedby");
+  assert.equal(noLoadInfo.toolbarHidden, false, "toolbar controls stay unhidden when report is hidden with retained detailOpen");
+  assert.equal(noLoadInfo.toolbarVisible, true, "real toolbar load action remains reachable");
+  assert.equal(noLoadInfo.activeAction, "other-connection-show", "focus skips disabled load button to first enabled empty-state control");
+  await harnessPage.click('[data-action="toolbar-custom"]');
+  assert.equal(await harnessPage.$eval('[data-action="toolbar-custom"]', (e) => e.textContent.trim()), "Run custom (1)");
+  assert.deepEqual(harnessErrors, []);
+  await harnessPage.close();
+
   assert.deepEqual(errors, []);
   console.log("Connection binding checks passed. " + directory);
 } finally {

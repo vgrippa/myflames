@@ -326,7 +326,7 @@ Next, roughly in order of value:
 1. **Schema versions**: a drift check that compares the database now with its
    newest saved version from the connection picker (Bytebase drift
    detection).
-2. **Connections**: a search box and recent connections first in the picker;
+2. **Connections**: recent connections first in the picker (the picker's search box and **Topologies** / **Database connections** grouping shipped);
    groups and pinned favorites (DBeaver folders, Sequel Ace favorites);
    plain-language TLS mode names with the `ssl-mode` value beside them
    (Beekeeper Studio); a failed socket path explained with the usual

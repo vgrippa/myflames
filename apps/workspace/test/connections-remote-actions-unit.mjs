@@ -526,6 +526,9 @@ async function mountComponentHarness(source, filename, exportName, extraMocks) {
     "./connectionsModel": model,
     "./connectionsIdentity": identity,
     "./connectionsRoles": roles,
+    "./session": {
+      relativeTime: (iso) => (iso ? "just now" : "your last session"),
+    },
     "./kit": {
       EmptyState: "EmptyState",
       Fields: "Fields",

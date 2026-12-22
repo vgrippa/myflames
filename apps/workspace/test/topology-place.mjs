@@ -487,7 +487,7 @@ try {
   assert.match(await placeText(), /A single server, saved in topology mf-topo\./);
   assert.equal(topologyCalls.length, 0, "a grouped saved connection reads no topology until used as a topology");
   await clickText(".topology-place", "Use topology mf-topo");
-  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology mf-topo · 4 servers"));
+  await page.waitForFunction(() => document.querySelector('.window-statusbar')?.textContent.includes("Topology mf-topo ·"));
   assert.deepEqual(connectCalls.at(-1), { group_name: "mf-topo", probe_members: true });
 
   // --- A Group connection: the tabs in order, and only the tab on screen reads.
@@ -1534,7 +1534,7 @@ try {
   // modal sheet, so click it directly): the sheet closes, the run goes on.
   await page.evaluate(() => document.querySelector(".window-toolbar .connection-pill").click());
   await page.waitForSelector(".window-toolbar .picker-panel", { visible: true });
-  await page.select('.window-toolbar select[aria-label="Connection"]', "p-solo");
+  await page.$eval(`.window-toolbar .picker-choice[data-profile-id="${"p-solo"}"]`, e => e.click());
   await page.waitForFunction(() => !document.querySelector("dialog.rolling-change-sheet"));
   // A single server's Topology is the cluster view, with the running change's
   // banner above it (runBanner on every layout of the place).
@@ -1546,7 +1546,7 @@ try {
   await page.waitForSelector(".topology-place .server-view.is-other-hidden .rolling-run-banner", { visible: true });
   await page.waitForSelector('.topology-place [data-testid="topology-lead"]', { visible: true });
   await clickText(".topology-place", "Use topology mf-topo");
-  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology mf-topo"));
+  await page.waitForFunction(() => document.querySelector('.window-statusbar')?.textContent.includes("Topology mf-topo ·"));
   await page.waitForSelector(".topology-place .rolling-run-banner", { visible: true });
   const banner = () => page.$eval(".topology-place .rolling-run-banner", (e) => e.textContent.replace(/\s+/g, " ").trim());
   assert.match(await banner(), /Rolling change running: max_connections, server \d of 2\./);
@@ -1579,7 +1579,7 @@ try {
   await chooseConnection(page, "p-topo-2");
   await page.waitForSelector('.topology-place [data-testid="topology-lead"]', { visible: true });
   await clickText(".topology-place", "Use topology mf-topo");
-  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology mf-topo"));
+  await page.waitForFunction(() => document.querySelector('.window-statusbar')?.textContent.includes("Topology mf-topo ·"));
   await topoTab("Parameters");
   await page.waitForSelector('.topology-place tr[data-row-key="max_connections"]', { visible: true });
   await h.select('.topology-place tr[data-row-key="max_connections"]');
@@ -1811,10 +1811,10 @@ try {
   // never attaches the run.
   await page.evaluate(() => document.querySelector(".window-toolbar .connection-pill").click());
   await page.waitForSelector(".window-toolbar .picker-panel", { visible: true });
-  await page.select('.window-toolbar select[aria-label="Connection"]', "p-two-1");
+  await page.$eval(`.window-toolbar .picker-choice[data-profile-id="${"p-two-1"}"]`, e => e.click());
   await page.waitForSelector('.topology-place [data-testid="topology-lead"]', { visible: true });
   await clickText(".topology-place", "Use topology mf-two");
-  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology mf-two"));
+  await page.waitForFunction(() => document.querySelector('.window-statusbar')?.textContent.includes("Topology mf-two ·"));
   await page.waitForSelector(".topology-place .segmented", { visible: true });
   await topoTab("Parameters");
   await page.waitForSelector('.topology-place tr[data-row-key="max_connections"]', { visible: true });
@@ -1835,7 +1835,7 @@ try {
   await chooseConnection(page, "p-topo-2");
   await page.waitForSelector('.topology-place [data-testid="topology-lead"]', { visible: true });
   await clickText(".topology-place", "Use topology mf-topo");
-  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology mf-topo"));
+  await page.waitForFunction(() => document.querySelector('.window-statusbar')?.textContent.includes("Topology mf-topo ·"));
   await page.waitForSelector(".topology-place .rolling-run-banner", { visible: true });
   assert.match(await banner(), /Rolling change running: max_connections, server \d of 2\./,
     "back in mf-topo the run is attached again");
@@ -1865,7 +1865,7 @@ try {
   assert.equal(sections().filter((s) => s === "members").length, membersBefore + 1, "the aborted read never published");
   await openConnectionPicker(page);
   await page.click('button[aria-label="Open topology mf-topo"]');
-  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology mf-topo"));
+  await page.waitForFunction(() => document.querySelector('.window-statusbar')?.textContent.includes("Topology mf-topo ·"));
   // Changed: reopening the group opens on its default tab (Cluster once the
   // kind is known), so choose the Members tab again before it reads.
   await topoTab("Members");
@@ -1887,7 +1887,7 @@ try {
   assert.equal(sections().filter((s) => s === "plugins").length, 1, "the aborted first read never published");
   await openConnectionPicker(page);
   await page.click('button[aria-label="Open topology mf-topo"]');
-  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology mf-topo"));
+  await page.waitForFunction(() => document.querySelector('.window-statusbar')?.textContent.includes("Topology mf-topo ·"));
   await topoTab("Plugins");  // Changed: the group reopens on its default tab.
   await waitFor(() => sections().filter((s) => s === "plugins").length === 2, "back on the group, the shown tab reads again");
   await page.waitForSelector('.topology-place tr[data-row-key="plugin:audit_log"]', { visible: true });
@@ -1900,7 +1900,7 @@ try {
   await page.click(`${editor} .group-editor-item[data-profile-id="p-topo-4"] input[type="checkbox"]`);
   await clickText(editor, "Save topology");
   await page.waitForFunction(() => !document.querySelector("dialog.group-editor-sheet"));
-  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology mf-topo · 3 servers"));
+  await page.waitForFunction(() => document.querySelector('.window-statusbar')?.textContent.includes("Topology mf-topo ·"));
   await page.waitForSelector(".topology-place .view-empty", { visible: true });
   assert.match(await placeText(), /Read the topology/, "the edited group's old report is dropped");
   await pause(800);
@@ -1930,14 +1930,14 @@ try {
   await page.click('.main-nav button[data-place="query"]');
   await openConnectionPicker(page);
   await page.click('button[aria-label="Open topology mf-topo"]');
-  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology mf-topo"));
+  await page.waitForFunction(() => document.querySelector('.window-statusbar')?.textContent.includes("Topology mf-topo ·"));
   await page.click('.main-nav button[data-place="home"]');
   const twoCard = '[data-testid="home-group-connections"] .group-connection-row[data-group="mf-two"]';
   await page.waitForSelector(`${twoCard} button[data-action="open-group"]`, { visible: true });
   const readsBeforeOpen = topologyCalls.length;
   connectDelay = 1000;
   await page.click(`${twoCard} button[data-action="open-group"]`);
-  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology mf-two"),
+  await page.waitForFunction(() => document.querySelector('.window-statusbar')?.textContent.includes("Topology mf-two ·"),
     { timeout: 10000 });
   connectDelay = 0;
   await waitFor(() => topologyCalls.length > readsBeforeOpen, "Topology read the newly opened group");
@@ -1952,7 +1952,7 @@ try {
   const mapReadsBeforeBusy = sections().filter((s) => s === "map").length;
   await openConnectionPicker(page);
   await page.click('button[aria-label="Open topology mf-topo"]');
-  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology mf-topo"));
+  await page.waitForFunction(() => document.querySelector('.window-statusbar')?.textContent.includes("Topology mf-topo ·"));
   await page.click('.main-nav button[data-place="topology"]');
   await waitFor(() => sections().filter((s) => s === "map").length === mapReadsBeforeBusy + 1, "the slow Map read started");
   await topoTab("Members");

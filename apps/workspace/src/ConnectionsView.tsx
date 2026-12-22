@@ -9,10 +9,6 @@ import type { ConnView } from "./connectionsFilter";
 import { ClientMissingNotice } from "./ClientMissing";
 import { Icon } from "./components";
 import { ConnectionsRemoteContext, TypeDot, SafetyTags, connectionFields, connectionTarget, defaultConnectionName, isSystemDatabase, passwordStatus, endpoint, sameEndpoint, splitHost, sshFields, sshProblem, storedIn, groupTag, lastUsed, type ActiveConnection, type ConnectionsRemoteContextValue } from "./Connections";
-import { connectionKey, hostHasSpace, trimPasted, trimPastedEnd } from "./binding";
-import { ActionButton, ActionStatus, Checkbox, ConfirmSheet, DataTable, InspectorContext, Popover, closePopovers, Segmented, ViewLayout, useFocusScope, type Column, type InspectorContent } from "./kit";
-import { lazyComponent } from "./lazy";
-import { defaultConnection, relativeTime, type SessionConnection } from "./session";
 
 const GroupEditorSheet = lazy(() => import("./GroupEditorSheet").then(module => ({ default: module.GroupEditorSheet })));
 
@@ -24,6 +20,11 @@ const GroupEditorSheet = lazy(() => import("./GroupEditorSheet").then(module => 
 const ReadinessFacts = lazyComponent(() => import("./readiness").then((m) => m.ReadinessFacts));
 
 void ReadinessFacts.preload().catch(() => {});
+import { connectionKey, hostHasSpace, trimPasted, trimPastedEnd } from "./binding";
+import { ActionButton, ActionStatus, Checkbox, ConfirmSheet, DataTable, InspectorContext, Popover, closePopovers,
+  Segmented, ViewLayout, useFocusScope, type Column, type InspectorContent } from "./kit";
+import { lazyComponent } from "./lazy";
+import { defaultConnection, relativeTime, type SessionConnection } from "./session";
 
 // The Grid, Stack and List views of the four kinds of connection (and their
 // reads, selection and sheets) load beside the first render, like the
