@@ -31,7 +31,12 @@
 //
 // Click (or Enter/Space) selects a frame and zooms to it: its subtree fills
 // the width, ancestors stay dimmed at full width (click one to zoom out),
-// everything else hides, and labels are refitted. The zoomed frame's id is
+// everything else hides, and labels are refitted. Non-primary clicks and
+// Ctrl+clicks do not zoom; when options.onNodeContextMenu is provided, right
+// clicking a frame (or pressing Shift+F10 or ContextMenu on a focused frame)
+// invokes it with the frame's id, coordinates, element and a zoom callback
+// without zooming or changing selection, while the background keeps the native
+// menu. The zoomed frame's id is
 // kept in the root's data-zoom attribute, and options.zoom_id opens the chart
 // zoomed to that frame (the workspace redraws a chart for a new width this
 // way); an unknown id leaves it unzoomed. The inline toolbar
@@ -399,6 +404,16 @@ export function renderFlamegraph(context: ViewContext): ViewInstance {
     resetControl.classList.remove("fg-off");
   };
 
+  const onNodeContextMenu = typeof options.onNodeContextMenu === "function"
+    ? (options.onNodeContextMenu as (detail: {
+        id: string;
+        x: number;
+        y: number;
+        opener: Element;
+        zoom: () => void;
+        zoomDisabledReason?: string;
+      }) => void)
+    : null;
   const byId = new Map<string, Item>();
   for (const item of items) {
     byId.set(item.node.id, item);
@@ -407,8 +422,34 @@ export function renderFlamegraph(context: ViewContext): ViewInstance {
       selection.select(item.node.id, true);
       zoom(item);
     };
-    listen(item.g, "click", (event: MouseEvent) => { event.stopPropagation(); choose(); });
+    const openMenu = (event: MouseEvent | KeyboardEvent) => {
+      if (!onNodeContextMenu) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const rect = item.g.getBoundingClientRect();
+      const pointer = "clientX" in event && (event.clientX || event.clientY);
+      const zoomDisabledReason = zoomed === item ? "Already zoomed to this branch."
+        : !zoomed && item.depth === 0 ? "Already showing the entire plan." : undefined;
+      onNodeContextMenu({
+        id: item.node.id,
+        x: pointer ? event.clientX : rect.left + Math.min(24, rect.width / 2),
+        y: pointer ? event.clientY : rect.bottom + 4,
+        opener: item.g,
+        zoom: choose,
+        zoomDisabledReason,
+      });
+    };
+    listen(item.g, "click", (event: MouseEvent) => {
+      if (event.button !== 0 || event.ctrlKey) return;
+      event.stopPropagation();
+      choose();
+    });
+    if (onNodeContextMenu) listen(item.g, "contextmenu", openMenu);
     listen(item.g, "keydown", (event: KeyboardEvent) => {
+      if (onNodeContextMenu && (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10"))) {
+        openMenu(event);
+        return;
+      }
       if (event.key === "Enter" || event.key === " ") { event.preventDefault(); choose(); }
     });
     listen(item.g, "pointerenter", () => describe(item.info));

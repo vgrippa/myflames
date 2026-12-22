@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { number, time, type Operator, type Plan } from "./api";
 import type { Misestimate } from "./charts/core/types";
 import { Disclosure, Fields, InspectorSection, Segmented, StatusPill } from "./kit";
 import { CopySql } from "./PerfShared";
+import { registerPlanInspector, type PlanInspectorRequest } from "./PlanChart";
 import { AllOccurrences } from "./PlanStats";
 import { severityText } from "./compareText";
 
@@ -62,10 +63,46 @@ export function ContextPanel({
   const [tab, setTabState] = useState(() => !selected && plan.analysis.warnings.length ? "findings" : "measurements");
   const picked = useRef(false);
   const setTab = (value: string) => { picked.current = true; setTabState(value); };
+  const asideRef = useRef<HTMLElement>(null);
   const selectedId = selected?.node_id;
+  const selectedIdRef = useRef(selectedId);
+  selectedIdRef.current = selectedId;
+  const onFocusRef = useRef(onFocus);
+  onFocusRef.current = onFocus;
+  const onLessonRef = useRef(onLesson);
+  onLessonRef.current = onLesson;
+  const pendingFocusRef = useRef<{ nodeId: string; fromId: string } | null>(null);
   const chartNode = plan.chart_data?.nodes.find(node => node.id === selectedId);
   const group = chartNode?.group;
   const mark = chartNode?.misestimate;
+
+  useLayoutEffect(() => registerPlanInspector(asideRef.current, (req: PlanInspectorRequest) => {
+    if (req.kind === "inspect") {
+      setTab("measurements");
+    } else if (req.kind === "occurrences") {
+      setTab("occurrences");
+    } else if (req.kind === "lesson") {
+      onLessonRef.current?.(req.lesson);
+    } else if (req.kind === "focus") {
+      if (selectedIdRef.current === req.nodeId && onFocusRef.current) {
+        pendingFocusRef.current = null;
+        onFocusRef.current();
+      } else {
+        pendingFocusRef.current = { nodeId: req.nodeId, fromId: selectedIdRef.current || "" };
+      }
+    }
+  }), []);
+  useEffect(() => () => { pendingFocusRef.current = null; }, []);
+  useEffect(() => {
+    const pending = pendingFocusRef.current;
+    if (!pending) return;
+    if (selectedId === pending.nodeId && onFocus) {
+      pendingFocusRef.current = null;
+      onFocus();
+    } else if ((selectedId || "") !== pending.fromId) {
+      pendingFocusRef.current = null;
+    }
+  }, [selectedId, onFocus]);
 
   useEffect(() => { if (selectedId && !picked.current) setTabState("measurements"); }, [selectedId]);
   const findings = plan.analysis.warnings.filter((w) => !selected ||
@@ -74,7 +111,7 @@ export function ContextPanel({
   const hook = plan.teach_hooks?.find((h) => h.match.short_label === selected?.label);
   const value = (v: unknown) => typeof v === "number" ? number(v) : "—";
   return (
-    <aside className="inspector plan-inspector" data-empty={!selected && tab === "measurements"} aria-label="Operator inspector">
+    <aside ref={asideRef} className="inspector plan-inspector" data-empty={!selected && tab === "measurements"} aria-label="Operator inspector">
       <h2 className="visually-hidden">Operator inspector</h2>
       <p className="inspector-selection-hint">Select an operator to see its details</p>
       <header className={`inspector-title${selected ? " operator-detail" : ""}`}>

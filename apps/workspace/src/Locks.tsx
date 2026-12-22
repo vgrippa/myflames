@@ -5,7 +5,7 @@
 // deadlock. The selected session's details, its plan, and Kill are in the
 // inspector; Kill opens a confirmation sheet with Cancel as the default.
 // It only reads, except a Kill the user confirms.
-import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import { useOpenRead } from "./viewOnScreen";
 import { durationText } from "./duration";
 import { createPortal } from "react-dom";
@@ -33,7 +33,7 @@ import {
   type XaPrepared,
 } from "./api";
 import { Icon } from "./components";
-import { PrivilegeGate, PrivilegeConfirmLabel, targetPrivilege, useLoginUser, usePrivilege } from "./privileges";
+import { PrivilegeGate, PrivilegeConfirmLabel, targetPrivilege, useLoginUser, usePrivilege, usePrivileges } from "./privileges";
 import { InstrumentsLink } from "./Instruments";
 import { PriorityTable, CompactNumber, Duration, engineLabel } from "./PerfShared";
 import { connectionKey, connectionLabel, useConnectionReads, type Bound } from "./binding";
@@ -45,6 +45,7 @@ import {
   AutoRefresh,
   Checkbox,
   ConfirmSheet,
+  ContextMenu,
   Disclosure,
   EmptyState,
   FactStrip,
@@ -60,11 +61,13 @@ import {
   ViewLayout,
   ViewStatus,
   moveRowFocus,
+  selectionInside,
   useScrollEdges,
   writeFailure,
   type Column,
   type InspectorContent,
   type Selection,
+  type TableContextAction,
 } from "./kit";
 import "./locks.css";
 
@@ -1225,6 +1228,91 @@ function findNode(nodes: LockNode[], path: string): LockNode | null {
 
 type Detail = "transactions" | "rows" | "mdl" | "deadlock";
 
+/** What a right-click menu on a blocking tree or Waiting DDL row acts on:
+ * only the actions its inspector offers. */
+type LockMenuSubject = {
+  facts: string[];
+  statement: string;
+  connectionId: number | null;
+  /** Show plan (a running statement in the blocking tree). */
+  plan: boolean;
+  /** The Kill control's target, when the inspector shows Kill. */
+  kill: { target: KillTarget; allowed: boolean | null | undefined } | null;
+  /** Expand or Collapse branch (a tree row with sessions under it). */
+  toggle: { open: boolean } | null;
+};
+
+/** The row menu: Show plan, Kill query… and Kill connection… through the
+ * inspector's own handlers (the same privilege gate, sheet and pre-kill
+ * re-read), the branch toggle, and Copy. An action that is off says why. */
+function LockRowMenu({
+  subject,
+  at,
+  connection,
+  need,
+  busyReason,
+  onClose,
+  onShowPlan,
+  onKill,
+  onToggle,
+  onCopy,
+}: {
+  subject: LockMenuSubject;
+  at: { x: number; y: number; opener: HTMLElement };
+  connection: Connection;
+  need: string;
+  busyReason: string;
+  onClose: () => void;
+  onShowPlan: () => void;
+  onKill: (target: KillTarget, mode: "connection" | "query") => void;
+  onToggle: () => void;
+  onCopy: (text: string, what: string) => void;
+}) {
+  const target = subject.kill?.target;
+  const candidate = target
+    ? { ...target, kill_allowed: subject.kill?.allowed, kill_need: need }
+    : { user: null, kill_allowed: undefined, kill_need: need };
+  // The same answers as KillControl's button and its PrivilegeGate.
+  const gate = useKillPrivilege(candidate, connection.user);
+  const policy = useWritePolicy();
+  const privileges = usePrivileges();
+  const actions: TableContextAction[] = [];
+  if (subject.plan)
+    actions.push({ label: "Show plan", icon: "plan", disabled: !!busyReason, hint: busyReason || undefined, onClick: onShowPlan });
+  if (target && (target.xa_prepared || gate.available)) {
+    const blocked = connection.read_only || privileges?.readOnly ? "This connection is read-only." : policy?.blocked || "";
+    const base = target.xa_prepared
+      ? "Prepared XA transaction: end it with XA COMMIT or XA ROLLBACK."
+      : blocked || gate.disabledReason || busyReason ||
+        (!target.user || !target.host ? "The report does not name its user and host." : "");
+    const kill = (mode: "connection" | "query"): TableContextAction => {
+      const reason = base || (mode === "query" && !target.running
+        ? `Connection ${target.connection_id} runs no statement now; Kill connection… ends it.` : "");
+      return {
+        label: mode === "query" ? "Kill query…" : "Kill connection…",
+        icon: mode === "query" ? "stop" : "block",
+        danger: true,
+        disabled: !!reason,
+        hint: reason || undefined,
+        onClick: () => onKill(candidate as KillTarget, mode),
+      };
+    };
+    actions.push(kill("query"), kill("connection"));
+  }
+  if (subject.toggle)
+    actions.push({ divider: true }, { label: subject.toggle.open ? "Collapse branch" : "Expand branch", icon: "disclosure", onClick: onToggle });
+  actions.push({ divider: true });
+  if (subject.statement) actions.push({ label: "Copy SQL", icon: "copy", onClick: () => onCopy(subject.statement, "the statement") });
+  if (subject.connectionId !== null)
+    actions.push({ label: "Copy connection ID", icon: "copy", onClick: () => onCopy(String(subject.connectionId), "the connection ID") });
+  const [title, ...rest] = subject.facts;
+  return (
+    <ContextMenu x={at.x} y={at.y} label={`${title} actions`} opener={at.opener} actions={actions} onClose={onClose}
+      className="has-facts lock-row-menu" portal
+      header={<><strong><bdi>{title}</bdi></strong>{rest.filter(Boolean).map((line, i) => <span key={i}><bdi>{line}</bdi></span>)}</>} />
+  );
+}
+
 export function LocksView({
   connection,
   disabled,
@@ -1262,6 +1350,33 @@ export function LocksView({
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [rawOpen, setRawOpen] = useState(false);
   const [killTarget, setKillTarget] = useState<KillTarget | null>(null);
+  // The KILL a row menu's Kill query… or Kill connection… chose (none from the button).
+  const [killMode, setKillMode] = useState<"connection" | "query" | undefined>(undefined);
+  // The open row menu: bound to the report and connection key it opened on.
+  type RowMenuState = {
+    key: string;
+    cid: number | null;
+    boundKey: string;
+    report: LocksReport;
+    x: number;
+    y: number;
+    opener: HTMLElement;
+  };
+  const [rowMenu, setRowMenu] = useState<RowMenuState | null>(null);
+  const latestBound = useRef(bound);
+  latestBound.current = bound;
+  function rowMenuMatches(menu: RowMenuState): boolean {
+    return reads.currentKey() === menu.boundKey
+      && latestBound.current?.key === menu.boundKey
+      && latestBound.current?.report === menu.report;
+  }
+  useEffect(() => {
+    setRowMenu((current) =>
+      current && (current.boundKey !== reads.key || !bound || bound.key !== current.boundKey || report !== current.report)
+        ? null
+        : current,
+    );
+  }, [reads.key, bound, report]);
   const [killing, setKilling] = useState(false);
   // The Kill sheet was closed while its KILL had no reply yet: the view says so.
   const [killLeft, setKillLeft] = useState<{ id: number; startedAt: number; key: string; label: string } | null>(null);
@@ -1321,7 +1436,8 @@ export function LocksView({
   // on a narrow window), a read runs, or a Kill dialog is open (it never ends
   // a session by itself).
   const dialogOpen = useRef(false);
-  dialogOpen.current = !!killTarget;
+  // An open row menu also pauses it: its row must not change under the pointer.
+  dialogOpen.current = !!killTarget || !!rowMenu;
   const running = reads.running;
   useEffect(() => {
     if (!auto) return;
@@ -1335,11 +1451,12 @@ export function LocksView({
 
   useOpenRead({ key: reads.key, reportKey: bound?.key, ready: !disabled, busy: !!loading || running(), read: () => { void loadRef.current(); } });
 
-  function openKill(target: KillTarget, trigger: HTMLElement) {
+  function openKill(target: KillTarget, trigger: HTMLElement, mode?: "connection" | "query") {
     if (other) return;
     killTrigger.current = trigger;
     cancelKillFollow();
     setKillNote(null);
+    setKillMode(mode);
     setKillTarget({
       ...target,
       waiting: report ? blockingOf(report, target.connection_id).ids : [],
@@ -1880,6 +1997,122 @@ export function LocksView({
     { key: "conn", label: "Connection", num: true, render: (m) => m.connection_id ?? "—" },
   ];
 
+  function toggleBranch(path: string) {
+    setCollapsed((c) => {
+      const next = new Set(c);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  }
+
+  // ---- The right-click menu on blocking tree and Waiting DDL rows ----
+  const busyReason = disabled
+    ? "The Query editor is capturing; wait until it ends."
+    : killing ? "A Kill is being sent." : loading ? "Locks are being read." : "";
+  function menuSubject(rowKey: string): LockMenuSubject | null {
+    if (!report) return null;
+    const who = (user?: string | null, host?: string | null) => (user ? `${user}@${host || "?"}` : "");
+    if (rowKey.startsWith("tree:")) {
+      const path = rowKey.slice(5);
+      const node = findNode(report.blocking_tree, path);
+      if (!node) return null;
+      const running = node.command !== "Sleep" && !!node.query;
+      const edge = (node.waits_for || [])[0];
+      const cid = node.connection_id ?? null;
+      return {
+        facts: [
+          cid ? `Connection ${cid}` : `Transaction ${node.trx_id}`,
+          node.idle_in_transaction ? `Idle in transaction ${seconds(node.time_s)}` : edge ? `Waits ${edgeSeconds(edge)}` : running ? `Running ${seconds(node.time_s)}` : "",
+          who(node.user, node.host),
+          node.blocked_count > 0 ? `Blocks ${node.blocked_count}` : "",
+        ],
+        statement: node.query || node.last_statement || "",
+        connectionId: cid,
+        plan: !!cid && running,
+        kill: cid && node.kill ? { target: targetFromNode(node), allowed: killAllowed(node.kill_allowed) } : null,
+        toggle: node.blocked.length ? { open: !collapsed.has(path) } : null,
+      };
+    }
+    const [, id, part, index] = rowKey.split(":");
+    const d = ddls.find((x) => String(x.connection_id) === id);
+    if (!d) return null;
+    if (!part)
+      return {
+        facts: [`Connection ${d.connection_id}`, `Waiting ${d.kind}`, `Waits ~${seconds(d.wait_s)}`, who(d.user, d.host)],
+        statement: d.statement || "",
+        connectionId: d.connection_id,
+        plan: false,
+        kill: null,
+        toggle: null,
+      };
+    const b = part === "blocker" ? d.blockers[Number(index)] : undefined;
+    if (!b) return null;
+    return {
+      facts: [
+        b.connection_id ? `Connection ${b.connection_id}` : "No client connection",
+        b.idle_in_transaction ? `Idle in transaction ${seconds(b.time_s)}` : b.running ? `Running ${seconds(b.time_s)}` : "",
+        who(b.user, b.host),
+      ],
+      statement: b.statement || b.last_statement || "",
+      connectionId: b.connection_id ?? null,
+      plan: false,
+      kill: b.connection_id ? { target: targetFromBlocker(b), allowed: killAllowed(b.kill_allowed) } : null,
+      toggle: null,
+    };
+  }
+  // The row it was opened on, only while the report and connection key match.
+  const rowMenuBound = !!rowMenu && !other && !!bound
+    && bound.key === rowMenu.boundKey
+    && reads.key === rowMenu.boundKey
+    && report === rowMenu.report;
+  const opened = rowMenuBound && rowMenu ? menuSubject(rowMenu.key) : null;
+  const rowMenuSubject = opened && rowMenu && opened.connectionId === rowMenu.cid ? opened : null;
+  /** A blocking tree or Waiting DDL row (not the queued line) under *target*. */
+  function menuRow(target: EventTarget | null): HTMLElement | null {
+    const el = target instanceof Element
+      ? target.closest<HTMLElement>('tr[data-row-key^="tree:"], button.grouped-row[data-row-key^="ddl:"]')
+      : null;
+    if (!el || !root.current?.contains(el) || el.dataset.rowKey?.endsWith(":queued")) return null;
+    return el;
+  }
+  // Right click opens at the pointer; the keyboard opens under the focused row.
+  function openRowMenu(e: ReactMouseEvent<HTMLElement> | ReactKeyboardEvent<HTMLElement>, el: HTMLElement) {
+    const key = el.dataset.rowKey || "";
+    const subject = !bound || other ? null : menuSubject(key);
+    if (!subject || !bound) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const rect = el.getBoundingClientRect();
+    const pointer = "clientX" in e && (e.clientX || e.clientY);
+    setRowMenu({
+      key,
+      cid: subject.connectionId,
+      boundKey: bound.key,
+      report: bound.report,
+      x: pointer ? (e as ReactMouseEvent).clientX : rect.left + 24,
+      y: pointer ? (e as ReactMouseEvent).clientY : rect.bottom + 4,
+      opener: el,
+    });
+  }
+  function onRowContextMenu(e: ReactMouseEvent<HTMLElement>) {
+    const el = menuRow(e.target);
+    if (!el) return;
+    // Text the user selected keeps the native menu (Copy).
+    if (selectionInside(el)) return;
+    openRowMenu(e, el);
+  }
+  function onRowMenuKey(e: ReactKeyboardEvent<HTMLElement>) {
+    if (e.key !== "ContextMenu" && !(e.shiftKey && e.key === "F10")) return;
+    const el = menuRow(e.target);
+    if (el && el === e.target) openRowMenu(e, el);
+  }
+  function copyFromMenu(text: string, what: string) {
+    void copyToClipboardResult(text).then((res) =>
+      setStatus(res.ok ? copyFeedback(`Copied ${what}.`, res.removed) : `Select ${what} to copy it.`),
+    );
+  }
+
   return (
     <ViewLayout
       id="locks"
@@ -1920,7 +2153,36 @@ export function LocksView({
           message: `Waiting for the reply to the KILL of connection ${killLeft.id}${killLeft.key !== reads.key ? ` on ${killLeft.label}` : ""}. Its outcome shows here.` }} /></div>}
         {killNote && <KillResultNote note={killNote} noteRef={killNoteRef} currentKey={reads.key} onDismiss={() => { cancelKillFollow(); setKillNote(null); }} onRefresh={() => void loadRef.current(true)} />}</>}
     >
-      <div ref={root}>
+      <div ref={root} onContextMenu={onRowContextMenu} onKeyDown={onRowMenuKey}>
+      {rowMenu && rowMenuSubject && (
+        <LockRowMenu
+          subject={rowMenuSubject}
+          at={rowMenu}
+          connection={connection}
+          need={killNeed}
+          busyReason={busyReason}
+          onClose={() => setRowMenu(null)}
+          onShowPlan={() => {
+            if (!rowMenuMatches(rowMenu)) return;
+            if (rowMenuSubject.connectionId !== null) void showPlan(rowMenuSubject.connectionId);
+          }}
+          onKill={(target, mode) => {
+            if (!rowMenuMatches(rowMenu)) return;
+            const menu = rowMenu;
+            // After the menu has closed and handed focus back to the row, and
+            // only while the connection and report are still the ones the menu opened on.
+            window.setTimeout(() => { if (rowMenuMatches(menu)) openKill(target, menu.opener, mode); }, 0);
+          }}
+          onToggle={() => {
+            if (!rowMenuMatches(rowMenu)) return;
+            toggleBranch(rowMenu.key.slice(5));
+          }}
+          onCopy={(text, what) => {
+            if (!rowMenuMatches(rowMenu)) return;
+            copyFromMenu(text, what);
+          }}
+        />
+      )}
       {caution && (
         <p id="locks-caution" className="lock-caution" role="note">
           On MySQL {report?.server_version}, each read of the lock tables briefly stalls row locking for the whole server.
@@ -1937,6 +2199,7 @@ export function LocksView({
           target={killTarget}
           blocking={<BlockingList report={report} id={killTarget.connection_id} />}
           busy={killing}
+          initialMode={killMode}
           onCancel={closeKill}
           onConfirm={(mode, token) => void confirmKill(mode, token)}
           onLeave={() => {
@@ -2047,14 +2310,7 @@ export function LocksView({
               <BlockingTree
                 rows={treeRows}
                 collapsed={collapsed}
-                onToggle={(path) =>
-                  setCollapsed((c) => {
-                    const next = new Set(c);
-                    if (next.has(path)) next.delete(path);
-                    else next.add(path);
-                    return next;
-                  })
-                }
+                onToggle={toggleBranch}
                 selection={selection}
               />
             )}

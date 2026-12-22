@@ -1918,6 +1918,26 @@ export type TableContextAction =
     }
   | { divider: true };
 
+/** True when the user has a non-collapsed text selection intersecting *element*.
+ * Right-click handlers skip opening an app menu so the native Copy menu stays available. */
+export function selectionInside(element: Node | null): boolean {
+  if (!element || typeof window === "undefined") return false;
+  const active = document.activeElement;
+  if ((active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) && element.contains(active)) {
+    try {
+      if (active.selectionStart !== null && active.selectionEnd !== null && active.selectionStart !== active.selectionEnd) return true;
+    } catch {
+      // Some input types do not expose selectionStart or selectionEnd.
+    }
+  }
+  const selection = window.getSelection();
+  if (!selection || selection.isCollapsed || selection.rangeCount === 0) return false;
+  for (let i = 0; i < selection.rangeCount; i++) {
+    if (selection.getRangeAt(i).intersectsNode(element)) return true;
+  }
+  return false;
+}
+
 /** Row and cell actions share measured placement, dismissal and keyboard focus. */
 export function ContextMenu({ x, y, label, header, opener, actions, onClose, className = "", portal = false, closeOnBlur = false }: {
   x: number;
@@ -2073,6 +2093,7 @@ export function DataTable<T>({
   rowContextMenuHeader,
   copyCellText,
   nativeRowMenu = true,
+  contextMenuSelects = true,
   onVisibleColumns,
 }: {
   /** Stable id of the table ("indexes.unused"), for the stored column layout. */
@@ -2121,6 +2142,9 @@ export function DataTable<T>({
    * the table then opens no "Row actions" menu on right click, Shift+F10 or
    * the ContextMenu key, so only one menu ever opens. */
   nativeRowMenu?: boolean;
+  /** False when opening a row's context menu should leave the active selection
+   * untouched (for example when changing selection prompts about pending edits). */
+  contextMenuSelects?: boolean;
   /** The keys of the columns on screen, in order, whenever they change (the
    * Columns menu hides some): a caller that selects or copies cells itself
    * (the Query editor's result grid) leaves hidden columns out. */
@@ -2768,6 +2792,7 @@ export function DataTable<T>({
                   } : undefined}
                   onKeyDown={selection ? (e) => onRowKey(e, key) : undefined}
                   onContextMenu={nativeRowMenu ? (e) => {
+                    if (selectionInside(e.currentTarget)) return;
                     e.preventDefault();
                     e.stopPropagation();
                     const td = (e.target as HTMLElement).closest("td[data-col]");
@@ -2776,7 +2801,7 @@ export function DataTable<T>({
                     const cellText = td ? (td.textContent || "").trim() : undefined;
 
                     const tr = e.currentTarget;
-                    if (selection) {
+                    if (selection && contextMenuSelects) {
                       selectRange(key, e.shiftKey, e.metaKey || e.ctrlKey);
                       selection.select(key, false);
                     }
@@ -2788,7 +2813,7 @@ export function DataTable<T>({
                       key,
                       col,
                       cellText,
-                      opener: selection ? tr : document.activeElement as HTMLElement | null,
+                      opener: selection && contextMenuSelects ? tr : document.activeElement as HTMLElement | null,
                     });
                   } : undefined}
                   {...(rowAttrs ? rowAttrs(row) : {})}
