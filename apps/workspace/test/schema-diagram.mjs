@@ -336,6 +336,11 @@ try{
  assert.equal(requests("read").at(-1).body.database,"shop");
  assert.equal(await page.evaluate(()=>window.diagramDocument.diagram.tables.length),7);
  await click("Switch connection");await page.waitForSelector('[data-other-connection="true"]');
+ await page.waitForSelector('.other-connection-empty',{visible:true});
+ assert.match(await page.$eval('.other-connection-empty h3',e=>e.textContent),/Not read on .* yet/);
+ assert.equal(await page.$eval('.diagram-canvas',e=>e.getClientRects().length),0,"switching connections hides the previous diagram");
+ await page.click('[data-action="other-connection-show"]');
+ await page.waitForSelector('.diagram-canvas',{visible:true});
  // A diagram read from another connection names it and offers to load the
  // chosen database from the connection in use.
  assert.match(await page.$eval(".other-connection",e=>e.textContent),/This diagram was read from .*127\.0\.0\.\d:3306/);

@@ -136,7 +136,9 @@ for (const file of ['ClusterPlace.tsx', 'ProxySqlPlace.tsx']) {
     ViewStatus: 'ViewStatus', ActionResult: 'ActionResult',
   })();
   const ViewLayout = executable(named(kit, 'ViewLayout'), {
-    React, useContext: () => null, useEffect() {}, useRef: () => ({ current: null }),
+    React, useContext: () => null, useEffect() {}, useLayoutEffect() {}, useRef: () => ({ current: null }),
+    useId: () => 'id', useState: v => [v, () => {}], useConnectionInUse: () => null,
+    INSPECTOR_DEFAULT: 340,
     useInspector: () => ({ open: true, sheet: false }),
     RefreshAllContext: {}, ViewActivityContext: {}, ViewBackLabelContext: {}, ViewSwitcherContext: { Provider: 'provider' },
     ViewServerContext: {},

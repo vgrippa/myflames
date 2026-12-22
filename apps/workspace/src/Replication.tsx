@@ -774,8 +774,8 @@ export function ReplicationView({ connection, disabled, selection, report: bound
           {result.status === "skipped" && result.plan && <details><summary>What to do next</summary><p>{result.plan.drift_warning}</p><ul>{result.plan.after.map((s, i) => <li key={i}>{s}</li>)}</ul></details>}
         </section>}</div>}>
 
-      {restartNote && <p className="ops-note" role="status">Stopped when myflames restarted. Skip loops never resume from a restored workspace.</p>}
-      {restoredOutsideNote && <p className="ops-note" role="status">{restoredOutsideNote}</p>}
+      {restartNote && <p className="ops-note" role="status" data-current-connection>Stopped when myflames restarted. Skip loops never resume from a restored workspace.</p>}
+      {restoredOutsideNote && <p className="ops-note" role="status" data-current-connection>{restoredOutsideNote}</p>}
       {report ? <>
         {/* Not a replica is a state of its own, not an unknown one: no status pill. */}
         <SummaryLine tone={!report.available ? "unknown" : !report.replica ? undefined : judged.length ? worstTone(judged.map((r) => r.status)) : "unknown"} toneLabel={judged.length || !report.replica ? undefined : "Not judged"} notes={report.notes.length ? report.notes : undefined}>

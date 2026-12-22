@@ -765,7 +765,7 @@ export function TopologyPlace({ connection, group = null, profiles, disabled = f
   // Stop) on every layout of the place, the Cluster tab and a single server
   // included.
   const runBanner = rollingRun && !rollingSheetRun ? (ownPlaceRun ? (
-    <p className="rolling-run-banner" role="status">
+    <p className="rolling-run-banner" role="status" data-current-connection>
       {runTerminal(ownPlaceRun)
         ? `Rolling change finished: ${ownPlaceRun.plan.name}.`
         : `Rolling change running: ${ownPlaceRun.plan.name}, server ${runMemberSpot(ownPlaceRun).at} of ${runMemberSpot(ownPlaceRun).of}.`}
@@ -773,7 +773,7 @@ export function TopologyPlace({ connection, group = null, profiles, disabled = f
       <button type="button" className="text-button" onClick={() => setChangeRow(ownPlaceRun.row)}>Show</button>
     </p>
   ) : !runTerminal(rollingRun) ? (
-    <p className="rolling-run-banner" role="status">
+    <p className="rolling-run-banner" role="status" data-current-connection>
       {`Rolling change running in topology ${rollingRun.plan.group_name || rollingRun.connection.group_name}.`}
     </p>
   ) : null) : null;
@@ -966,14 +966,14 @@ function SingleServerLead({ connection, savedGroup, disabled, onOpenGroup }: {
 }) {
   if (!connection.profile_id) {
     return (
-      <p className="topology-lead" data-testid="topology-lead">
+      <p className="topology-lead" data-testid="topology-lead" data-current-connection>
         <span>A single server that is not saved. Save it to add it to a topology.</span>
       </p>
     );
   }
   if (savedGroup) {
     return (
-      <p className="topology-lead" data-testid="topology-lead">
+      <p className="topology-lead" data-testid="topology-lead" data-current-connection>
         <span>A single server, saved in topology <strong><bdi>{savedGroup}</bdi></strong>. Use the topology to read every member, compare them and run cluster actions.</span>
         <ToolbarButton className="small" primary disabled={disabled} onClick={() => onOpenGroup(savedGroup)}>Use topology {savedGroup}</ToolbarButton>
       </p>

@@ -610,6 +610,12 @@ try {
   // 3. Cluster place — State 2: join callout with Not now and Add to G (+ error state)
   // ---------------------------------------------------------------------------
   await chooseConnection(page, await connectionOption(page, "cluster-ic-2"));
+  await page.waitForSelector(`${clusterView} .other-connection-empty`, { visible: true });
+  await page.waitForSelector(`${clusterView} .connection-group-line[data-state="no-group"]`, { visible: true });
+  assert.equal(await page.$eval(`${clusterView} .cluster-topology`, (e) => e.getClientRects().length), 0,
+    "switching connections hides the previous cluster topology");
+  assert.doesNotMatch(await page.$eval(`${clusterView} .connection-group-bar`, (e) => e.textContent),
+    /read cluster-ic-2|not reached|Access denied/, "current topology controls contain no previous read outcomes");
   const reportJoin = {
     ...structuredClone(clusterBase),
     connection_group: {

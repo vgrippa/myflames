@@ -306,8 +306,14 @@ const waitFor = async (check, message) => {
   assert.fail(message);
 };
 async function back() {
-  const button = await page.$(`${view} .detail-back`);
-  if (button) { await button.click(); await page.waitForFunction(v => !document.querySelector(`${v} .view-inspector`), {}, view); }
+  const buttons = await page.$$(`${view} .detail-back`);
+  for (const button of buttons) {
+    if (await button.evaluate(e => e.getClientRects().length > 0)) {
+      await button.click();
+      await page.waitForFunction(v => ![...document.querySelectorAll(`${v} .view-inspector`)].some(e => e.getClientRects().length > 0), {}, view);
+      return;
+    }
+  }
 }
 async function search(value, expectedCount) {
   await page.$eval(`${view} input[aria-label="Filter parameters"]`, e => { e.focus(); e.select(); });

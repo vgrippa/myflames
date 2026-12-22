@@ -10,3 +10,7 @@ This file lists the changes merged since the last release. Add an entry under [U
 ### Improvements
 
 - Every sheet and dialog has a close button at its top right, on macOS, Windows and Linux, and says why when closing is blocked (such as while a request is pending). The bottom **Cancel** stays only in reviews that change a server or delete something.
+
+### Bug fixes
+
+- Fixed an issue where the header of **Server > Health** for a group connection drew **Auto-refresh** over the member's name and cut off **Refresh**. The member picker now has its own row, and its label no longer repeats the address.

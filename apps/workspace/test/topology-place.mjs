@@ -12,7 +12,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import os from "node:os";
 import vm from "node:vm";
 import { webcrypto } from "node:crypto";
 import ts from "typescript";
@@ -409,7 +409,7 @@ const h = await open("/api/unused-topology-place", "topology-place", {
   },
 });
 const { page } = h;
-const mapShots = fileURLToPath(new URL("../../../local/topo-map/", import.meta.url));
+const mapShots = path.join(process.env.PERF_SHOTS || os.tmpdir(), "topo-map");
 await fs.mkdir(mapShots, { recursive: true });
 await fs.mkdir(h.shots, { recursive: true });
 const waitFor = async (check, message) => {
@@ -455,15 +455,18 @@ try {
   // (New topology... and the no-group line) replaces the old empty state.
   await chooseConnection(page, "p-solo");
   await page.waitForSelector('.topology-place .connection-group-line[data-state="no-group"]', { visible: true });
+  await page.waitForSelector('.topology-place .other-connection-empty', { visible: true });
+  assert.equal(await page.$eval('.topology-place .summary-line', (e) => e.getClientRects().length), 0,
+    "the current connection's topology controls do not reveal the previous report");
+  assert.equal(await page.$eval('.topology-place .view-main > [data-current-connection]', (e) => getComputedStyle(e).opacity), "1",
+    "the current connection's controls are not greyed with the old report");
   assert.equal(await page.$('.topology-place [data-testid="topology-lead"]'), null, "a saved connection in no topology has no lead line");
   assert.equal(topologyCalls.length, 0, "a saved connection without a group reads no topology");
   // Changed: the old "New topology..." editor sheet is gone from this place;
   // the cluster view's topology bar offers "Create a topology..." and its sheet
   // lists this connection as the current member.
-  // The cluster view keeps the report of the connection it read until Refresh
-  // (as the Cluster place did): read this saved connection before offering it.
-  await clickText(".topology-place", "Refresh");
-  await waitFor(() => clusterCalls.length === 2 && clusterCalls[1].connection.profile_id === "p-solo", "Refresh reads the saved connection");
+  // Creating a saved topology needs no server report. The sheet must name
+  // this connection even while the previous connection's report is hidden.
   await page.waitForFunction(() => document.querySelector('.topology-place [data-action="create-group"]')?.disabled === false);
   await clickText(".topology-place", "Create a topology…");
   const sheet = 'dialog.connection-group-sheet[open]';
@@ -474,6 +477,9 @@ try {
   await page.waitForFunction(() => !document.querySelector("dialog.connection-group-sheet"));
   // ConnectionGroupBar's own no-group line and Create a group... stay.
   assert.match(await placeText(), /No topology: myflames reads only this connection\./);
+  await page.click('.topology-place [data-action="other-connection-load"]');
+  await waitFor(() => clusterCalls.length === 2 && clusterCalls[1].connection.profile_id === "p-solo", "Refresh reads the saved connection");
+  await page.waitForSelector('.topology-place .other-connection-empty', { hidden: true });
 
   // --- A saved connection in a group: the lead line and the open button.
   await chooseConnection(page, "p-topo-2");
@@ -1314,7 +1320,7 @@ try {
     document.documentElement.dataset.theme = t;
     try { localStorage.setItem("myflames.theme", t); } catch { /* best effort */ }
   }, theme);
-  const rollingShots = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "local", "topo-rolling");
+  const rollingShots = path.join(process.env.PERF_SHOTS || os.tmpdir(), "topo-rolling");
   await fs.mkdir(rollingShots, { recursive: true });
 
   // Put the place in a known state before selecting max_connections: wait for
@@ -1537,6 +1543,7 @@ try {
     /Rolling change running: max_connections, server \d of 2\./, "the run shows on a single server");
   // The rest of this case reads the banner on the topology again.
   await chooseConnection(page, "p-topo-2");
+  await page.waitForSelector(".topology-place .server-view.is-other-hidden .rolling-run-banner", { visible: true });
   await page.waitForSelector('.topology-place [data-testid="topology-lead"]', { visible: true });
   await clickText(".topology-place", "Use topology mf-topo");
   await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology mf-topo"));

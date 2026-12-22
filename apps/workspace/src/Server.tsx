@@ -106,7 +106,7 @@ import {
   type Bound,
 } from "./binding";
 import { HealthView, emptyHealth, rememberHealth, switchHealthConnection, type HealthMemory } from "./Health";
-import { GroupServerPicker, groupMemberLabel } from "./GroupServerPicker";
+import { GroupServerPicker, groupMemberDetail, groupMemberLabel } from "./GroupServerPicker";
 import { ErrorLogView, ERROR_LOG_READ, errorLogBody } from "./ErrorLog";
 import { analysisSource as reportSource } from "./Report";
 import {
@@ -2183,12 +2183,14 @@ export function Server({
     return () => { controller.abort(); window.clearTimeout(timer); };
   }, [otherActiveJobs]);
   // A Group connection: every single-server view's header names the member it
-  // reads (name · address · role) beside the Server: control that chooses it.
+  // reads (address and role beside the segmented control; the pressed segment
+  // already carries the profile name).
   const groupServerMember = groupServer ? groupServer.group.members.find((m) => m.profile_id === groupServer.member) || null : null;
+  const groupServerDetail = groupServerMember ? groupMemberDetail(groupServerMember) : "";
   const viewServer = groupServer && groupServerMember ? (
     <span className="group-server" data-member={groupServer.member}>
       <GroupServerPicker group={groupServer.group} value={groupServer.member} narrow={compact} onChoose={groupServer.onChoose} />
-      {!compact && groupServer.group.members.length <= 4 && <span className="view-server-name">{groupMemberLabel(groupServerMember)}</span>}
+      {!compact && groupServer.group.members.length <= 4 && groupServerDetail && <span className="view-server-name">{groupServerDetail}</span>}
       {groupServer.note && <span className="group-server-note" role="status">{groupServer.note}</span>}
     </span>
   ) : null;

@@ -8,12 +8,28 @@
 import type { GroupConnection, GroupConnectionMember } from "./api";
 import { Segmented, Select } from "./kit";
 
-/** "prod-db-2 · db-2:3306 · SECONDARY": how a group member is named in view
- * headers and the picker (the role comes from the last probe; absent before
- * one). */
+/** "prod-db-2 · db-2:3306 · SECONDARY": how a group member is named in select
+ * options, segment titles and off-screen banners (the role comes from the last
+ * probe; absent before one). */
 export function groupMemberLabel(m: GroupConnectionMember): string {
   const role = (m.role || "").toUpperCase();
   return `${m.profile_name} · ${m.host}:${m.port}${role ? ` · ${role}` : ""}`;
+}
+
+function nameHasAddress(name: string, address: string): boolean {
+  if (!address) return false;
+  const escaped = address.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?:^|[^\\p{L}0-9._:\\[-])` + `${escaped}(?:$|[^0-9])`, "iu").test(name);
+}
+
+/** "db-2:3306 · SECONDARY": the member facts the pressed segment does not
+ * already name (leaves out "<host>:<port>" when the profile name already
+ * contains it, and returns "" when nothing is left). */
+export function groupMemberDetail(m: GroupConnectionMember): string {
+  const address = m.host ? `${m.host}:${m.port}` : "";
+  const showAddress = !!address && !nameHasAddress(m.profile_name, address);
+  const role = (m.role || "").toUpperCase();
+  return [showAddress ? address : "", role].filter(Boolean).join(" · ");
 }
 
 export function GroupServerPicker({

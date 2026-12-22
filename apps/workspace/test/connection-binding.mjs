@@ -271,6 +271,16 @@ try {
   // 2. Switch to Staging: the report stays, greyed, and nothing acts on it.
   await use("p2");
   await page.waitForSelector(`${view("sessions")}[data-other-connection=true]`);
+  // The Prod report is not shown: the view says it was not read on Staging
+  // yet, and offers the read and the old report.
+  const visibleRows = () => page.$$eval(`${view("sessions")} tbody tr[data-session]`, (rows) => rows.filter((r) => r.offsetParent).length);
+  assert.equal(await visibleRows(), 0, "the report of the other connection is hidden");
+  assert.match(await text(`${view("sessions")} .other-connection-empty`), /Not read on Staging \(dev@db\.staging:3307\) yet/);
+  assert.equal(await text(`${view("sessions")} [data-action=other-connection-load]`), "Refresh", "the primary button loads this server");
+  await page.click(`${view("sessions")} [data-action=other-connection-show]`);
+  assert.equal(await page.$(`${view("sessions")} .other-connection-empty`), null, "the reveal replaces the empty state");
+  // Connection 93 was open in the detail page: the reveal brings that page back.
+  assert.ok(await page.$(`${view("sessions")} .view-inspector.is-detail`), "the reveal shows the old report (its detail page)");
   assert.match(await text(`${view("sessions")} .other-connection`),
     /From Prod \(analyst@db\.prod:3306\), refresh to load this server\./);
   assert.equal(await page.$(`${view("sessions")} .other-connection .gate-action button`), null,
@@ -282,6 +292,23 @@ try {
   assert.equal(await disabled('.view-inspector [aria-label="Show plan for connection 100"]'), true, "Show plan is off");
   assert.equal(await page.$("#server-nav-sessions .count-badge"), null, "no badge from another connection");
   assert.equal(calls("/api/live/sessions").length, 1, "nothing is read by switching");
+
+  // The reveal ends with the connection: back on Prod, then Staging again,
+  // the old report is hidden again. The primary button reads the connection in use.
+  await use("p1");
+  await page.waitForFunction((v) => document.querySelector(v)?.dataset.otherConnection !== "true", {}, view("sessions"));
+  await use("p2");
+  await page.waitForSelector(`${view("sessions")} .other-connection-empty`);
+  assert.equal(await visibleRows(), 0, "the reveal did not survive the switch");
+  const readsBeforeLoad = calls("/api/live/sessions").length;
+  await page.click(`${view("sessions")} [data-action=other-connection-load]`);
+  await until(() => calls("/api/live/sessions").length > readsBeforeLoad, "the empty state's button read nothing");
+  assert.equal(calls("/api/live/sessions").at(-1).body.connection.profile_id, "p2", "it read Staging");
+  await page.waitForFunction((v) => document.querySelector(v)?.dataset.otherConnection !== "true" && !document.querySelector(`${v} .other-connection-empty`), {}, view("sessions"));
+  await use("p1");
+  await page.waitForSelector(`${view("sessions")} .other-connection-empty`);
+  await page.click(`${view("sessions")} [data-action=other-connection-load]`);
+  await page.waitForFunction((v) => document.querySelector(v)?.dataset.otherConnection !== "true", {}, view("sessions"));
 
   // 3. A late answer for Prod after switching to Staging is dropped, and a
   // read still running on Prod does not block Refresh on Staging.
@@ -345,6 +372,8 @@ try {
   const readsBeforeSwitch = calls("/api/live/sessions").length;
   await use("p1");
   await page.waitForFunction((v) => document.querySelector(v)?.dataset.otherConnection === "true", {}, view("sessions"));
+  await page.waitForSelector(`${view("sessions")} .other-connection-empty`);
+  await page.click(`${view("sessions")} [data-action=other-connection-show]`);
   assert.match(await text(`${view("sessions")} .other-connection`), /refresh to load this server/);
   const staleKill = await page.$('.view-inspector [aria-label="Kill: connection 80"]');
   assert.ok(!staleKill || (await staleKill.evaluate((e) => e.disabled || e.getAttribute("aria-disabled") === "true")),
@@ -423,6 +452,7 @@ try {
   assert.equal(await (await linkButton("Index health")).evaluate((b) => b.disabled), false);
   await use("p2");
   await page.waitForSelector(`${view("io")}[data-other-connection=true]`);
+  await page.click(`${view("io")} [data-action=other-connection-show]`);
   assert.equal(await (await linkButton("Index health")).evaluate((b) => b.disabled), true, "Index health is off");
   assert.equal(await (await linkButton("Top statements")).evaluate((b) => b.disabled), true, "Top statements is off");
   // React ignores clicks on a disabled button, so call the button's own
@@ -464,6 +494,7 @@ try {
   await page.locator('[aria-label="Run analysis on statement 2"]').click();
   await page.waitForSelector(".run-confirm");
   await use("p2");
+  await page.click(`${view("top")} [data-action=other-connection-show]`);
   await page.waitForSelector(".top-voided");
   assert.equal(await page.$(".run-confirm"), null);
   assert.equal(await disabled('[aria-label="Run analysis on statement 2"]'), true);
