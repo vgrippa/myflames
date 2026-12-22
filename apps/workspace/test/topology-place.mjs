@@ -18,7 +18,7 @@ import { webcrypto } from "node:crypto";
 import ts from "typescript";
 import { open, pause } from "./perf-harness.mjs";
 import { chooseConnection, layoutMatrix, openConnectionPicker } from "./chrome-helpers.mjs";
-import { connectionAction } from "./connection-helpers.mjs";
+import { connectionAction, showHomeList } from "./connection-helpers.mjs";
 
 // Exercise the owner directly: the sheet's existing guard would otherwise
 // conceal a run replacement when callers have different group bindings.
@@ -1932,6 +1932,7 @@ try {
   await page.click('button[aria-label="Open topology mf-topo"]');
   await page.waitForFunction(() => document.querySelector('.window-statusbar')?.textContent.includes("Topology mf-topo ·"));
   await page.click('.main-nav button[data-place="home"]');
+  await showHomeList(page, "topologies");
   const twoCard = '[data-testid="home-group-connections"] .group-connection-row[data-group="mf-two"]';
   await page.waitForSelector(`${twoCard} button[data-action="open-group"]`, { visible: true });
   const readsBeforeOpen = topologyCalls.length;
@@ -1971,6 +1972,7 @@ try {
   // connection, and the place shows the usual no-connection state.
   await chooseConnection(page, "p-topo-4");
   await page.click('.main-nav button[data-place="home"]');
+  await showHomeList(page, "databases");
   await page.waitForSelector(".connection-row", { visible: true });
   await connectionAction(page, "db-4", "Delete");
   await page.waitForSelector("dialog[open]", { visible: true });

@@ -6,11 +6,15 @@ This file lists the changes merged since the last release. Add an entry under [U
 
 ## [Unreleased]
 
+### New features
+
+- Home > **Connections** has a right-click menu on every topology, database, server and SSH connection in List, Grid and Stack (also with Shift+F10 or the menu key): the item's key facts, then its actions, with **Show details** last. A single click only selects; a double click still uses the connection.
 
 ### Improvements
 
 - Every sheet and dialog has a close button at its top right, on macOS, Windows and Linux, and says why when closing is blocked (such as while a request is pending). The bottom **Cancel** stays only in reviews that change a server or delete something.
 - The **Connection in use** picker now groups choices under **Topologies**, **Database connections** and **Not saved**, marks the active entry with **In use**, and adds **Search connections** when more than eight items exist.
+- Home > **Connections** **List** view shows one category at a time (**Topologies**, **Servers**, **Databases** or **SSH**) and remembers your choice, hiding empty categories other than **Databases** and linking to another category when search finds matches.
 - After you switch connections, a view no longer shows the previous server's report: it says it was not read on the connection in use yet, offers the view's own read, and shows the old report only if you ask.
 - The **In use** bar in Home > **Connections** scrolls with the list instead of floating over it.
 

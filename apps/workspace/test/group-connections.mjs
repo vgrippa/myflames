@@ -17,7 +17,7 @@ import vm from "node:vm";
 import ts from "typescript";
 import { load, open, pause } from "./perf-harness.mjs";
 import { chooseConnection, closeAccountSheet, layoutMatrix, openAccountSheet, openConnectionPicker } from "./chrome-helpers.mjs";
-import { connectionAction } from "./connection-helpers.mjs";
+import { connectionAction, showHomeList } from "./connection-helpers.mjs";
 
 import { setEditorText } from "./editor-helpers.mjs";
 
@@ -783,7 +783,7 @@ try {
 
   // --- Edit group… from the Connections place (Home).
   await page.click('.main-nav button[data-place="home"]');
-  await page.waitForSelector('.group-connections-section[data-testid="home-group-connections"]', { visible: true });
+  await showHomeList(page, "topologies");
   const homeRow = await page.$eval('.group-connections-section[data-testid="home-group-connections"] .group-connection-row[data-group="mf-icx"]', (e) => e.textContent.replace(/\s+/g, " ").trim());
   assert.match(homeRow, /mf-icx\s*· 3 servers/);
   await page.click('.group-connections-section[data-testid="home-group-connections"] button[aria-label="Edit topology mf-icx"]');
@@ -796,6 +796,7 @@ try {
   // mock asserts group and group_generation are absent).
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => !document.querySelector("dialog.group-editor-sheet"));
+  await showHomeList(page, "databases");
   await connectionAction(page, "cluster-ic-2", "Edit");
   await page.waitForSelector(".connection-panel", { visible: true });
   const beforeTest = testCalls.length;
@@ -807,16 +808,18 @@ try {
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => !document.querySelector("#connection-form-title"));
 
-  // --- Home makes groups first-class: the Database connections heading sits
-  // between the group cards and the table, and each card opens its group.
-  const stacked = await page.evaluate(() => {
+  // --- Home List offers Topologies first in the list switcher, the Database
+  // connections heading sits above the table, and each topology row opens its topology.
+  const listKinds = await page.$$eval('[aria-label="Connection lists"] button', (els) => els.map((e) => e.dataset.value));
+  assert.deepEqual(listKinds, ["topologies", "databases"], "Topologies comes before Databases in the Home list switcher");
+  const dbLayout = await page.evaluate(() => {
     const top = (el) => (el ? el.getBoundingClientRect().top : -1);
-    const section = document.querySelector('[data-testid="home-group-connections"]');
     const heading = [...document.querySelectorAll(".connections h3")].find((e) => e.textContent.trim() === "Database connections");
-    return { section: top(section), heading: top(heading), table: top(document.querySelector("#connections-table")) };
+    return { heading: top(heading), table: top(document.querySelector("#connections-table")) };
   });
-  assert.ok(stacked.section >= 0 && stacked.heading > stacked.section && stacked.table > stacked.heading,
-    `the Database connections heading sits between the group cards and the table: ${JSON.stringify(stacked)}`);
+  assert.ok(dbLayout.heading >= 0 && dbLayout.table > dbLayout.heading,
+    `the Database connections heading sits above the table: ${JSON.stringify(dbLayout)}`);
+  await showHomeList(page, "topologies");
   const mfIcxRow = '[data-testid="home-group-connections"] .group-connection-row[data-group="mf-icx"]';
   assert.equal(await page.$eval(`${mfIcxRow} .group-connection-members`, (e) => e.textContent), "cluster-ic-1, cluster-ic-3, solo-db",
     "the card lists its member names after the count");
@@ -856,6 +859,7 @@ try {
   };
   // The Edit above selected its row (the form selects the row it opens); clear
   // that leftover selection so the counts below start from zero.
+  await showHomeList(page, "databases");
   await tickRow("p-ic-2", false);
   await page.waitForFunction(() => ![...document.querySelectorAll(".connections-table-toolbar button")]
     .some((b) => /^Topology \(/.test(b.textContent.trim())));
@@ -882,6 +886,7 @@ try {
 
   // --- New topology… from the Topologies area: create mode ticks the saved connection in
   // use, refuses a duplicate name before sending, and sends no previous_name.
+  await showHomeList(page, "topologies");
   await page.evaluate(() => [...document.querySelectorAll('[data-testid="home-group-connections"] .connections-area-head button')]
     .find((b) => b.textContent.includes("New topology…")).click());
   await page.waitForSelector(sheet, { visible: true });
@@ -951,6 +956,7 @@ try {
   }
   // --- The Saved connections heading leads the toolbar line: an h3 at the
   // left, the count beside it and the Add connection button at the right end, on one line.
+  await showHomeList(page, "databases");
   const toolbarLine = () => page.evaluate(() => {
     const bar = document.querySelector(".connections-table-toolbar");
     const heading = bar.querySelector("h3.saved-connections-title");
@@ -1021,6 +1027,7 @@ try {
   });
   // Back to mf-icx for the delete below (its card Open lands on Topology, so
   // return to Home for the cards again).
+  await showHomeList(page, "topologies");
   const beforeReopen = connectCalls.length;
   await page.click(`${mfIcxRow} button[data-action="open-group"]`);
   await waitFor(() => connectCalls.length > beforeReopen, "re-opening mf-icx failed");
@@ -1054,13 +1061,11 @@ try {
   await page.click("dialog.group-editor-sheet[open] .sheet-buttons button.danger-solid");
   await page.waitForFunction(() => !document.querySelector("dialog.group-editor-sheet"));
   assert.deepEqual(deleteCalls, [{ name: "mf-icx" }, { name: "stage" }]);
-  // With no groups the section shows one sentence and the New group… action;
-  // every saved connection is still listed.
-  await page.waitForSelector('[data-testid="home-group-connections"] .group-connections-empty', { visible: true });
-  assert.match(await page.$eval('[data-testid="home-group-connections"]', (e) => e.textContent.replace(/\s+/g, " ")),
-    /No topologies yet\. A topology opens a cluster or replication environment as one connection\./);
-  assert.equal(await page.$eval('[data-testid="home-group-connections"]', (e) =>
-    [...e.querySelectorAll(".connections-area-head button")].some((b) => b.textContent.trim() === "New topology…")), true, "the empty state offers New topology…");
+  // With no topologies left, List drops the Topologies segment, returns to
+  // Databases, and keeps every saved connection listed.
+  await page.waitForFunction(() =>
+    !document.querySelector('[data-testid="home-group-connections"]') &&
+    !document.querySelector('[aria-label="Connection lists"] button[data-value="topologies"]'));
   for (const id of ["p-ic-1", "p-ic-2", "p-ic-3", "p-solo"]) {
     await page.waitForSelector(`.connection-row[data-row-key="${id}"]`, { visible: true });
   }

@@ -14198,27 +14198,24 @@ Contract for the Home > Connections pane (`Connections.tsx`, `ConnectionsHub.tsx
     - Each database tile hides its inline SSH chip (`showLink={false}`) and
       renders a `<HostPlate>` (`.ctile-plate`) tucked beneath it as one
       `.cstack-unit`: clicking selects `{ kind: "server", profile_id }`,
-      double-clicking uses it, and an unlinked database tile shows `"Link SSH
+      double-clicking uses it, right click opens its menu, and an unlinked database tile shows `"Link SSH
       host…"` calling `onLinkSsh`.
-  - **List view (`Connections.tsx`, `ConnectionsSections.tsx`,
-    `connections-sections.css`)**: renders the four areas as stacked sections,
-    each with its heading, count and Add button: the Topologies list
+  - **List view (`ConnectionsView.tsx`, `ConnectionsSections.tsx`,
+    `connections-sections.css`)**: shows one area at a time, selected by a remembered segmented control with scoped counts. Empty choices are hidden except Databases; a search with matches in another area offers a switch. Revealing an item selects its area. Each area has its heading, count and Add button: the Topologies list
     (`topologiesNodeFor`, `[data-testid="home-group-connections"]`) in
-    `Connections.tsx`, then `"Server connections"` (`ServerConnectionsSection`),
-    then the database connections table (`databasesNodeFor`, heading
+    `ConnectionsView.tsx`, `"Server connections"` (`ServerConnectionsSection`),
+    the database connections table (`databasesNodeFor`, heading
     `"Database connections"`, count of saved database connections plus
     `" · 1 not saved"` while the unsaved connection in use has a row, with
     `"Topology (N)…"` and `"Delete (N)"` toolbar actions for selected rows; at
     1440 px every column fits the table frame, with Name taking the remaining
     width), then `"SSH connections"` (`SshConnectionsSection`).
 - **Inspector and item actions (`ConnectionsInspector.tsx`,
-  `connections-inspector.css`)**: selecting a tile, host plate, topology header
-  or list row opens the item in the pane's `inspector` slot
-  (`ConnectionsInspectorProps` with `InspectorActions` callbacks, alongside
-  `ConnViewProps` callbacks `onSelect`, `onOpen`, `onAdd`,
-  `onCreateTopologyFrom`, `onShowStack`, `onLinkSsh`, `onUseTopology`,
-  `onClusterActions`); a list row opens the inspector on a plain click above
-  1040 px. It shows a heading with the kind (`"Database connection"`, `"SSH
+  `connections-inspector.css`)**: **Show details** opens the item in the pane's
+  `inspector` slot (`ConnectionsInspectorProps` with `InspectorActions`
+  callbacks, alongside `ConnViewProps` callbacks `onSelect`, `onOpen`,
+  `menu`, `onAdd`, `onCreateTopologyFrom`, `onShowStack`, `onLinkSsh`,
+  `onUseTopology`, `onClusterActions`). It shows a heading with the kind (`"Database connection"`, `"SSH
   connection"`, `"Server connection"`, `"Topology"`) and name, key facts
   (target, type and read-only for databases; auth method for SSH; unit and link
   state for server connections; kind, type and member counts by kind for

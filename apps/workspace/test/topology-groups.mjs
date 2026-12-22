@@ -20,6 +20,7 @@
 import assert from "node:assert/strict";
 import path from "node:path";
 import { chooseConnection, connectionOption, layoutMatrix, openConnectionPicker } from "./chrome-helpers.mjs";
+import { showHomeList } from "./connection-helpers.mjs";
 import { load, open, pause, setUiPreferences } from "./perf-harness.mjs";
 
 const clusterBase = await load("cluster-ic-8.4-healthy.json");
@@ -1146,6 +1147,7 @@ try {
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await pause(1100);
   await page.click('.main-nav button[data-place="home"]');
+  await showHomeList(page, "topologies");
   await page.waitForSelector('button[aria-label="Open topology mf-nav"]', { visible: true });
   await page.click('button[aria-label="Open topology mf-nav"]');
   await page.waitForSelector('.topology-map-node[data-node="p-nav-rs"]', { visible: true });
@@ -2722,7 +2724,8 @@ try {
     await page.keyboard.press("Escape");
     await chooseConnection(page, option);
     await page.waitForFunction(wanted => document.querySelector(".window-toolbar .picker-target")?.textContent.includes(wanted), {}, host);
-    await h.view("health");
+    const onHealth = await page.$eval('.server-view[data-view="health"]', e => !e.closest("[hidden]") && e.offsetParent !== null).catch(() => false);
+    if (!onHealth) await h.view("health");
     await savedConnectionHost(host);
   }
   async function restoreJobMembers(ids, waitUntil = "networkidle0") {

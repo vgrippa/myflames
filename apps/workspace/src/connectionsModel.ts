@@ -5,6 +5,11 @@
 import type { ConnectionType } from "./api";
 import type { SshAuth } from "./filesApi";
 import type { ClusterSuggestion, TopologyIdentity } from "./connectionsIdentity";
+import type { ReactNode } from "react";
+import type { TableContextAction } from "./kit";
+
+/** The right-click menu of one item: its key facts, then its actions. */
+export type ConnMenu = { label: string; header: ReactNode; actions: TableContextAction[] };
 
 /** A saved database connection (a profile). */
 export type ConnDatabase = {
@@ -130,6 +135,8 @@ export type ConnViewProps = ConnectionsData & {
   onSelect: (ref: ConnRef) => void;
   /** Double click: use a database or server connection, open a topology, edit an SSH connection. */
   onOpen: (ref: ConnRef) => void;
+  /** Right click, Shift+F10 or the ContextMenu key: the item's facts and actions (null: no menu). */
+  menu?: (ref: ConnRef) => ConnMenu | null;
   /** The Add button of one area. */
   onAdd: (kind: ConnKind) => void;
   /** Disable the Add buttons while a save or delete runs. */

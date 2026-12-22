@@ -165,6 +165,7 @@ export function ServerConnectionsSection({
   activeProfileId,
   onSelect,
   onOpen,
+  menu,
   onAdd,
   busy = false,
   lookup,
@@ -438,6 +439,8 @@ export function ServerConnectionsSection({
             }}
             selectionHighlight="active"
             onActivate={(row) => onOpen(row.ref)}
+            rowContextMenu={menu ? (row) => menu(row.ref)?.actions ?? [] : undefined}
+            rowContextMenuHeader={menu ? (row) => menu(row.ref)?.header : undefined}
             rowClass={(row) => `connection-row${row.isActive ? " is-active" : ""}`}
             rowAttrs={(row) => ({
               "aria-label": `${row.dbName} with ${row.sshName}, ${row.stateMeta.label}${row.fromGalera ? ", from Galera node SSH settings" : ""}${row.unit ? `, service ${row.unit}` : ""}${row.topology ? `, topology ${row.topology}` : ""}${row.isActive ? ", in use" : ""}`,
@@ -481,6 +484,7 @@ export function SshConnectionsSection({
   selected,
   onSelect,
   onOpen,
+  menu,
   onAdd,
   busy = false,
   lookup,
@@ -725,6 +729,8 @@ export function SshConnectionsSection({
             }}
             selectionHighlight="active"
             onActivate={(row) => onOpen(row.ref)}
+            rowContextMenu={menu ? (row) => menu(row.ref)?.actions ?? [] : undefined}
+            rowContextMenuHeader={menu ? (row) => menu(row.ref)?.header : undefined}
             rowClass={() => "connection-row"}
             rowAttrs={(row) => ({
               "aria-label": `${row.name}${row.hostLabel ? `, ${row.hostLabel}` : ""}, ${row.authLabel}${row.target ? `, ${row.target}` : ""}${row.topology ? `, topology ${row.topology}` : ""}${row.usedByText ? `, used by ${row.usedByText}` : ""}`,

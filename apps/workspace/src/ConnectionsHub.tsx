@@ -6,19 +6,24 @@
 // The presentational views (ConnectionsGrid, ConnectionsStack, ConnectionsSections,
 // ConnectionsInspector, ServerLinkSheet) have no API calls; this module owns
 // the reads, the selection and every action.
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type HTMLAttributes, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type HTMLAttributes, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import type { Profile } from "./api";
-import { ActionStatus, closePopovers, ConfirmSheet, errorText, Popover, SearchField, Select, useAction, type InspectorContent } from "./kit";
+import { ActionStatus, closePopovers, ConfirmSheet, ContextMenu, copyToClipboard, errorText, Popover, SearchField, Segmented, Select, useAction, type InspectorContent, type TableContextAction } from "./kit";
 import { Icon } from "./components";
 import { sshConnectionDelete, sshConnections, type SshConnection } from "./filesApi";
 import { remoteAccessDelete, remoteAccessGet, remoteAccessList, type GaleraNodeLink, type RemoteLink } from "./remoteApi";
-import { clusterSuggestions, type ClusterSuggestion } from "./connectionsIdentity";
+import { clusterSuggestions, membersOf, savedClusterOf, type ClusterSuggestion } from "./connectionsIdentity";
+import { hasClusterActions } from "./connectionsRoles";
+import { authWord } from "./ConnectionsTiles";
 import { buildConnectionsData } from "./connectionsData";
 export { serversOf } from "./connectionsIdentity";
 import { ServerConnectionsSection, SshConnectionsSection } from "./ConnectionsSections";
 import {
+  connectionsNavAction,
+  serverLinkActionRules,
   type ConnectionsData,
   type ConnKind,
+  type ConnMenu,
   type ConnRef,
   type ConnViewProps,
 } from "./connectionsModel";
@@ -28,6 +33,10 @@ import {
   ALL_LABEL, buildLookup, defaultScope, filterConnections, NO_TOPOLOGY_LABEL, parseScope, refName, sameScope, scopeContaining,
   scopeOptions, unsavedShown, type ConnScope, type ConnView,
 } from "./connectionsFilter";
+
+type ListKind = "topologies" | "servers" | "databases" | "ssh";
+const listKey = "myflames.connections.list";
+const listFor = (ref: ConnRef): ListKind => ref.kind === "topology" ? "topologies" : ref.kind === "server" ? "servers" : ref.kind === "database" ? "databases" : "ssh";
 
 const scopeKey = (s: ConnScope) => (s.kind === "topology" ? `t:${s.name}` : s.kind);
 const scopeStore = (view: ConnView) => `myflames.connections.scope.${view}`;
@@ -47,8 +56,10 @@ export type ListFilter = {
   emptyNote: ReactNode;
   /** Whether the unsaved "in use" row shows: not inside a topology, and it matches the search. */
   unsaved(name: string, target: string): boolean;
-  /** Props that make a Topologies row selectable (click, Enter, Space) and open on double click. */
+  /** Props that make a Topologies row selectable (click, Enter, Space), open on double click and show its menu on right click. */
   rowProps(name: string): HTMLAttributes<HTMLLIElement> & { "data-row-key": string };
+  /** The right-click menu of a database connection (the Database connections table's rowContextMenu). */
+  menu(ref: ConnRef): ConnMenu | null;
 };
 
 const ConnectionsGrid = lazy(() => import("./ConnectionsGrid"));
@@ -93,8 +104,8 @@ export type ConnectionsHost = {
   setInspector(content: InspectorContent | null): void;
   /** A card or row was chosen: Connections closes an open edit form. */
   chosen(): void;
-  /** Connections calls these: read the saved records again, select, clear the selection. */
-  register(api: { reload(): void; clear(): void; select(ref: ConnRef): void; reveal(ref: ConnRef): void } | null): void;
+  /** Connections calls these: read the saved records again, select, show an item's details, close the details. */
+  register(api: { reload(): void; clear(): void; select(ref: ConnRef): void; reveal(ref: ConnRef): void; details(ref: ConnRef): void } | null): void;
 };
 
 type Read<T> = { items: T; error: string };
@@ -105,6 +116,9 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
   const [linkRead, setLinkRead] = useState<Read<RemoteLink[]>>({ items: [], error: "" });
   const [galeraNodes, setGaleraNodes] = useState<GaleraNodeLink[]>([]);
   const [selected, setSelected] = useState<ConnRef | null>(null);
+  // The item the side panel shows: only "Show details" opens it; a selection never does.
+  const [detailed, setDetailed] = useState<ConnRef | null>(null);
+  const [menuAt, setMenuAt] = useState<null | { x: number; y: number; ref: ConnRef; opener: HTMLElement | null; cellText?: string }>(null);
   const [linkSheet, setLinkSheet] = useState<null | { profileId?: string; sshId?: string }>(null);
   const [sshSheet, setSshSheet] = useState<null | "new" | SshConnection>(null);
   const [deletingSsh, setDeletingSsh] = useState<SshConnection | null>(null);
@@ -120,6 +134,18 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
   const readAbort = useRef<AbortController | null>(null);
   const [query, setQuery] = useState("");
   const [reveal, setReveal] = useState<ConnRef | null>(null);
+  const [list, setListState] = useState<ListKind>(() => {
+    try {
+      const value = localStorage.getItem(listKey);
+      if (value === "topologies" || value === "servers" || value === "ssh") return value;
+    } catch { /* not remembered */ }
+    return "databases";
+  });
+  const setList = useCallback((next: ListKind) => {
+    setListState(next);
+    try { localStorage.setItem(listKey, next); } catch { /* not remembered */ }
+  }, []);
+  const revealItem = useCallback((ref: ConnRef) => { setList(listFor(ref)); setReveal(ref); }, [setList]);
   const [scopeNote, setScopeNote] = useState("");
   const [stored, setStored] = useState<Record<ConnView, ConnScope | null>>(() => {
     const read = (v: ConnView) => { try { return parseScope(localStorage.getItem(scopeStore(v))); } catch { return null; } };
@@ -128,6 +154,8 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
 
   const selectedRef = useRef<ConnRef | null>(null);
   selectedRef.current = selected;
+  const detailedRef = useRef<ConnRef | null>(null);
+  detailedRef.current = detailed;
   const viewRef = useRef(view);
   viewRef.current = view;
   // Closing the inspector returns focus to the card or row that opened it.
@@ -149,7 +177,9 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
   }, []);
   const hostRef = useRef(host);
   hostRef.current = host;
-  const choose = useCallback((ref: ConnRef) => { hostRef.current.chosen(); setSelected(ref); setReveal(ref); }, []);
+  // A click selects; an open side panel follows the selection, a closed one stays closed.
+  const choose = useCallback((ref: ConnRef) => { hostRef.current.chosen(); setSelected(ref); revealItem(ref); setDetailed((open) => (open ? ref : null)); }, [revealItem]);
+  const showDetails = useCallback((ref: ConnRef) => { hostRef.current.chosen(); setSelected(ref); revealItem(ref); setDetailed(ref); }, [revealItem]);
   const reload = useCallback(async () => {
     readAbort.current?.abort();
     const controller = new AbortController();
@@ -178,7 +208,11 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
     readAbort.current = null;
   }, []);
   useEffect(() => {
-    register({ reload: () => void reload(), clear: () => { returnFocus(selectedRef.current); setSelected(null); }, select: choose, reveal: (ref) => setReveal(ref) });
+    register({
+      reload: () => void reload(),
+      clear: () => { returnFocus(detailedRef.current ?? selectedRef.current); setDetailed(null); },
+      select: choose, reveal: revealItem, details: showDetails,
+    });
     return () => register(null);
   }, [register, reload]);
 
@@ -238,8 +272,14 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
       className: `group-connection-row${host.activeTopology === name ? " is-active" : ""}${selected?.kind === "topology" && selected.name === name ? " is-selected" : ""}`,
       onClick: (e) => { if (!(e.target as HTMLElement).closest("button")) choose({ kind: "topology", name }); },
       onDoubleClick: (e) => { if (!(e.target as HTMLElement).closest("button")) host.openTopology(name); },
-      onKeyDown: (e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); choose({ kind: "topology", name }); } },
+      onContextMenu: (e) => openMenuFrom(e, { kind: "topology", name }),
+      onKeyDown: (e) => {
+        if (e.target !== e.currentTarget) return;
+        if (isMenuKey(e)) openMenuFrom(e, { kind: "topology", name });
+        else if (e.key === "Enter" || e.key === " ") { e.preventDefault(); choose({ kind: "topology", name }); }
+      },
     }),
+    menu: (ref) => menuFor(ref),
     emptyNote: (
       <>
         {query.trim() ? "No matches." : "Nothing in this topology matches."}
@@ -259,6 +299,13 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
   };
   useEffect(() => {
     if (selected && !reading && !exists(selected)) setSelected(null);
+    if (detailed && !reading && !exists(detailed)) setDetailed(null);
+    if (menuAt && !reading && !exists(menuAt.ref)) {
+      const selector = menuAt.ref.kind === "ssh" ? '[aria-label="SSH connections table"]' : menuAt.ref.kind === "server" ? '[aria-label="Server connections table"]' : '#connections-table';
+      const table = document.querySelector(selector);
+      setMenuAt(null);
+      window.setTimeout(() => table?.querySelector<HTMLElement>('tbody [data-row-key]')?.focus(), 0);
+    }
     if (reveal && !reading && !exists(reveal)) setReveal(null);
   }, [data, reading]);
 
@@ -308,6 +355,161 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
   };
   const busy = host.busy || delSsh.pending || delLink.pending;
   const lookup = useMemo(() => buildLookup(data), [data]);
+  const showStack = (name: string) => {
+    const next: ConnScope = { kind: "topology", name };
+    setStored((prev) => ({ ...prev, stack: next }));
+    try { localStorage.setItem(scopeStore("stack"), JSON.stringify(next)); } catch { /* not remembered */ }
+    host.setView("stack");
+  };
+
+  // ---- The right-click menu: key facts, the inspector's actions, Show details last ----
+  const menuFor = (ref: ConnRef): ConnMenu | null => {
+    if (!exists(ref)) return null;
+    const plural = (n: number, one: string) => `${n} ${n === 1 ? one : `${one}s`}`;
+    const typeWord = (type: string | null, readOnly: boolean) =>
+      [type === "development" ? "Development" : type ? "Production" : "", readOnly ? "Read only" : ""].filter(Boolean).join(", ");
+    const facts = (lines: (string | false | null | undefined)[]) => {
+      const [name, ...rest] = lines;
+      return <>{name && <strong><bdi>{name}</bdi></strong>}{rest.filter(Boolean).map((l, i) => <span key={i}><bdi>{l as string}</bdi></span>)}</>;
+    };
+    const details: TableContextAction = { label: "Show details", icon: "info", onClick: () => showDetails(ref) };
+    const copy = (target: string): TableContextAction => ({ label: "Copy address", icon: "copy", disabled: !target, onClick: () => void copyToClipboard(target) });
+    const stack = (topology: string): TableContextAction[] =>
+      topology && view !== "stack" ? [{ label: "Show in Stack", icon: "diagram", onClick: () => showStack(topology) }] : [];
+    const sshOf = (id: string) => data.ssh.find((s) => s.id === id);
+    if (ref.kind === "topology") {
+      const t = data.topologies.find((x) => x.name === ref.name)!;
+      const inUse = host.activeTopology === t.name;
+      const clusterKind = savedClusterOf(membersOf(t, data.databases))?.kind ?? null;
+      return {
+        label: `Topology ${t.name}`,
+        header: facts([t.name, `Topology, ${plural(t.profile_ids.length, "database")}, ${t.ssh_ids.length} SSH`, typeWord(t.type, t.read_only), inUse && "In use"]),
+        actions: [
+          ...(inUse ? [] : [{ label: "Use topology", disabled: busy, onClick: () => host.useTopology(t.name) }]),
+          connectionsNavAction("open-topology", busy, () => actions.onOpenTopology(t.name)),
+          ...(hasClusterActions(clusterKind) ? [{ label: "Cluster actions", disabled: busy, onClick: () => actions.onClusterActions(t.name) }] : []),
+          ...stack(t.name),
+          { label: "Edit topology…", disabled: busy, onClick: () => actions.onEditTopology(t.name) },
+          { divider: true },
+          { label: "Delete topology…", danger: true, disabled: busy, onClick: () => actions.onDeleteTopology(t.name) },
+          { divider: true },
+          details,
+        ],
+      };
+    }
+    if (ref.kind === "ssh") {
+      const c = sshOf(ref.id)!;
+      const hosts = data.servers.filter((s) => s.ssh_connection_id === c.id).length;
+      return {
+        label: `SSH connection ${c.name}`,
+        header: facts([c.name, c.target, `SSH connection, ${authWord(c.auth)}`, c.topology && `Topology: ${c.topology}`, hosts > 0 && `Host of ${plural(hosts, "database")}`]),
+        actions: [
+          { label: "Edit…", disabled: busy, onClick: () => actions.onEditSsh(c.id) },
+          connectionsNavAction("open-files", busy, () => actions.onOpenFiles(c.id)),
+          ...stack(c.topology),
+          copy(c.target),
+          { divider: true },
+          { label: "Delete…", danger: true, disabled: busy, onClick: () => actions.onDeleteSsh(c.id) },
+          { divider: true },
+          details,
+        ],
+      };
+    }
+    const id = ref.kind === "server" ? ref.profile_id : ref.id;
+    const db = data.databases.find((d) => d.id === id)!;
+    const server = data.servers.find((s) => s.profile_id === id);
+    const link = server ? sshOf(server.ssh_connection_id) : undefined;
+    const inUse = host.activeProfileId === id;
+    const isServer = ref.kind === "server";
+    const linkRules = serverLinkActionRules(server, !!db);
+    return {
+      label: `${isServer ? "Server connection" : "Database connection"} ${db.name}`,
+      header: facts([
+        db.name, db.target,
+        [isServer ? "Server connection" : "Database connection", typeWord(db.type, db.read_only)].filter(Boolean).join(", "),
+        inUse && "In use",
+        db.topology && `Topology: ${db.topology}`,
+        server && `SSH: ${link?.name ?? "deleted"}`,
+      ]),
+      actions: [
+        { label: "Use", disabled: busy || inUse, hint: inUse ? "Already in use" : undefined, onClick: () => actions.onUse(id) },
+        { label: "Edit…", disabled: busy, onClick: () => actions.onEditDatabase(id) },
+        ...(isServer && link ? [{ label: "Edit SSH connection…", disabled: busy, onClick: () => actions.onEditSsh(link.id) }] : []),
+        ...(linkRules.canLinkSsh ? [{ label: "Link SSH…", disabled: busy, onClick: () => actions.onLinkSsh(id) }] : []),
+        ...(linkRules.canRemoveLink ? [{ label: "Remove link…", disabled: busy, onClick: () => actions.onRemoveLink(id) }] : []),
+        ...stack(db.topology),
+        copy(db.target),
+        ...(isServer ? [] : [{ divider: true } as const, { label: "Delete…", danger: true, disabled: busy, onClick: () => actions.onDeleteDatabase(id) }]),
+        { divider: true },
+        details,
+      ],
+    };
+  };
+  const isMenuKey = (e: ReactKeyboardEvent) => e.key === "ContextMenu" || (e.shiftKey && e.key === "F10");
+  // Right click opens at the pointer; the keyboard opens under the focused item.
+  const openMenuFrom = (e: ReactMouseEvent<HTMLElement> | ReactKeyboardEvent<HTMLElement>, ref: ConnRef, opener: HTMLElement = e.currentTarget) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!exists(ref)) return;
+    choose(ref);
+    const rect = opener.getBoundingClientRect();
+    const pointer = "clientX" in e && (e.clientX || e.clientY);
+    const cell = e.target instanceof Element ? e.target.closest("td") : null;
+    setMenuAt({ x: pointer ? (e as ReactMouseEvent).clientX : rect.left + 24, y: pointer ? (e as ReactMouseEvent).clientY : rect.bottom + 4, ref, opener, cellText: cell?.textContent || undefined });
+  };
+  // The Grid and the Stack: one handler for every tile, unit and topology header.
+  const itemAt = (target: EventTarget | null): { ref: ConnRef; el: HTMLElement } | null => {
+    const node = target instanceof Element ? target : null;
+    const el = node?.closest<HTMLElement>("[data-ckey]")
+      ?? node?.closest(".cgrid-group-head, .cstack-banner, .cstack-unit")?.querySelector<HTMLElement>("[data-ckey]");
+    const key = el?.dataset.ckey;
+    if (!el || !key) return null;
+    const cut = key.indexOf(":");
+    const kind = key.slice(0, cut), id = key.slice(cut + 1);
+    const ref: ConnRef | null = kind === "topology" ? { kind, name: id } : kind === "server" ? { kind, profile_id: id }
+      : kind === "database" || kind === "ssh" ? { kind, id } : null;
+    return ref ? { ref, el } : null;
+  };
+  const mapMenuProps = {
+    onContextMenu: (e: ReactMouseEvent<HTMLElement>) => {
+      const hit = itemAt(e.target);
+      if (hit) openMenuFrom(e, hit.ref, hit.el);
+    },
+    onKeyDown: (e: ReactKeyboardEvent<HTMLElement>) => {
+      if (!isMenuKey(e)) return;
+      const hit = itemAt(e.target);
+      if (hit && hit.el === e.target) openMenuFrom(e, hit.ref, hit.el);
+    },
+  };
+  // Table menus share the same portal as Grid, so actions are not clipped by a scroll frame.
+  const listMenuItem = (target: EventTarget | null): { ref: ConnRef; el: HTMLElement } | null => {
+    const row = target instanceof Element ? target.closest<HTMLElement>("tbody [data-row-key]") : null;
+    const id = row?.dataset.rowKey;
+    if (!row || !id || id === "active") return null;
+    const ref: ConnRef | null = row.closest('[aria-label="Server connections table"]') ? { kind: "server", profile_id: id }
+      : row.closest('[aria-label="SSH connections table"]') ? { kind: "ssh", id }
+      : row.closest('#connections-table') ? { kind: "database", id } : null;
+    return ref && exists(ref) ? { ref, el: row } : null;
+  };
+  const listMenuProps = {
+    onContextMenuCapture: (e: ReactMouseEvent<HTMLDivElement>) => {
+      const hit = listMenuItem(e.target);
+      if (hit) openMenuFrom(e, hit.ref, hit.el);
+    },
+    onKeyDownCapture: (e: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (!isMenuKey(e)) return;
+      const hit = listMenuItem(e.target);
+      if (hit && hit.el === e.target) openMenuFrom(e, hit.ref, hit.el);
+    },
+  };
+  const menu = menuAt ? menuFor(menuAt.ref) : null;
+  const listLabels: Record<ListKind, string> = { topologies: "Topologies", servers: "Servers", databases: "Databases", ssh: "SSH" };
+  const listKinds: ListKind[] = ["topologies", "servers", "databases", "ssh"];
+  const available = listKinds.filter((kind) => kind === "databases" || data[kind].length > 0);
+  const visibleList = available.includes(list) ? list : "databases";
+  const unsavedMatches = visibleList === "databases" && host.unsavedInUse && unsavedShown(scope, query, host.unsavedInUse.name, host.unsavedInUse.target);
+  const otherMatch = query.trim() && shown[visibleList].length === 0 && !unsavedMatches
+    ? listKinds.find((kind) => kind !== visibleList && shown[kind].length > 0) : undefined;
   const viewProps: ConnViewProps = {
     ...shown,
     lookup,
@@ -328,43 +530,40 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
     activeTopology: host.activeTopology,
     onSelect: choose,
     onOpen,
+    menu: menuFor,
     onAdd,
     busy,
     // A hint above the Grid and the Stack for each cluster that has a connection in the scope.
     suggestions: suggestions.filter((s) => s.profile_ids.some((id) => inScope.databases.some((d) => d.id === id))),
     onCreateTopologyFrom: actions.onCreateTopologyFrom,
-    onShowStack: (name) => {
-      const next: ConnScope = { kind: "topology", name };
-      setStored((prev) => ({ ...prev, stack: next }));
-      try { localStorage.setItem(scopeStore("stack"), JSON.stringify(next)); } catch { /* not remembered */ }
-      host.setView("stack");
-    },
+    onShowStack: showStack,
     onLinkSsh: actions.onLinkSsh,
     onUseTopology: (name) => host.useTopology(name),
     onClusterActions: (name) => host.openClusterActions(name),
   };
 
-  // ---- The inspector slot of the pane --------------------------------------
+  // ---- The inspector slot of the pane: "Show details" opens it -------------
   const inspector: InspectorContent | null = useMemo(() => {
-    if (!selected || !exists(selected)) return null;
-    const title = selected.kind === "topology" ? selected.name
-      : selected.kind === "server" ? data.databases.find((d) => d.id === selected.profile_id)?.name || selected.profile_id
-      : selected.kind === "database" ? data.databases.find((d) => d.id === selected.id)?.name || selected.id
-      : data.ssh.find((s) => s.id === selected.id)?.name || selected.id;
-    const kind = selected.kind === "topology" ? "Topology" : selected.kind === "server" ? "Server connection"
-      : selected.kind === "database" ? "Database connection" : "SSH connection";
+    const item = detailed;
+    if (!item || !exists(item)) return null;
+    const title = item.kind === "topology" ? item.name
+      : item.kind === "server" ? data.databases.find((d) => d.id === item.profile_id)?.name || item.profile_id
+      : item.kind === "database" ? data.databases.find((d) => d.id === item.id)?.name || item.id
+      : data.ssh.find((s) => s.id === item.id)?.name || item.id;
+    const kind = item.kind === "topology" ? "Topology" : item.kind === "server" ? "Server connection"
+      : item.kind === "database" ? "Database connection" : "SSH connection";
     return {
-      key: `${selected.kind}:${selected.kind === "topology" ? selected.name : selected.kind === "server" ? selected.profile_id : selected.id}`,
+      key: `${item.kind}:${item.kind === "topology" ? item.name : item.kind === "server" ? item.profile_id : item.id}`,
       title,
       meta: kind,
       body: (
         <Suspense fallback={<p role="status">Loading details…</p>}>
-          <ConnectionsInspector item={selected} data={data} suggestions={suggestions} activeProfileId={host.activeProfileId}
+          <ConnectionsInspector item={item} data={data} suggestions={suggestions} activeProfileId={host.activeProfileId}
             activeTopology={host.activeTopology} busy={busy} actions={actions} />
         </Suspense>
       ),
     };
-  }, [selected, data, suggestions, host.activeProfileId, host.activeTopology, busy, actions]);
+  }, [detailed, data, suggestions, host.activeProfileId, host.activeTopology, busy, actions]);
   useEffect(() => { setInspector(inspector); }, [inspector, setInspector]);
   useEffect(() => () => setInspector(null), [setInspector]);
 
@@ -415,8 +614,8 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
             onChange={chooseScope} />
         </label>
         <SearchField label="Search connections" value={query} onChange={setQuery} />
-        {view !== "list" && (
-          <Popover menu label="Add" className="connections-add" buttonClassName="button small primary" disabled={busy}
+        {
+          <Popover menu label="Add" className="connections-add" buttonClassName="button small" disabled={busy}
             trigger={<><Icon name="plus" size={14} /> Add</>}>
             <div className="connection-menu">
               <button role="menuitem" onClick={() => { closePopovers(); onAdd("database"); }}>Database connection…</button>
@@ -425,7 +624,7 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
               <button role="menuitem" onClick={() => { closePopovers(); onAdd("topology"); }}>Topology…</button>
             </div>
           </Popover>
-        )}
+        }
       </div>
       {scopeNote && <p role="status" className="hint" data-testid="connections-scope-note">{scopeNote}</p>}
       {view !== "list" ? (
@@ -437,25 +636,36 @@ export default function ConnectionsHub({ host }: { host: ConnectionsHost }) {
               onCreate={viewProps.onCreateTopologyFrom} />
           )}
           <Suspense fallback={<p role="status">Loading connections…</p>}>
-            {view === "grid" ? <ConnectionsGrid {...viewProps} /> : <ConnectionsStack {...viewProps} />}
+            <div className="connections-map" style={{ display: "contents" }} {...mapMenuProps}>
+              {view === "grid" ? <ConnectionsGrid {...viewProps} /> : <ConnectionsStack {...viewProps} />}
+            </div>
           </Suspense>
         </>
       ) : (
         <>
-          {host.topologiesList(listFilter)}
-          <ServerConnectionsSection {...viewProps} />
+          <Segmented<ListKind> label="Connection lists" value={visibleList} onChange={setList}
+            options={available.map((kind) => ({ value: kind, label: `${listLabels[kind]} (${inScope[kind].length})` }))} />
+          {otherMatch && <p className="hint" role="status">No matches here. <button type="button" className="text-button" onClick={() => setList(otherMatch)}>Show {listLabels[otherMatch]}</button></p>}
+          <div {...listMenuProps}>
+          {visibleList === "topologies" && host.topologiesList(listFilter)}
           {serverNote}
-          {host.databasesList(listFilter)}
-          <SshConnectionsSection {...viewProps} />
           {sshNote}
+          {visibleList === "servers" && <ServerConnectionsSection {...viewProps} />}
+          {visibleList === "databases" && host.databasesList(listFilter)}
+          {visibleList === "ssh" && <SshConnectionsSection {...viewProps} />}
+          </div>
         </>
+      )}
+      {menuAt && menu && (
+        <ContextMenu x={menuAt.x} y={menuAt.y} label={`${menu.label} actions`} header={menu.header} className="has-facts"
+          opener={menuAt.opener} actions={menuAt.cellText ? [...menu.actions, { divider: true }, { label: "Copy cell", icon: "copy", onClick: () => void copyToClipboard(menuAt.cellText!) }] : menu.actions} onClose={() => setMenuAt(null)} portal />
       )}
       {linkSheet && (
         <Suspense fallback={<p role="status">Loading…</p>}>
           <ServerLinkSheet databases={data.databases} ssh={data.ssh} servers={data.servers}
             profileId={linkSheet.profileId} sshId={linkSheet.sshId}
             onClose={() => setLinkSheet(null)}
-            onSaved={(profileId) => { setLinkSheet(null); void reload(); if (profileId) setReveal({ kind: "server", profile_id: profileId }); }} />
+            onSaved={(profileId) => { setLinkSheet(null); void reload(); if (profileId) revealItem({ kind: "server", profile_id: profileId }); }} />
         </Suspense>
       )}
       {sshSheet && (

@@ -1,4 +1,6 @@
-// Home's saved connections view.
+// Saved connections (the API calls them profiles) and the active connection
+// that the Query editor and Server use. The UI says "connection"; requests
+// keep the `profiles/*` endpoints and `profile_id`.
 import { namedProductLabel } from "./serverIdentity";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, clientMissingCode, profileGroups, type Connection, type ConnectionType, type DuckDBFacet, type GroupSaveResult, type Profile, type SecretStore } from "./api";
@@ -11,14 +13,12 @@ import { Icon } from "./components";
 import { ConnectionsRemoteContext, TypeDot, SafetyTags, connectionFields, connectionTarget, defaultConnectionName, isSystemDatabase, passwordStatus, endpoint, sameEndpoint, splitHost, sshFields, sshProblem, storedIn, groupTag, lastUsed, type ActiveConnection, type ConnectionsRemoteContextValue } from "./Connections";
 
 const GroupEditorSheet = lazy(() => import("./GroupEditorSheet").then(module => ({ default: module.GroupEditorSheet })));
-
 // Readiness (the per-server facts strip and its checks) is most of its own
 // module; the strip rides with the first screen the way the editor chunk
 // does (preload beside the first render), and Check/test runs import it on
 // demand. lazyComponent keeps a mounted strip from remounting when the chunk
 // lands (lazy.tsx).
 const ReadinessFacts = lazyComponent(() => import("./readiness").then((m) => m.ReadinessFacts));
-
 void ReadinessFacts.preload().catch(() => {});
 import { connectionKey, hostHasSpace, trimPasted, trimPastedEnd } from "./binding";
 import { ActionButton, ActionStatus, Checkbox, ConfirmSheet, DataTable, InspectorContext, Popover, closePopovers,
@@ -30,23 +30,16 @@ import { defaultConnection, relativeTime, type SessionConnection } from "./sessi
 // reads, selection and sheets) load beside the first render, like the
 // readiness strip.
 const loadHub = () => import("./ConnectionsHub");
-
 const ConnectionsHub = lazy(loadHub);
-
 void loadHub().catch(() => {});
-
 const VIEW_KEY = "myflames.connections.view";
-
 const ImportConnections = lazy(() => import("./ImportConnections").then(module => ({ default: module.ImportConnections })));
-
 // The form's fields below the first ones and its SSH and Remote management
 // sections live in their own chunk, loaded beside the first render. The form
 // body mounts once it is here, so every field is present together (no field
 // appears a tick after the form opens).
 type FormSections = typeof import("./ConnectionFormSections");
-
 let formSections: FormSections | null = null;
-
 // A failed chunk read is cached for the window, so each retry reads a
 // cache-busted copy of the same module (as the Import and Update dialogs do).
 const retryFormSections: (() => Promise<FormSections>)[] = (() => {
@@ -60,13 +53,10 @@ const retryFormSections: (() => Promise<FormSections>)[] = (() => {
     return []; // a bundler without import.meta.glob (the static render test): retry with the plain import
   }
 })();
-
 let formFailures = 0;
-
 const loadFormSections = (): Promise<FormSections> =>
   (formFailures === 0 || retryFormSections.length === 0 ? import("./ConnectionFormSections") : retryFormSections[Math.min(formFailures, retryFormSections.length) - 1]())
     .then((m) => (formSections = m), (error) => { formFailures += 1; throw error; });
-
 void loadFormSections().catch(() => {});
 
 /** connection/test: the version, the product named in @@version_comment, and the bounded database list. */
@@ -85,18 +75,15 @@ type ConnectionTestResult = {
   /** "Through SSH host bastion" for a test that went through an SSH tunnel. */
   through_ssh?: string;
 };
-
 /** "8.4.11", "11.8.9-MariaDB-log" (they name themselves), "Percona Server 8.4.11-11". */
 function testedServer(r: ConnectionTestResult) {
   return namedProductLabel(r.version, r.server_base, r.product)
     || (r.flavor === "percona" && r.product ? `${r.product} ${r.version}` : r.version);
 }
-
 /** "DuckDB 2.0.1" (or "DuckDB") when the server runs DuckDB, else null. */
 function duckdbChipText(r: ConnectionTestResult) {
   return r.duckdb?.enabled === true ? (r.duckdb.duckdb_version ? `DuckDB ${r.duckdb.duckdb_version}` : "DuckDB") : null;
 }
-
 /** "Connected · 8.4.11", with " · Through SSH host bastion" through SSH. */
 function testedText(r: ConnectionTestResult) {
   return `Connected · ${testedServer(r)}${r.through_ssh ? ` · ${r.through_ssh}` : ""}`;
@@ -111,13 +98,11 @@ function tidy(c: Connection): Connection {
   return { ...rest, host: trimPasted(c.host || ""), database: trimPastedEnd(c.database || ""), ssl_ca: trimPasted(c.ssl_ca || ""),
     ...(group !== undefined ? { group } : {}), ...sshFields(c), ...(user ? { ssh_user: user } : {}), ...(port ? { ssh_port: port } : {}) };
 }
-
 const blank = (): Connection => ({ ...defaultConnection, password: "", type: "production", group: "" });
 
 /** A row's Test result, for the connection identity it tested (binding.ts
  * connectionKey) and the request that produced it. */
 type ConnectionRow = { key: string; fields: SessionConnection; profile?: Profile };
-
 type RowTest = { identity: string; seq: number } & ({ state: "testing" } | { state: "ok" | "failed"; text: string; /** DuckDB chip text for a server that runs DuckDB. */ duckdb?: string; /** The refusal code when the test was refused for a client problem ("client-missing" or "client-auth-plugin"). */ missing?: string });
 
 /**
@@ -142,6 +127,8 @@ export function Connections({
   activeGroup = null,
   loading = false,
   loadError = "",
+  focusRequest = 0,
+  onFocusHandled,
   addRequest = 0,
   onAddHandled,
   editRequest = null,
@@ -176,6 +163,8 @@ export function Connections({
   activeGroup?: { name: string; count: number } | null;
   /** Above zero: New connection… was chosen elsewhere (picker, palette); open
    * the Add connection form, then call onAddHandled so it opens only once. */
+  focusRequest?: number;
+  onFocusHandled?: () => void;
   addRequest?: number;
   onAddHandled?: () => void;
   /** Open a saved (or active) connection form at a section (e.g. Remote management). */
@@ -277,12 +266,20 @@ export function Connections({
   const [view, setViewState] = useState<ConnView>(() => { try { const v = localStorage.getItem(VIEW_KEY); return v === "list" || v === "stack" ? v : "grid"; } catch { return "grid"; } });
   const setView = (v: ConnView) => { setViewState(v); try { localStorage.setItem(VIEW_KEY, v); } catch { /* not remembered */ } };
   const [hubInspector, setHubInspector] = useState<InspectorContent | null>(null);
-  const hubApi = useRef<{ reload(): void; clear(): void; select(ref: ConnRef): void; reveal(ref: ConnRef): void } | null>(null);
+  const hubApi = useRef<{ reload(): void; clear(): void; select(ref: ConnRef): void; reveal(ref: ConnRef): void; details(ref: ConnRef): void } | null>(null);
   const registerHub = useCallback((api: typeof hubApi.current) => { hubApi.current = api; }, []);
   const [sheet, setSheet] = useState(() => typeof window !== "undefined" && window.innerWidth < 1040);
   const [phone, setPhone] = useState(() => typeof window !== "undefined" && window.innerWidth <= 650);
   const [inspectorWidth, setInspectorWidth] = useState(340);
-  const tableRef = useRef<HTMLDivElement>(null);
+  const tableRef = useRef<HTMLDivElement | null>(null);
+  // A ref callback also runs when the nested lazy List finally mounts.
+  function focusConnectionsTable(node: HTMLDivElement | null) {
+    tableRef.current = node;
+    if (!node || !focusRequest) return;
+    node.scrollIntoView({ block: "nearest" });
+    node.focus({ preventScroll: true });
+    onFocusHandled?.();
+  }
   const addButtonRef = useRef<HTMLButtonElement>(null);
   // The Database connections area's Add button (the List view's; deleting from the table happens there).
   // List has its own Add connection; Grid and Stack have the empty screen's
@@ -1128,9 +1125,9 @@ export function Connections({
           {editingId === null && !!selectedRows.length && <button className="button" disabled={deleting || saving} onClick={() => askDelete(selectedRows)}>Delete ({selectedRows.length})</button>}
           <button ref={addButtonRef} type="button" className="button small primary" disabled={deleting || saving} onClick={() => openForm()}><Icon name="plus" size={14} /> Add connection</button>
         </div>
-        <div ref={tableRef} id="connections-table" tabIndex={-1} aria-label="Connections table" data-compact={phone || editingId !== null || !!hubInspector || undefined} onClick={e => {
-          // A plain click on a saved connection's row shows it in the inspector (side panel only, never
-          // the narrow sheet); Shift and Cmd/Ctrl select several rows, and keys keep their meaning (Enter uses).
+        <div ref={focusConnectionsTable} id="connections-table" tabIndex={-1} aria-label="Connections table" data-compact={phone || editingId !== null || !!hubInspector || undefined} onClick={e => {
+          // A plain click on a saved connection's row selects it (the side panel opens only from Show details);
+          // Shift and Cmd/Ctrl select several rows, and keys keep their meaning (Enter uses).
           const el = e.target as HTMLElement, row = el.closest<HTMLElement>("tbody [data-row-key]");
           if (row && !sheet && !e.shiftKey && !e.metaKey && !e.ctrlKey && row.dataset.rowKey !== "active" && !el.closest("button, label, input, select, a, [role=menu]")) hubApi.current?.select({ kind: "database", id: row.dataset.rowKey! });
         }} onKeyDown={e => {
@@ -1146,6 +1143,8 @@ export function Connections({
         }}>
           <DataTable label="Connections" defaultSort={{ key: "name", dir: "asc" }} columns={columns} rows={visibleRows} rowKey={row => row.key}
             selection={{ key: cursor, select: key => setCursor(key) }} multiSelection={{ keys: selected, select: setSelected }} onActivate={activate}
+            rowContextMenu={row => (row.profile && f?.menu({ kind: "database", id: row.key })?.actions) || []}
+            rowContextMenuHeader={f ? row => (row.profile ? f.menu({ kind: "database", id: row.key })?.header : undefined) : undefined}
             rowClass={row => `connection-row${(row.profile?.id === active.id || row.key === "active") ? " is-active" : ""}`}
             rowAttrs={row => ({ "aria-label": `${row.fields.name || connectionTarget(row.fields)}${row.profile?.group ? `, topology ${row.profile.group}` : ""}${row.profile?.id === active.id || row.key === "active" ? ", in use" : ""}` })}
             rowAction={rowMenu} compact={sheet || editingId !== null || !!hubInspector} detailColumns={phone || editingId !== null || !!hubInspector ? ["type", "endpoint", "schema", "server", "password", "last-used"] : ["schema", "server", "password", "last-used"]}
@@ -1235,15 +1234,15 @@ export function Connections({
     <ConnectionsRemoteContext.Provider value={remoteContextValue}>
     <InspectorContext.Provider value={{ open: editingId !== null || !!hubInspector, setOpen: value => {
       if (!value) { if (editingId !== null) closeForm(); else hubApi.current?.clear(); }
-      else if (hubApi.current) { if (profiles.some(p => p.id === cursor)) hubApi.current.select({ kind: "database", id: cursor }); }
+      else if (hubApi.current) { if (profiles.some(p => p.id === cursor)) hubApi.current.details({ kind: "database", id: cursor }); }
       else openForm(rows.find(row => row.key === cursor)?.profile, rows.find(row => row.key === cursor)?.fields);
     }, sheet, width: inspectorWidth, setWidth: setInspectorWidth }}>
       <ViewLayout id="connections" title="Connections" className="home-pane connections"
         // The edit form is a full view with Back; a selected item is a side panel beside the Grid, the Stack or the lists.
         detailBackLabel={editingId === null ? "" : undefined}
-        info={<p>Double click or press Enter to use a connection. Select rows to delete them together. Last used covers this window only.</p>}
+        info={<p>Double click or press Enter to use a connection. Right click for its actions and details. Select rows to delete them together. Last used covers this window only.</p>}
         controls={<span className="connections-header-actions"><Segmented<ConnView> label="Connections view" className="connections-view-switch" value={view} onChange={setView}
-          options={[{ value: "grid", label: "Grid", title: "Every topology as a group of tiles" }, { value: "stack", label: "Stack", title: "One topology by role: routers, primary, secondaries and their hosts" }, { value: "list", label: "List", title: "Four lists: topologies, server, database and SSH connections" }]} /><Popover menu label="Connections menu" buttonClassName="icon-button" trigger={<Icon name="more" />}>
+          options={[{ value: "grid", label: "Grid", title: "Every topology as a group of tiles" }, { value: "stack", label: "Stack", title: "One topology by role: routers, primary, secondaries and their hosts" }, { value: "list", label: "List", title: "One list at a time" }]} /><Popover menu label="Connections menu" buttonClassName="icon-button" trigger={<Icon name="more" />}>
           <div className="connection-menu"><button role="menuitem" onClick={() => { closePopovers(); setImportingConnections(true); }}>
             Import from MySQL Workbench or DBeaver…
           </button></div>
@@ -1314,3 +1313,4 @@ export function Connections({
     </ConnectionsRemoteContext.Provider>
   );
 }
+
