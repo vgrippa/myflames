@@ -11492,6 +11492,12 @@ database scopes without grants. Each scope has a stable opaque `id`, `label`,
 remain display-only. Standalone GRANT OPTION remains separate from normal
 catalog checkboxes. Existing grants remain visible even when metadata listing
 cannot see their objects.
+The Users and roles account table opens a row menu by right-click, Shift+F10,
+or the ContextMenu key. It offers the loaded account's Lock/Unlock, Expire
+password, Set password, Rename, or Drop action through the same privilege,
+system-account, pending-change and review gates as the inspector. Unloaded
+details show those actions disabled with a reason. Copy account is always
+available, while Copy grants requires the account details to be read.
 
 `POST /api/accounts/scope-objects {connection, database}` returns `database`,
 `tables`, `procedures`, `functions`, `truncated`, and `warnings`. Name objects

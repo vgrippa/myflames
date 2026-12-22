@@ -133,7 +133,11 @@ function AccountsListView({ connection, disabled = false, onBack, selection, rep
 
   useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; const r = reviewRef.current; if (r && !operation.current) void declineAccountGroups(r.via.connection, r.groups); };
+    return () => {
+      mounted.current = false;
+      const r = reviewRef.current;
+      if (r && !operation.current) void declineAccountGroups(r.via.connection, r.groups);
+    };
   }, []);
   useEffect(() => { setForm(null); setError(""); }, [reads.key]);
   useEffect(() => { setPending([]); setNextSelection(null); }, [reads.key]);
@@ -274,8 +278,10 @@ function AccountsListView({ connection, disabled = false, onBack, selection, rep
   const rows = (report?.accounts || []).filter(a => accountLabel(a).toLocaleLowerCase().includes(search.toLocaleLowerCase()));
   const roles = report ? report.accounts.filter(a => isRole(a, report)).length : 0;
   let inspector: InspectorContent | null = null;
+  const accountActionBlocked = blocked || (busy || review ? "Finish the current review first." : "") ||
+    (pending.length ? "Review or discard pending changes first." : "");
   if (selected) inspector = { key: selection.key, title: accountLabel(selected), meta: currentDetail ? engineLabel({ engine: currentDetail.engine, server_version: currentDetail.version }) : undefined,
-    actions: currentDetail ? <AccountActions detail={currentDetail} blocked={blocked || (busy || review ? "Finish the current review first." : "") || (pending.length ? "Review or discard pending changes first." : "")}
+    actions: currentDetail ? <AccountActions detail={currentDetail} blocked={accountActionBlocked}
       onPrepare={prepare} onForm={setForm} /> : undefined,
     body: currentDetail ? <AccountInspector key={`${reads.key}:${selection.key}:${currentDetail.fingerprint}:${editorRevision}`} detail={currentDetail} connection={connection} report={report!}
       blocked={blocked || (busy || review ? "Finish the current review first." : "")} pending={pending} onPending={setPending} onPrepare={prepare} /> :
@@ -313,7 +319,43 @@ function AccountsListView({ connection, disabled = false, onBack, selection, rep
       <SummaryLine tone={metadataUnreadable ? "unknown" : report.complete ? undefined : "watch"} toneLabel={metadataUnreadable ? "Not judged" : undefined} notes={report.warnings}>
         {metadataUnreadable ? report.warnings[0] || "Account metadata could not be read." : `${report.complete ? "Accounts read" : "Partial list"} · ${(report.accounts.length - roles).toLocaleString()} ${report.accounts.length - roles === 1 ? "user" : "users"} · ${roles.toLocaleString()} ${roles === 1 ? "role" : "roles"}`}
       </SummaryLine>
-      <DataTable id="accounts.list" label="Users and roles" columns={shownColumns} rows={rows} rowKey={accountKey} selection={{ key: selection.key, select: selectAccount }} empty="No matching accounts." />
+      <DataTable id="accounts.list" label="Users and roles" columns={shownColumns} rows={rows} rowKey={accountKey} selection={{ key: selection.key, select: selectAccount }}
+        contextMenuSelects={false}
+        rowContextMenu={(row, { copy, close }) => {
+            const detailForRow = currentDetail && accountKey(currentDetail) === accountKey(row) ? currentDetail : null;
+            const rowIsRole = report ? isRole(row, report) : !!row.role;
+            const rowLabel = accountLabel({ ...row, role: rowIsRole });
+            const keys = detailForRow ? accountActionKeys(detailForRow, privileges?.report?.account) : rowIsRole
+              ? ["drop_role"] : ["lock_account", "expire_password", "set_password", "rename_user", "drop_user"];
+            const gated = keys.map(key => {
+              if (!detailForRow) {
+                const label = key === "lock_account" ? row.locked ? "Unlock" : "Lock" : key === "expire_password" ? "Expire password" :
+                  key === "set_password" ? "Set password…" : key === "rename_user" ? "Rename…" : `Drop ${rowIsRole ? "role" : "user"}…`;
+                return { label, danger: key === "drop_user" || key === "drop_role", disabled: true,
+                  hint: accountActionBlocked || "Select the account to load its details.", onClick: close };
+              }
+              const action = key === "lock_account" || key === "unlock_account" ? (detailForRow.attributes.locked ? "unlock_account" : "lock_account") : key;
+              const gate = privilegeResult(privileges?.report?.actions[action], privileges?.report?.account);
+              const why = accountActionBlocked || (detailForRow.system || SYSTEM_ACCOUNTS.has(detailForRow.name) ? "System accounts are read-only." : "") ||
+                (detailForRow.role && detailForRow.engine === "mariadb" && detailForRow.name === "PUBLIC" && key === "drop_role" ? "PUBLIC cannot be dropped." : "") || gate.disabledReason;
+              const label = key === "lock_account" ? (detailForRow.attributes.locked ? "Unlock" : "Lock") : key === "unlock_account" ? "Unlock" :
+                key === "expire_password" ? "Expire password" : key === "set_own_password" || key === "set_password" ? "Set password…" : key === "rename_user" ? "Rename…" : `Drop ${detailForRow.role ? "role" : "user"}…`;
+              return { label, danger: key === "drop_user" || key === "drop_role", disabled: !!why, hint: why || undefined,
+                onClick: () => { close(); if (why) return; if (key === "set_password" || key === "set_own_password") setForm({ target: detailForRow, operation: "password" });
+                  else if (key === "rename_user") setForm({ target: detailForRow, operation: "rename" });
+                  else void prepare(detailForRow, [{ operation: key === "lock_account" ? "lock" : key === "unlock_account" ? "unlock" : key === "expire_password" ? "expire" : "drop" }]); } };
+            });
+            return [...gated, ...(gated.length ? [{ divider: true as const }] : []),
+              { label: "Copy account", onClick: () => { void copy(rowLabel, "Account copied."); close(); } },
+              { label: "Copy grants", disabled: !detailForRow, hint: detailForRow ? undefined : "Read this account's details first.",
+                onClick: () => { if (detailForRow) void copy(detailForRow.grants.join(";\n"), "Grants copied."); close(); } }];
+          }}
+          rowContextMenuHeader={row => {
+            const rowIsRole = report ? isRole(row, report) : !!row.role;
+            const rowLabel = accountLabel({ ...row, role: rowIsRole });
+            return <><span>Account {rowLabel}</span><span>Type {metadataUnreadable ? "unknown" : rowIsRole ? "Role" : "User"}</span></>;
+          }}
+          empty="No matching accounts." />
     </>}
     {nextSelection && <ConfirmSheet className="account-selection-review"
       band={<ConnectionTypeBand connection={connection} />}
@@ -339,6 +381,12 @@ function AccountsListView({ connection, disabled = false, onBack, selection, rep
     {review && !reviewLeft && <ReviewSheet review={review} busy={!!busy} blocked={reads.key !== review.via.key ? "The connection changed. Cancel and review again on the connection in use." : blocked}
       error={error} onCancel={cancelReview} onApply={apply} onRemove={removeGroup} onLeave={() => setReviewLeft(true)} />}
   </ViewLayout>;
+}
+
+function accountActionKeys(detail: AccountDetail, ownAccount: string | undefined) {
+  const own = ownAccount === accountLabel(detail);
+  return detail.role ? ["drop_role"] : [detail.attributes.locked ? "unlock_account" : "lock_account", "expire_password",
+    own ? "set_own_password" : "set_password", "rename_user", "drop_user"];
 }
 
 function AccountActions({ detail, blocked, onPrepare, onForm }: {
