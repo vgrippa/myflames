@@ -639,6 +639,10 @@ try {
   await h.select(row(""));
   assert.equal(await actionDisabled("Skip this transaction"), true);
   assert.equal(await actionDisabled("Skip until stopped"), true);
+  await page.click(`${row("")} td[data-col=name]`, { button: "right" });
+  await page.waitForSelector('.context-menu[role=menu]');
+  assert.match(await page.$eval('.context-menu [role=menuitem]', (e) => e.getAttribute('title') || e.textContent), /Refresh to use the connection in use/);
+  await page.keyboard.press("Escape");
   assert.equal(await page.$('.main-nav button[data-place="replication"] .count-badge, .main-nav button[data-place="replication"] .status-dot'), null, "no badge from another connection");
 
   // Server's Refresh all reads replication once and the Replication place
@@ -1239,6 +1243,252 @@ try {
   await page.keyboard.press("Escape");
   await closedSheet();
   await settle(DECLINED, declines + 1);
+
+  // Channels table row context menu: right click, Shift+F10, Escape focus return,
+  // healthy & blocked skip items, Skip this transaction… sheet parity, and Copy.
+  const ctx = ".context-menu[role=menu]";
+  const ctxItems = () => page.$$eval(`${ctx} [role=menuitem]`, (els) => els.map((e) => ({
+    label: (e.querySelector(".context-menu-text > span") || [...e.children].find((c) => !c.matches(".context-menu-icon, .context-menu-shortcut")))?.textContent?.trim(),
+    off: e.getAttribute("aria-disabled") === "true" || e.disabled,
+    nativeDisabled: e.disabled,
+    danger: e.classList.contains("is-danger"),
+    hint: e.querySelector(".context-menu-hint")?.textContent?.trim() || "",
+  })));
+  const ctxDividers = () => page.$$eval(`${ctx} [role=separator]`, (els) => els.length);
+  const ctxHeaderFacts = () => page.$eval(`${ctx}.has-facts .context-menu-header`, (e) => {
+    const kids = [...e.children];
+    return {
+      lines: kids.map((c) => c.textContent.trim()),
+      stacked: kids.length === 3 && kids[0].offsetTop < kids[1].offsetTop && kids[1].offsetTop < kids[2].offsetTop,
+    };
+  });
+  const clickCtxItem = async (label) => {
+    const items = await page.$$(`${ctx} [role=menuitem]`);
+    for (const item of items) {
+      const name = await item.evaluate((e) => (e.querySelector(".context-menu-text > span") ||
+        [...e.children].find((c) => !c.matches(".context-menu-icon, .context-menu-shortcut")))?.textContent?.trim());
+      if (name === label) return item.click();
+    }
+    throw new Error(`No menu item ${label}`);
+  };
+
+  // 1a. Default failing channel (empty channel name renders as (default) in header facts).
+  state.fallback = { status: 200, body: error };
+  await h.refresh();
+  await channelsTab();
+  await waitRow("");
+  await h.idle(view);
+  await page.click(`${row("")} td[data-col=name]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".context-menu"));
+
+  // 1b. Named failing channel and healthy channel together (multi fixture).
+  state.fallback = { status: 200, body: multi };
+  await h.refresh();
+  await channelsTab();
+  await waitRow("ch80");
+  await h.idle(view);
+
+  await page.click(`${row("ch80")} td[data-col=name]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  const expectedFailingItems = [
+    { label: "Skip this transaction…", off: false, nativeDisabled: false, danger: true, hint: "" },
+    { label: "Skip until stopped…", off: false, nativeDisabled: false, danger: true, hint: "" },
+    { label: "Copy GTID or position", off: false, nativeDisabled: false, danger: false, hint: "" },
+    { label: "Copy last error", off: false, nativeDisabled: false, danger: false, hint: "" },
+    { label: "Copy channel name", off: false, nativeDisabled: false, danger: false, hint: "" },
+    { label: "Copy cell", off: false, nativeDisabled: false, danger: false, hint: "" },
+  ];
+  assert.deepEqual(await ctxItems(), expectedFailingItems);
+  assert.deepEqual(await page.$$eval(`${ctx} .context-menu-icon`, (els) => els.map((e) => e.textContent.trim()).filter(Boolean)), [], "icons never render literal names");
+  assert.equal(await ctxDividers(), 2);
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".context-menu"));
+
+  // 2. Shift+F10 on a focused row opens the same menu; Escape closes and returns focus.
+  for (let attempt = 0; attempt < 20; attempt++) {
+    await page.focus(row("ch80"));
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    if (await page.$eval(row("ch80"), (e) => document.activeElement === e)) break;
+  }
+  assert.equal(await page.$eval(row("ch80"), (e) => document.activeElement === e), true, "row ch80 keeps focus");
+  await page.keyboard.down("Shift");
+  await page.keyboard.press("F10");
+  await page.keyboard.up("Shift");
+  await page.waitForSelector(ctx);
+  assert.deepEqual(await ctxItems(), expectedFailingItems);
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".context-menu"));
+  await page.waitForFunction((s) => document.activeElement?.matches(s), {}, row("ch80"));
+
+  // 3a. Healthy channel: both skip items disabled with the unavailability reason; Copy last error disabled.
+  await page.click(`${row("")} td[data-col=name]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  const healthyMenu = await ctxItems();
+  assert.deepEqual(healthyMenu.slice(0, 2), [
+    { label: "Skip this transaction…", off: true, nativeDisabled: false, danger: true, hint: "Nothing to skip: the applier reports no error." },
+    { label: "Skip until stopped…", off: true, nativeDisabled: false, danger: true, hint: "Nothing to skip: the applier reports no error." },
+  ]);
+  assert.deepEqual(healthyMenu.find((i) => i.label === "Copy last error"),
+    { label: "Copy last error", off: true, nativeDisabled: false, danger: false, hint: "No error reported for this channel." });
+  const readsBeforeDisabledClick = state.seen.length;
+  await clickCtxItem("Skip this transaction…");
+  await pause(100);
+  assert.ok(await page.$(ctx), "disabled menu item keeps the menu open");
+  assert.equal(await page.$(sheet), null, "disabled menu item opens no sheet");
+  assert.equal(state.seen.length, readsBeforeDisabledClick, "disabled menu item sends no read");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".context-menu"));
+
+  // 3b. Blocked failing channel: both skip items share the inspector buttons' gate reason.
+  await h.setPrivileges({ skip_gtid: privilegeAnswer("denied", "REPLICATION_SLAVE_ADMIN") });
+  await h.select(row("ch80"));
+  await page.waitForFunction(() => {
+    const btns = [...document.querySelectorAll('.view-inspector [data-privilege-action="skip_gtid"]')];
+    return btns.length === 2 && btns.every((b) => b.dataset.privilegeState === "denied");
+  });
+  const inspectorGateReasons = await page.$$eval('.view-inspector [data-privilege-action="skip_gtid"]',
+    (els) => els.map((e) => e.getAttribute("data-why-reason") || e.title || ""));
+  await page.click(`${row("ch80")} td[data-col=name]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  const blockedMenu = await ctxItems();
+  assert.deepEqual(blockedMenu.slice(0, 2).map((i) => [i.off, i.nativeDisabled, i.hint]), [
+    [true, false, inspectorGateReasons[0]],
+    [true, false, inspectorGateReasons[1]],
+  ]);
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".context-menu"));
+
+  // 4. Skip this transaction… from the menu opens the same ConfirmSheet as the inspector button;
+  // Cancel sends nothing and records declined.
+  await h.setPrivileges({ skip_gtid: privilegeAnswer("allowed") });
+  await page.waitForFunction(() => {
+    const btns = [...document.querySelectorAll('.view-inspector [data-privilege-action="skip_gtid"]')];
+    return btns.length === 2 && btns.every((b) => b.dataset.privilegeState === "allowed");
+  });
+  declines = calls(DECLINED).length;
+  await openSheet("Skip this transaction");
+  const buttonSheetTitle = await text(`${sheet} h2`);
+  const buttonSheetSql = await text(`${sheet} .ops-commands code`);
+  await page.click(cancelButton);
+  await closedSheet();
+  await settle(DECLINED, declines + 1);
+
+  const readsBeforeMenuSkip = state.seen.length;
+  const skipsBeforeMenuSkip = calls(SKIP).length;
+  declines = calls(DECLINED).length;
+  await page.click(`${row("ch80")} td[data-col=name]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  await clickCtxItem("Skip this transaction…");
+  await page.waitForSelector(sheet);
+  assert.equal(state.seen.length, readsBeforeMenuSkip + 1, "menu Skip reads the failure again before opening ConfirmSheet");
+  assert.equal(await text(`${sheet} h2`), buttonSheetTitle);
+  assert.equal(await text(`${sheet} .ops-commands code`), buttonSheetSql);
+  assert.equal(await page.evaluate(() => document.activeElement?.textContent), "Cancel");
+  await page.click(cancelButton);
+  await closedSheet();
+  await settle(DECLINED, declines + 1);
+  assert.equal(calls(SKIP).length, skipsBeforeMenuSkip, "Canceling menu Skip sends nothing");
+  await page.waitForFunction((s) => document.activeElement?.matches(s), {}, row("ch80"));
+  await h.setPrivileges({});
+
+  // 5. Copy last error and Copy GTID or position copy the expected values.
+  await page.evaluate(() => {
+    window.__replicationCopied = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: async (value) => { window.__replicationCopied.push(value); } },
+    });
+  });
+  await page.click(`${row("ch80")} td[data-col=name]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  await clickCtxItem("Copy last error");
+  await page.waitForFunction(() => !document.querySelector(".context-menu") && window.__replicationCopied.length === 1);
+  assert.equal(await page.evaluate(() => window.__replicationCopied[0]), "1062: Duplicate entry '60' for key 't.PRIMARY'");
+
+  await page.click(`${row("ch80")} td[data-col=name]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  await clickCtxItem("Copy GTID or position");
+  await page.waitForFunction(() => !document.querySelector(".context-menu") && window.__replicationCopied.length === 2);
+  assert.equal(await page.evaluate(() => window.__replicationCopied[1]), "72de0ef8-c8b1-11f1-9ec5-5695642bff44:15");
+
+  await page.click(`${row("")} td[data-col=name]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  await clickCtxItem("Copy GTID or position");
+  await page.waitForFunction(() => !document.querySelector(".context-menu") && window.__replicationCopied.length === 3);
+  assert.equal(await page.evaluate(() => window.__replicationCopied[2]), "binlog.000003:3720");
+
+  await page.click(`${row("ch80")} td[data-col=name]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  await clickCtxItem("Copy channel name");
+  await page.waitForFunction(() => !document.querySelector(".context-menu") && window.__replicationCopied.length === 4);
+  assert.equal(await page.evaluate(() => window.__replicationCopied[3]), "ch80");
+
+  await page.click(`${row("")} td[data-col=name]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  await clickCtxItem("Copy channel name");
+  await page.waitForFunction(() => window.__replicationCopied.length === 5);
+  assert.equal(await page.evaluate(() => window.__replicationCopied[4]), "(default)");
+
+  // The menu and inspector use the same checking reason while the fresh read is in flight.
+  await h.select(row("ch80"));
+  let releaseChecking;
+  const checkingWait = new Promise((resolve) => { releaseChecking = resolve; });
+  state.queue.push({ status: 200, body: multi, wait: checkingWait });
+  await page.evaluate(() => [...document.querySelectorAll('.view-inspector button')].find((b) => b.textContent.includes('Skip this transaction'))?.click());
+  await page.waitForFunction(() => [...document.querySelectorAll('.view-inspector button')].some((b) => b.textContent.includes('Checking…')));
+  const checkingReasons = await page.$$eval('.view-inspector [data-privilege-action="skip_gtid"]', (els) => els.map((e) => e.title));
+  await page.$eval(`${row("ch80")} td[data-col=name]`, (cell) => cell.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, button: 2, clientX: 200, clientY: 200 })));
+  await page.waitForSelector(ctx);
+  assert.deepEqual((await ctxItems()).slice(0, 2).map((i) => [i.off, i.hint]), checkingReasons.map((reason) => [true, reason]));
+  assert.deepEqual(checkingReasons, Array(2).fill("Checking the failed transaction…"));
+  await page.keyboard.press("Escape");
+  await tab("Recovery");
+  assert.equal(await page.$eval(`${row("ch80")} [data-privilege-action="skip_gtid"]`, (e) => e.title), "Checking the failed transaction…");
+  assert.equal(await page.$eval(`${row("ch80")} [data-privilege-action="skip_gtid"]`, (e) => e.getAttribute("aria-disabled")), "true");
+  releaseChecking();
+  await page.waitForSelector(sheet);
+  await page.click(cancelButton);
+  await closedSheet();
+  await channelsTab();
+
+  // Group Replication stays blocked even when a report carries an available plan.
+  const group = structuredClone(multi);
+  group.channels[1] = { ...group.channels[1], kind: "group_replication" };
+  state.fallback = { status: 200, body: group };
+  await h.refresh();
+  await waitRow("ch80");
+  await h.idle(view);
+  await page.click(`${row("ch80")} td[data-col=name]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  assert.deepEqual((await ctxItems()).slice(0, 2).map((i) => [i.off, i.hint]),
+    Array(2).fill([true, "Group Replication channels are not judged and cannot be skipped here."]));
+  await page.keyboard.press("Escape");
+
+  const noPosition = structuredClone(multi);
+  noPosition.channels[1].failing_gtid = null;
+  noPosition.channels[1].position = {};
+  state.fallback = { status: 200, body: noPosition };
+  await h.refresh();
+  await waitRow("ch80");
+  await h.idle(view);
+  await page.click(`${row("ch80")} td[data-col=name]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  assert.deepEqual((await ctxItems()).find((i) => i.label === "Copy GTID or position"),
+    { label: "Copy GTID or position", off: true, nativeDisabled: false, danger: false, hint: "No GTID or position reported." });
+  await page.keyboard.press("Escape");
+
+  state.fallback = { status: 200, body: maria };
+  await h.refresh();
+  await waitRow("src1");
+  await h.idle(view);
+  await page.click(`${row("src1")} td[data-col=name]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  assert.equal((await ctxHeaderFacts()).lines[0], "Connection src1");
+  await clickCtxItem("Copy connection name");
+  await page.waitForFunction(() => window.__replicationCopied.length === 6);
+  assert.equal(await page.evaluate(() => window.__replicationCopied[5]), "src1");
 
   assert.deepEqual(h.errors, []);
   console.log("replication: ok");
