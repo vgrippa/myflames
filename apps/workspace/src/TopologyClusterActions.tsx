@@ -22,6 +22,7 @@ import {
 } from "./connectionsModel";
 import { roleOf, sortRoled, topologyReadiness } from "./connectionsRoles";
 import { EmptyState, InspectorSection, ToolbarButton } from "./kit";
+import { relativeTime } from "./session";
 import type { TopologyActionRunner } from "./topologyActions";
 import type { MapMemberNode, TopologyMap } from "./topologyApi";
 
@@ -71,13 +72,16 @@ export type ClusterMembership = {
    * same server. Cluster actions skip them, as the backend does
    * (remote_cluster_actions R3). */
   others: Map<string, string>;
-  /** Not known either way yet (never read, or its read failed): no node
-   * actions, and the whole-cluster commands wait for a read that tells. */
+  /** Not confirmed: whole-cluster commands wait for a read. Galera members
+   * without contrary evidence can still review individual recovery. */
   unread: Map<string, string>;
+  /** Presumed Galera nodes keep individual recovery, but still block whole-cluster actions. */
+  presumed: Set<string>;
+  unreachable: Set<string>;
 };
 
 export function clusterMembership(
-  data: ConnectionsData, name: string, fallbackKind: ClusterKind | null, map: TopologyMap | null,
+  data: ConnectionsData, name: string, fallbackKind: ClusterKind | null, map: TopologyMap | null, unavailable: ReadonlySet<string> = new Set(),
 ): ClusterMembership | null {
   const topology = data.topologies.find((t) => t.name === name);
   if (!topology) return null;
@@ -114,16 +118,35 @@ export function clusterMembership(
   const nodes: ConnDatabase[] = [];
   const others = new Map<string, string>();
   const unread = new Map<string, string>();
+  const presumed = new Set<string>();
+  const unreachable = new Set<string>();
+  const linked = new Set(data.servers.filter((server) =>
+    (server.state === "linked" && data.ssh.some((ssh) => ssh.id === server.ssh_connection_id)) ||
+    (server.galera?.state === "linked" && data.ssh.some((ssh) => ssh.id === server.galera?.ssh_connection_id)),
+  ).map((server) => server.profile_id));
+  // Prefer a confirmed node, then an SSH-linked route. Stable IDs make the
+  // fallback independent of the saved topology's display order.
+  const duplicateOrder = [...members].sort((a, b) => {
+    const live = (id: string) => mapNodes.get(id)?.outcome === "read" && !mapNodes.get(id)?.duplicate_of;
+    return Number(live(b.id)) - Number(live(a.id)) || Number(linked.has(b.id)) - Number(linked.has(a.id)) ||
+      (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  });
   for (const m of members) {
     const fact = memberCluster(m.identity);
     const read = mapNodes.get(m.id);
     const readOk = read?.outcome === "read";
+    const savedDuplicate = fam === "wsrep" && !readOk && duplicateOrder.find((other) => other.id !== m.id &&
+      ((m.identity?.wsrep_node_uuid && other.identity?.wsrep_node_uuid === m.identity.wsrep_node_uuid) ||
+       (m.identity?.server_uuid && other.identity?.server_uuid === m.identity.server_uuid)) &&
+      duplicateOrder.indexOf(other) < duplicateOrder.indexOf(m));
+    if (fam === "wsrep" && (read ? !readOk : unavailable.has(m.id))) unreachable.add(m.id);
     // Where the Map read found the member, if anywhere.
     const where = (read?.cluster_id ? clusters.find((c) => c.id === read.cluster_id) : undefined)
       ?? clusters.find((c) => inBox(c, m.id));
     // Another saved connection to a server already in the list is never a
     // second node, whatever its saved identity says.
     if (read?.duplicate_of) others.set(m.id, `Same server as ${nameOf(read.duplicate_of)}`);
+    else if (savedDuplicate) others.set(m.id, `Same server as ${savedDuplicate.name}`);
     else if (box && inBox(box, m.id)) nodes.push(m);
     else if (where && family(where.kind) !== fam) others.set(m.id, `In another cluster (${CLUSTER_LABEL[where.kind]})`);
     // The cluster name comes from the server: drop its own direction controls,
@@ -137,6 +160,9 @@ export function clusterMembership(
     // a live read outranks a saved identity.
     else if (readOk && (read.role === "proxy" || read.role === "cache" || read.role === "replica"
       || read.role === "source" || read.role === "standalone")) others.set(m.id, "Not a cluster node");
+    else if (fam === "wsrep" && !readOk &&
+      ["proxy", "cache", "replica", "source", "standalone"].includes(m.identity?.last_role ?? ""))
+      others.set(m.id, "Not a cluster node");
     else if (savedNodes.has(m.id)) nodes.push(m);
     else if (fact && family(fact.kind) !== fam) others.set(m.id, `In another cluster (${CLUSTER_LABEL[fact.kind]})`);
     else if (fact && savedFact && fact.field === savedFact.field && fact.value !== savedFact.value) others.set(m.id, "In another cluster");
@@ -144,11 +170,40 @@ export function clusterMembership(
     // no cluster identity, so which cluster it is in is not known.
     else if (readOk && (read.role === "node" || read.role === "primary" || read.role === "secondary")) unread.set(m.id, "Its cluster could not be confirmed");
     else if (!saved && fact && oneCluster) nodes.push(m);
-    else unread.set(m.id, read && !readOk ? "Could not be read" : readOk ? "Its role could not be read" : "Not read yet");
+    else if (fam === "wsrep" && !readOk && m.identity?.cluster_kind && family(m.identity.cluster_kind) !== fam)
+      others.set(m.id, "In another cluster");
+    else if (fam === "wsrep" && !readOk && !m.identity?.wsrep_node_uuid &&
+      !data.servers.some((s) => s.profile_id === m.id && s.galera?.state === "linked") &&
+      !["galera", "pxc"].includes(m.identity?.cluster_kind ?? "") &&
+      (["proxy", "cache", "replica", "source", "standalone"].includes(m.identity?.last_role ?? "") ||
+       (m.identity?.source_uuids?.length ?? 0) > 0)) others.set(m.id, "Not a cluster node");
+    else {
+      unread.set(m.id, read && !readOk ? "Could not be read" : readOk ? "Its role could not be read" : "Not read yet");
+      if (fam === "wsrep" && !readOk) {
+        presumed.add(m.id);
+        unreachable.add(m.id);
+      }
+    }
   }
   const names = new Set(familyFacts.map((f) => f.name).filter(Boolean));
   // The live box's name first: a saved name may predate a rename.
-  return { kind, name: box?.name || saved?.name || (names.size === 1 ? [...names][0] : ""), nodes, others, unread };
+  return { kind, name: box?.name || saved?.name || (names.size === 1 ? [...names][0] : ""), nodes, others, unread, presumed, unreachable };
+}
+
+/** Recovery remains available; a failed SQL read cannot justify Stop or Restart. */
+function memberActions(kind: ClusterKind | null, db: ConnDatabase, server: ConnServer | undefined,
+  ssh: ConnSsh | undefined, unreachable: boolean) {
+  return topologyMemberActions(kind, db, server, ssh).map((action) =>
+    unreachable && (action.id === "service_restart" || action.id === "service_stop")
+      ? { ...action, enabled: false, why_not: "Not reachable", fix: "Read members again after the node starts." }
+      : action);
+}
+
+function LastSeen({ db }: { db: ConnDatabase }) {
+  const seen = db.identity?.last_seen_at;
+  return <span className="tca-ssh" title={seen} data-last-seen={seen || "never"}>
+    {seen ? `Last seen${db.identity?.last_state ? ` ${db.identity.last_state}` : ""}, ${relativeTime(seen)}` : "Never read"}
+  </span>;
 }
 
 function SshLine({ server, ssh }: { server?: ConnServer; ssh?: ConnSsh }) {
@@ -171,7 +226,7 @@ function SshLine({ server, ssh }: { server?: ConnServer; ssh?: ConnSsh }) {
 }
 
 /** Node actions for one member, for the Map and Members inspectors. */
-export function MemberActionsSection({ data, topologyName, profileId, runner, kind: fallbackKind = null, map = null }: {
+export function MemberActionsSection({ data, topologyName, profileId, runner, kind: fallbackKind = null, map = null, unavailable }: {
   data: ConnectionsData;
   topologyName: string;
   profileId: string;
@@ -180,6 +235,7 @@ export function MemberActionsSection({ data, topologyName, profileId, runner, ki
   kind?: ClusterKind | null;
   /** The Topology place's Map read, which tells nodes from other members. */
   map?: TopologyMap | null;
+  unavailable?: ReadonlySet<string>;
 }) {
   // The shell's write policy (settings still loading or unreadable) blocks
   // every change, as in the cluster view; the backend refuses it either way.
@@ -188,13 +244,13 @@ export function MemberActionsSection({ data, topologyName, profileId, runner, ki
   const db = data.databases.find((d) => d.id === profileId);
   if (!topology || !db || !topology.profile_ids.includes(profileId)) return null;
   // The same membership as the Cluster actions tab: node actions for nodes only.
-  const cluster = clusterMembership(data, topologyName, fallbackKind, map);
-  if (!cluster || !cluster.nodes.some((n) => n.id === profileId)) return null;
+  const cluster = clusterMembership(data, topologyName, fallbackKind, map, unavailable);
+  if (!cluster || (!cluster.nodes.some((n) => n.id === profileId) && !cluster.presumed.has(profileId))) return null;
   const kind = cluster.kind;
   const { servers, ssh } = clusterActionsLookup(data);
   const server = servers.get(profileId);
   const linked = server ? ssh.get(server.ssh_connection_id) : undefined;
-  const list = topologyMemberActions(kind, db, server, linked);
+  const list = memberActions(kind, db, server, linked, cluster.unreachable.has(profileId));
   if (list.length === 0) return null;
   return (
     <InspectorSection title="Node actions">
@@ -214,7 +270,7 @@ export function MemberActionsSection({ data, topologyName, profileId, runner, ki
   );
 }
 
-export function TopologyClusterActions({ topologyName, data, fallbackKind = null, map = null, loadError, activeMemberId, runner, onRetry, onOpenConnections, onOpenMap, onRecover }: {
+export function TopologyClusterActions({ topologyName, data, fallbackKind = null, map = null, loadError, activeMemberId, runner, onRetry, onOpenConnections, onReadMembers, readingMembers = false, readMembersError = "", unavailable, onRecover }: {
   topologyName: string;
   /** The kind read live (the Cluster read or the Map), for a topology whose
    * saved identities do not name it yet. */
@@ -228,8 +284,11 @@ export function TopologyClusterActions({ topologyName, data, fallbackKind = null
   runner: TopologyActionRunner;
   onRetry: () => void;
   onOpenConnections?: () => void;
-  /** Show the Map tab, whose read tells members not read yet apart. */
-  onOpenMap?: () => void;
+  /** Read the Map in place, keeping the actions tab and its feedback. */
+  onReadMembers?: () => void;
+  readingMembers?: boolean;
+  readMembersError?: string;
+  unavailable?: ReadonlySet<string>;
   /** Galera and PXC: open the Recovery advisor (ClusterRecovery.tsx). */
   onRecover?: () => void;
 }) {
@@ -252,7 +311,7 @@ export function TopologyClusterActions({ topologyName, data, fallbackKind = null
     );
   }
   const members = membersOf(topology, data.databases);
-  const cluster = clusterMembership(data, topologyName, fallbackKind, map);
+  const cluster = clusterMembership(data, topologyName, fallbackKind, map, unavailable);
   const kind = cluster?.kind ?? null;
   const nodes = cluster?.nodes ?? [];
   const others = cluster?.others ?? new Map<string, string>();
@@ -290,12 +349,13 @@ export function TopologyClusterActions({ topologyName, data, fallbackKind = null
         {!ready.ready && onOpenConnections && (
           <button type="button" className="text-button" onClick={onOpenConnections}>Link SSH hosts</button>
         )}
-        {unread.size > 0 && onOpenMap && (
-          <button type="button" className="text-button" data-action="topology-read-map" onClick={onOpenMap}
-            title="The Map read tells the cluster's nodes from ProxySQL, Readyset and replicas">Read the Map</button>
+        {onReadMembers && (
+          <button type="button" className="text-button" data-action="topology-read-members" onClick={onReadMembers}
+            disabled={readingMembers} aria-busy={readingMembers}>{readingMembers ? "Reading members…" : "Read members"}</button>
         )}
       </div>
-      <p className="hint tca-note">Each command opens a plan to review first. Nothing runs on a server until you confirm it.</p>
+      {readMembersError && <p className="hint" role="alert">{readMembersError}</p>}
+
 
       {whole.length > 0 && (
         <section className="tca-section" aria-labelledby="tca-whole">
@@ -319,9 +379,7 @@ export function TopologyClusterActions({ topologyName, data, fallbackKind = null
           <h3 id="tca-recovery" className="tca-title">Recovery</h3>
           <div className="tca-recovery">
             <p className="hint">
-              Every node stopped, or no Primary component? The Recovery advisor finds the most advanced node
-              (wsrep_last_committed while mysqld runs, grastate.dat or wsrep-recover while it is down) and bootstraps
-              from that node only. It shows each host command first; running one over SSH needs a review.
+              For stopped clusters or lost quorum
             </p>
             <button type="button" className="button" data-action="topology-recovery" onClick={onRecover}>Recover a stopped cluster…</button>
           </div>
@@ -335,8 +393,9 @@ export function TopologyClusterActions({ topologyName, data, fallbackKind = null
             const server = servers.get(db.id);
             const linked = server ? ssh.get(server.ssh_connection_id) : undefined;
             const otherWhy = others.get(db.id) ?? "";
-            const unreadWhy = unread.get(db.id) ?? "";
-            const list = otherWhy || unreadWhy ? [] : topologyMemberActions(kind, db, server, linked);
+            const unreadWhy = cluster?.presumed.has(db.id) ? "" : unread.get(db.id) ?? "";
+            const unreachable = cluster?.unreachable.has(db.id) ?? false;
+            const list = otherWhy || unreadWhy ? [] : memberActions(kind, db, server, linked, unreachable);
             const active = db.id === activeMemberId;
             return (
               <li key={db.id} className={`tca-member${active ? " is-active" : ""}`} data-member-actions={db.id}>
@@ -348,7 +407,15 @@ export function TopologyClusterActions({ topologyName, data, fallbackKind = null
                     {active && <span className="tca-active" title="The member single-server views use">Active member</span>}
                   </span>
                   <span className="tca-target" title={db.target}><bdi>{db.target}</bdi></span>
-                  {otherWhy || unreadWhy ? <span className="tca-ssh" data-member-state={otherWhy ? "other" : "unread"}><bdi>{otherWhy || unreadWhy}</bdi></span> : <SshLine server={server} ssh={linked} />}
+                  {otherWhy || unreadWhy ? <span className="tca-ssh" data-member-state={otherWhy ? "other" : "unread"}><bdi>{otherWhy || unreadWhy}</bdi></span> : (
+                    <div className="tca-member-access">
+                      {(server || ready.linked > 0) && <SshLine server={server} ssh={linked} />}
+                      {unreachable && <>
+                        <span className="tca-ssh" data-member-state="unreachable"><bdi>Not reachable</bdi></span>
+                        <LastSeen db={db} />
+                      </>}
+                    </div>
+                  )}
                   {list.length > 0 ? (
                     <ActionGroup
                       list={list}
@@ -358,7 +425,7 @@ export function TopologyClusterActions({ topologyName, data, fallbackKind = null
                       busy={runner.locked}
                       onStart={(a) => runner.startMember(db.id, db.name, a)}
                     />
-                  ) : <span className="hint">{otherWhy ? "Cluster actions skip it" : unreadWhy ? "The Map read tells whether it is a node" : "No node actions for this kind"}</span>}
+                  ) : <span className="hint">{otherWhy ? "Cluster actions skip it" : unreadWhy ? "Read members to identify it" : "No node actions for this kind"}</span>}
                 </div>
                 {runner.feedback(`member:${db.id}`)}
               </li>

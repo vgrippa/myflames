@@ -726,6 +726,7 @@ export function Checkbox({
   describedBy,
   title,
   id,
+  "aria-label": ariaLabel,
 }: {
   checked: boolean;
   onChange: (checked: boolean) => void;
@@ -738,6 +739,7 @@ export function Checkbox({
   describedBy?: string;
   title?: string;
   id?: string;
+  "aria-label"?: string;
 }) {
   return (
     <label className={`checkbox${busy ? " is-busy" : ""} ${className}`.trim()} title={title}>
@@ -746,6 +748,7 @@ export function Checkbox({
         type="checkbox"
         checked={checked}
         disabled={disabled}
+        aria-label={ariaLabel}
         aria-disabled={busy || undefined}
         aria-describedby={describedBy}
         onChange={(e) => { if (!busy) onChange(e.target.checked); }}

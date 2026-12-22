@@ -697,17 +697,17 @@ def rank(nodes):
             result["reasons"].append("%s reports Primary. Do not bootstrap while a Primary component exists; "
                                      "that would split the cluster." % name)
             blocked = True
-        issues = []
+        state_issues = []
         queue_problem = _recv_queue_problem(name, node.get("recv_queue"))
         if uuid is None or seqno is None:
-            issues.append("Its history or sequence number is unknown.")
+            state_issues.append("Its history or sequence number is unknown.")
         if node.get("running") is not True and node.get("running") is not False:
-            issues.append("Whether the server is running is unknown.")
+            state_issues.append("Whether the server is running is unknown.")
         elif node.get("running") is True:
             if node.get("cluster_status") not in ("Primary", "non-Primary", "Disconnected"):
-                issues.append("Its current Primary status is unknown.")
+                state_issues.append("Its current Primary status is unknown.")
             if node.get("source") not in ("sql", "pasted"):
-                issues.append("A running server needs its current SQL position, not a saved disk position.")
+                state_issues.append("A running server needs its current SQL position, not a saved disk position.")
             local_state = node.get("local_state")
             # S_CONNECTED/Initialized can occur while a Primary view requests
             # SST: G/galera/src/replicator_smm.cpp:2676;
@@ -718,37 +718,33 @@ def rank(nodes):
             if not ((type(local_state) is int and local_state in (2, 3, 4))
                     or (isinstance(local_state, str) and local_state.strip().lower() in
                         ("2", "3", "4", "donor/desynced", "joined", "synced"))):
-                issues.append("Its local state is missing or is not Synced, Donor/Desynced or Joined. "
-                              "Initialized can include an SST request. Read wsrep_local_state and "
-                              "wsrep_local_state_comment again and investigate this node before bootstrap.")
+                state_issues.append("Its local state is missing or is not Synced, Donor/Desynced or Joined. "
+                                    "Initialized can include an SST request. Read wsrep_local_state and "
+                                    "wsrep_local_state_comment again and investigate this node before bootstrap.")
         elif node.get("source") == "sql":
-            issues.append("A stopped server needs its saved or recovered position; an earlier SQL sample may be stale.")
+            state_issues.append("A stopped server needs its saved or recovered position; an earlier SQL sample may be stale.")
         if node.get("source") not in ("sql", "grastate", "recovered", "pasted"):
-            issues.append("The source of its position has not been established.")
+            state_issues.append("The source of its position has not been established.")
         prerequisite = _start_prerequisite(node)
-        if prerequisite:
-            issues.append(prerequisite)
         if node.get("gtid") is not None and _gtid(node["gtid"]) is None:
-            issues.append("Read a valid recovered MariaDB GTID alongside this position.")
+            state_issues.append("Read a valid recovered MariaDB GTID alongside this position.")
         quorum_needs = _quorum_override_needs(node.get("install"))
-        position_needs = _position_needs(node) if issues else []
-        issues.extend(quorum_needs)
-        if issues:
+        position_needs = _position_needs(node) if (state_issues or prerequisite) else []
+        needs = list(dict.fromkeys(position_needs + quorum_needs + ([prerequisite] if prerequisite else [])))
+        if state_issues or needs:
             blocked = True
-            row["needs"] = position_needs + quorum_needs
-            if prerequisite:
-                row["needs"].append(prerequisite)
+            row["needs"] = needs
             if row["verdict"] != "primary":
-                row["why"] = " ".join(issues)
-            result["reasons"].append("%s: %s %s" % (name, " ".join(issues), " ".join(row["needs"])))
+                row["why"] = " ".join(state_issues)
+            reason_parts = list(dict.fromkeys(state_issues + needs))
+            result["reasons"].append("%s: %s" % (name, " ".join(reason_parts)))
         elif row["verdict"] != "primary" and not queue_problem:
             known.append((node, row, seqno))
         if queue_problem:
             blocked = True
             result["reasons"].append(queue_problem)
-            row["needs"].append(queue_problem)
-            if row["verdict"] != "primary":
-                row["why"] = " ".join(part for part in (row["why"], queue_problem) if part)
+            if queue_problem not in row["needs"]:
+                row["needs"].append(queue_problem)
     if len(histories) > 1:
         blocked = True
         groups = ["%s: %s" % (uuid, ", ".join(sorted(group)))
@@ -767,6 +763,7 @@ def rank(nodes):
                 row.update(verdict="behind", why="%d sequence numbers behind the highest observed position (%d)."
                            % (highest - seqno, highest))
     if blocked:
+        result["reasons"] = list(dict.fromkeys(result["reasons"]))
         return result
     restart_all = _restart_all(evidence)
     if restart_all:
@@ -774,9 +771,12 @@ def rank(nodes):
             problem = _config_problem(node.get("install"))
             if problem:
                 result["reasons"].append("%s: %s" % (node["name"], problem))
-                next(row for row in result["nodes"] if row["name"] == node["name"])["needs"].append(problem)
+                row = next(row for row in result["nodes"] if row["name"] == node["name"])
+                if problem not in row["needs"]:
+                    row["needs"].append(problem)
                 blocked = True
         if blocked:
+            result["reasons"] = list(dict.fromkeys(result["reasons"]))
             return result
     # The sole-member safe flag cannot outweigh a later transaction:
     # G/galera/src/replicator_smm.cpp:2964; G/gcs/src/gcs_group.cpp:464-473.

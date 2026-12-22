@@ -1485,7 +1485,7 @@ class TestClusterSetReadModel(unittest.TestCase):
                 for pid in opened:
                     self.assertTrue(peers[pid].closed)
                     assert_read_only(self, peers[pid], m.CLUSTER_TAG)
-                recorded = {r['id']: r.identity.get('server_uuid') for r in scope.read}
+                recorded = {r['id']: (r.identity.get('_topology_probe') or {}).get('server_uuid') for r in scope.read}
                 self.assertEqual(recorded['cs-b1'], F._cs_instances('cid-b', 'mf-cs-b', 20)[0][3])
 
     def test_secondary_route_followup_stops_at_three_open_cap(self):

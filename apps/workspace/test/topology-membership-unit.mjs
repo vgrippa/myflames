@@ -167,6 +167,44 @@ const reasons = (m) => Object.fromEntries([...m].sort());
   assert.deepEqual(reasons(m.unread), { p: "Not read yet" });
 }
 
+// Presumed Galera nodes keep recovery but remain unread for whole-cluster guards.
+{
+  const d = data([db("n1", galera("U")), db("n2", { ...galera("U"), wsrep_node_uuid: "node2" }),
+    db("new"), db("alias", { ...galera("U"), wsrep_node_uuid: "node2" }),
+    db("replica", { source_uuids: ["src"] }), db("proxy", { last_role: "proxy" }),
+    db("cache", { last_role: "cache" }), db("standalone", { last_role: "standalone" }),
+    db("changed", { ...galera("U"), last_role: "proxy" }), db("other", gr("G"))]);
+  d.servers.push({ profile_id: "n2", ssh_connection_id: "ssh2", state: "linked", unit: null });
+  d.ssh.push({ id: "ssh2" });
+  const m = clusterMembership(d, "t", "galera", map([
+    node("n1", { role: "node", cluster_id: "wsrep:U" }), node("n2", { outcome: "failed" }),
+    node("new", { outcome: "failed" }),
+  ], [box("wsrep:U", "galera", ["n1"])]));
+  assert.deepEqual([...m.presumed], ["new"]);
+  assert.ok(m.unread.has("new"), "presumption does not relax whole-cluster requirements");
+  assert.ok(m.unreachable.has("n2"));
+  assert.ok(m.unreachable.has("new"));
+  for (const id of ["alias", "replica", "proxy", "cache", "standalone", "changed", "other"]) assert.ok(m.others.has(id), id);
+  const grMember = clusterMembership(data([db("g1", gr("G")), db("g2", gr("G")), db("unknown")]), "t", "group_replication", null);
+  assert.equal(grMember.presumed.size, 0, "Group Replication keeps its existing requirements");
+}
+
+// Saved duplicate election is stable under order changes and prefers node access.
+{
+  const identity = { ...galera("U"), wsrep_node_uuid: "node2" };
+  for (const order of [["a-alias", "z-node"], ["z-node", "a-alias"]]) {
+    const d = data(order.map((id) => db(id, identity)));
+    d.servers.push({ profile_id: "z-node", ssh_connection_id: "ssh2", state: "linked", unit: null });
+    d.ssh.push({ id: "ssh2" });
+    const m = clusterMembership(d, "t", "galera", null);
+    assert.deepEqual(ids(m.nodes), ["z-node"]);
+    assert.equal(m.others.get("a-alias"), "Same server as z-node");
+    d.servers = [];
+    const unlinked = clusterMembership(d, "t", "galera", null);
+    assert.deepEqual(ids(unlinked.nodes), ["a-alias"]);
+  }
+}
+
 // 9. A replication topology has no cluster membership.
 {
   const d = data([db("s1", { server_uuid: "s" }), db("r1", { source_uuids: ["s"] })]);
@@ -389,4 +427,4 @@ const reasons = (m) => Object.fromEntries([...m].sort());
 }
 
 await fs.rm(dir, { recursive: true, force: true });
-console.log("topology-membership-unit: 16 cases passed");
+console.log("topology-membership-unit: regression checks passed");

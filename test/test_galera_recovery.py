@@ -904,6 +904,27 @@ class RecoverySafetyRegressions(unittest.TestCase):
                 self.assertEqual(report["decision"], "refuse")
                 self.assertIn("db-2", " ".join(report["reasons"]))
 
+    def test_rank_deduplicates_quorum_prerequisite_and_queue_sentences(self):
+        nodes = [
+            node("gal1", running=True, source="sql", state_uuid=HISTORY, seqno=68042,
+                 cluster_status="Primary", local_state=4,
+                 install={"kind": "systemd", "config": {"pc.ignore_sb": False, "pc.ignore_quorum": False}}),
+            {"name": "gal2", "running": None, "source": None, "state_uuid": None, "seqno": None,
+             "install": {"kind": "unknown", "config": {}}},
+            {"name": "gal3", "running": False, "source": "recovered", "state_uuid": HISTORY, "seqno": 68040,
+             "recv_queue": 4, "install": {"kind": "unknown", "config": {}}},
+        ]
+        report = recovery.rank(nodes)
+        self.assertEqual(report["decision"], "refuse")
+        self.assertEqual(len(report["reasons"]), len(set(report["reasons"])))
+        for reason in report["reasons"]:
+            self.assertLessEqual(reason.count("pc.ignore_sb"), 1, reason)
+            self.assertLessEqual(reason.count("pc.ignore_quorum"), 1, reason)
+        for row in report["nodes"]:
+            self.assertEqual(len(row["needs"]), len(set(row["needs"])), row["needs"])
+            for need in row["needs"]:
+                self.assertNotIn(need, row["why"], (row["name"], need, row["why"]))
+
 
 class CommandTests(unittest.TestCase):
     def commands(self, target, engine="mariadb", product="galera", install=None, ssh_user=None, sudo=False,

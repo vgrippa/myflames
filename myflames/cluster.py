@@ -838,6 +838,26 @@ def read_status(conn, _identity=None, profiles=(), open_profile=None, reached_ho
         _read_clusterset_routes(reader, report, profiles, open_profile, current_profile_id)
         _clusterset_findings(report)
         _judge_clusterset(report["clusterset"])
+    if _identity is not None and '_topology_observation' in _identity and report.get('available'):
+        from .connection_groups import routing_evidence, _uuid
+        from .topology_links import _DB_VARS_SQL
+        from .server_info import is_readyset_comment
+        if is_readyset_comment(server.variables.get('version_comment') or ''):
+            raise ConnectorError('The member identity changed during the read.')
+        bound = conn if isinstance(conn, dbops.TargetEvidenceConnection) else dbops.TargetEvidenceConnection(conn)
+        try:
+            values = Reader(bound, CLUSTER_TAG).pairs(_DB_VARS_SQL)
+            evidence = routing_evidence(bound, values)
+            bound.check()
+            if (server.engine == 'mysql' and evidence.get('server_uuid') !=
+                    _uuid((report.get('server') or {}).get('server_uuid'))):
+                raise ConnectorError('The server identity changed during the cluster read.')
+            if report.get('kind') in ('galera', 'pxc'):
+                if _uuid((bound.variables or {}).get('wsrep_gcomm_uuid')) != _uuid((report.get('galera') or {}).get('gcomm_uuid')):
+                    raise ConnectorError('The Galera node identity changed during the cluster read.')
+            _identity['_topology_probe'] = evidence
+        except ConnectorError:
+            _identity['_topology_probe'] = {'available': False}
     _finish(report)
     return report
 
@@ -2618,12 +2638,15 @@ def _read_clusterset_routes(reader, report, profiles, open_profile, current_prof
         seen.add(profile["id"])
         route = {"profile_id": profile["id"], "profile_name": profile.get("name") or profile["id"], "self": False}
         step = "opening the saved connection"
+        from .workspace_store import _topology_probe_observation
+        from .connection_groups import _uuid, routing_evidence
+        from .topology_links import _DB_VARS_SQL
+        observation = _topology_probe_observation(profile)
         try:
             with open_profile(profile) as conn:
                 peer = _ClusterSetReader(conn, limits["deadline"])
                 step = "reading server_uuid"
-                uuid = _text(show_variables(peer, ("server_uuid",)).get("server_uuid"))
-                peer.server_uuid = uuid
+                uuid = _uuid(show_variables(peer, ("server_uuid",)).get("server_uuid"))
                 # A successful login to a different or unidentified server
                 # contradicts an earlier refusal for the expected member.
                 # Keep the saved hint until that ambiguity has been recorded.
@@ -2631,7 +2654,7 @@ def _read_clusterset_routes(reader, report, profiles, open_profile, current_prof
                 if uuid:
                     record_reachability(profile, True, uuid)
                 identities[profile["id"]] = uuid
-                record_read(open_profile, profile, "read", identity={"server_uuid": uuid} if uuid else None)
+                record_read(open_profile, profile, "read")
                 actual = known_clusters().get(uuid.lower() if uuid else None)
                 if actual is None:
                     if uuid and not any(inst.get("server_uuid") == uuid for item in cs["clusters"]
@@ -2690,6 +2713,16 @@ def _read_clusterset_routes(reader, report, profiles, open_profile, current_prof
                         _refresh_clusterset_metadata(peer, report, actual, uuid, observed, speculative=True)
                     if reject_mixed(actual, peer) and cs.get("metadata_read_on") == route:
                         cs["from_local_copy"] = True
+                # Optional saved identity uses the remaining route budget;
+                # it must not displace the group's status or primary reads.
+                try:
+                    values = peer.pairs(_DB_VARS_SQL)
+                    probe_identity = routing_evidence(conn, values, reader=peer)
+                    probe_identity.update(profile_id=profile['id'], kind='database', server_uuid=uuid)
+                    record_read(open_profile, profile, "read", identity={
+                        '_topology_probe': probe_identity, '_topology_observation': observation})
+                except (ConnectorError, ValueError, OSError):
+                    pass
         except (ConnectorError, ValueError, OSError) as exc:
             if (step in ("opening the saved connection", "reading server_uuid") and
                     _clusterset_initial_connection_failure(exc)):
@@ -5618,6 +5651,45 @@ def with_actions(report, shell=None, ssh=False, group_profiles=(), current_profi
     return report
 
 
+def _reconcile_galera_reads(report, scope, observer_host):
+    """Current component membership supersedes a successful discovery probe.
+
+    Discovery caches identities, not liveness. Only a complete, bound member
+    view can establish absence, and only for a probe of this same cluster.
+    Keep the private probe evidence and shared cache unchanged: this adjusts
+    the request's displayed outcome, never a write route or a login budget.
+    """
+    from .connection_groups import _uuid
+    from .topology_links import match_database_endpoint
+    galera = report.get("galera") or {}
+    component = report.get("cluster") or {}
+    if (scope is None or report.get("kind") not in ("galera", "pxc") or
+            not report.get("available") or getattr(report, "_galera_bound", False) is not True or
+            galera.get("incomplete") or component.get("component") != "Primary"):
+        return
+    members = report.get("members") or []
+    node_ids = {_uuid(m.get("uuid")) for m in members}
+    cluster_id = _uuid(component.get("uuid"))
+    if (not cluster_id or not members or None in node_ids or
+            len(node_ids) != len(members) or len(members) != component.get("size")):
+        # Missing/ambiguous membership is not evidence that a peer is down.
+        return
+    for read in scope.read:
+        probe = read.alias_probe or {}
+        node_id = _uuid(probe.get("wsrep_node_uuid"))
+        if (read.get("outcome") != "read" or probe.get("kind") != "database" or
+                probe.get("cluster_kind") not in ("galera", "pxc") or not node_id or
+                _uuid(probe.get("cluster_identity")) != cluster_id or node_id in node_ids):
+            continue
+        # A restarted node may have a new provider UUID at the same endpoint.
+        # That is not proof its saved connection is outside the component.
+        if any(match_database_endpoint(m.get("host"), m.get("port"), [probe],
+                                       observer_host=observer_host)[0] is not None for m in members):
+            continue
+        read.update(outcome="not_reached", message=(
+            "This node is not in the component in the current cluster read; it may be down or still joining."))
+
+
 @grouped_read
 def attach_topology_tiers(conn, report, profiles=(), open_profile=None, reached_host=None, current_profile_id=None):
     """Attach verified upstream Readyset and ProxySQL tiers from saved connections."""
@@ -5696,6 +5768,7 @@ def attach_topology_tiers(conn, report, profiles=(), open_profile=None, reached_
         conn, local_ident, peer_endpoints=peers, profiles=profiles, open_profile=open_profile,
         observer_host=obs_host, current_profile_id=current_profile_id, check_footprint=True,
         performance_schema=report.get("performance_schema"))
+    _reconcile_galera_reads(report, scope, obs_host)
     return report
 
 

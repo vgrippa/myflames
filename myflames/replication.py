@@ -722,6 +722,16 @@ def _read_status(conn, source_versions=False, profiles=(), open_profile=None, re
     """Read MySQL/MariaDB status entirely within the caller's evidence scope."""
     reader = Reader(conn, REPLICATION_TAG)
     server = preflight(reader, EXTRA_VARIABLES)
+    if _identity is not None and '_topology_observation' in _identity:
+        from .connection_groups import routing_evidence
+        from .topology_links import _DB_VARS_SQL
+        try:
+            values = reader.pairs(_DB_VARS_SQL) if server.engine == 'mysql' else server.variables
+            _identity['_topology_probe'] = routing_evidence(conn, values)
+            _identity['server_uuid'] = values.get('server_uuid')
+        except ConnectorError:
+            # Optional identity evidence cannot prevent a replication read.
+            _identity['_topology_probe'] = {'available': False}
     show_sql = status_statement(server.engine, server.version_tuple)
     report = {
         "schema_version": SCHEMA_VERSION,

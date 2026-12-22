@@ -1232,13 +1232,18 @@ export function ClusterRecovery({ connection, groupName, onClose }: {
     </section>
   ) : null;
 
+  const showProviderPath = report?.nodes.some((node) => {
+    const path = accessOf(node).sftp_state_dir;
+    return Boolean(path && path !== node.install?.state_dir);
+  });
+
   const accessBlock = report ? (
     <section className="cluster-recovery-access" aria-label="Node access">
       <span className="cluster-row-label">Node access</span>
       {accessError && <p className="hint error cluster-recovery-access-error" role="alert">{accessError}</p>}
       <table>
         <thead>
-          <tr><th>Node</th><th>Database connection</th><th>SSH connection</th><th>Path to provider files over SSH</th><th>Use sudo -n</th></tr>
+          <tr><th>Node</th><th>Database connection</th><th>SSH connection</th>{showProviderPath && <th>Path to provider files over SSH</th>}<th>Use sudo -n</th></tr>
         </thead>
         <tbody>
           {report.nodes.map((node) => {
@@ -1262,13 +1267,13 @@ export function ClusterRecovery({ connection, groupName, onClose }: {
                       ssh_connection_id: value || null, sftp_state_dir: access.sftp_state_dir, sudo: access.sudo,
                     }); }} />
                 ) : "None in this topology"}</td>
-                <td className="cluster-recovery-sftp">{access.sftp_state_dir && access.sftp_state_dir !== stateDir ? access.sftp_state_dir : ""}</td>
+                {showProviderPath && <td className="cluster-recovery-sftp">{access.sftp_state_dir && access.sftp_state_dir !== stateDir ? access.sftp_state_dir : ""}</td>}
                 <td>{node.profile_id ? (
-                  <Checkbox id={sudoId} checked={access.sudo}
+                  <Checkbox id={sudoId} checked={access.sudo} aria-label={`Use sudo -n for ${node.name}`}
                     onChange={(on) => { saveAccess(node, {
                       ssh_connection_id: access.ssh_connection_id, sftp_state_dir: access.sftp_state_dir, sudo: on,
                     }); }}>
-                    Use sudo -n
+                    {null}
                   </Checkbox>
                 ) : ""}</td>
               </tr>

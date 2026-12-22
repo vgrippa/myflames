@@ -642,6 +642,14 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.tca-member-access {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-1);
+  min-width: 0;
+}
+.tca-member-access .tca-ssh { white-space: normal; overflow-wrap: anywhere; }
 .tca-ssh small { color: var(--muted); }
 .tca-ssh.is-warn { color: var(--warn-text); }
 .tca-member-row .review-actions { justify-content: flex-end; }

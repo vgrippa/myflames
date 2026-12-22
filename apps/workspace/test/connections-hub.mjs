@@ -680,36 +680,36 @@ def add(key, name, host, group, identity=None):
     ids[key] = p['id']
 
 add('g1', 'Galera 1', 'g1.example', 'ShopGalera', {
-    'server_uuid': 'u-g1', 'cluster_kind': 'galera', 'wsrep_cluster_uuid': 'wsrep-shop', 'cluster_name': 'shop'})
+    'server_uuid': '10000000-0000-4000-8000-000000000001', 'cluster_kind': 'galera', 'wsrep_cluster_uuid': '20000000-0000-4000-8000-000000000001', 'cluster_name': 'shop'})
 add('g2', 'Galera 2', 'g2.example', 'ShopGalera', {
-    'server_uuid': 'u-g2', 'cluster_kind': 'galera', 'wsrep_cluster_uuid': 'wsrep-shop', 'cluster_name': 'shop'})
+    'server_uuid': '10000000-0000-4000-8000-000000000002', 'cluster_kind': 'galera', 'wsrep_cluster_uuid': '20000000-0000-4000-8000-000000000001', 'cluster_name': 'shop'})
 add('g3', 'Galera 3', 'g3.example', 'ShopGalera', {
-    'server_uuid': 'u-g3', 'cluster_kind': 'galera', 'wsrep_cluster_uuid': 'wsrep-shop', 'cluster_name': 'shop'})
+    'server_uuid': '10000000-0000-4000-8000-000000000003', 'cluster_kind': 'galera', 'wsrep_cluster_uuid': '20000000-0000-4000-8000-000000000001', 'cluster_name': 'shop'})
 add('g4', 'Galera 4', 'g4.example', '', {
-    'server_uuid': 'u-g4'})
+    'server_uuid': '10000000-0000-4000-8000-000000000004'})
 add('g5', 'Galera 5', 'g5.example', 'ShopGalera', {
-    'server_uuid': 'u-g5', 'cluster_kind': 'galera', 'wsrep_cluster_uuid': 'wsrep-shop', 'cluster_name': 'shop'})
+    'server_uuid': '10000000-0000-4000-8000-000000000005', 'cluster_kind': 'galera', 'wsrep_cluster_uuid': '20000000-0000-4000-8000-000000000001', 'cluster_name': 'shop'})
 add('ic1', 'IC Primary', 'ic1.example', 'ProdIC', {
-    'server_uuid': 'u-ic1', 'cluster_kind': 'innodb_cluster', 'cluster_id': 'ic-prod', 'gr_group_name': 'gr-prod',
+    'server_uuid': '10000000-0000-4000-8000-000000000006', 'cluster_kind': 'innodb_cluster', 'cluster_id': 'ic-prod', 'gr_group_name': '20000000-0000-4000-8000-000000000002',
     'cluster_name': 'prod', 'member_role': 'primary', 'router_hosts': ['router1.example']})
 add('ic2', 'IC Secondary', 'ic2.example', 'ProdIC', {
-    'server_uuid': 'u-ic2', 'cluster_kind': 'innodb_cluster', 'cluster_id': 'ic-prod', 'gr_group_name': 'gr-prod',
+    'server_uuid': '10000000-0000-4000-8000-000000000007', 'cluster_kind': 'innodb_cluster', 'cluster_id': 'ic-prod', 'gr_group_name': '20000000-0000-4000-8000-000000000002',
     'cluster_name': 'prod', 'member_role': 'secondary'})
 add('m1', 'Mix 1', 'm1.example', 'Mixed', {
-    'server_uuid': 'u-m1', 'cluster_kind': 'galera', 'wsrep_cluster_uuid': 'wsrep-mix-a', 'cluster_name': 'mix-a'})
+    'server_uuid': '10000000-0000-4000-8000-000000000008', 'cluster_kind': 'galera', 'wsrep_cluster_uuid': '20000000-0000-4000-8000-000000000003', 'cluster_name': 'mix-a'})
 add('m2', 'Mix 2', 'm2.example', 'Mixed', {
-    'server_uuid': 'u-m2', 'cluster_kind': 'galera', 'wsrep_cluster_uuid': 'wsrep-mix-b', 'cluster_name': 'mix-b'})
+    'server_uuid': '10000000-0000-4000-8000-000000000009', 'cluster_kind': 'galera', 'wsrep_cluster_uuid': '20000000-0000-4000-8000-000000000004', 'cluster_name': 'mix-b'})
 add('gp1', 'GP Node 1', 'gp1.example', 'GaleraProxy', {
-    'server_uuid': 'u-gp1', 'cluster_kind': 'galera', 'wsrep_cluster_uuid': 'wsrep-gp', 'cluster_name': 'gp'})
+    'server_uuid': '10000000-0000-4000-8000-00000000000a', 'cluster_kind': 'galera', 'wsrep_cluster_uuid': '20000000-0000-4000-8000-000000000005', 'cluster_name': 'gp'})
 add('gp2', 'GP Node 2', 'gp2.example', 'GaleraProxy', {
-    'server_uuid': 'u-gp2', 'cluster_kind': 'galera', 'wsrep_cluster_uuid': 'wsrep-gp', 'cluster_name': 'gp'})
+    'server_uuid': '10000000-0000-4000-8000-00000000000b', 'cluster_kind': 'galera', 'wsrep_cluster_uuid': '20000000-0000-4000-8000-000000000005', 'cluster_name': 'gp'})
 add('gpp', 'GP ProxySQL', 'gpp.example', 'GaleraProxy', None)
-add('r1', 'Repl Source', 'r1.example', 'Repl', {'server_uuid': 'u-src'})
-add('r2', 'Repl Replica', 'r2.example', 'Repl', {'server_uuid': 'u-rep', 'source_uuids': ['u-src']})
+add('r1', 'Repl Source', 'r1.example', 'Repl', {'server_uuid': '10000000-0000-4000-8000-00000000000c'})
+add('r2', 'Repl Replica', 'r2.example', 'Repl', {'server_uuid': '10000000-0000-4000-8000-00000000000d', 'source_uuids': ['10000000-0000-4000-8000-00000000000c']})
 add('u1', 'Billing 1', 'b1.example', '', {
-    'server_uuid': 'u-b1', 'cluster_kind': 'pxc', 'wsrep_cluster_uuid': 'wsrep-billing', 'cluster_name': 'billing'})
+    'server_uuid': '10000000-0000-4000-8000-00000000000e', 'cluster_kind': 'pxc', 'wsrep_cluster_uuid': '20000000-0000-4000-8000-000000000006', 'cluster_name': 'billing'})
 add('u2', 'Billing 2', 'b2.example', '', {
-    'server_uuid': 'u-b2', 'cluster_kind': 'pxc', 'wsrep_cluster_uuid': 'wsrep-billing', 'cluster_name': 'billing'})
+    'server_uuid': '10000000-0000-4000-8000-00000000000f', 'cluster_kind': 'pxc', 'wsrep_cluster_uuid': '20000000-0000-4000-8000-000000000006', 'cluster_name': 'billing'})
 print(json.dumps(ids))`;
 
 const clusterSsh = [
@@ -1086,26 +1086,26 @@ def add(key, name, host, group, read_only=False, identity=None):
     ids[key] = p['id']
 
 add('g1', 'Galera 1', 'g1.example', 'GaleraProd', False, {
-    'server_uuid': 'u-g1', 'cluster_kind': 'galera', 'wsrep_cluster_uuid': 'wsrep-gprod', 'cluster_name': 'shop'})
+    'server_uuid': '30000000-0000-4000-8000-000000000001', 'cluster_kind': 'galera', 'wsrep_cluster_uuid': '40000000-0000-4000-8000-000000000001', 'cluster_name': 'shop'})
 add('g2', 'Galera 2', 'g2.example', 'GaleraProd', False, {
-    'server_uuid': 'u-g2', 'cluster_kind': 'galera', 'wsrep_cluster_uuid': 'wsrep-gprod', 'cluster_name': 'shop'})
+    'server_uuid': '30000000-0000-4000-8000-000000000002', 'cluster_kind': 'galera', 'wsrep_cluster_uuid': '40000000-0000-4000-8000-000000000001', 'cluster_name': 'shop'})
 add('g3', 'Galera 3', 'g3.example', 'GaleraProd', False, {
-    'server_uuid': 'u-g3', 'cluster_kind': 'galera', 'wsrep_cluster_uuid': 'wsrep-gprod', 'cluster_name': 'shop'})
+    'server_uuid': '30000000-0000-4000-8000-000000000003', 'cluster_kind': 'galera', 'wsrep_cluster_uuid': '40000000-0000-4000-8000-000000000001', 'cluster_name': 'shop'})
 add('ic1', 'IC Primary', 'ic1.example', 'IcProd', False, {
-    'server_uuid': 'u-ic1', 'cluster_kind': 'innodb_cluster', 'cluster_id': 'ic-prod', 'gr_group_name': 'gr-prod',
+    'server_uuid': '30000000-0000-4000-8000-000000000004', 'cluster_kind': 'innodb_cluster', 'cluster_id': 'ic-prod', 'gr_group_name': '40000000-0000-4000-8000-000000000002',
     'cluster_name': 'icprod', 'member_role': 'primary'})
 add('ic2', 'IC Secondary', 'ic2.example', 'IcProd', True, {
-    'server_uuid': 'u-ic2', 'cluster_kind': 'innodb_cluster', 'cluster_id': 'ic-prod', 'gr_group_name': 'gr-prod',
+    'server_uuid': '30000000-0000-4000-8000-000000000005', 'cluster_kind': 'innodb_cluster', 'cluster_id': 'ic-prod', 'gr_group_name': '40000000-0000-4000-8000-000000000002',
     'cluster_name': 'icprod', 'member_role': 'secondary'})
 add('b1', 'Bidi 1', 'b1.example', 'BdiProd', False, {
-    'server_uuid': 'u-b1', 'cluster_kind': 'galera', 'wsrep_cluster_uuid': 'wsrep-bdi', 'cluster_name': 'west\\u202eevil'})
+    'server_uuid': '30000000-0000-4000-8000-000000000006', 'cluster_kind': 'galera', 'wsrep_cluster_uuid': '40000000-0000-4000-8000-000000000003', 'cluster_name': 'west-\\u05e9\\u05dc\\u05d5\\u05dd'})
 add('b2', 'Bidi 2', 'b2.example', 'BdiProd', False, {
-    'server_uuid': 'u-b2', 'cluster_kind': 'galera', 'wsrep_cluster_uuid': 'wsrep-bdi', 'cluster_name': 'west\\u202eevil'})
+    'server_uuid': '30000000-0000-4000-8000-000000000007', 'cluster_kind': 'galera', 'wsrep_cluster_uuid': '40000000-0000-4000-8000-000000000003', 'cluster_name': 'west-\\u05e9\\u05dc\\u05d5\\u05dd'})
 add('b3', 'Bidi Proxy', 'b3.example', 'BdiProd', False, None)
 add('b4', 'Bidi 4', 'b4.example', 'BdiKind', False, {
-    'server_uuid': 'u-b4', 'cluster_kind': 'galera', 'wsrep_cluster_uuid': 'wsrep-bdik', 'cluster_name': 'west\\u202eevil'})
+    'server_uuid': '30000000-0000-4000-8000-000000000009', 'cluster_kind': 'galera', 'wsrep_cluster_uuid': '40000000-0000-4000-8000-000000000004', 'cluster_name': 'west-\\u05e9\\u05dc\\u05d5\\u05dd'})
 add('b5', 'Bidi 5', 'b5.example', 'BdiKind', False, {
-    'server_uuid': 'u-b5', 'cluster_kind': 'galera', 'wsrep_cluster_uuid': 'wsrep-bdik', 'cluster_name': 'west\\u202eevil'})
+    'server_uuid': '30000000-0000-4000-8000-00000000000a', 'cluster_kind': 'galera', 'wsrep_cluster_uuid': '40000000-0000-4000-8000-000000000004', 'cluster_name': 'west-\\u05e9\\u05dc\\u05d5\\u05dd'})
 add('stale', 'Stale DB', 'stale.example', '', False, None)
 add('miss', 'Missing SSH DB', 'miss.example', '', False, None)
 print(json.dumps(ids))`;
@@ -1234,24 +1234,24 @@ const remoteExtra = {
     const isBdi = body.group_name === "BdiProd" || body.group_name === "BdiKind";
     const members = body.group_name === "BdiKind"
       ? [
-          { profile_id: rIds.b4, profile_name: "Bidi 4", host: "b4.example", port: 3306, safety: { type: "production", read_only: false }, server_uuid: "u-b4", role: "node", state: "Synced", reachable: true },
-          { profile_id: rIds.b5, profile_name: "Bidi 5", host: "b5.example", port: 3306, safety: { type: "production", read_only: false }, server_uuid: "u-b5", role: "node", state: "Synced", reachable: true },
+          { profile_id: rIds.b4, profile_name: "Bidi 4", host: "b4.example", port: 3306, safety: { type: "production", read_only: false }, server_uuid: "30000000-0000-4000-8000-000000000009", role: "node", state: "Synced", reachable: true },
+          { profile_id: rIds.b5, profile_name: "Bidi 5", host: "b5.example", port: 3306, safety: { type: "production", read_only: false }, server_uuid: "30000000-0000-4000-8000-00000000000a", role: "node", state: "Synced", reachable: true },
         ]
       : isBdi
       ? [
-          { profile_id: rIds.b1, profile_name: "Bidi 1", host: "b1.example", port: 3306, safety: { type: "production", read_only: false }, server_uuid: "u-b1", role: "node", state: "Synced", reachable: true },
-          { profile_id: rIds.b2, profile_name: "Bidi 2", host: "b2.example", port: 3306, safety: { type: "production", read_only: false }, server_uuid: "u-b2", role: "node", state: "Synced", reachable: true },
-          { profile_id: rIds.b3, profile_name: "Bidi Proxy", host: "b3.example", port: 3306, safety: { type: "production", read_only: false }, server_uuid: "u-b3", role: "proxy", state: "ONLINE", reachable: true },
+          { profile_id: rIds.b1, profile_name: "Bidi 1", host: "b1.example", port: 3306, safety: { type: "production", read_only: false }, server_uuid: "30000000-0000-4000-8000-000000000006", role: "node", state: "Synced", reachable: true },
+          { profile_id: rIds.b2, profile_name: "Bidi 2", host: "b2.example", port: 3306, safety: { type: "production", read_only: false }, server_uuid: "30000000-0000-4000-8000-000000000007", role: "node", state: "Synced", reachable: true },
+          { profile_id: rIds.b3, profile_name: "Bidi Proxy", host: "b3.example", port: 3306, safety: { type: "production", read_only: false }, server_uuid: "30000000-0000-4000-8000-000000000008", role: "proxy", state: "ONLINE", reachable: true },
         ]
       : isIc
       ? [
-          { profile_id: rIds.ic1, profile_name: "IC Primary", host: "ic1.example", port: 3306, safety: { type: "production", read_only: false }, server_uuid: "u-ic1", role: "primary", state: "ONLINE", reachable: true },
-          { profile_id: rIds.ic2, profile_name: "IC Secondary", host: "ic2.example", port: 3306, safety: { type: "production", read_only: true }, server_uuid: "u-ic2", role: "secondary", state: "ONLINE", reachable: true },
+          { profile_id: rIds.ic1, profile_name: "IC Primary", host: "ic1.example", port: 3306, safety: { type: "production", read_only: false }, server_uuid: "30000000-0000-4000-8000-000000000004", role: "primary", state: "ONLINE", reachable: true },
+          { profile_id: rIds.ic2, profile_name: "IC Secondary", host: "ic2.example", port: 3306, safety: { type: "production", read_only: true }, server_uuid: "30000000-0000-4000-8000-000000000005", role: "secondary", state: "ONLINE", reachable: true },
         ]
       : [
-          { profile_id: rIds.g1, profile_name: "Galera 1", host: "g1.example", port: 3306, safety: { type: "production", read_only: false }, server_uuid: "u-g1", role: "node", state: "Synced", reachable: true },
-          { profile_id: rIds.g2, profile_name: "Galera 2", host: "g2.example", port: 3306, safety: { type: "production", read_only: false }, server_uuid: "u-g2", role: "node", state: "Synced", reachable: true },
-          { profile_id: rIds.g3, profile_name: "Galera 3", host: "g3.example", port: 3306, safety: { type: "production", read_only: false }, server_uuid: "u-g3", role: "node", state: "Synced", reachable: true },
+          { profile_id: rIds.g1, profile_name: "Galera 1", host: "g1.example", port: 3306, safety: { type: "production", read_only: false }, server_uuid: "30000000-0000-4000-8000-000000000001", role: "node", state: "Synced", reachable: true },
+          { profile_id: rIds.g2, profile_name: "Galera 2", host: "g2.example", port: 3306, safety: { type: "production", read_only: false }, server_uuid: "30000000-0000-4000-8000-000000000002", role: "node", state: "Synced", reachable: true },
+          { profile_id: rIds.g3, profile_name: "Galera 3", host: "g3.example", port: 3306, safety: { type: "production", read_only: false }, server_uuid: "30000000-0000-4000-8000-000000000003", role: "node", state: "Synced", reachable: true },
         ];
     return {
       status: 200,
@@ -1695,7 +1695,7 @@ try {
   );
 
   // 10e2. Server-reported cluster names render direction-isolated in Grid, Stack, the in-use bar and Cluster actions.
-  const BIDI_CLUSTER = "Galera \u00b7 west\u202eevil";
+  const BIDI_CLUSTER = "Galera \u00b7 west-\u05e9\u05dc\u05d5\u05dd";
   await page.click('.main-nav button[data-place="home"]');
   await page.waitForSelector(".connections .cgrid", { visible: true });
   await page.locator('.connections-view-switch button[data-value="grid"]').click();
@@ -1716,7 +1716,7 @@ try {
   await page.waitForSelector('.connections .cgrid section.cgrid-group[aria-label^="Topology BdiProd"] [data-action="topology-cluster-actions"]', { visible: true });
   await page.click('.connections .cgrid section.cgrid-group[aria-label^="Topology BdiProd"] [data-action="topology-cluster-actions"]');
   await page.waitForSelector('.topology-place [data-testid="topology-cluster-actions"]', { visible: true });
-  await assertBdiHolds(page, '.topology-place [data-testid="topology-cluster-actions"] .tca-kind', "west\u202eevil", "Cluster actions header (bidi name)");
+  await assertBdiHolds(page, '.topology-place [data-testid="topology-cluster-actions"] .tca-kind', "west-\u05e9\u05dc\u05d5\u05dd", "Cluster actions header (bidi name)");
   const tcaStates = await page.$$eval('.topology-place [data-testid="topology-cluster-actions"] .tca-ssh[data-member-state]', (els) => els.map((e) => ({
     tag: e.querySelector(":scope > bdi")?.tagName,
     bdi: e.querySelector(":scope > bdi")?.textContent,
@@ -1770,15 +1770,15 @@ def add(key, name, host, group="", identity=None, type="production"):
         s.record_topology_identity(p["id"], identity)
     ids[key] = p["id"]
 
-ic = dict(cluster_kind="innodb_cluster", cluster_id="ic-ledger", gr_group_name="gr-ledger", cluster_name="ledger")
-add("ic1", "Ledger 1", "l1.example", "Ledger", dict(ic, server_uuid="u-l1", member_role="primary"))
-add("ic2", "Ledger 2", "l2.example", "Ledger", dict(ic, server_uuid="u-l2", member_role="secondary"))
+ic = dict(cluster_kind="innodb_cluster", cluster_id="ic-ledger", gr_group_name="60000000-0000-4000-8000-000000000001", cluster_name="ledger")
+add("ic1", "Ledger 1", "l1.example", "Ledger", dict(ic, server_uuid="50000000-0000-4000-8000-000000000001", member_role="primary"))
+add("ic2", "Ledger 2", "l2.example", "Ledger", dict(ic, server_uuid="50000000-0000-4000-8000-000000000002", member_role="secondary"))
 # Saved last (newest first in workspace_store), with markup cluster_name.
-add("evil", "Dev impostor", "evil.example", "", dict(ic, server_uuid="u-evil", cluster_name=HTML), type="development")
+add("evil", "Dev impostor", "evil.example", "", dict(ic, server_uuid="50000000-0000-4000-8000-000000000003", cluster_name=HTML), type="development")
 
-add("g1", "Galera 1", "g1.example", "ShopGalera", dict(cluster_kind="galera", wsrep_cluster_uuid="wsrep-shop", cluster_name="shop", server_uuid="u-g1"))
-add("g2", "Galera 2", "g2.example", "ShopGalera", dict(cluster_kind="galera", wsrep_cluster_uuid="wsrep-shop", cluster_name="shop", server_uuid="u-g2"))
-add("g3", "Galera 3", "g3.example", "ShopGalera", dict(cluster_kind="galera", wsrep_cluster_uuid="wsrep-shop", cluster_name="shop", server_uuid="u-g3"))
+add("g1", "Galera 1", "g1.example", "ShopGalera", dict(cluster_kind="galera", wsrep_cluster_uuid="60000000-0000-4000-8000-000000000002", cluster_name="shop", server_uuid="50000000-0000-4000-8000-000000000004"))
+add("g2", "Galera 2", "g2.example", "ShopGalera", dict(cluster_kind="galera", wsrep_cluster_uuid="60000000-0000-4000-8000-000000000002", cluster_name="shop", server_uuid="50000000-0000-4000-8000-000000000005"))
+add("g3", "Galera 3", "g3.example", "ShopGalera", dict(cluster_kind="galera", wsrep_cluster_uuid="60000000-0000-4000-8000-000000000002", cluster_name="shop", server_uuid="50000000-0000-4000-8000-000000000006"))
 bastion = ssh_connections.save(s, {"connection": dict(name="Bastion", host="bastion.example", user="ops", auth="agent")})["connection"]
 ghost = ssh_connections.save(s, {"connection": dict(name="Galera host", host="g1.example", user="ops", auth="agent")})["connection"]
 g2_ssh = ssh_connections.save(s, {"connection": dict(name="Galera host 2", host="g2-old.example", user="ops", auth="agent")})["connection"]

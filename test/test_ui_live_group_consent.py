@@ -252,6 +252,10 @@ class LiveConsentTests(groups.GroupCase):
 
 class DirectTopologyStartTests(groups.GroupCase):
     def test_overlapping_direct_reads_keep_newer_start_when_older_finishes_last(self):
+        older_uuid = 'aaaaaaaa-0000-4000-8000-000000000001'
+        newer_uuid = 'bbbbbbbb-0000-4000-8000-000000000002'
+        older_source = 'cccccccc-0000-4000-8000-000000000003'
+        newer_source = 'dddddddd-0000-4000-8000-000000000004'
         for kind in ('cluster', 'replication'):
             with self.subTest(kind=kind):
                 profile = self.save('active-' + kind, 'G')
@@ -269,12 +273,16 @@ class DirectTopologyStartTests(groups.GroupCase):
                         started.set()
                         if not release.wait(5):
                             raise AssertionError('newer read did not finish')
-                    uuid = 'older-node' if older else 'newer-node'
+                    uuid = older_uuid if older else newer_uuid
                     if kind == 'cluster':
                         report = copy.deepcopy(cluster_report)
                         report['server']['server_uuid'] = uuid
                         return report
-                    return {'available': False, 'server_uuid': uuid, 'channels': []}
+                    # Replication publishes its UUID through the private sink;
+                    # an unavailable read deliberately publishes no identity.
+                    kwargs['_identity']['server_uuid'] = uuid
+                    return {'schema_version': 'replication-1.0', 'available': True,
+                            'channels': [{'source': {'uuid': older_source if older else newer_source}}]}
 
                 def request():
                     try:
@@ -289,27 +297,54 @@ class DirectTopologyStartTests(groups.GroupCase):
                     try:
                         self.assertTrue(started.wait(5), 'older read must start first')
                         request()
-                        self.assertEqual(self.store.get('profile', profile['id'])['topology_identity']['server_uuid'],
-                                         'newer-node')
+                        saved = self.store.get('profile', profile['id'])['topology_identity']
+                        self.assertEqual(saved['server_uuid'], newer_uuid)
+                        if kind == 'replication':
+                            self.assertEqual(saved['source_uuids'], [newer_source])
+                            self.assertNotIn('cluster_kind', saved)
                     finally:
                         release.set()
                         older.join(5)
                     self.assertFalse(older.is_alive())
                 self.assertEqual(failures, [])
                 self.assertEqual(len(reports), 2)
-                self.assertEqual(self.store.get('profile', profile['id'])['topology_identity']['server_uuid'],
-                                 'newer-node')
+                self.assertEqual(self.store.get('profile', profile['id'])['topology_identity'], saved)
                 self.assertNotIn('_topology_observation', json.dumps(reports))
+
+    def test_unavailable_direct_reads_preserve_saved_identity_and_state(self):
+        previous_uuid = 'aaaaaaaa-0000-4000-8000-000000000001'
+        failed_uuid = 'bbbbbbbb-0000-4000-8000-000000000002'
+        for kind in ('cluster', 'replication'):
+            with self.subTest(kind=kind):
+                profile = self.save('unavailable-' + kind, 'G')
+                connection = dict(self.request(profile), group_name='G')
+                workspace = types.SimpleNamespace(store=self.store)
+                self.store.record_topology_identity(profile['id'], dict(server_uuid=previous_uuid,
+                    source_uuids=[previous_uuid], cluster_kind='group_replication',
+                    gr_group_name=previous_uuid, last_state='ONLINE', last_role='primary'))
+                saved = self.store.get('profile', profile['id'])['topology_identity']
+
+                def read(conn, *args, **kwargs):
+                    kwargs['_identity']['server_uuid'] = failed_uuid
+                    return {'schema_version': kind + '-1.0', 'available': False,
+                            'server': {'server_uuid': failed_uuid}, 'server_uuid': failed_uuid,
+                            'channels': [{'source': {'uuid': failed_uuid}}]}
+
+                with mock.patch('myflames.%s.read_status' % kind, side_effect=read), \
+                        mock.patch('myflames.cluster.attach_topology_tiers'):
+                    report = ui.api_response('/api/live/' + kind, {'connection': connection}, workspace)
+                self.assertFalse(report['available'])
+                self.assertEqual(self.store.get('profile', profile['id'])['topology_identity'], saved)
 
     def test_failed_observation_reservation_cannot_redate_a_completed_read(self):
         profile = self.save('active', 'G')
         with mock.patch.object(self.store, 'begin_topology_observation', side_effect=OSError('disk unavailable')):
             identity = connection_groups.begin_read(self.store, profile)
         newer = self.store.begin_topology_observation()
-        self.store.record_topology_identity('active', {'server_uuid': 'newer-node'}, observation=newer)
-        report = {'server_uuid': 'older-node', 'channels': []}
+        self.store.record_topology_identity('active', {'server_uuid': 'bbbbbbbb-0000-4000-8000-000000000002'}, observation=newer)
+        report = {'server_uuid': 'aaaaaaaa-0000-4000-8000-000000000001', 'channels': []}
         connection_groups.finish_read(self.store, report, self.request(profile), [profile], profile, identity)
-        self.assertEqual(self.store.get('profile', 'active')['topology_identity']['server_uuid'], 'newer-node')
+        self.assertEqual(self.store.get('profile', 'active')['topology_identity']['server_uuid'], 'bbbbbbbb-0000-4000-8000-000000000002')
 
     def test_reader_without_store_token_retains_start_order_until_publication(self):
         profile = self.save('active', 'G')
@@ -319,8 +354,8 @@ class DirectTopologyStartTests(groups.GroupCase):
             return {'server_uuid': conn, 'channels': []}
 
         earlier, later = {}, {}
-        old_report = read('older-node', profiles=[profile], current_profile_id='active', _identity=earlier)
-        new_report = read('newer-node', profiles=[profile], current_profile_id='active', _identity=later)
+        old_report = read('aaaaaaaa-0000-4000-8000-000000000001', profiles=[profile], current_profile_id='active', _identity=earlier)
+        new_report = read('bbbbbbbb-0000-4000-8000-000000000002', profiles=[profile], current_profile_id='active', _identity=later)
         connection_groups.finish_read(self.store, new_report, self.request(profile), [profile], profile, later)
         connection_groups.finish_read(self.store, old_report, self.request(profile), [profile], profile, earlier)
-        self.assertEqual(self.store.get('profile', 'active')['topology_identity']['server_uuid'], 'newer-node')
+        self.assertEqual(self.store.get('profile', 'active')['topology_identity']['server_uuid'], 'bbbbbbbb-0000-4000-8000-000000000002')
