@@ -21,6 +21,55 @@ import { connectionAction } from "./connection-helpers.mjs";
 
 import { setEditorText } from "./editor-helpers.mjs";
 
+async function checkGroupMemberDetail() {
+  const source = await fs.readFile(new URL("../src/GroupServerPicker.tsx", import.meta.url), "utf8");
+  const code = ts.transpileModule(source, {
+    compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.React },
+  }).outputText;
+  const module = { exports: {} };
+  vm.runInNewContext(code, {
+    module,
+    exports: module.exports,
+    React: { createElement: () => null },
+    require(name) {
+      if (name === "./kit") return { Segmented: "Segmented", Select: "Select" };
+      throw new Error(`Unexpected import in GroupServerPicker.tsx: ${name}`);
+    },
+  });
+  const { groupMemberLabel, groupMemberDetail } = module.exports;
+  const member = (over) => ({
+    profile_id: "p1",
+    profile_name: "cluster-ic-2",
+    host: "10.0.0.12",
+    port: 3306,
+    safety: { type: "development", read_only: false },
+    server_uuid: null,
+    role: "primary",
+    state: null,
+    reachable: true,
+    ...over,
+  });
+  assert.equal(groupMemberLabel(member()), "cluster-ic-2 · 10.0.0.12:3306 · PRIMARY");
+  assert.equal(groupMemberDetail(member()), "10.0.0.12:3306 · PRIMARY");
+  assert.equal(groupMemberDetail(member({ role: null })), "10.0.0.12:3306");
+  assert.equal(groupMemberDetail(member({ profile_name: "myflames@127.0.0.1:33442", host: "127.0.0.1", port: 33442 })), "PRIMARY");
+  assert.equal(groupMemberDetail(member({ profile_name: "myflames@127.0.0.1:33442", host: "127.0.0.1", port: 33442, role: null })), "");
+  assert.equal(groupMemberDetail(member({ profile_name: "db-2 (10.0.0.12:3306)", host: "10.0.0.12", port: 3306 })), "PRIMARY");
+  assert.equal(groupMemberDetail(member({ profile_name: "db-2 (10.0.0.12:3306)", host: "10.0.0.12", port: 3306, role: null })), "");
+  assert.equal(groupMemberDetail(member({ profile_name: "prod-db:3306", host: "db", port: 3306 })), "db:3306 · PRIMARY");
+  assert.equal(groupMemberDetail(member({ profile_name: "prod_db:3306", host: "db", port: 3306 })), "db:3306 · PRIMARY");
+  assert.equal(groupMemberDetail(member({ profile_name: "prod.db:3306", host: "db", port: 3306 })), "db:3306 · PRIMARY");
+  assert.equal(groupMemberDetail(member({ profile_name: "2001:db8::1:3306", host: "db8::1", port: 3306 })), "db8::1:3306 · PRIMARY");
+  assert.equal(groupMemberDetail(member({ profile_name: "[2001:db8::1]:3306", host: "2001:db8::1", port: 3306 })), "2001:db8::1:3306 · PRIMARY");
+  assert.equal(groupMemberDetail(member({ profile_name: "[2001:db8::1:3306]", host: "2001:db8::1", port: 3306 })), "2001:db8::1:3306 · PRIMARY");
+  assert.equal(groupMemberDetail(member({ profile_name: "primary (2001:db8::1:3306)", host: "2001:db8::1", port: 3306 })), "PRIMARY");
+  assert.equal(groupMemberDetail(member({ profile_name: "db:33060", host: "db", port: 3306 })), "db:3306 · PRIMARY");
+  assert.equal(groupMemberDetail(member({ profile_name: "10.0.0.1:33060", host: "10.0.0.1", port: 3306, role: null })), "10.0.0.1:3306");
+  assert.equal(groupMemberLabel(member({ profile_name: "myflames@127.0.0.1:33442", host: "127.0.0.1", port: 33442 })), "myflames@127.0.0.1:33442 · 127.0.0.1:33442 · PRIMARY");
+}
+
+await checkGroupMemberDetail();
+
 const base = {
   port: 3306,
   user: "dba",
