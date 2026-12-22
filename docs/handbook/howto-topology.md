@@ -81,6 +81,7 @@ Use this when you manage a MariaDB Galera Cluster, Galera Cluster for MySQL, Per
 ![Open the galera topology, which opens on Topology > Cluster: read the summary, findings and the Last 5 s health window, switch to Nodes, then switch to the Cluster actions tab to see the head line, Rolling restart… and Bootstrap Primary… under Whole cluster, Recover a stopped cluster… under Recovery and each member's Restart…, Stop… and Start / Rejoin… under Members, and switch back to Cluster to see the last read without reading again.](../screenshots/howto-topology-cluster-tabs.gif)
 
 What you see: every command on **Cluster actions** opens a plan to review first, nothing runs on a server until you confirm it, and each plan runs on the member's own saved connection with the topology's name and its strictest write safety. If the member's saved connection (its address, TLS, SSH tunnel or write safety) or the topology's members change while a plan is open, the plan's command button (such as **Restart service**) stays disabled: close the plan and plan again. The **Cluster** tab reads when it first comes on screen and on **Refresh**; switching to another **Topology** tab and back keeps the last read without reading again.
+
 Cluster node reviews refuse connections proved to go through MySQL Router and ask you to use a saved connection to the node itself. If another saved connection already identifies the observed server, the refusal names that connection so you can review the action there. Neither refusal issues a review token.
 
 Good to know:
@@ -105,7 +106,7 @@ Use this when you want to look at one server of the topology on its own page ins
 
 ![On Topology > Map, click the db-1 card to open it on Topology's Cluster tab with Using db-1 from topology mf-ic. in the top bar, then click Back to return to the map with the db-1 card still selected.](../screenshots/howto-topology-open-server.gif)
 
-What you see: the place reads that server directly, so its views, numbers and actions belong to that server alone. If a **Server** view already showed another member from an earlier visit, it keeps that previous report greyed until you click **Refresh**. A card marked **Not in this topology** is a reported peer: clicking it opens its details, not a place, because you have no saved connection for it.
+What you see: the place reads that server directly, so its views, numbers and actions belong to that server alone. If a **Server** view already showed another member from an earlier visit, it hides that previous report behind **Not read on `<member>` yet** with **Refresh** and an option to show the earlier report. A card marked **Not in this topology** is a reported peer: clicking it opens its details, not a place, because you have no saved connection for it.
 
 Good to know:
 

@@ -69,7 +69,7 @@ try {
   // The place is in the sidebar and opens on its empty state.
   await page.waitForSelector('.main-nav button[data-place="files"]', { timeout: 30000 });
   await page.click('.main-nav button[data-place="files"]');
-  await waitText("Save an SSH connection to move files between this computer and a server.");
+  await waitText("Add an SSH connection");
   await fs.mkdir(shots, { recursive: true });
   // One New action: the main area's empty state; the list column only says so.
   const overflow = await page.$eval(".ssh-connections", (e) => e.scrollWidth - e.clientWidth);

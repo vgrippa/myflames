@@ -221,7 +221,7 @@ try {
   assert.deepEqual(dumpOptionsFor(village, []), [], 'no available dump tool invents no option');
   const dumpReason = findNodes(node => ts.isJsxExpression(node) && ts.isBinaryExpression(node.expression)
     && node.expression.right.getText(maintenanceAst).startsWith('<p')
-    && node.expression.right.getText(maintenanceAst).includes('MySQL Shell cannot dump VillageSQL custom data types'));
+    && node.expression.right.getText(maintenanceAst).includes('MySQL Shell cannot dump VillageSQL custom types'));
   assert.equal(dumpReason.length, 1, 'the dump form explains the custom-type incompatibility');
   const reasonCode = ts.transpileModule('const reason = ' + dumpReason[0].expression.getText(maintenanceAst), {
     compilerOptions: { target: ts.ScriptTarget.ES2020, jsx: ts.JsxEmit.React, jsxFactory: 'jsx' },
@@ -229,7 +229,7 @@ try {
   }).outputText;
   const dumpReasonFor = server => new Function('tools', 'jsx', reasonCode + '\nreturn reason;')(
     { server }, (type, props, ...children) => ({ type, props, children }));
-  assert.match(dumpReasonFor(village).children.join(''), /MySQL Shell cannot dump VillageSQL custom data types.*use mysqldump/);
+  assert.match(dumpReasonFor(village).children.join(''), /MySQL Shell cannot dump VillageSQL custom types; use mysqldump\./);
   assert.equal(dumpReasonFor({ engine: 'mysql', flavor: 'mysql' }), false, 'other products get no VillageSQL warning');
   console.log('PASS maintenance dump selector names offered tools and explains VillageSQL custom types');
   console.log('PASS maintenance upgrade targets preserve VillageSQL withholding and other-product choices');

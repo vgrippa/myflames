@@ -378,7 +378,7 @@ try {
   await h.idle(view);
   for (const [name, n] of [["unused", 1], ["redundant", 4], ["scans", 2], ["nodata", 3]]) {
     await list(name);
-    assert.equal(await text(`${view} .table-more[data-more=${name}]`), `${n} more not shown. Choose fewer databases to see them.`);
+    assert.equal(await text(`${view} .table-more[data-more=${name}]`), `${n} more (choose fewer databases)`);
   }
 
 

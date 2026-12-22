@@ -263,15 +263,13 @@ export function FilesPlace({ profiles, visible = true }: { profiles: Profile[]; 
         ) : connections.length === 0 ? (
           <EmptyState
             icon="files"
-            title="No SSH connections"
+            title="Add an SSH connection"
             action={
               <ToolbarButton primary icon="plus" onClick={() => setSheet("new")}>
                 New SSH connection
               </ToolbarButton>
             }
-          >
-            Save an SSH connection to move files between this computer and a server.
-          </EmptyState>
+          />
         ) : selected ? (
           <FileBrowser
             key={selected.id}
@@ -284,13 +282,13 @@ export function FilesPlace({ profiles, visible = true }: { profiles: Profile[]; 
             {deletedNotice ? (
               deletedNotice.name ? (
                 <>
-                  <bdi>{deletedNotice.name}</bdi> was deleted. Choose a connection.
+                  <bdi>{deletedNotice.name}</bdi> was deleted.
                 </>
               ) : (
-                "The SSH connection that was open was deleted. Choose a connection."
+                "The SSH connection that was open was deleted."
               )
             ) : (
-              "Choose an SSH connection to browse its files."
+              null
             )}
           </EmptyState>
         )}

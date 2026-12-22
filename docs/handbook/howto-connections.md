@@ -72,7 +72,7 @@ Related: [Topologies and consent](safety.md#topologies-and-consent).
 
 Use this when your saved connections belong to one cluster or replication group and you want to open the topology once, then pick which server each view or query tab works on.
 
-1. Open the **Connection in use** picker in the top bar.
+1. Open the **Connection in use** picker in the top bar. Rows are grouped under **Topologies**, **Database connections** and **Not saved** when applicable. The selected row says **In use**. With more than eight rows, use **Search connections** to narrow the list.
 2. Under **Topologies**, click the topology you want to open (each row shows its name and type). You can also connect to or open a topology directly from **Home** (**Use topology**, **Open Topology place** or **Open** in the topology inspector or **List** view, which switches straight to the **Topology** place), or start a new topology there with **Add** > **Topology…** (**New topology…** in **List**; see [Create a topology from Home](howto-topology.md#create-a-topology-from-home)).
 3. Open a single-server place such as **Server**, **Workload**, **Tuning**, **Database diagram** or **Query editor**.
 4. In the **Server:** picker in the view header or the **Query editor** tab bar, keep the default server (it starts on the primary or replication source, or the first member when none is marked primary or source) or choose another member of the topology.
@@ -93,6 +93,7 @@ Related: [Edit a topology](howto-connections.md#edit-a-topology), [Topologies](s
 ## Edit a topology
 
 Close the topology editor without saving with **×** at the top right or `Escape`. Link and import forms use the same controls. Reviews that change a server or delete data also keep **Cancel** beside the action.
+
 Use this to rename a topology, add or remove saved connections, or delete the topology without deleting its saved connections.
 
 1. Click **Edit topology…** in the window status bar while a topology is open, or open **Home** and select the topology to click **Edit topology…** in its inspector (or beside it under **Topologies** in **List** view).

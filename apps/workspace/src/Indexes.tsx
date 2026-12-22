@@ -854,7 +854,7 @@ export function IndexesView({
             </button>
           }
         >
-          Reads all user databases by default, or the ones you choose. It only reads.
+          Unused, redundant, and full-scan indexes.
         </EmptyState>
       )}
       {report && s && (
@@ -1016,7 +1016,7 @@ export function IndexesView({
               const more = { all: report.more.indexes, unused: report.more.unused, redundant: report.more.redundant, scans: report.more.full_scans, nodata: report.more.no_data }[current] || 0;
               return more > 0 ? (
                 <p className="hint table-more" data-more={current}>
-                  {count(more)} more not shown. Choose fewer databases to see them.
+                  {count(more)} more (choose fewer databases)
                 </p>
               ) : null;
             })()}

@@ -399,7 +399,7 @@ export function ErrorLogView({ connection, disabled, onBack, selection, report: 
     status={<ViewStatus loading={reads.loading} error={reads.error} errorCode={reads.errorCode}
       onStop={reads.loading ? reads.stop : undefined} onRetry={reads.error ? () => void load() : undefined} doneAt={reads.doneAt} />}>
     {!report && !reads.loading && !reads.error && <EmptyState icon="errorlog" title="Error log">
-      {disabled ? "Read when the Query editor finishes its capture." : "MySQL: performance_schema.error_log. MariaDB: the error log file, only when the server runs on this computer."}
+      {disabled ? "Read when the Query editor finishes its capture." : "Server error log entries."}
     </EmptyState>}
     {report && <>
       <SummaryLine tone={report.summary.status} notes={report.notes}>{!report.available ? (report.reason_text || report.summary.text) : report.summary.text}</SummaryLine>

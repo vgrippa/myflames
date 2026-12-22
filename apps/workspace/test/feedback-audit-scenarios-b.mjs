@@ -326,7 +326,7 @@ export const SCENARIOS_B = [
   },
   // ---- Home connections ------------------------------------------------------------
   {
-    name: "home-delete-connection", label: "Delete connection (confirmed)", owner: "Connections.tsx", place: "home", connection: false, sheet: true,
+    name: "home-delete-connection", label: "Delete connection (confirmed)", owner: "ConnectionsView.tsx", place: "home", connection: false, sheet: true,
     paths: ["/api/profiles/delete"],
     setup: async ({ page }) => {
       await goPlace(page, "home");
@@ -337,13 +337,13 @@ export const SCENARIOS_B = [
     target: confirmButton("dialog[open]"),
   },
   {
-    name: "home-test-row", label: "Test (connection row menu)", owner: "Connections.tsx", place: "home", connection: false,
+    name: "home-test-row", label: "Test (connection row menu)", owner: "ConnectionsView.tsx", place: "home", connection: false,
     paths: ["/api/connection/test"],
     setup: async ({ page }) => { await goPlace(page, "home"); await page.click('button[aria-label="Actions for Lab primary"]'); await pause(300); },
     target: '[role="menu"] button[aria-label="Test Lab primary"]',
   },
   {
-    name: "home-use-connection", label: "Use (connection row menu)", owner: "Connections.tsx", place: "home", connection: false,
+    name: "home-use-connection", label: "Use (connection row menu)", owner: "ConnectionsView.tsx", place: "home", connection: false,
     paths: ["/api/live/privileges"],
     setup: async ({ page }) => { await goPlace(page, "home"); await page.click('button[aria-label="Actions for Lab primary"]'); await pause(300); },
     target: '[role="menu"] button[aria-label="Use Lab primary"]',

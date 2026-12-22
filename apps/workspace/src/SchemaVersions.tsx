@@ -520,8 +520,7 @@ function SchemaVersionsView({ connection, profiles, onOpenSql, tab, onTab, selec
             <EmptyState icon="branches" title={emptyDatabase ? `No saved versions of ${database}` : "No saved versions"}
               action={<ActionButton data-action="schema-save" primary icon="plus" disabled={!connection.host} aria-haspopup="dialog"
                 onClick={openSave}>{emptyDatabase ? `Save version of ${database}…` : "Save version…"}</ActionButton>}>
-              {emptyDatabase ? "Save its schema now to compare it later with the database, another version or another server."
-                : "Save the schema of a database to compare it later with the database, another version or another server."}
+              Save a schema version
             </EmptyState>
           ) : versions && (
             <DataTable<VersionItem> id="schema.versions" label="Saved schema versions" rows={shown} rowKey={(v) => v.id}
@@ -590,8 +589,7 @@ function SchemaVersionsView({ connection, profiles, onOpenSql, tab, onTab, selec
               onClick={() => void regenerateSync(chosenKeys)}>Try again</button></p>}
           {!report ? (
             <EmptyState icon="compare" title={sidesProblem ? "Choose a source and a target" : "Ready to compare"}>
-              {sidesProblem ? "Each side can be a saved version or a database read now. The source is the schema to match; the target is the one that would change."
-                : "Compare lists what differs and the sync script that would change the target to match the source."}
+              {sidesProblem ? "Pick a saved version or a database for each side." : "Lists the differences and a sync script."}
             </EmptyState>
           ) : <>
             <SummaryLine

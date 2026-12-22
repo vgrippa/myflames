@@ -1,7 +1,7 @@
-// Code splitting for places and views that are not on the first screen
-// (docs/DEVELOPER_REFERENCE.md, "Bundle and lazy loading"). Home, the sidebar
-// and the shell stay in the entry chunk; a place or view loads its chunk the
-// first time it mounts. Styles are not split (vite.config.ts cssCodeSplit).
+// Code splitting for places and views (docs/DEVELOPER_REFERENCE.md,
+// "Bundle and lazy loading"). Home, the sidebar and the shell stay in the
+// entry chunk; Home's connections view preloads beside the first render.
+// Styles are not split (vite.config.ts cssCodeSplit).
 import {
   Suspense,
   Fragment,

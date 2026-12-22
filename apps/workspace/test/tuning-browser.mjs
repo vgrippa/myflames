@@ -55,7 +55,7 @@ async function shoot(name) {
   await pause(150);
 }
 const coverage = () => text(".tuning-score-coverage");
-const reason = () => text(".tuning-grade-reason");
+const cap = () => text(".tuning-grade-cap");
 const LEGEND = '.tuning-grade-help button[aria-label="How the grade works"]';
 const LEGEND_PANEL = '.popover[role=dialog][aria-label="How the grade works"]';
 // The grade legend, opened from the keyboard: its rows, the current one and its text.
@@ -93,7 +93,7 @@ try {
   assert.equal(await text(".tuning-score-label"), "Not enough data");
   assert.equal(await text(".tuning-score-number"), "—");
   assert.equal(await text(".tuning-grade"), "No score");
-  assert.equal(await page.$(".tuning-grade-reason"), null, "no grade, no reason line");
+  assert.equal(await page.$(".tuning-grade-cap"), null, "no grade, no cap pill");
   // What the grades mean: a keyboard-reachable ⓘ beside the grade, from GRADE_SCALE.
   {
     const l = await legend();
@@ -123,12 +123,12 @@ try {
   await openTuning();
   await page.waitForFunction(() => /^\d+$/.test(document.querySelector(".tuning-score-number")?.firstChild?.textContent || ""));
   assert.equal(await text(".tuning-grade"), "Provisional");
-  assert.equal(await page.$(".tuning-grade-reason"), null, "provisional: the hint says why there is no grade");
+  assert.equal(await page.$(".tuning-grade-cap"), null, "provisional: no cap pill");
   const measured = Number((await coverage()).match(/^(\d+) of 19/)[1]);
   assert.ok(measured >= 10 && measured < 19, `measured ${measured}`);
   assert.equal(await text(".tuning-score-label"), "Problems found");
-  assert.match(await text(".tuning-score-hint"), /Not graded until at least half the checks, and one in each category.*Run the full analysis to grade\./);
-  assert.equal(await page.$(".tuning-score-hint button"), null, "Run full analysis lives in the toolbar only");
+  assert.equal(await page.$(".tuning-score-hint"), null, "no resting score hint paragraph");
+  assert.equal(await page.$(".tuning-score-text button"), null, "Run full analysis lives in the toolbar only");
   assert.equal(await text('.tuning-category[data-category="security"] .tuning-category-score'), "Not measured");
   // Needs attention lists the buffer pool problem with its measured value.
   assert.ok(await page.$(`${row("buffer_pool")} .status-pill.is-problem`));
@@ -181,14 +181,12 @@ try {
   await page.waitForSelector(row("secure_transport"));
   assert.equal(await page.$eval(row("secure_transport"), (e) => e.dataset.status), "watch");
   assert.match(await text(".tuning-grade"), /^Grade [A-F]$/);
-  // Uncapped: no problem, so the grade is the score's range, and the legend marks it.
+  // Uncapped: no problem, so the grade is the score's range, no cap pill, and the legend marks it.
   {
-    const score = Number(await page.$eval(".tuning-score-number", (e) => e.firstChild.textContent));
     const grade = (await text(".tuning-grade")).slice(-1);
     assert.doesNotMatch(await coverage(), /problem/);
     const [, range] = SCALE.find(([g]) => g === grade);
-    assert.equal(await reason(), `Score ${score} is in the ${grade} range, ${range}.`);
-    assert.equal(await page.$eval(".tuning-grade-reason", (e) => e.dataset.capped), "false");
+    assert.equal(await page.$(".tuning-grade-cap"), null, "uncapped: no cap pill");
     const l = await legend();
     assert.deepEqual(l.current, [grade]);
     assert.match(l.all, new RegExp(`${grade}${range} · this server`));
@@ -196,7 +194,7 @@ try {
   await shoot("tuning-measured");
 
   // Capped: one problem (an account without a password) keeps a high score at C,
-  // and the reason line says so beside the grade.
+  // and a compact pill says so beside the summary.
   const capped = JSON.parse(JSON.stringify(report));
   Object.assign(capped.findings.find((f) => f.id === "checks.no_password"), { status: "problem", headline: "1" });
   state.fallback = { status: 200, body: capped };
@@ -206,12 +204,13 @@ try {
   for (let i = 0; i < 200 && state.seen.length < 2; i++) await pause(50);
   assert.equal(state.seen.length, 2, "the Full analysis read again");
   await page.click("#tuning-tab-scorecard");
-  await page.waitForFunction(() => document.querySelector(".tuning-grade-reason")?.dataset.capped === "true");
+  await page.waitForFunction(() => document.querySelector(".tuning-grade-cap")?.dataset.capped === "true");
   {
     const score = Number(await page.$eval(".tuning-score-number", (e) => e.firstChild.textContent));
     assert.ok(score >= 80, `score ${score}`);
     assert.equal(await text(".tuning-grade"), "Grade C");
-    assert.equal(await reason(), `Capped at C: 1 check has a problem (${score} is in the ${score >= 90 ? "A" : "B"} range).`);
+    assert.equal(await page.$eval(".tuning-grade-cap .pill", (e) => [...e.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent).join("")), "Capped at C");
+    assert.equal(await cap(), `Capped at C: 1 check has a problem (${score} is in the ${score >= 90 ? "A" : "B"} range).`);
     assert.match(await coverage(), /1 problem/);
     const l = await legend();
     assert.deepEqual(l.current, ["C"]);

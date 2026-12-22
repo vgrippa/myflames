@@ -848,6 +848,7 @@ export function TablesView({
             Rank rebuild candidates by Reclaimable bytes. It reads information_schema for the chosen databases.
           </p>
           <p>Refresh only reads. Rebuild statements can be copied or opened in the Query editor for review.</p>
+          {report?.rules.free && <p>Rule of thumb: {report.rules.free}.</p>}
           {report && <p>{whyButton}</p>}
         </>
       }
@@ -912,7 +913,7 @@ export function TablesView({
             </button>
           }
         >
-          Reads all user databases by default, or the ones you choose. It only reads.
+          Missing primary keys and InnoDB fragmentation.
         </EmptyState>
       )}
       {report && s && (
@@ -1087,7 +1088,6 @@ export function TablesView({
                     empty={freeStatus === "info" ? "No fragmented tables reported from DATA_FREE." : "No table matches these filters."}
                   />
                 {report.more.fragmentation > 0 && <p className="hint table-more">{report.more.fragmentation} more not shown.</p>}
-                <p className="grouped-footer">Rule of thumb: {report.rules.free}.</p>
                 {report.shared_tablespaces.length > 0 && (
                   <GroupedList
                     id="tables-shared-h"

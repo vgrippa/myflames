@@ -2904,11 +2904,7 @@ function App() {
   const [focusConnections, setFocusConnections] = useState(0);
   function manageConnections() {
     go("home");
-    window.setTimeout(() => {
-      const table = document.getElementById("connections-table");
-      table?.scrollIntoView({ block: "nearest" });
-      table?.focus({ preventScroll: true });
-    });
+    setFocusConnections((n) => n + 1);
   }
   // New connection… (picker and palette): Home's Connections opens its Add
   // connection form once for each request, then clears it.

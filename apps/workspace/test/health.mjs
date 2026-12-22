@@ -1063,6 +1063,65 @@ try {
   await page.waitForSelector(`${view} .summary-line`);
   assert.equal(state.seen.at(-1).interval, 30, "manual Refresh uses the restored window");
   assert.equal(await page.$(".view-inspector"), null, "without a restored report there is no selected detail to open");
+
+  // Failing host session shows the backend reason and keeps space before Open Host, including at 720 px.
+  const hostError = "SSH failed: Permission denied (publickey).";
+  state.queue.push({ status: 200, body: { ...mysql, host: { state: "no_session", reason: hostError, link: "remote-management" } } });
+  await h.refresh();
+  await page.waitForSelector(`${view} [data-host-state="no_session"]`, { visible: true });
+  const hostNote = await text(`${view} [data-host-state="no_session"]`);
+  assert.equal(hostNote, `Host: not read. ${hostError} Open Host`);
+  assert.doesNotMatch(hostNote, /not read\.Open Host/);
+  await page.setViewport({ width: 720, height: 600 });
+  await page.waitForSelector('.server-layout.is-compact .server-view[data-view="health"] .server-back', { visible: true });
+  const host720 = await page.$eval(`${view} [data-host-state="no_session"]`, (el) => {
+    const p = el.querySelector("p");
+    const btn = el.querySelector('[data-action="open-host"]');
+    const viewBox = el.closest(".server-view").getBoundingClientRect();
+    const box = el.getBoundingClientRect();
+    const walker = document.createTreeWalker(p, NodeFilter.SHOW_TEXT);
+    let lastNode = null;
+    for (let n; (n = walker.nextNode()); ) {
+      if (btn.contains(n)) break;
+      if (/\S/.test(n.textContent)) lastNode = n;
+    }
+    const range = document.createRange();
+    range.setStart(lastNode, 0);
+    range.setEnd(lastNode, lastNode.textContent.trimEnd().length);
+    const lastText = [...range.getClientRects()].at(-1);
+    const btnRect = btn.getBoundingClientRect();
+    return {
+      overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      fits: box.left >= viewBox.left - 1 && box.right <= viewBox.right + 1,
+      sameLineGap: Math.abs(btnRect.top - lastText.top) < 8 ? btnRect.left - lastText.right : null,
+    };
+  });
+  assert.ok(host720.overflow <= 0, `no horizontal overflow at 720 px (${host720.overflow})`);
+  assert.ok(host720.fits, "host note fits inside the view at 720 px");
+  if (host720.sameLineGap !== null) assert.ok(host720.sameLineGap >= 2, `space before Open Host at 720 px (${host720.sameLineGap})`);
+  state.queue.push({ status: 200, body: { ...mysql, host: { state: "no_session", reason: null, link: "remote-management" } } });
+  await h.refresh();
+  await page.waitForFunction((v) => document.querySelector(`${v} [data-host-state="no_session"]`)?.textContent === "Host: not read. Open Host", {}, view);
+  const gapNull = await page.$eval(`${view} [data-host-state="no_session"]`, (el) => {
+    const p = el.querySelector("p");
+    const btn = el.querySelector('[data-action="open-host"]');
+    const walker = document.createTreeWalker(p, NodeFilter.SHOW_TEXT);
+    let lastNode = null;
+    for (let n; (n = walker.nextNode()); ) {
+      if (btn.contains(n)) break;
+      if (/\S/.test(n.textContent)) lastNode = n;
+    }
+    const range = document.createRange();
+    range.setStart(lastNode, 0);
+    range.setEnd(lastNode, lastNode.textContent.trimEnd().length);
+    const lastText = [...range.getClientRects()].at(-1);
+    const btnRect = btn.getBoundingClientRect();
+    return btnRect.left - lastText.right;
+  });
+  assert.ok(gapNull >= 2, `space between "Host: not read." and "Open Host" at 720 px (${gapNull})`);
+  await page.setViewport({ width: 1440, height: 1000 });
+  await page.waitForFunction(() => !document.querySelector(".server-layout.is-compact"));
+
   // A restored Top statements view stays selected too.
   await h.view("top");
   saved = await h.savedSlow((s) => s.kind === "top");

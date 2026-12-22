@@ -407,7 +407,7 @@ try {
   // MySQL 8.0.39: the data_locks latch caution sits next to automatic refresh.
   mocks["/api/live/locks"] = { status: 200, body: mysqlOld };
   await reload();
-  assert.match(await text(".lock-caution"), /MySQL 8\.0\.39.*stalls row locking for the whole server/);
+  assert.match(await text(".lock-caution"), /stalls row locking on MySQL 8\.0\.39; use Waits only and manual refresh/);
   assert.equal(await page.$eval(`${view} .auto-refresh select`, (e) => e.value), "0", "automatic refresh is off by default");
   assert.equal(await page.$eval(`${view} .auto-refresh select`, (e) => e.getAttribute("aria-describedby")), "locks-caution");
   assert.deepEqual(await page.$$eval(`${view} .auto-refresh option`, (els) => els.map((e) => e.value)), ["0", "10", "30", "60"]);
@@ -429,7 +429,7 @@ try {
   assert.match(await text(`${view} .gate`), /Metadata locks are not available on this connection/);
   assert.ok(await page.$(`${view} .gate .instr-link`), "one action: how to turn it on");
   await show("rows");
-  assert.match(await text(`${view} [aria-labelledby="locks-rows-h"]`), /MariaDB shows only the locks involved in a wait/);
+  assert.match(await text(`${view} [aria-labelledby="locks-rows-h"]`), /Wait locks only; see Transactions for total locked rows/);
   assert.ok((await texts(`${view} [aria-label="Row locks"] .lock-mode-label`)).includes("record or next-key"));
   await page.click(`${view} .notes-button`);
   assert.match(await text(".popover"), /performance-schema-instrument='wait\/lock\/metadata\/sql\/mdl=ON'/);

@@ -61,7 +61,7 @@ try {
   const empty = render();
   // The view reads when it opens on screen: no Load button.
   assert.doesNotMatch(empty, /Load error log/);
-  assert.match(empty, /performance_schema.error_log.*MariaDB.*only when the server runs on this computer/s);
+  assert.match(empty, /Server error log entries/);
   assert.doesNotMatch(empty, /<table/);
   const mysql = reports["mysql-8.4"];
   const available = render(mysql);

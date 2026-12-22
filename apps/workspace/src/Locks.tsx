@@ -2185,8 +2185,7 @@ export function LocksView({
       )}
       {caution && (
         <p id="locks-caution" className="lock-caution" role="note">
-          On MySQL {report?.server_version}, each read of the lock tables briefly stalls row locking for the whole server.
-          Refresh by hand on a busy server, tick Waits only to read less, and keep automatic refresh off.
+          Reading lock tables briefly stalls row locking on MySQL {report?.server_version}; use Waits only and manual refresh.
         </p>
       )}
       <p className="visually-hidden" role="status" aria-live="polite">
@@ -2219,7 +2218,7 @@ export function LocksView({
             </button>
           }
         >
-          Which sessions are waiting, who blocks them, open transactions, and the latest deadlock. It only reads.
+          Lock waits, blockers, open transactions, and latest deadlock.
         </EmptyState>
       )}
       {report && s && mdl && (
@@ -2380,7 +2379,7 @@ export function LocksView({
                 </span>
                 {report.capabilities.row_locks === "waits_only" && (
                   <p className="grouped-footer lock-rows-note">
-                    MariaDB shows only the locks involved in a wait. Rows locked in the transactions table counts the rest.
+                    Wait locks only; see Transactions for total locked rows.
                   </p>
                 )}
                 {rowLocks.length === 0 ? (

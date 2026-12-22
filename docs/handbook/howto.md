@@ -116,7 +116,7 @@ Related: [Work with SQL and results](queries.md#work-with-sql-and-results) and [
 Use this when you have a saved connection and want to read rows from its database.
 
 1. Open the connection picker in the top bar.
-2. Choose the saved server in **Connection**.
+2. Choose the saved server under **Database connections** (or a topology under **Topologies**).
 3. Open **Query editor** in the sidebar.
 4. Choose **Database** above the SQL editor.
 5. Enter a SELECT using your table and column names, for example `SELECT id FROM orders LIMIT 10;`.

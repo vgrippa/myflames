@@ -294,7 +294,7 @@ export function InnodbView({
             </button>
           }
         >
-          Transactions, purge, the redo log and the buffer pool from SHOW ENGINE INNODB STATUS. It only reads.
+          SHOW ENGINE INNODB STATUS sections.
         </EmptyState>
       )}
       {report && !report.available && (
@@ -394,8 +394,7 @@ export function InnodbView({
               }}
             >
               Show raw output
-            </button>{" "}
-            for support (the full SHOW ENGINE INNODB STATUS text).
+            </button>
           </p>
         </>
       )}

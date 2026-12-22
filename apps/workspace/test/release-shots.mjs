@@ -479,7 +479,7 @@ try {
   await view("group-server-picker", async () => {
     await h.server();
     await page.waitForSelector('.server-view[data-view="health"] .group-server-picker', { visible: true });
-    await until(() => document.querySelector('.server-view[data-view="health"] .view-server-name')?.textContent.includes("db-2"));
+    await until(() => (document.querySelector('.server-view[data-view="health"] .group-server-segmented button[aria-pressed="true"]')?.textContent || document.querySelector('.server-view[data-view="health"] .group-server-select')?.selectedOptions?.[0]?.textContent || "").includes("db-2"));
   });
 
   // topology-map: the Topology place on the Group connection, Map tab: a

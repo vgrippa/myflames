@@ -4245,7 +4245,7 @@ GUIDES.push(
     const { page } = h;
     await rec.caption("File transfer");
     await page.click('.main-nav button[data-place="files"]');
-    await page.waitForFunction(() => /No SSH connections/.test(document.querySelector(".files-place")?.textContent || ""));
+    await page.waitForFunction(() => /Add an SSH connection/.test(document.querySelector(".files-place")?.textContent || ""));
     await rec.restart();
     await rec.hold(1500);
     await rec.caption("New SSH connection");

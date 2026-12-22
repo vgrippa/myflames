@@ -73,7 +73,7 @@ export function DumpFolderField({ value, stem, onChange, onPicking, disabled }: 
           onChange={e => { action.reset(); onChange(e.target.value); }} />
         <ActionButton busy={action.pending} busyLabel="Choosing…" disabled={disabled} aria-label="Browse for output folder" onClick={() => { void browse(); }}>Browse…</ActionButton>
       </div>
-      <span id={`${id}-hint`} className="hint">{value ? `Creates ${baseName(value)} in ${parentPath(value)}. ` : "On this computer. "}Browse picks the folder it goes in.</span>
+      <span id={`${id}-hint`} className="hint">{value ? `Creates ${baseName(value)} in ${parentPath(value)}` : "Local folder"}</span>
       <ActionStatus state={action} />
     </div>
   </div>;

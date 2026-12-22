@@ -1303,7 +1303,6 @@ try {
     await page.waitForSelector(`${view} .clusterset-breadcrumb`);
     await pause(250);
     await page.waitForSelector(`${view} .clusterset-breadcrumb`, { visible: true });
-    await pause(250);
   };
   const zoomOut = async (how) => {
     if (how === "button") await page.click(`${view} .clusterset-zoom-out`);
@@ -1311,7 +1310,6 @@ try {
     await pause(250);
     await revealRetainedReport();
     await page.waitForSelector(`${view} .clusterset-map`, { visible: true });
-    await pause(250);
   };
   const pressZoomOut = async () => {
     await page.keyboard.down(MOD); await page.keyboard.press("ArrowUp"); await page.keyboard.up(MOD);

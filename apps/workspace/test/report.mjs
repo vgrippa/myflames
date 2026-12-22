@@ -448,7 +448,7 @@ try {
   assert.match(await page.$eval(refreshAll, (e) => e.title), /Reads all 18 sections/);
   await page.keyboard.press("Escape");
   await h.fullAnalysis();
-  assert.match(await text(`${view} .view-empty`), /Runs every Server view once and ranks what to look at first, about 10 to 20 s\. It only reads\./);
+  assert.match(await text(`${view} .view-empty`), /Reads every Server view once \(~10–20 s\)\./);
   assert.match(await h.popover("About Tuning"), /never applies them/);
   assert.equal(state.seen.length, 0, "nothing runs until asked");
   assert.equal(await page.$(`${view} .report-export`), null, "no export before a report");
@@ -1005,7 +1005,7 @@ try {
   await page.reload({ waitUntil: "networkidle0" });
   await page.keyboard.press("Escape");
   await h.fullAnalysis();
-  assert.match(await text(`${view} .view-empty`), /A full analysis ran in your last session\. Reports are not saved: run it again, about 10 to 20 s\./);
+  assert.match(await text(`${view} .view-empty`), /Reports are not saved between sessions; run again \(~10–20 s\)\./);
 
   // 390 px: no horizontal page scroll; details use the full work area.
   await chooseConnection(page, staging);
