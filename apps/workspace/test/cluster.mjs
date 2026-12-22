@@ -154,24 +154,29 @@ for name, host, nuuid in [
 ]:
     add(name, host, 'galera', {'cluster_kind': 'galera', 'wsrep_cluster_uuid': ${JSON.stringify(galeraClusterUuid)}, 'cluster_name': ${JSON.stringify(galeraClusterName)}, 'wsrep_node_uuid': nuuid})
 for name, host, nuuid in [
-    ('rec-1', '192.168.90.12', 'rec-node-1'),
-    ('rec-2', '192.168.90.13', 'rec-node-2'),
+    ('rec-1', '192.168.90.12', '9b0f4a2c-7d31-4e85-91a6-2c4f8b0d1001'),
+    ('rec-2', '192.168.90.13', '9b0f4a2c-7d31-4e85-91a6-2c4f8b0d1002'),
 ]:
-    add(name, host, 'recovery', {'cluster_kind': 'galera', 'wsrep_cluster_uuid': 'wsrep-recovery-0001', 'cluster_name': 'recovery', 'wsrep_node_uuid': nuuid})
+    add(name, host, 'recovery', {'cluster_kind': 'galera', 'wsrep_cluster_uuid': '9b0f4a2c-7d31-4e85-91a6-2c4f8b0d1003', 'cluster_name': 'recovery', 'wsrep_node_uuid': nuuid})
 for name, host in [('unread-1', '192.168.91.12'), ('unread-2', '192.168.91.13')]:
     add(name, host, 'unread', None)
 for name, host, nuuid in [
-    ('galera-ro-1', '192.168.92.12', 'ro-node-1'),
-    ('galera-ro-2', '192.168.92.13', 'ro-node-2'),
+    ('galera-ro-1', '192.168.92.12', '9b0f4a2c-7d31-4e85-91a6-2c4f8b0d2001'),
+    ('galera-ro-2', '192.168.92.13', '9b0f4a2c-7d31-4e85-91a6-2c4f8b0d2002'),
 ]:
-    add(name, host, 'galera-ro', {'cluster_kind': 'galera', 'wsrep_cluster_uuid': 'wsrep-ro-0001', 'cluster_name': 'galera-ro', 'wsrep_node_uuid': nuuid}, read_only=True)
+    add(name, host, 'galera-ro', {'cluster_kind': 'galera', 'wsrep_cluster_uuid': '9b0f4a2c-7d31-4e85-91a6-2c4f8b0d2003', 'cluster_name': 'galera-ro', 'wsrep_node_uuid': nuuid}, read_only=True)
+for n in (1, 2, 3):
+    add('resume-%d' % n, '192.168.93.%d' % n, 'resume',
+        {'cluster_kind': 'galera', 'wsrep_cluster_uuid': '9b0f4a2c-7d31-4e85-91a6-2c4f8b0d3100',
+         'wsrep_node_uuid': '9b0f4a2c-7d31-4e85-91a6-2c4f8b0d300%d' % n, 'last_state': 'Synced', 'last_role': 'node'} if n < 3 else None)
 print(json.dumps(ids))
 `;
 const topologyCalls = [];
+let resumeMapReply = null;
 const h = await open("/api/live/cluster", "cluster", {
   // Changed: a Group connection of unknown kind opens Topology on Map, which reads /api/live/topology;
   // answered with a fast 400 so the real backend never logs in to the fixture hosts.
-  "/api/live/topology": (body) => { topologyCalls.push(body); return { status: 400, body: { error: "The topology map is not armed in this suite." } }; },
+  "/api/live/topology": (body) => { topologyCalls.push(body); if (resumeMapReply && body.connection?.group_name === "resume") return resumeMapReply; return { status: 400, body: { error: "The topology map is not armed in this suite." } }; },
   "/api/live/cluster/plan": (body) => {
     plans.push(body);
     const plan = body.action === "check_clusterset" ? {
@@ -316,6 +321,12 @@ const h = await open("/api/live/cluster", "cluster", {
       safety: { type: "production", read_only: false },
       server_uuid: null, role, state: null, reachable: true,
     });
+    if (name === "resume") return { status: 200, body: {
+      version: "11.8.9", engine: "mariadb", flavor: "mariadb", product: "MariaDB", databases: [], schemas: [],
+      group_connection: { group_name: "resume", effective_safety: { type: "production", read_only: false },
+        active_member_profile_id: h.seeded["resume-1"], primary_profile_id: null,
+        members: [1, 2, 3].map((n) => ({ ...member(h.seeded[`resume-${n}`], `resume-${n}`, `192.168.93.${n}`, n === 1 ? "node" : null), reachable: n === 1 })) },
+    } };
     if (name === "galera") return { status: 200, body: {
       version: "11.8.9", engine: "mariadb", flavor: "mariadb", product: "MariaDB",
       databases: [], schemas: [],
@@ -2537,8 +2548,18 @@ try {
   assert.ok(pxcFit.scroll <= pxcFit.client, `the PXC Nodes table fits at 1440: ${JSON.stringify(pxcFit)}`);
   await tab("Overview");
   // A node down: the configured entry that is not in the component is named and drawn apart.
-  await refreshTo(R["pxc-8.4-two-of-three"]);
+  await refreshTo({ ...R["pxc-8.4-two-of-three"], connection_group: {
+    name: "pxc", read: [
+      { id: "pxc-3", name: "pxc-3", type: "development", outcome: "read", message: "" },
+      { id: "pxc-2", name: "pxc-2", type: "development", outcome: "not_reached",
+        message: "This node is not in the component in the current cluster read; it may be down or still joining." },
+    ], suggestions: [], join: [], suggested_name: "pxc",
+  } });
   assert.deepEqual(await visible(`${view} .cluster-card.is-placeholder .cluster-name`), ["mf-pxc-2"]);
+  assert.deepEqual(await visible(`${view} .connection-group-summary`), ["Topology pxc · read pxc-3"]);
+  assert.deepEqual(await visible(`${view} .connection-group-outcome`), [
+    "pxc-2 not reached: This node is not in the component in the current cluster read; it may be down or still joining.",
+  ]);
   await refreshTo(R["pxc-8.4-donor"]);
   assert.deepEqual(await visible(`${view} .cluster-card.is-local .cluster-mark`), ["Donor/Desynced"]);
   await shot("cluster-pxc-topology.png");
@@ -4060,6 +4081,22 @@ try {
   await page.waitForFunction(() => document.querySelector("dialog.cluster-recovery[open] .cluster-recovery-inventory input")?.checked === true);
   recoveryMock.evidence = null;
 
+  const accessTable = "dialog.cluster-recovery[open] .cluster-recovery-access";
+  assert.equal(await page.$$eval(`${accessTable} th`, (els) => els.some((e) => e.textContent === "Path to provider files over SSH")), false, "no override hides the path column");
+  const samePath = recoveryNode("galera-1", { sftp_state_dir: "/data", ssh: "linked", install: recoveryInstall({ state_dir: "/data" }) });
+  recoveryMock.collect = recoveryAnswer({ ...needsReport, nodes: [samePath, ...needsReport.nodes.slice(1)] });
+  await clickNodeAction("galera-1", "Read files over SSH");
+  await page.waitForFunction(() => document.querySelector("dialog.cluster-recovery[open] .cluster-recovery-inventory input")?.checked === false);
+  assert.equal(await page.$$eval(`${accessTable} .cluster-recovery-sftp`, (els) => els.length), 0, "a matching path hides the column");
+  const alternatePath = { ...samePath, sftp_state_dir: "/alternate" };
+  recoveryMock.collect = recoveryAnswer({ ...needsReport, nodes: [alternatePath, ...needsReport.nodes.slice(1)], inventory_complete: true });
+  await clickNodeAction("galera-1", "Read files over SSH");
+  await page.waitForFunction(() => document.querySelector("dialog.cluster-recovery[open] .cluster-recovery-inventory input")?.checked);
+  assert.deepEqual(await page.$$eval(`${accessTable} .cluster-recovery-sftp`, (els) => els.map((e) => e.textContent)), ["/alternate", "", ""], "an override shows aligned cells");
+  recoveryMock.collect = needsReport;
+  const sudoLabels = await page.$$eval(`${accessTable} tbody input[type=checkbox]`, (els) => els.map((e) => [e.getAttribute("aria-label"), e.closest("label").textContent.trim()]));
+  assert.deepEqual(sudoLabels, ["galera-1", "galera-2", "galera-3"].map((name) => [`Use sudo -n for ${name}`, ""]));
+
   // Node access: the select over saved SSH connections, the DB name, and sudo;
   // saving posts the access row and never opens a connection.
   const accessRows = await page.$$eval("dialog.cluster-recovery[open] .cluster-recovery-access tbody tr", (els) => els.map((tr) => ({
@@ -4720,6 +4757,201 @@ try {
   assert.ok(!("engine" in prefillCall.body.facts) && !("product" in prefillCall.body.facts),
     "SEC-F2: engine and product are not sent from a form that never showed them");
   recoveryMock.evidence = null;
+  await closeRecovery();
+
+  // Compact multi-node refusal (Primary node + two unreachable nodes with full
+  // backend sentences): header pills, shortened UUID, muted source with ISO in
+  // title, short checklist per node, cluster-wide advice once at top, and zero
+  // repeated sentences anywhere in the sheet.
+  const realisticRefusal = recoveryAnswer({
+    inventory_complete: false,
+    nodes: [
+      recoveryNode("galera-1", {
+        sql: "read", sql_reason: null, ssh: "linked", ssh_connection_id: "ssh-1",
+        running: true, running_source: "sql",
+        limits: ["Installation: mariadb / galera 11.8.10-MariaDB-ubu2404-log, from this SQL read at 2026-12-21T19:13:29+00:00."],
+        evidence: recoveryEvidence("68042", {
+          source: "sql", state_uuid: "6d3fe59a-cc92-11f1-baa6-0b645d2f9239",
+          cluster_status: "Primary", local_state: "Synced", collected_at: "2026-12-21T19:13:29+00:00",
+        }),
+        install: recoveryInstall({ config: { "pc.ignore_sb": false, "pc.ignore_quorum": false } }),
+        verdict: "primary", why: "This node reports a Primary component.", needs: [],
+      }),
+      recoveryNode("galera-2", {
+        sql: "failed", ssh: "linked", ssh_connection_id: "ssh-2", running: null,
+        verdict: "unknown",
+        why: "Its history or sequence number is unknown. Whether the server is running is unknown. The source of its position has not been established.",
+        needs: [
+          "Confirm whether this node is running. If running, read its database status; if stopped, read grastate.dat using SSH and recover any unknown position.",
+          stillOffNeedSb, stillOffNeedQuorum,
+          "Read this node's provider state directory before reading files over SSH.",
+        ],
+      }),
+      recoveryNode("galera-3", {
+        sql: "failed", ssh: "none", running: null,
+        verdict: "unknown",
+        why: "Its history or sequence number is unknown. Whether the server is running is unknown. The source of its position has not been established.",
+        needs: [
+          "Confirm whether this node is running. If running, read its database status; if stopped, read grastate.dat using SSH and recover any unknown position.",
+          stillOffNeedSb, stillOffNeedQuorum,
+        ],
+      }),
+    ],
+    plan: {
+      decision: "refuse", recommended: null,
+      reasons: [
+        "Confirm that the inventory includes every node of this cluster.",
+        "galera-1 reports Primary. Do not bootstrap while a Primary component exists; that would split the cluster.",
+        `galera-2: Its history or sequence number is unknown. Whether the server is running is unknown. ${stillOffNeedSb} ${stillOffNeedQuorum}`,
+        `galera-3: Its history or sequence number is unknown. Whether the server is running is unknown. ${stillOffNeedSb} ${stillOffNeedQuorum}`,
+      ],
+    },
+  });
+  recoveryMock.collect = realisticRefusal;
+  await openRecoveryByText("Recovery advisor…");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-nodes");
+  await assertNoRepeatedSentences("realistic-primary-and-unreachable");
+  const topLines = await page.$$eval("dialog.cluster-recovery[open] .cluster-recovery-refused li", (els) => els.map((e) => e.textContent.trim()));
+  assert.equal(topLines.length, 2, `top cluster-wide advice stays to 1-2 short lines: ${JSON.stringify(topLines)}`);
+  assert.match(topLines[0], /galera-1 reports a Primary component\. Do not bootstrap while one exists\./);
+  const fullSheetText = await recoveryPanelText();
+  assert.ok(!fullSheetText.includes("Installation: mariadb / galera"), "installation metadata does not render as an inline paragraph");
+  assert.ok(!fullSheetText.includes("Read the effective pc.ignore_sb setting"), "long pc.ignore_sb paragraph does not render inline");
+  assert.ok(!fullSheetText.includes("Read the effective pc.ignore_quorum setting"), "long pc.ignore_quorum paragraph does not render inline");
+  const g1Card = await page.$eval("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-1]", (e) => ({
+    state: e.querySelector(".cluster-recovery-node-head .status-pill")?.textContent.trim(),
+    seqno: e.querySelector(".cluster-recovery-position")?.textContent.trim(),
+    verdict: e.querySelector(".cluster-recovery-verdict")?.textContent.trim(),
+    source: e.querySelector(".cluster-recovery-node-source")?.textContent.trim(),
+    sourceTitle: e.querySelector(".cluster-recovery-node-source")?.getAttribute("title") || "",
+    uuid: e.querySelector(".cluster-recovery-uuid")?.textContent.trim(),
+    uuidTitle: e.querySelector(".cluster-recovery-uuid")?.getAttribute("title") || "",
+    checks: e.querySelectorAll(".cluster-recovery-check").length,
+  }));
+  assert.equal(g1Card.state, "Running");
+  assert.equal(g1Card.seqno, "seqno 68042");
+  assert.equal(g1Card.verdict, "Primary");
+  assert.match(g1Card.source || "", /^From SQL,/);
+  assert.match(g1Card.sourceTitle, /2026-12-21T19:13:29\+00:00/);
+  assert.equal(g1Card.uuid, "6d3fe59a…");
+  assert.equal(g1Card.uuidTitle, "6d3fe59a-cc92-11f1-baa6-0b645d2f9239");
+  assert.equal(g1Card.checks, 0, "Primary node with overrides OFF has no missing checks");
+  const g2Checks = await page.$$eval("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-check",
+    (els) => els.map((e) => e.querySelector(".cluster-recovery-check-item")?.textContent.replace(/^○\s*/, "").trim()));
+  assert.deepEqual(g2Checks, ["Running state", "pc.ignore_sb: verify OFF", "pc.ignore_quorum: verify OFF", "State directory", "Position"],
+    `galera-2 shows each missing check once: ${JSON.stringify(g2Checks)}`);
+  await layoutMatrix(page, laneHShots, "recovery-advisor-compact", { frame: "dialog.cluster-recovery[open]" });
+  await page.evaluate(() => { delete document.documentElement.dataset.theme; });
+  await page.setViewport({ width: 1440, height: 1000 });
+  await pause(250);
+  await closeRecovery();
+
+  // Review fixes:
+  // 1) Distinct requirements mapping to the same key stay visible (deduplicate identical sentences only),
+  //    and stopped-node SSH grastate read + position recovery both appear.
+  // 2) State issues on a Primary node appear in its card independent of verdict, and plan reasons
+  //    stay in the summary unless their details are represented in a node card.
+  // 3) Unread overrides say "verify OFF" while observed enabled overrides say "is ON".
+  const primaryLocalIssue =
+    "Its local state is missing or is not Synced, Donor/Desynced or Joined. Initialized can include an SST request. Read wsrep_local_state and wsrep_local_state_comment again and investigate this node before bootstrap.";
+  const sshGrastateNeed = "Use SSH access to read this stopped node's grastate.dat.";
+  const recoveryPosNeed =
+    "Run position recovery while this server is stopped, then read or paste its recovered UUID and sequence number. A grastate.dat sequence of -1 is unknown; it is never transaction 0.";
+  const overrideEnabledNeed =
+    "pc.ignore_sb is enabled. Reconcile possible divergent writes and verify this quorum override is OFF before comparing transaction positions.";
+  const viewConflictReason = "galera-1: gcomm_uuid conflicts with gvwstate.dat my_uuid; identify the node before recovery.";
+  const unrepresentedReason = "galera-3: Unrepresented cluster constraint requiring manual review.";
+  recoveryMock.collect = recoveryAnswer({
+    inventory_complete: true,
+    nodes: [
+      recoveryNode("galera-1", {
+        sql: "read", running: true, running_source: "sql",
+        evidence: recoveryEvidence("68042", {
+          source: "sql", state_uuid: "6d3fe59a-cc92-11f1-baa6-0b645d2f9239",
+          cluster_status: "Primary", local_state: "Initialized",
+        }),
+        install: recoveryInstall({ config: { "pc.ignore_sb": false, "pc.ignore_quorum": false } }),
+        verdict: "primary", why: "This node reports a Primary component.", needs: [],
+      }),
+      recoveryNode("galera-2", {
+        sql: "failed", ssh: "linked", running: false, running_source: "attested",
+        evidence: recoveryEvidence("-1", { source: "grastate" }),
+        install: recoveryInstall({ config: { "pc.ignore_sb": false, "pc.ignore_quorum": false } }),
+        verdict: "unknown",
+        why: "Its history or sequence number is unknown. The source of its position has not been established.",
+        needs: [sshGrastateNeed, recoveryPosNeed],
+      }),
+      recoveryNode("galera-3", {
+        sql: "failed", running: false, running_source: "attested",
+        install: recoveryInstall({ config: { "pc.ignore_sb": true } }),
+        evidence: recoveryEvidence("68040", { source: "grastate" }),
+        verdict: "unknown",
+        why: "Its history or sequence number is unknown.",
+        needs: [overrideEnabledNeed, stillOffNeedQuorum],
+      }),
+    ],
+    plan: {
+      decision: "refuse", recommended: null,
+      reasons: [
+        "galera-1 reports Primary. Do not bootstrap while a Primary component exists; that would split the cluster.",
+        `galera-1: ${primaryLocalIssue}`,
+        viewConflictReason,
+        `galera-2: Its history or sequence number is unknown. ${sshGrastateNeed} ${recoveryPosNeed}`,
+        unrepresentedReason,
+      ],
+    },
+  });
+  await openRecoveryByText("Recovery advisor…");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-nodes");
+  await assertNoRepeatedSentences("primary-issues-and-multi-position");
+  const g1Mixed = await page.$eval("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-1]", (e) => ({
+    verdict: e.querySelector(".cluster-recovery-verdict")?.textContent.trim(),
+    checks: [...e.querySelectorAll(".cluster-recovery-check")].map((c) => ({
+      key: c.dataset.check,
+      label: c.querySelector(".cluster-recovery-check-item")?.textContent.replace(/^○\s*/, "").trim() || "",
+      title: c.querySelector(".cluster-recovery-check-item")?.getAttribute("title") || "",
+    })),
+  }));
+  assert.equal(g1Mixed.verdict, "Primary");
+  assert.deepEqual(g1Mixed.checks.map((c) => c.label), ["Local state"],
+    "Primary node renders state issues from plan.reasons independently of verdict");
+  assert.match(g1Mixed.checks[0].title, /Initialized can include an SST request\./);
+  await page.click('dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-1] .cluster-recovery-check[data-check=local_state] button');
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-1] .cluster-recovery-check-help", { visible: true });
+  assert.match(await h.text("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-1] .cluster-recovery-check-help"),
+    /Initialized can include an SST request\./);
+  const refusalLeadLines = await page.$$eval("dialog.cluster-recovery[open] .cluster-recovery-refused > ul li", (els) => els.map((e) => e.textContent.trim()));
+  const refusalExtraLines = await page.$$eval("dialog.cluster-recovery[open] .cluster-recovery-refused-extra li", (els) => els.map((e) => e.textContent.trim()));
+  const allSummaryReasons = [...refusalLeadLines, ...refusalExtraLines];
+  assert.ok(!allSummaryReasons.some((r) => r.includes(primaryLocalIssue)), "covered Primary state issue is dropped from summary");
+  assert.ok(!allSummaryReasons.some((r) => r.includes(sshGrastateNeed)), "covered per-node position issue is dropped from summary");
+  assert.ok(allSummaryReasons.includes(viewConflictReason), "view conflict reason stays in summary");
+  assert.ok(allSummaryReasons.includes(unrepresentedReason), "unrepresented node-prefixed reason stays in summary");
+  const g2MixedChecks = await page.$$eval("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-check",
+    (els) => els.map((e) => ({
+      key: e.dataset.check,
+      label: e.querySelector(".cluster-recovery-check-item")?.textContent.replace(/^○\s*/, "").trim() || "",
+      title: e.querySelector(".cluster-recovery-check-item")?.getAttribute("title") || "",
+    })));
+  assert.deepEqual(g2MixedChecks.map((c) => c.label), ["Position", "Position recovery"],
+    "stopped node shows both SSH grastate read and position recovery");
+  const posTitle = g2MixedChecks[0].title;
+  assert.equal(posTitle.split("Its history or sequence number is unknown.").length - 1, 1,
+    "identical position sentences are deduplicated");
+  assert.match(posTitle, /Use SSH access to read this stopped node's grastate\.dat\./);
+  assert.match(posTitle, /The source of its position has not been established\./);
+  await page.click('dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-check[data-check=position] button');
+  const posHelp = await h.text("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-check-help");
+  assert.match(posHelp, /Use SSH access to read this stopped node's grastate\.dat\./);
+  assert.match(posHelp, /Its history or sequence number is unknown\./);
+  assert.match(posHelp, /The source of its position has not been established\./);
+  await page.click('dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-check[data-check=position_recovery] button');
+  assert.match(await h.text("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-check-help"),
+    /Run position recovery while this server is stopped/);
+  const g3MixedChecks = await page.$$eval("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-3] .cluster-recovery-check",
+    (els) => els.map((e) => e.querySelector(".cluster-recovery-check-item")?.textContent.replace(/^○\s*/, "").trim() || ""));
+  assert.deepEqual(g3MixedChecks, ["pc.ignore_sb is ON", "pc.ignore_quorum: verify OFF", "Position"],
+    "observed enabled override shows ON and unread override shows verify OFF");
   await closeRecovery();
 
   // Stale evidence says "Collect again before acting" and Collect again reads
@@ -5454,6 +5686,56 @@ try {
   }
   assert.equal(remoteCalls.plan.length, plansBeforeRo, "clicking Read-only disabled whole-cluster commands sends no plan");
 
+  // Stopped Galera members retain recovery with and without a saved identity.
+  remoteMock.links = [1, 2, 3].map((n) => ({ profile_id: h.seeded[`resume-${n}`],
+    ssh_connection_id: n === 3 ? "ssh-1" : `ssh-${n}`, unit: "mariadb.service", state: "linked" }));
+  await openConnectionPicker(page);
+  await page.click('.window-toolbar button[aria-label="Open topology resume"]');
+  await page.waitForFunction(() => !document.querySelector(".window-toolbar .picker-panel"));
+  await page.waitForFunction(() => /resume/.test(document.querySelector(".window-toolbar .connection-pill")?.textContent || ""));
+  await page.waitForSelector('[aria-label="Topology sections"] button[data-value="actions"]', { visible: true });
+  await page.click('[aria-label="Topology sections"] button[data-value="actions"]');
+  await page.waitForFunction((sel) => /Remote management on all 3 members/.test(document.querySelector(sel)?.textContent || ""), {}, tcaRoot);
+  for (const n of [2, 3]) {
+    const row = `${tcaRoot} [data-member-actions="${h.seeded[`resume-${n}`]}"]`;
+    assert.match(await h.text(row), /Not reachable/);
+    assert.match(await h.text(row), /galera-[12] ssh/);
+    assert.deepEqual(await page.$$eval(`${row} .review-actions > button`, (buttons) => buttons.map((b) =>
+      [b.textContent.trim(), b.getAttribute("aria-disabled")])), [["Restart…", "true"], ["Stop…", "true"], ["Start / Rejoin…", "false"]]);
+    for (const label of ["Restart…", "Stop…"]) {
+      await clickActionButton(`${row} .review-actions > button`, label);
+      await page.waitForSelector(`${row} .cluster-action-why:popover-open`);
+      assert.match(await h.text(`${row} .cluster-action-why:popover-open`), /Not reachable/);
+      await clickActionButton(`${row} .review-actions > button`, label);
+    }
+    assert.match(await h.text(row), n === 2 ? /Last seen Synced,/ : /Never read/);
+    if (n === 2) assert.ok(await page.$eval(`${row} [data-last-seen]`, (el) => Number.isFinite(Date.parse(el.title))));
+  }
+  await layoutMatrix(page, rmUiclShots, "cluster-actions-stopped", { frame: tcaRoot });
+  await page.setViewport({ width: 1440, height: 1000 });
+  remoteMock.planReply = () => ({ status: 400, body: { error: "Galera installation and state directory facts are missing.",
+    code: "incomplete_inventory", fix: "Collect Galera node facts including state_dir before rejoining this node." } });
+  await clickActionButton(tcaMemberSel(h.seeded["resume-3"]), "Start / Rejoin…");
+  await page.waitForSelector(`${tcaRoot} [data-member-actions="${h.seeded["resume-3"]}"] [data-testid="conn-inspector-refusal"]`);
+  assert.equal(remoteCalls.plan.at(-1).action, "galera_rejoin");
+  assert.match(await h.text(tcaRoot), /Collect evidence.*Installation/);
+  const nodes = [1, 2, 3].map((n) => ({ id: h.seeded[`resume-${n}`], kind: "member", profile_id: h.seeded[`resume-${n}`],
+    label: `resume-${n}`, host: `192.168.93.${n}`, port: 3306, outcome: n === 2 ? "failed" : "read",
+    role: n === 2 ? null : "node", state: n === 2 ? null : "Synced", engine: "mariadb", product: "MariaDB",
+    server_uuid: null, duplicate_of: null, cluster_id: n === 2 ? null : "wsrep:9b0f4a2c-7d31-4e85-91a6-2c4f8b0d3100" }));
+  resumeMapReply = { status: 200, delay: 500, body: { schema_version: "topology-group-1.0", section: "map",
+    group_name: "resume", taken_at: new Date().toISOString(), elapsed_s: 0.5,
+    active_member_profile_id: h.seeded["resume-1"], primary_profile_id: null, members: [],
+    summary: { read: 2, failed: 1, not_reached: 0, versions: [], text: "2 read, 1 failed." },
+    map: { nodes, edges: [], notes: [], clusters: [{ id: "wsrep:9b0f4a2c-7d31-4e85-91a6-2c4f8b0d3100", kind: "galera", name: "resume",
+      members: [h.seeded["resume-1"], h.seeded["resume-3"]], seen_from: [h.seeded["resume-1"], h.seeded["resume-3"]] }] } } };
+  await page.click('[data-action="topology-read-members"]');
+  await page.waitForSelector('[data-action="topology-read-members"][aria-busy="true"]');
+  await page.waitForSelector('[data-action="topology-read-members"][aria-busy="false"]');
+  assert.equal(await page.$eval('[aria-label="Topology sections"] button[data-value="actions"]', (b) => b.getAttribute("aria-pressed")), "true");
+  assert.equal(topologyCalls.at(-1).section, "map");
+  assert.ok((await page.$$eval(tcaMemberSel(h.seeded["resume-3"]), (buttons) => buttons.map((b) => b.getAttribute("aria-disabled")))).every((v) => v === "false"));
+  assert.equal(await page.$eval('[data-action="topology-read-members"]', (b) => b.hasAttribute("title")), false);
   assert.deepEqual(h.errors, []);
   console.log("cluster: ok");
 } finally {

@@ -60,12 +60,16 @@ def packet_response(sql, answer, prefix=None, variables=None, status=None):
         raise AssertionError('Missing private evidence marker.')
     body = packet[marker.end():-len(delimiter) - 1].strip()
     statements = [unit['text'].strip().rstrip(';') for unit in dbops.split_statements(body)]
-    if len(statements) != 2:
-        raise AssertionError('Expected exactly variables and wsrep status in the read body.')
+    attrs = len(statements) == 1 and 'FROM performance_schema.session_connect_attrs' in statements[0]
+    if len(statements) != 2 and not attrs:
+        raise AssertionError('Expected a sample or the bound routing query.')
     names = re.findall(r"'([^']*)'", statements[0])
     rows = [(key, prefix['variables'][key]) for key in EVIDENCE_NAMES if key in prefix['variables']]
     rows.extend((key, prefix['status'][key]) for key in EVIDENCE_STATUS if key in prefix['status'])
     rows.append((marker.group(1),))
+    if attrs:
+        rows.append((3, int(answer.get('routed', False))))
+        return batch(rows)
     rows.extend((key, variables[key]) for key in names if key in variables)
     rows.extend(status.items())
     return batch(rows)
@@ -238,6 +242,188 @@ class GaleraPeerTests(unittest.TestCase):
         self.assertTrue(all(c.closed for c in self.clients.instances))
         json.dumps(result, allow_nan=False)
         return result
+
+    def test_g6_routed_pxc_sample_never_saves_backend_identity(self):
+        # galera_peers lacks routed-session detection and alias election.
+        self.configure('pxc')
+        for answer in self.answers.values():
+            answer['variables'].update(performance_schema='ON', performance_schema_session_connect_attrs_size='512')
+        self.answers[self.active['host']]['routed'] = True
+        records, invalidated = [], []
+        self.store.begin_topology_observation = lambda: 'observation'
+        self.store.record_topology_identity = lambda pid, identity, **kw: records.append(pid)
+        self.store.invalidate_topology_identity = lambda pid, **kw: invalidated.append(pid)
+        self.read()
+        self.assertNotIn(self.active['id'], records)
+        self.assertEqual(invalidated, [self.active['id']])
+        attrs = [sql for _, sql, _, _ in self.clients.calls if 'FROM performance_schema.session_connect_attrs' in sql]
+        self.assertEqual(len(attrs), 3)
+
+    def test_g6_linked_galera_node_wins_over_earlier_alias(self):
+        # Earlier/active aliases must not save an SSH-linked direct node's identity.
+        self.answers[self.names[2] + '.example'] = copy.deepcopy(self.answers[self.names[1] + '.example'])
+        self.store.remote_access_links = lambda: [dict(profile_id=self.names[2], state='linked', ssh_connection_id='ssh')]
+        records = []
+        self.store.begin_topology_observation = lambda: 'observation'
+        self.store.record_topology_identity = lambda pid, identity, **kw: records.append(pid)
+        self.store.invalidate_topology_identity = lambda *args, **kw: None
+        result = self.read()
+        self.assertEqual(set(records), {self.names[0], self.names[2]})
+        self.assertEqual(self.rows(result)[self.names[1]]['duplicate_of'], self.names[2])
+
+    def test_successful_peer_reads_publish_only_own_cluster_state(self):
+        records = []
+        self.store.begin_topology_observation = lambda: 'observation'
+        self.store.record_topology_identity = lambda pid, identity, **kw: records.append((pid, identity, kw))
+        self.read()
+        self.assertEqual({pid for pid, _, _ in records}, set(self.names))
+        for pid, identity, kwargs in records:
+            self.assertEqual(identity['last_state'], 'Synced')
+            self.assertEqual(identity['last_role'], 'node')
+            self.assertEqual(identity['cluster_name'], self.answers[pid + '.example']['variables']['wsrep_cluster_name'])
+            self.assertEqual(kwargs['observation'], 'observation')
+            self.assertEqual(kwargs['expected']['id'], pid)
+            self.assertNotIn('private-password', json.dumps(identity))
+
+    def test_g7_revoked_peer_does_not_vote_against_remaining_node(self):
+        pool_class = galera_peers.ThreadPoolExecutor
+        for field, value in (('group', 'Other'), ('remember_password', False)):
+            with self.subTest(field=field):
+                self.configure('galera')
+                self.answers[self.names[2] + '.example'] = copy.deepcopy(self.answers[self.names[1] + '.example'])
+                self.store.remote_access_links = lambda: [dict(profile_id=self.names[2], state='linked',
+                                                               ssh_connection_id='ssh')]
+                records, invalidated = [], []
+                self.store.begin_topology_observation = lambda: 'observation'
+                self.store.record_topology_identity = lambda pid, identity, **kw: records.append(pid)
+                self.store.invalidate_topology_identity = lambda pid, **kw: invalidated.append(pid)
+                store = self.store
+
+                class RevokeAfterReads(pool_class):
+                    def __exit__(pool, *args):
+                        result = super().__exit__(*args)
+                        with store.lock:
+                            store.profiles[2][field] = value
+                        return result
+
+                with mock.patch.object(galera_peers, 'ThreadPoolExecutor', RevokeAfterReads):
+                    result = self.read()
+                self.assertEqual(set(records), {self.names[0], self.names[1]})
+                self.assertEqual(invalidated, [])
+                self.assertEqual(self.rows(result)[self.names[1]]['outcome'], 'read')
+                self.assertEqual(self.rows(result)[self.names[2]]['outcome'],
+                                 'no_password' if field == 'remember_password' else 'failed')
+
+    def test_peer_identity_publication_rechecks_own_consent(self):
+        for field, value in (('group', 'Other'), ('host', 'edited.example'),
+                             ('group_generation', 'recreated')):
+            with self.subTest(field=field):
+                self.configure('galera')
+                records = []
+                self.store.begin_topology_observation = lambda: 'observation'
+                self.store.record_topology_identity = lambda pid, identity, **kw: records.append(pid)
+                original = galera_peers._fill_sample
+
+                def fill(entry, *args, **kwargs):
+                    original(entry, *args, **kwargs)
+                    if entry['profile_id'] == self.names[1]:
+                        with self.store.lock:
+                            self.store.profiles[1][field] = value
+
+                with mock.patch.object(galera_peers, '_fill_sample', side_effect=fill):
+                    self.read()
+                self.assertNotIn(self.names[1], records)
+                self.assertIn(self.names[0], records)
+                self.assertIn(self.names[2], records)
+
+    def test_peer_read_skips_observation_for_no_password_budget_and_recovery(self):
+        # A peer without a saved password, a member skipped by time budget, and
+        # recovery reads must not reserve unused topology observation slots.
+        self.store.profiles[2]['remember_password'] = False
+        observations = []
+        records = []
+        self.store.begin_topology_observation = lambda: observations.append('obs') or 'obs'
+        self.store.record_topology_identity = lambda pid, identity, **kw: records.append(pid)
+        result = self.read()
+        self.assertEqual(self.rows(result)[self.names[2]]['outcome'], 'no_password')
+        self.assertEqual(len(observations), 2)
+        self.assertEqual(set(records), {self.names[0], self.names[1]})
+
+        # Recovery mode reserves no observations and publishes no identity.
+        observations.clear()
+        records.clear()
+        self.read(recovery=True, report=None)
+        self.assertEqual(observations, [])
+        self.assertEqual(records, [])
+
+        # A peer cut off by the shared request budget reserves no observation.
+        self.configure('galera')
+        observations = []
+        records = []
+        self.store.begin_topology_observation = lambda: observations.append('obs') or 'obs'
+        self.store.record_topology_identity = lambda pid, identity, **kw: records.append(pid)
+        now_t = [100.0]
+        def fake_monotonic():
+            return now_t[0]
+        def expire_after_active(conn, sql):
+            if conn.host == self.active['host']:
+                now_t[0] = 100.0 + galera_peers.REQUEST_SECONDS - galera_peers.QUERY_SECONDS + 1.0
+        self.clients.after_query = expire_after_active
+        with mock.patch.object(galera_peers.time, 'monotonic', side_effect=fake_monotonic):
+            result = self.read()
+        self.assertEqual(len(observations), 1)
+        self.assertEqual(records, [self.names[0]])
+        for peer_id in self.names[1:]:
+            self.assertEqual(self.rows(result)[peer_id]['outcome'], 'failed')
+
+    def test_duplicate_incomplete_and_remember_password_revoked_peers_never_publish_identity(self):
+        # Duplicate/alias routes (marked duplicate_of after pool exit) must not
+        # overwrite or claim their backend's topology_identity.
+        self.answers[self.names[2] + '.example'] = copy.deepcopy(self.answers[self.names[1] + '.example'])
+        records = []
+        self.store.begin_topology_observation = lambda: 'observation'
+        self.store.record_topology_identity = lambda pid, identity, **kw: records.append((pid, identity))
+        result = self.read()
+        self.assertEqual(self.rows(result)[self.names[2]]['outcome'], 'duplicate_of')
+        # Equal unlinked aliases have no proved owner; neither may publish.
+        self.assertEqual({pid for pid, _ in records}, {self.names[0]})
+
+        # An incomplete sample (for example control-tainted cluster name or missing
+        # required wsrep status) must not publish or clear saved identity.
+        self.configure('galera')
+        self.answers[self.names[1] + '.example']['variables']['wsrep_cluster_name'] = 'bad\x00name'
+        records = []
+        self.store.begin_topology_observation = lambda: 'observation'
+        self.store.record_topology_identity = lambda pid, identity, **kw: records.append((pid, identity))
+        result = self.read()
+        self.assertTrue(self.rows(result)[self.names[1]]['incomplete'])
+        self.assertNotIn(self.names[1], {pid for pid, _ in records})
+        self.assertEqual({pid for pid, _ in records}, {self.names[0], self.names[2]})
+
+        # Turning off remember_password mid-read suppresses both sample and identity save.
+        self.configure('galera')
+        records = []
+        self.store.begin_topology_observation = lambda: 'observation'
+        self.store.record_topology_identity = lambda pid, identity, **kw: records.append(pid)
+        def revoke_password(conn, sql):
+            if conn.host == self.names[1] + '.example':
+                with self.store.lock:
+                    self.store.profiles[1]['remember_password'] = False
+        self.clients.after_query = revoke_password
+        result = self.read()
+        self.assertEqual(self.rows(result)[self.names[1]]['outcome'], 'no_password')
+        self.assertNotIn(self.names[1], records)
+        self.assertEqual(set(records), {self.names[0], self.names[2]})
+
+        # Each peer publishes cluster_kind from its own variables, not the active report.
+        self.configure('pxc')
+        records = []
+        self.store.begin_topology_observation = lambda: 'observation'
+        self.store.record_topology_identity = lambda pid, identity, **kw: records.append((pid, identity))
+        self.read()
+        self.assertEqual({pid for pid, _ in records}, set(self.names))
+        for _pid, identity in records:
+            self.assertEqual(identity['cluster_kind'], 'pxc')
 
     def rows(self, result):
         return {peer['profile_id']: peer for peer in result['peers']}

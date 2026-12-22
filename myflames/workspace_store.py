@@ -1939,33 +1939,55 @@ class WorkspaceStore:
         finally:
             conn.close()
 
-    def record_topology_identity(self, profile_id, identity, expected=None, observation=None):
+    def invalidate_topology_identity(self, profile_id, **kwargs):
+        """Forget a proved routed/alias backend, with the same ordering and consent gate."""
+        from .connection_groups import IDENTITY_FIELDS
+        identity = dict.fromkeys(IDENTITY_FIELDS + ('source_uuids', 'router_hosts',
+                                                   'member_role', 'last_state', 'last_role'))
+        identity['_invalidate_backend'] = True
+        return self.record_topology_identity(profile_id, identity, **kwargs)
+
+    def record_topology_identity(self, profile_id, identity, expected=None, observation=None,
+                                 active=None, require_password=False):
         """Record evidence from the opened connection without touching other fields.
 
         An endpoint edit or a newer observation invalidates the evidence. The
         profile timestamp stays unchanged: this is not a credential edit.
         """
-        from .connection_groups import CLUSTER_IDENTITY_FIELDS, IDENTITY_FIELDS
+        from .connection_groups import CLUSTER_IDENTITY_FIELDS, IDENTITY_FIELDS, LAST_STATES, LAST_ROLES, _uuid
+        import unicodedata
         if not isinstance(identity, dict) or not identity:
             return
         # Refuse oversized values instead of truncating: shared prefixes must
         # never turn unrelated servers into an apparent topology match.
-        inspected = set(identity) & (set(IDENTITY_FIELDS) | {'source_uuids', 'router_hosts', 'member_role'})
+        inspected = set(identity) & (set(IDENTITY_FIELDS) | {'source_uuids', 'router_hosts', 'member_role', 'last_state', 'last_role'})
         cluster_view_fields = (set(CLUSTER_IDENTITY_FIELDS) - {'wsrep_node_uuid'}) | {'member_role', 'router_hosts'}
         cluster_evidence_fields = ('clusterset_id', 'wsrep_cluster_uuid', 'cluster_id', 'gr_group_name',
                                    'cluster_kind', 'member_role', 'router_hosts')
-        clean = {key: identity[key] for key in IDENTITY_FIELDS
-                 if isinstance(identity.get(key), str) and 0 < len(identity[key]) <= 128}
+        def text(value, limit=128):
+            return (isinstance(value, str) and 0 < len(value) <= limit and
+                    not any(unicodedata.category(char) in ('Cc', 'Cf', 'Cs') for char in value))
+
+        clean = {key: identity[key] for key in IDENTITY_FIELDS if text(identity.get(key))}
+        for key in ('server_uuid', 'gr_group_name', 'wsrep_cluster_uuid', 'wsrep_node_uuid'):
+            value = _uuid(clean.pop(key, None))
+            if value:
+                clean[key] = value
+        if clean.get('cluster_kind') not in ('galera', 'pxc', 'group_replication', 'innodb_cluster'):
+            clean.pop('cluster_kind', None)
         sources = identity.get('source_uuids')
-        if (isinstance(sources, (list, tuple)) and len(sources) <= 32 and
-                all(isinstance(value, str) and 0 < len(value) <= 128 for value in sources)):
-            clean['source_uuids'] = list(dict.fromkeys(sources))
+        if isinstance(sources, (list, tuple)) and len(sources) <= 32:
+            clean['source_uuids'] = list(dict.fromkeys(value for raw in sources
+                                                      if (value := _uuid(raw))))
         routers = identity.get('router_hosts')
         if (isinstance(routers, (list, tuple)) and len(routers) <= 32 and
-                all(isinstance(value, str) and 0 < len(value) <= 255 for value in routers)):
+                all(text(value, 255) for value in routers)):
             clean['router_hosts'] = list(dict.fromkeys(routers))
         if identity.get('member_role') in ('primary', 'secondary'):
             clean['member_role'] = identity['member_role']
+        for field, allowed in (('last_state', LAST_STATES), ('last_role', LAST_ROLES)):
+            if isinstance(identity.get(field), str) and identity[field] in allowed:
+                clean[field] = identity[field]
         if not inspected:
             return
         if observation is None:
@@ -1978,7 +2000,21 @@ class WorkspaceStore:
         conn = self._transaction()
         try:
             kind, value = self._record(conn, profile_id)
-            if kind == 'profile' and (expected is None or _same_endpoint(expected, value)):
+            def unchanged(snapshot, stored):
+                return (stored is not None and _same_endpoint(snapshot, stored) and
+                        snapshot.get('group') == stored.get('group') and
+                        snapshot.get('group_generation') == stored.get('group_generation'))
+
+            active_ok = True
+            if active is not None:
+                active_kind, active_value = self._record(conn, active['id'])
+                active_ok = (kind == 'profile' and active_kind == 'profile' and unchanged(active, active_value) and
+                             (active['id'] == profile_id or
+                              bool(active.get('group')) and active.get('group') == value.get('group') and
+                              active.get('group_generation') == value.get('group_generation')))
+            if (kind == 'profile' and active_ok and
+                    (expected is None or unchanged(expected, value)) and
+                    (not require_password or value.get('remember_password'))):
                 previous = dict(value.get('topology_identity') or {})
                 row = conn.execute('SELECT sequence, epoch, started FROM topology_observations WHERE profile_id=?',
                                    (profile_id,)).fetchone()
@@ -2013,11 +2049,31 @@ class WorkspaceStore:
                     # The same endpoint can reach another server. None of the
                     # old server's evidence belongs to the newly observed UUID.
                     previous.clear()
+                # Preserve unread metadata only against the committed row. A
+                # caller snapshot can belong to an older group on this endpoint.
+                if (identity.get('_probe_metadata_unread') and clean.get('gr_group_name') and
+                        clean['gr_group_name'] == previous.get('gr_group_name') and
+                        previous.get('cluster_kind') in ('group_replication', 'innodb_cluster')):
+                    for field in ('cluster_id', 'clusterset_id', 'clusterset_name', 'router_hosts'):
+                        inspected.discard(field)
+                        clean.pop(field, None)
+                    if previous.get('cluster_kind') == 'innodb_cluster' and clean.get('cluster_kind') == 'group_replication':
+                        inspected.discard('cluster_kind')
+                        clean.pop('cluster_kind', None)
+                    if not identity.get('cluster_name') or _uuid(identity.get('cluster_name')) == clean['gr_group_name']:
+                        inspected.discard('cluster_name')
+                        clean.pop('cluster_name', None)
                 # Otherwise each view owns only the fields it inspected. An
                 # absent or refused value clears its evidence, not other views.
                 for field in inspected:
                     previous.pop(field, None)
                 merged = dict(previous, **clean)
+                if inspected & {'last_state', 'last_role'}:
+                    cluster_ids = ('wsrep_cluster_uuid', 'gr_group_name', 'cluster_id')
+                    if any(clean.get(field) for field in cluster_ids):
+                        merged['last_seen_at'] = now
+                    elif not any(merged.get(field) for field in cluster_ids):
+                        merged.pop('last_seen_at', None)
                 if inspected & cluster_view_fields:
                     if any(merged.get(field) for field in cluster_evidence_fields):
                         merged['cluster_recorded_at'] = now
@@ -2038,7 +2094,10 @@ class WorkspaceStore:
                     merged['recorded_at'] = (
                         merged.get('replication_recorded_at') or merged.get('server_recorded_at') or now
                     )
-                value['topology_identity'] = merged
+                if identity.get('_invalidate_backend'):
+                    value.pop('topology_identity', None)
+                else:
+                    value['topology_identity'] = merged
                 conn.execute('UPDATE records SET payload=? WHERE id=? AND kind=?',
                              (json.dumps(value, allow_nan=False), profile_id, 'profile'))
             conn.execute('COMMIT')

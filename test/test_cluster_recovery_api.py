@@ -26,7 +26,9 @@ import unittest
 from unittest import mock
 
 from myflames import cluster, cluster_recovery, connector, dbops, galera_host, galera_peers, galera_recovery
-from myflames import read_cancel, remote_service, sftp, ssh_connections, ui
+from myflames import read_cancel, remote_service, sftp, ssh_connections, topology_links, ui
+from _perf_replay import batch
+from _reviewed_replay import evidence_body, evidence_call, evidence_options
 from test_chart_data import validate
 from test_connection_groups import GroupCase
 from test_cluster_peers_api import ClusterPeerClients
@@ -89,10 +91,30 @@ class ClusterRecoveryAPITests(GroupCase):
                 wsrep_provider_options='base_dir=/srv/provider; pc.ignore_quorum=FALSE; '
                                        'pc.ignore_sb=FALSE; pc.recovery=TRUE;')
         self.clients = ClusterPeerClients(self.answers)
-        # The stopped-node guard adds one literal read. Replay its successful
-        # answer explicitly; the peer fixture's fallback is a statement denial.
-        self.clients.response = lambda conn, sql, answer: ('1\n' if sql == '/*myflames:cluster*/ SELECT 1'
-            else ClusterPeerClients.answer(conn, sql, answer))
+        # The stopped-node guard adds one literal read, and action planning
+        # reads _DB_VARS_SQL inside a TargetEvidenceConnection frame.
+        def recovery_response(conn, sql, answer):
+            if sql.startswith('DELIMITER '):
+                if galera_peers.STATUS_SQL in sql:
+                    return peers.packet_response(sql, answer)
+                body, marker = evidence_body(sql)
+                if answer.get('status_denied'):
+                    raise connector.PartialReadError(
+                        'ERROR 1227 (42000) at line 2: Access denied: %s' % answer['status_denied'], '')
+                values = dict(answer['variables'], **answer['status'])
+                @evidence_options
+                def packet():
+                    return evidence_call(lambda: recovery_response(conn, body, answer), marker, values,
+                                         preserve_login_errors=True)
+                return packet(retain_partial_stdout=True)
+            if sql == '/*myflames:cluster*/ SELECT 1':
+                return '1\n'
+            if sql == cluster.CLUSTER_TAG + topology_links._DB_VARS_SQL:
+                names = re.findall(r"'([^']*)'", topology_links._DB_VARS_SQL)
+                return batch([(name, answer['variables'][name]) for name in names if name in answer['variables']])
+            return ClusterPeerClients.answer(conn, sql, answer)
+
+        self.clients.response = recovery_response
         self.files, self.file_sessions, self.ssh_records = {}, [], {}
         self.secret = None
         self.original_ssh_options = sftp.ssh_options
@@ -1742,8 +1764,9 @@ class ClusterRecoveryAPITests(GroupCase):
             seen.append(conn)
             self.assertIs(module, cluster)
             self.assertEqual(group_checks()['bootstrap_peers'](), peer_rows)
+            identity = {'wsrep_node_uuid': self.answers[self.active['host']]['status']['wsrep_gcomm_uuid']}
             return {'action': 'bootstrap_pc', 'statements': ["SET GLOBAL wsrep_provider_options = 'pc.bootstrap=YES';"],
-                    'expect': {'kind': 'galera', 'target': target}}
+                    'expect': {'kind': 'galera', 'target': dict(target, server_identity=identity)}}
         def execute(conn, reviewed, **kwargs):
             seen.append(conn)
             self.assertEqual(kwargs['group_checks']()['bootstrap_peers'](), peer_rows)
@@ -1782,8 +1805,9 @@ class ClusterRecoveryAPITests(GroupCase):
         def plan(kind, module, conn, payload, target=None, group_checks=None):
             if group_checks is not None:
                 self.assertNotIn('bootstrap_peers', group_checks())
+            identity = {'wsrep_node_uuid': self.answers[self.active['host']]['status']['wsrep_gcomm_uuid']}
             return {'action': 'desync_on', 'statements': ['SET GLOBAL wsrep_desync=ON;'],
-                    'expect': {'kind': 'galera', 'target': target}}
+                    'expect': {'kind': 'galera', 'target': dict(target, server_identity=identity)}}
         with self.transport(), mock.patch.object(ui, '_action_plan', side_effect=plan), \
                 mock.patch.object(galera_peers, 'read_peers') as sampled:
             ui.api_response('/api/live/cluster/plan',
@@ -4001,6 +4025,24 @@ class ClusterRecoveryAPITests(GroupCase):
             thread.join(5.0)
             with cluster_recovery._RUN_LOCK:
                 cluster_recovery._RUNS.pop(key, None)
+
+    def test_public_report_deduplicates_node_limits_needs_and_plan_reasons(self):
+        self.answers[self.names[0] + '.example']['status']['wsrep_cluster_status'] = 'Primary'
+        self.clients.failures[self.names[1] + '.example'] = connector.ConnectorError('Connection refused')
+        self.clients.failures[self.names[2] + '.example'] = connector.ConnectorError('Connection refused')
+        with self.transport():
+            report = self.collect()
+        self.assertEqual(report['plan']['decision'], 'refuse')
+        self.assertEqual(len(report['plan']['reasons']), len(set(report['plan']['reasons'])))
+        for reason in report['plan']['reasons']:
+            self.assertLessEqual(reason.count('pc.ignore_sb'), 1, reason)
+            self.assertLessEqual(reason.count('pc.ignore_quorum'), 1, reason)
+        for node in report['nodes']:
+            self.assertEqual(len(node['limits']), len(set(node['limits'])), node['limits'])
+            self.assertEqual(len(node['needs']), len(set(node['needs'])), node['needs'])
+            self.assertTrue(set(node['limits']).isdisjoint(set(node['needs'])), (node['limits'], node['needs']))
+            for need in node['needs']:
+                self.assertNotIn(need, node['why'], (node['name'], need, node['why']))
 
 
 class OverrideCheckContractTest(unittest.TestCase):

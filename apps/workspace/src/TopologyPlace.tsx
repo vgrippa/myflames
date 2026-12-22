@@ -22,6 +22,7 @@
 // switching the group drops the reads on their way.
 import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Connection, GroupConnection, Profile } from "./api";
+import { refreshSavedConnections } from "./savedConnections";
 import { connectionKey, endpointKey } from "./binding";
 import { ConnectionGroupBar } from "./ConnectionGroupBar";
 import { GroupDriftTable } from "./GroupDriftTable";
@@ -328,6 +329,7 @@ export function TopologyPlace({ connection, group = null, profiles, disabled = f
       setReports((current) => ({ ...current, [id]: report }));
       setDoneAt((current) => ({ ...current, [id]: Date.now() }));
       published = true;
+      if (section === "map") void refreshSavedConnections().catch(() => {});
     } catch (error) {
       if (controller.signal.aborted || (error as Error).name === "AbortError") return;
       if (controllers.current.get(id) !== controller) return;
@@ -442,6 +444,7 @@ export function TopologyPlace({ connection, group = null, profiles, disabled = f
   // identities suggest it (a read that finds a cluster overrules that).
   const savedCluster = clusterData && topologyName ? savedTopologyCluster(clusterData, topologyName) : null;
   const savedKind = savedCluster && savedCluster.kind !== "replication" ? savedCluster.kind : null;
+  const unavailable = useMemo(() => new Set((group?.members ?? []).filter((m) => m.reachable === false).map((m) => m.profile_id)), [group]);
   const mapRead = reports[`${key}:map`]?.map ?? null;
   const mapKind = mapRead?.clusters.find((c) => MAP_KINDS.has(c.kind))?.kind ?? null;
   // "none" names only the member the Cluster tab reads (a replica or a
@@ -511,6 +514,12 @@ export function TopologyPlace({ connection, group = null, profiles, disabled = f
   const placeKey = connectionKey(connection);
   useEffect(() => { onTabChange?.(reportedTab, answered, placeKey); }, [reportedTab, answered, placeKey, onTabChange]);
   useEffect(() => { shownTab.current = isGroup ? tab : null; }, [isGroup, tab]);
+
+  // Group open and Cluster reads publish last-known state to the saved list.
+  // Entering Actions picks up those local facts without another server read.
+  useEffect(() => {
+    if (onScreen && isGroup && tab === "actions") void refreshSavedConnections().catch(() => {});
+  }, [onScreen, isGroup, tab, key]);
 
   const currentId = `${key}:${tab}`;
   // A tab reads when it first comes on screen on a Group connection, once per
@@ -618,7 +627,7 @@ export function TopologyPlace({ connection, group = null, profiles, disabled = f
         </InspectorSection>
         {actionsData && topologyName && (
           <MemberActionsSection data={actionsData} topologyName={topologyName} profileId={member.profile_id} runner={runner}
-            kind={clusterKind} map={mapRead} />
+            kind={clusterKind} map={mapRead} unavailable={unavailable} />
         )}
         {member.duplicate_of && (
           <InspectorSection title="Alias">
@@ -647,7 +656,7 @@ export function TopologyPlace({ connection, group = null, profiles, disabled = f
         {tab === "map" && <MapNodeLinks report={report} nodeId={report.map?.nodes.find((node) => node.profile_id === member.profile_id)?.id || member.profile_id} />}
       </>,
     };
-  }, [tab, report, selection.key, onUseInServer, onOpenCluster, onOpenReplication, onOpenMember, actionsData, topologyName, runner, clusterKind, mapRead]);
+  }, [tab, report, selection.key, onUseInServer, onOpenCluster, onOpenReplication, onOpenMember, actionsData, topologyName, runner, clusterKind, mapRead, unavailable]);
 
   const peerContent: InspectorContent | null = useMemo(() => {
     if (tab !== "map" || !report?.map || !selection.key) return null;
@@ -889,6 +898,7 @@ export function TopologyPlace({ connection, group = null, profiles, disabled = f
             <p>The tabs follow what the topology is. A cluster (MariaDB Galera Cluster, Galera Cluster for MySQL, Percona XtraDB Cluster, InnoDB Cluster, Group Replication, InnoDB ClusterSet) opens on Cluster: its health, nodes, findings and changes. Its Cluster actions restart, stop and start members over SSH, and on Galera recover a stopped cluster. A replication topology, or servers with ProxySQL or Readyset, opens on Map.</p>
             <p>A tab reads once when it first comes on screen, and again on Refresh. Reading changes nothing: the read logs in to each saved member of the topology, one bounded read each, and draws links only from verified identity matches.</p>
             <p>Cluster actions need Remote management on each node: its database connection linked to an SSH connection. Every command opens a plan to review first.</p>
+            <p>The Recovery advisor finds the most advanced Galera node using wsrep_last_committed while it runs, or grastate.dat and wsrep-recover while stopped. It shows each host command before reviewing a bootstrap from that node.</p>
           </>}
           status={<ViewStatus
             loading={busyText || undefined}
@@ -913,7 +923,10 @@ export function TopologyPlace({ connection, group = null, profiles, disabled = f
               data={actionsData}
               fallbackKind={clusterKind}
               map={mapRead}
-              onOpenMap={() => { setChosenTab("map"); setSelectedKey(""); setInspectorOpen(false); }}
+              unavailable={unavailable}
+              onReadMembers={disabled ? undefined : () => { void readTab("map"); }}
+              readingMembers={!!busy[`${key}:map`]}
+              readMembersError={errors[`${key}:map`] || ""}
               loadError={metaError}
               activeMemberId={group?.active_member_profile_id || ""}
               runner={runner}

@@ -3994,8 +3994,7 @@ Saved connections and their saved passwords are managed in the Connections UI
   `currentColor` outline. The Session password field commits on **Set**
   (`.picker-password-set`, disabled until the value differs from the committed
   one), Enter or blur, all through the same `commitPassword`, with the hint
-  "Set, Enter or leaving the field applies it for this window. It is never
-  saved." Tests: `connections.mjs`, `profiles.mjs` (720 px pill, Set and the
+  "For this window only. Never saved." Tests: `connections.mjs`, `profiles.mjs` (720 px pill, Set and the
   hint), `kit-static.mjs` (the two pills, the header, the "—" cell).
 
   Topologies and topology consent (`myflames/connection_groups.py`,
@@ -4007,7 +4006,8 @@ Saved connections and their saved passwords are managed in the Connections UI
   (`connection_groups.IDENTITY_FIELDS`: `server_uuid`, `gr_group_name`,
   `cluster_kind`, `cluster_name`, `cluster_id`, `clusterset_id`,
   `clusterset_name`, `wsrep_cluster_uuid`, `wsrep_node_uuid`, plus
-  `source_uuids`, `router_hosts`, `member_role` and `recorded_at`), neither secret. `group` is returned by `/api/profiles/list|save`
+  `source_uuids`, `router_hosts`, `member_role`, `recorded_at`, `last_seen_at`,
+  `last_state` and `last_role`), none secret. `group` is returned by `/api/profiles/list|save`
   (`_present` defaults it to `""`) and accepted by
   `/api/profiles/save` (`value.group`; omitting `group` on an update preserves
   the stored value, and `forget_password` keeps both `group` and
@@ -4017,9 +4017,11 @@ Saved connections and their saved passwords are managed in the Connections UI
   profiles with `group: ""`. `topology_identity` is never accepted from
   `/api/profiles/save` or `/api/connections/import` and is never returned in
   reports; it is written for the connection in use after a direct read of
-  that connection (`connection_groups.finish_read` calling
-  `connection_groups.identity_from_report` and
-  `WorkspaceStore.record_topology_identity(profile_id, identity, expected=current, observation=token)`),
+  that connection. Read publishers use `connection_groups.publish_identity`:
+  it elects aliases from bound observation facts (including private cached
+  sibling facts, which are never republished), then writes, invalidates or
+  skips through `WorkspaceStore.record_topology_identity`. Every publication
+  retains the observation token reserved before its read and commits
   only while the stored profile still matches `_same_endpoint(expected, stored)`
   (an endpoint edit in flight or on save drops `topology_identity`), without
   changing `updated` or `secret_ref`. `identity_from_report` records no identity
@@ -4031,18 +4033,93 @@ Saved connections and their saved passwords are managed in the Connections UI
   `server_uuid` and `source_uuids`, never a Group Replication group name (only
   the Cluster read is authoritative for `CLUSTER_IDENTITY_FIELDS`).
   `record_topology_identity` replaces or clears only the fields the view
-  inspected (`set(identity) & (set(IDENTITY_FIELDS) | {"source_uuids", "router_hosts", "member_role"})`),
+  inspected (`set(identity) & (set(IDENTITY_FIELDS) | {"source_uuids", "router_hosts", "member_role", "last_state", "last_role"})`),
   leaving fields owned by the other view intact unless a previously recorded `server_uuid` changed on
   the same endpoint (which drops the previous identity first); string values
-  over 128 characters, `source_uuids` lists with more than 32 entries (or an
-  entry over 128 characters), `router_hosts` lists with more than 32 entries
-  (or an entry over 255 characters), and `member_role` values outside
-  `("primary", "secondary")` are refused (clearing that inspected field), never
-  truncated, and an identity write error never fails the status read. InnoDB
+  over 128 characters and text containing Unicode `Cc`, `Cf` or `Cs` characters
+  are refused, never truncated. The storage boundary canonicalizes non-nil
+  UUIDs for `server_uuid`, `gr_group_name`, `wsrep_cluster_uuid`,
+  `wsrep_node_uuid` and each `source_uuids` entry, dropping invalid UUIDs.
+  Lists are limited to 32 entries; router hosts allow 255 characters and the
+  same Unicode checks. Cluster kinds, member roles and last roles use fixed
+  allowlists. Refused values clear the inspected field. An identity write
+  error never fails the status read. InnoDB
   Cluster reads record `router_hosts` from `v2_routers.address` (other Cluster
   reads clear `router_hosts` while Replication reads preserve it), and Group
   Replication / InnoDB Cluster reads (excluding read replicas) record the local
   member's `member_role` (`"primary"` or `"secondary"`).
+  Cluster reads also save the local member's `last_state` and `last_role`:
+  `galera.metrics.local_state_comment` and `node` for Galera/PXC, or the local
+  Group Replication member's `state` and lower-case role. `last_seen_at` is the
+  store's UTC ISO time, never an incoming timestamp. State and role accept only
+  `connection_groups.LAST_STATES` and `LAST_ROLES`, fixed short engine states
+  and application roles; arbitrary server text and unknown fields are dropped.
+  A failed read (`available: false`, connection failure or rejected bound
+  evidence) leaves these facts unchanged. Other views preserve uninspected
+  state, and endpoint changes and observation ordering retain their existing
+  invalidation rules. Group open's bounded identity probe, fresh consenting
+  topology probes, Map reads, Members/Parameters local-state reads and Galera
+  peer samples publish their own state
+  through `record_topology_identity`, with the observation reserved before the
+  read. Peer membership listings never supply another profile's saved state.
+  Successful kind probes explicitly clear incompatible server, cluster and
+  role evidence when an endpoint becomes ProxySQL, Readyset, standalone or
+  another cluster family. Report and probe UUIDs (including source UUIDs and
+  auxiliary identity fields) must be canonical lowercase, non-nil UUIDs.
+  Group Replication and InnoDB Cluster kinds require a valid group UUID;
+  Galera/PXC require a valid cluster UUID or bound node UUID before saving
+  their kind, name, state or role. Same-group probes preserve uninspected
+  InnoDB Cluster, ClusterSet and router metadata against the committed row
+  inside the storage transaction, never a caller snapshot. A same-group probe
+  may upgrade Group Replication to InnoDB Cluster. Kind, server or group
+  changes clear incompatible metadata. Galera
+  node UUIDs must also match the bound connection evidence. Members status
+  reads retain only the queried names and keep local GR state separate from
+  server variables. An unknown local GR role stays absent, including OFFLINE
+  and ERROR members, even when MEMBER_ROLE is nonempty. Connect, sibling probes,
+  Map, Members and Galera peer identity publication happens after alias
+  election: confirmed routed and alias profiles explicitly invalidate saved
+  backend identity; failed or unreadable observations preserve it. Every writer
+  checks the expected member and active topology endpoint, group and
+  `group_generation` inside the same transaction as the identity update.
+  The active and target profiles must share that generation; a deleted target
+  is a clean refusal. Publishing a sibling also requires its saved password
+  consent to remain enabled. Failed observations and peers whose consent was
+  revoked never vote in alias election. Connect validates the active and all
+  member guards before building election probes; Galera uses only revalidated,
+  complete `read`, `skipped_active` or `duplicate_of` samples.
+  MySQL readers inspect this session's `_client_ip` / `_client_socket`
+  attributes once; MariaDB, Readyset and ProxySQL admin never run that query.
+  Disabled or empty attribute storage means unknown, never confirmed direct.
+  Confirmed Router routes lose to other candidates. Explicit saved SSH node
+  links (`linked` or `ssh_host`) rank next, before `routed: false` over unknown
+  routing and before server-reported hostname, report_host and port hints.
+  Negative Router attributes do not exclude ProxySQL, HAProxy, VIPs or DNS
+  aliases. Ambiguous ownership saves nothing and
+  is explained in the duplicate note. Galera peer reads
+  reserve an observation only immediately before a member's bound read (never
+  for recovery, skipped `no_password`, budget-exhausted or consent-refused
+  routes), skip incomplete samples, derive `cluster_kind` from the member's own
+  variables, and include validated `wsrep_cluster_name`. Saved Galera duplicate
+  selection uses the same trusted election; a stable display representative
+  never proves identity ownership, regardless of member ordering.
+  Members and Parameters queue every successful bound read for publication,
+  even when role queries were denied: Router and duplicate evidence can still
+  invalidate old identity, while an empty ordinary identity writes nothing.
+  Action planning captures the active profile while resolving its target and
+  passes that snapshot and the sibling password requirement to publication.
+  Saved identity stubs never enter live alias election. Before publication, a
+  same-topology saved claim matching the observed `server_uuid` or
+  `wsrep_node_uuid` refuses without writing identity or issuing a review token:
+  "<saved connection name> already identifies this server. Nothing was sent.
+  Review the action there." The name comes only from the saved profile.
+  Confirmed Router targets say "This connection goes through MySQL Router.
+  Nothing was sent. Review node actions on a saved connection to the node
+  itself." Only storage or consent write refusals say "Could not save the
+  target server's identity. Nothing was sent. Try reviewing the action again."
+  `connectionsIdentity.cleanIdentity` passes these fields from saved profiles
+  to Cluster actions; entering that tab and a successful Map read refresh
+  the shared saved list without a database login.
   Existing consenting topology probes run standard database queries inside
   `dbops.TargetEvidenceConnection`, reading the identity variables,
   `server_uuid` and `wsrep_gcomm_uuid` in one bound session and recording
@@ -9762,6 +9839,19 @@ Backend `myflames/replication.py` (contract and evidence: the replication skill 
 - Workspace UI (`ReplicationPlace.tsx`, `ReplicationTopology.tsx` and `Replication.tsx`, the standalone Replication place): `ConnectionGroupBar` (`ConnectionGroupBar.tsx`) sits above the topology on the Topology tab (and above `.view-empty` when `replica` is false and `connection_group` is present) and re-reads `/api/live/replication` after a topology change; `ReplicationTopology.tsx` renders `report.topology_tiers` above the channels via `UpstreamTopologyTiers.tsx` on the shared `TopologyTiers.tsx` tier module (Cluster card anatomy, labelled `ProxySQL routing tier` and `Readyset cache tier` rows with `Open ProxySQL` / `Open Readyset` jump links, `Use <connection>` only when the backend set `profile_id` under topology consent, vertical stem links with screen-reader-readable label plates beside the line; ProxySQL cards show `"Matched by address"` from `evidence: "mysql_servers"` when no QueryPilot rules exist, and read `"Not read"` with an `"unread"` link because this view reads only the database tier; Readyset tier items carry `database_connection` and `replication_error`, marking `"problem"` with detached cards, broken stems, and `"error"` links (`"Replication error or upstream unreachable · query fallback"`) when `replication_error` is true, `database_connection` is `"Unreachable"`, `status` contains `"unavail"`, or `replication_status` is `"Error"`, `"watch"` with `"stopped"` links (`"Replication stopped · query fallback"` / `"Replication disabled · query fallback"`) on `"Stopped"` or `"Disabled"`, `"running"` (`"CDC binlog stream & query fallback"`) only when every Readyset tier reports `"Running"` without a problem, and `"unread"` (`"Replication not read · query fallback"`) when unreported or `"Unknown"`); the channel table and inspector (in **Last error**: **Error** with number and time, **Worker**, **Reason**, **Default database**, **Table**, **Failing GTID**, `FailureText` showing **Failed statement** or the full error text for row events with `"The server may have cut the end of this text."` when `statement_cut` is true, and `channel.failure.status_message` in a closed **Status message** `Disclosure`), and the **Recovery** tab's **Last error** (`Error <errno>: <reason>`); Skip this transaction and Skip until stopped re-read the failure before their sheets open, show **Error** (number, reason and table), **Worker** when from a worker, **Default database** when present, `FailureText` (**Failed statement** or **Error message**, with the possibly-cut hint) and the tagged statements, plan again (nothing sent) when the identity (including `worker_error`) or statements changed or the sheet is older than `PLAN_TTL_MS` (60 s), and call `audit/declined` on Cancel and Escape. Loop status is read once a replica report is shown, while a loop runs, and after Start or Stop; a running loop's line (with Stop) also sits above other Server views. Server's persistent status area lists the running loops and maintenance jobs (dump, restore, clone) of every member of the active topology (a loop's bound key is in scope when its profile id is a topology member, its endpoint matches the member on screen or the member the Replication place reads, or it is a restored same-topology member after a reload), so switching members never hides one. The shell polls `/api/live/replication/skip-loop/status` (registry only, no database login) every `LOOP_POLL_MS` (2 s) for each active loop whose endpoint is not the Replication place's current endpoint through the Stop resolver, stopping when the loop ends or leaves scope; when a target cannot be resolved on a tick (for example, while saved connections fail to load) or a status poll fails, the poller re-arms instead of stopping and marks the row `"Status not refreshed"` until a later poll succeeds. Those restored and other-member pollers (`loopPolling.ts`) load on demand rather than with the entry chunk; if the polling chunk fails to load, the shell preserves restored member ids, marks affected endpoints `"Status not refreshed"` and shows `"Status not refreshed: skip-loop polling could not be loaded."` with **Reload**, while Stop (`stopOtherLoop` in `main.tsx`) stays eager and calls `stopSkipLoop` and `readSkipLoops` directly ([Bundle and lazy loading](#bundle-and-lazy-loading)). `Server` polls `/api/lifecycle/status` (registry only, no database login) every `JOB_POLL_MS` (1.5 s) the same way for active maintenance jobs on other members, re-arming and marking unresolved rows `"Status not refreshed"` until refreshed. Stop rebuilds a connection for the loop's member (`loopMemberRequest`, which after a reload before the topology is opened again resolves a saved connection in the same saved topology as the connection in use) and sends when `endpointKey(connectionKey(c)) === endpointKey(boundKey)` (matching `dbops.identity_endpoint` across plain-to-topology opens, topology renames and policy edits). If no matching loop endpoint exists (for example, after the saved address or TLS settings change), Stop sends nothing and the banner shows the refusal reason. Lifecycle status and Cancel also accept the owning saved connection after its endpoint is edited, subject to the lifecycle store verification above; its job keeps the original `started_on` label. Topology consent still applies: when the saved connections list could not be read, or the member was deleted or removed from the active topology, nothing is sent and the banner names that reason. Other-member Stop and status-refresh failures show as alerts on the member's banner row (`stopOtherLoop` records them in `otherLoopErrors`, which `ReplicationLoopBanner` renders with `role="alert"`: `"Could not send Stop. Check the connection and try again."` when Stop was not sent, or `"Stop sent, but status was not refreshed. Check this member's status."` when it was). A failed Cancel is reported on its job row so the banner never silently discards the error. The session keeps `slow.replication_loop_active` with every running loop member's saved-connection id in `slow.replication_loop_members` (deduplicated, capped at 64, each up to 200 characters; `slow.replication_loop_member` stays as the first id for older snapshots), so a restored workspace mounts Server and Replication, polls each same-topology member's loop registry through `loopMemberRequest` once saved connections load (no database login), and keeps the active member's own restore poll when its id is listed (or when no member ids were stored for an unsaved connection). A failed restore status read (or a failed recheck when an outside-topology member becomes reachable again) keeps the member id saved, notes `"Status not refreshed"` for that member, and re-reads every `LOOP_POLL_MS` (2 s) through `loopMemberRequest` until one read succeeds (or the saved connection leaves the topology or is deleted). Ids outside the active connection's saved topology get no read: a saved member id is dropped only when its saved connection was deleted (leaving a topology or deleting the topology does not stop a running loop on the backend, because `decision_reader` keeps its policy, and a failing saved-connections list read never drops an id). When the saved connection still exists (whether it belongs to another topology, the active connection moved or was deleted, it left its topology or was removed from the active topology by a refresh while its loop was running, or it is a plain or typed unsaved connection that was never in a topology), the workspace keeps the flag and saved id and shows a note naming that member (distinguishing members that left a topology, plain connections never in a topology, and a failing saved-connections list read) until the user opens it or its topology; running maintenance jobs (`dump`, `restore`, `clone`) whose member leaves the active topology stay named in a note in `Server`'s status area the same way and are never polled or cancelled from the note. The session keeps every running maintenance job's member saved-connection id in `slow.lifecycle_job_members` (deduplicated, capped at 64, each up to 200 characters), so a restored workspace mounts Server and lists `/api/lifecycle/jobs` for each same-topology member through `loopMemberRequest` once saved connections load (registry read only, no database login), bringing the banner and its Cancel back; a failed registry read keeps the id saved, notes `"Status not refreshed"` for that member, and retries every `JOB_POLL_MS` (1.5 s) until one read succeeds, and an outside member keeps its id saved and stays named in the note (with the same left-a-topology, plain-connection and list-failed wording as the loop note) until its saved connection is deleted. "Stopped when myflames restarted" shows only on a restored member's endpoint when its registry is empty, and a restore never starts a loop. Both views take `missingPrivileges` (`opsApi.MissingPrivileges`, "Requires CLONE_ADMIN") to grey an action with its reason once a privilege context passes it; absent means unknown and the server decides. Browser suite `apps/workspace/test/replication.mjs`, `topology-groups.mjs`.
 
 ### Cluster: Galera, Percona XtraDB Cluster, InnoDB Cluster
+`attach_topology_tiers` reconciles Galera/PXC `connection_group.read` outcomes
+after discovery. A cached successful probe is not current liveness evidence:
+when a bound, complete Primary component read has distinct member UUIDs matching
+`wsrep_cluster_size`, a probed node of the same cluster whose provider UUID is
+absent becomes `not_reached`, with a message saying it is outside the component
+and may be down or still joining. A matching current member endpoint leaves the
+outcome unchanged because a restarted node may have a new provider UUID. Partial
+or ambiguous membership, other clusters and upstream proxy/cache connections
+cannot establish absence. This only changes the request's public outcome;
+private identity evidence, the discovery cache, per-process connection limits
+and reviewed write routes stay unchanged, with no additional login or query.
+`ConnectionGroupBar` renders the outcome and message outside its successful-read
+list. Coverage: `test_connection_groups` and `apps/workspace/test/cluster.mjs`.
 Member cards and rows offer Use saved connection, Cluster actions, Copy address
 and Copy UUID. Switching requires a current report and a saved match inside the
 active topology; unavailable actions retain their reasons. Cluster actions opens
@@ -9958,7 +10048,18 @@ report and from `_SERVER_VIEW_PATHS`. It requires an unchanged saved active
 profile in a non-empty topology. Topology membership, endpoint fields
 and topology generation are checked before secrets and before every login.
 Changed consent refuses or discards the affected answer. Nothing in this
-read writes topology identity records or grants consent from a server address.
+read grants consent from a server address, stores secrets, or alters any
+saved connection field outside `topology_identity`. Ordinary (non-recovery)
+peer reads reserve a topology observation immediately before each member's
+bound SQL read (never for skipped `no_password`, budget-exhausted,
+consent-refused, recovery, or unavailable reads) and, after final consent
+revalidation and duplicate marking, publish only each retained complete
+Galera/PXC member's own cluster identity and `last_state`/`last_role`
+through `record_topology_identity`, rechecking active and per-member consent
+(and `remember_password` for non-active peers) before each save. Duplicate
+routes (`duplicate_of`), incomplete samples, recovery reads, non-Galera,
+unproved or failed reads, and members that lose consent never publish
+`topology_identity`.
 
 A topology may contain at most 16 saved members. The active route is read through
 the request connection; up to 15 other saved routes are opened once each,
@@ -10109,12 +10210,33 @@ Position and view sequence numbers are decimal text. The plan chooses
 `refuse`, `bootstrap` or `restart_all`, with a recommendation, reasons and
 any acknowledgement. Node verdicts include `unknown`, `primary`,
 `other_history`, `most_advanced` and `behind`. Internal ranking snapshots,
-passwords and raw provider options are not serialized.
+passwords and raw provider options are not serialized. Both `galera_recovery.rank`
+and `cluster_recovery._public` deduplicate per-node `needs`, `limits` and
+`plan.reasons` (keeping `why` separate from `needs`, and `limits` separate from
+`needs`). In the workspace sheet (`ClusterRecovery.tsx`), each node card renders
+one header line (node name, `Running` / `Stopped` / `Unknown` state pill,
+`seqno`, and a `Primary` / verdict pill), one muted source line (`From SQL, ...`
+or `From grastate.dat over SSH, ...` with the exact ISO timestamp in `title`,
+plus the shortened state UUID with full UUID in `title` and a copy button), a
+missing-checks checklist (deduplicating identical sentences only while preserving
+all distinct requirements in hover/click details, showing `Position recovery`
+distinctly from `Position`, rendering state issues from `why` or node-prefixed
+`plan.reasons` independent of verdict, and labeling unread quorum overrides
+`verify OFF` while reserving `ON`/`OFF` for observed values), any per-node
+still-off confirmation naming that node, and one action row with the main action
+first (`Read files over SSH` when SSH is linked, otherwise `Paste…`) and the
+remaining actions (`Paste…`, `Mark stopped`, `Installation…`, `Show commands`)
+in a **More** menu; cluster-wide refusal advice summarizes into one or two short
+lines at the top and suppresses a node-prefixed reason only when all of its
+details are represented in that node's card so no sentence appears twice in the
+sheet (including visible button text).
 
 Node access is set only in Cluster, not the Connections form. A `galera_node`
 record links one saved database profile to a saved SSH connection and an
 optional absolute `sftp_state_dir` override for the provider directory as
-seen over SSH. Node access's SSH link is the connection's Remote management
+seen over SSH. The Node access table shows its provider path column only when
+at least one override differs from that node's state directory; sudo checkboxes
+have node-specific accessible names. Node access's SSH link is the connection's Remote management
 link (`remote_access`): saves from either side keep both records'
 `ssh_connection_id` equal in one transaction while Galera's `sudo` flag and
 `galera_node` review binding remain node-owned (see
@@ -13310,15 +13432,16 @@ logs in.
     stays in the **Cluster** tab, and a single server (no topology) shows no
     service commands in the cluster view (single-server service actions live in
     Home's Server connection inspector and **Server > Setup > Service**).
-    Reads nothing from any database or SSH server; `loadMeta` loads only saved
+    Opening the tab reads no database or SSH server; `loadMeta` loads only saved
     metadata (`sshConnections()` +
     `remoteAccessList()`) when Topology comes on screen on a group (or on
     `profiles` change) and on explicit Refresh/Retry. Header shows the cluster
     kind label (`CLUSTER_LABEL[kind]`), optional cluster name, cluster node
     count (`nodes.length`), optional non-node count (`others.size`),
-    optional `"N not read yet"` with **Read the Map**
-    (`data-action="topology-read-map"`, switching to the Map tab, whose read
-    tells them apart), and readiness (`topologyReadiness` over the nodes and
+    optional `"N not read yet"`, **Read members**
+    (`data-action="topology-read-members"`, calling the same `readTab("map")`
+    without navigating, disabled with **Reading members…** while busy;
+    errors stay in place and successful results update the rows), and readiness (`topologyReadiness` over the nodes and
     the members not read yet, skipping known non-nodes; the whole-cluster
     Read-only check asks the same members, never a skipped ProxySQL or
     Readyset member: `"Remote management on
@@ -13377,7 +13500,13 @@ logs in.
     - **not read yet** (`unread`) otherwise: `"Not read yet"`, `"Could not be
       read"` when its Map read failed, or `"Its role could not be read"`.
     Cluster actions skip an **other** member, as the backend does
-    (`remote_cluster_actions` R3), and give an **unread** one no node actions.
+    (`remote_cluster_actions` R3). On Galera/PXC only, an unread saved database
+    connection is a **presumed node** unless recorded evidence names another
+    cluster, a proxy, cache, replica, source or standalone server, or a
+    duplicate server UUID/node UUID identifies another member. Saved Galera
+    evidence also qualifies it. Presumed members remain in `unread` for the
+    unchanged whole-cluster guards, but keep per-node recovery controls.
+    Group Replication and InnoDB Cluster keep their existing classification.
     **Recovery** (Galera and PXC): **Recover a stopped cluster…** opens
     `ClusterRecovery` (finding the most advanced node via
     `wsrep_last_committed` while `mysqld` runs, `grastate.dat` or
@@ -13388,14 +13517,21 @@ logs in.
     per-node **Restart…**, **Stop…**, **Start…** / **Start / Rejoin…** (a
     member without a Remote management link keeps its buttons disabled via
     `WhyDisabled` with the reason; an `others` member reads its reason and
-    `"Cluster actions skip it"`, and an `unread` member reads `"Not read yet"`
-    (`data-member-state="unread"`) and `"The Map read tells whether it is a
-    node"`, both with no node buttons). Every command opens a
+    `"Cluster actions skip it"`). An unreachable Galera/PXC node, including a
+    presumed one, keeps its SSH line, **Not reachable**, and **Last seen
+    Synced, … ago** (exact UTC time in the title), or **Never read**. Its
+    **Restart…** and **Stop…** remain visible, disabled with **Not reachable**;
+    **Start / Rejoin…** retains the existing SSH and write-policy guards and
+    invokes the unchanged `galera_rejoin` preflight. Refusals and fixes stay
+    under that member; missing inventory points to **Recover a stopped
+    cluster… → Collect evidence → Installation…** for the provider state
+    directory. A successful Map read supersedes group-open reachability.
+    Other unread members keep **Read members to identify it**. Every command opens a
     plan to review first, planned on `memberConnection(profileId)`
     (`memberRequest`: the member's saved connection with the topology's name
     and strictest write safety). Map and Members inspectors show the same
     per-node **Node actions** (`MemberActionsSection` with the place's kind
-    and Map read: nodes only).
+    and Map read: confirmed nodes and presumed Galera/PXC nodes).
   - **Navigation contract (`TopologyPlace.tsx`, `main.tsx`)**:
     - Cross-place routes (`openClusterTab` -> `openTopologyTab("cluster")` ->
       `requestTopologyTab("cluster"); go("topology")`): Server's cluster link,
@@ -14280,7 +14416,43 @@ Contract for the Home > Connections pane (`Connections.tsx`, `ConnectionsHub.tsx
     `" · 1 not saved"` while the unsaved connection in use has a row, with
     `"Topology (N)…"` and `"Delete (N)"` toolbar actions for selected rows; at
     1440 px every column fits the table frame, with Name taking the remaining
-    width), then `"SSH connections"` (`SshConnectionsSection`).
+    width), and `"SSH connections"` (`SshConnectionsSection`).
+- **Click, double click and right click (`ConnectionsHub.tsx`)**: a click (or
+  Enter/Space on a focused tile or Topologies row) only selects (`choose`:
+  `selected`, the accent border and `aria-pressed`); the side panel never opens
+  from a selection. Double click runs `onOpen`: a database or server connection
+  is used (`host.use`), a topology opens the Topology place, an SSH connection
+  opens its edit sheet; Enter on a database table row still uses it. Right
+  click, the ContextMenu key or Shift+F10 on a Grid tile, Stack unit or host
+  plate, a topology header or Stack banner, a Topologies row or a List table
+  row opens the item menu built by `menuFor(ref)` (`ConnMenu`: `label`,
+  `header`, `actions`). Grid and Stack share one delegated handler on a
+  `display: contents` wrapper (`.connections-map`) that resolves the item from
+  `data-ckey`; Topologies rows get it from `ListFilter.rowProps`; the Server,
+  Database and SSH tables delegate to the same portal menu, adding **Copy cell**
+  when a cell was clicked. The menu closes when its row is removed and focus
+  moves to a surviving row. The menu is the kit `ContextMenu`
+  (`className="has-facts"`, portal, focus returns to the item on Escape): a
+  header of key facts, one short line each (name, address, kind with
+  Production or Development and Read only, `In use`, `Topology: <name>`,
+  `SSH: <name>` or `Host of N databases`), then the `InspectorActions` the
+  inspector offers, sharing link source checks (`serverLinkActionRules`) and
+  navigation busy rules (`connectionsNavAction`) in `connectionsModel.ts`
+  (database: **Use**, **Edit…**, **Link SSH…** when unlinked, Galera-only or
+  stale/missing, **Remove link…** only for Remote management links and never
+  for Galera-only records, **Show in Stack**, **Copy address**, **Delete…**;
+  server adds **Edit SSH connection…** and has no Delete; SSH: **Edit…**,
+  **Open in File transfer** disabled while `busy`, **Show in Stack**, **Copy
+  address**, **Delete…**; topology: **Use topology** when not in use, **Open
+  Topology place** disabled while `busy`, **Cluster actions** when
+  `hasClusterActions`, **Show in Stack**, **Edit topology…**, **Delete
+  topology…**), with **Show details** last. **Show in Stack** shows
+  only outside the Stack for an item in a topology; **Copy address** copies the
+  target locally. The menu adds no server call. **Show details**
+  (`showDetails`, also the hub API's `details(ref)`, which the pane's Show
+  inspector control calls) selects the item and opens it in the side panel;
+  while the panel is open it follows the selection, and closing it
+  (`clear`) keeps the selection.
 - **Inspector and item actions (`ConnectionsInspector.tsx`,
   `connections-inspector.css`)**: **Show details** opens the item in the pane's
   `inspector` slot (`ConnectionsInspectorProps` with `InspectorActions`

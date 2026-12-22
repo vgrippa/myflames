@@ -292,7 +292,7 @@ def _identity(conn, member, read_position=True):
         return {}, 'Readyset is read for identity only.'
     values = reader.pairs("SHOW GLOBAL VARIABLES WHERE Variable_name IN "
         "('version','version_comment','server_uuid','server_id','hostname','port','report_host','read_only','super_read_only',"
-        "'gtid_mode','performance_schema','group_replication_group_name',"
+        "'gtid_mode','performance_schema','performance_schema_session_connect_attrs_size','group_replication_group_name',"
         "'group_replication_single_primary_mode','wsrep_on','wsrep_auto_increment_control',"
         "'wsrep_provider','wsrep_cluster_name','wsrep_node_name','wsrep_node_incoming_address')")
     version, comment = values.get('version'), values.get('version_comment') or comment
@@ -348,26 +348,17 @@ def _replica_state(channels):
     return 'running' if running and all(all(pair) for pair in running) else None
 
 
-def _read_routed(conn, member):
-    """Read router attributes on every section so alias election is consistent."""
-    reader, notes = Reader(conn, TAG), []
-    is_mysql_db = (member['engine'] == 'mysql' and member.get('product') not in ('ProxySQL Admin', 'Readyset') and
-                   member.get('role') not in ('proxy', 'cache'))
-    if is_mysql_db:
-        rows = _optional(
-            reader,
-            "SELECT COUNT(*) FROM performance_schema.session_connect_attrs "
-            "WHERE PROCESSLIST_ID = CONNECTION_ID() AND ATTR_NAME IN ('_client_ip','_client_socket')",
-            notes,
-        )
-        count = _number(rows[0][0]) if rows and rows[0] else None
-        member['routed'] = None if count is None else count > 0
-    return notes
+def _read_routed(conn, member, variables=None):
+    """Share the bound-session routing gate with all identity readers."""
+    from .connection_groups import routing_evidence
+    member['routed'] = routing_evidence(conn, variables).get('routed')
+    return []
 
 
-def _member_facts(conn, member, variables):
+def _member_facts(conn, member, variables, cluster_local=None):
     from .replication import status_statement
     reader, notes = Reader(conn, TAG), []
+    cluster_local = {} if cluster_local is None else cluster_local
     engine, version = member['engine'], server_version_tuple(member['version'])
     uuid = member['server_uuid']
     member.update(role=None, state=None, lag=None, behind=None, behind_reason=None)
@@ -385,7 +376,10 @@ def _member_facts(conn, member, variables):
         # A loaded or stopped plugin can expose its own OFFLINE row without
         # being a member (MySQL ps_information.cc:45-76,96-104).
         own_state = rows[0][1 if version >= (8, 0, 2) else 0] if rows else None
-        if rows and own_state != 'OFFLINE':
+        if rows:
+            cluster_local['state'] = own_state
+            cluster_local['role'] = None
+        if rows and own_state in ('ONLINE', 'RECOVERING', 'UNREACHABLE'):
             if version >= (8, 0, 2):
                 role = str(rows[0][0]).lower()
                 member.update(role=role if role in ('primary', 'secondary') else None, state=rows[0][1])
@@ -403,6 +397,7 @@ def _member_facts(conn, member, variables):
                     elif single and primary_uuid:
                         role = 'primary' if primary_uuid == uuid else 'secondary'
                 member.update(role=role, state=rows[0][0])
+            cluster_local['role'] = member.get('role')
             # COUNT_TRANSACTIONS_IN_QUEUE is certification, not applier lag.
             # MySQL plugin/group_replication/src/ps_information.cc:284-290;
             # storage/perfschema/table_replication_group_member_stats.cc:161,168.
@@ -415,9 +410,16 @@ def _member_facts(conn, member, variables):
         # MariaDB sql/wsrep_var.cc:1098-1126 exposes provider status;
         # mysql-test/suite/wsrep/r/variables.result:25 names wsrep_local_recv_queue.
         rows = _optional(reader, "SHOW GLOBAL STATUS WHERE Variable_name IN "
-                         "('wsrep_local_state_comment','wsrep_local_recv_queue','wsrep_cluster_status')", notes)
-        status = {r[0]: r[1] for r in rows or [] if len(r) > 1}
-        variables['wsrep_cluster_status'] = status.get('wsrep_cluster_status')
+                         "('wsrep_local_state_comment','wsrep_local_recv_queue','wsrep_cluster_status',"
+                         "'wsrep_cluster_state_uuid','wsrep_gcomm_uuid')", notes)
+        allowed = ('wsrep_local_state_comment', 'wsrep_local_recv_queue',
+                   'wsrep_cluster_status', 'wsrep_cluster_state_uuid', 'wsrep_gcomm_uuid')
+        status = {r[0]: r[1] for r in rows or [] if len(r) > 1 and r[0] in allowed}
+        status['wsrep_cluster_state_uuid'] = _uuid(status.get('wsrep_cluster_state_uuid'))
+        status['wsrep_gcomm_uuid'] = _uuid(status.get('wsrep_gcomm_uuid'))
+        if status['wsrep_gcomm_uuid'] != _uuid((conn.variables or {}).get('wsrep_gcomm_uuid')):
+            raise ConnectorError('The Galera node identity changed during the topology read.')
+        variables.update(status)
         member.update(role='node', state=status.get('wsrep_local_state_comment'),
                       lag={'kind': 'galera_recv_queue', 'value': _number(status.get('wsrep_local_recv_queue')),
                            'message': 'Write sets waiting in this node\'s receive queue.'})
@@ -576,8 +578,7 @@ def compare_plugins(snapshots):
 
 
 def _uuid(value):
-    return (value.lower() if isinstance(value, str) and _UUID.fullmatch(value)
-            and value != '00000000-0000-0000-0000-000000000000' else None)
+    return connection_groups._uuid(value)
 
 
 def _classify_dump_attrs(attrs, attrs_lost, attrs_unreadable=False, attrs_storage_enabled=True):
@@ -774,7 +775,7 @@ def _read_dump_threads(conn, reader, variables):
     return dump_threads, readyset_clients, dump_read_failed, dump_attrs_lost
 
 
-def _map_probe(conn, profile, member, variables, has_readyset=False):
+def _map_probe(conn, profile, member, variables, has_readyset=False, cluster_local=None):
     """Collect topology on this member only; keep the raw probe private.
 
     The shared probe supplies routes and peers. Cluster identity comes from
@@ -782,7 +783,7 @@ def _map_probe(conn, profile, member, variables, has_readyset=False):
     remembered saved-connection identity.
     """
     from . import cluster, topology_links
-    probe = topology_links._probe_connection(conn, profile)
+    probe = topology_links._probe_connection(conn, profile, routing={'routed': member.get('routed')})
     notes, reader = [], Reader(conn, TAG)
     expected = ('readyset' if member['product'] == 'Readyset' else
                 'proxysql' if member['product'] == 'ProxySQL Admin' else 'database')
@@ -841,8 +842,7 @@ def _map_probe(conn, profile, member, variables, has_readyset=False):
         probe['dump_read_failed'] = dump_read_failed
         probe['dump_attrs_lost'] = dump_attrs_lost
     group = _uuid(variables.get('group_replication_group_name'))
-    provider = variables.get('wsrep_provider')
-    wsrep = _on(variables.get('wsrep_on')) or (provider and str(provider).lower() != 'none')
+    wsrep = galera_enabled(variables) or _uuid((conn.variables or {}).get('wsrep_gcomm_uuid'))
     if wsrep:
         kind = 'pxc' if member['product'] == 'Percona XtraDB Cluster' else 'galera'
         if probe.get('cluster_kind') not in ('galera', 'pxc'):
@@ -857,10 +857,13 @@ def _map_probe(conn, profile, member, variables, has_readyset=False):
         status = _optional(reader, "SHOW GLOBAL STATUS WHERE Variable_name IN "
                            "('wsrep_cluster_state_uuid','wsrep_gcomm_uuid','wsrep_cluster_status')", notes)
         values = {r[0]: r[1] for r in status or [] if len(r) > 1}
+        if not _uuid(values.get('wsrep_gcomm_uuid')) or _uuid(values.get('wsrep_gcomm_uuid')) != _uuid((conn.variables or {}).get('wsrep_gcomm_uuid')):
+            raise ConnectorError('The Galera node identity changed during the topology read.')
         probe.update(cluster_kind=kind, cluster_name=variables.get('wsrep_cluster_name'),
                      cluster_identity=_uuid(values.get('wsrep_cluster_state_uuid')),
                      wsrep_node_uuid=_uuid(values.get('wsrep_gcomm_uuid')),
-                     wsrep_cluster_status=values.get('wsrep_cluster_status'))
+                     wsrep_cluster_status=values.get('wsrep_cluster_status'),
+                     last_state=member.get('state'), last_role='node')
         if kind == 'pxc':
             rows = _optional(reader, cluster.PXC_VIEW_SQL, notes)
             members = probe.setdefault('cluster_members', [])
@@ -889,6 +892,13 @@ def _map_probe(conn, profile, member, variables, has_readyset=False):
                              'FROM performance_schema.replication_group_members', notes)
             probe['cluster_members'] = [dict(uuid=r[0], host=r[1], port=_number(r[2]), state=r[3])
                                         for r in rows or [] if len(r) >= 4]
+        local = next((m for m in probe.get('cluster_members', [])
+                      if m.get('uuid') == member.get('server_uuid')), {})
+        probe['last_state'] = local.get('state') or (cluster_local or {}).get('state')
+        probe['last_role'] = ((local.get('role') or '').lower() or
+                              (member.get('role') if member.get('role') in ('primary', 'secondary') else None))
+        if probe['last_state'] not in ('ONLINE', 'RECOVERING', 'UNREACHABLE'):
+            probe['last_role'] = None
         if probe.get('cluster_kind') == 'innodb_cluster':
             rows = _optional(reader, cluster._MD_CLUSTERS_SQL, notes)
             own = [r for r in rows or [] if len(r) > 3 and _uuid(r[3]) == group]
@@ -1687,57 +1697,20 @@ def _build_map(entries, probes, profiles):
                 edges=[edges[key] for key in sorted(edges)], clusters=[boxes[key] for key in sorted(boxes)], notes=notes)
 
 
-def _duplicate_notes(entries, profiles=None, facts=None):
-    """Annotate aliases of an observed MySQL server without merging members."""
-    seen, notes = {}, []
-    stored = {profile['id']: profile for profile in profiles or []}
+def _duplicate_notes(entries, profiles=None, facts=None, linked=()):
+    """Annotate aliases of an observed database node without merging members."""
+    notes = []
     facts = facts or {}
-    for entry in entries:
-        server = _uuid(entry['server_uuid']) if entry['engine'] == 'mysql' and entry['outcome'] == 'read' else None
-        if server is None:
-            continue
-        seen.setdefault(server, []).append(entry)
-    for aliases in seen.values():
-        if len(aliases) < 2:
-            continue
-        direct, matched, unknown = [], [], []
-        reported_port = None
-        for entry in aliases:
-            own = facts.get(entry['profile_id'], {})
-            port = _map_port(own.get('port'))
-            if port is None:
-                unknown.append(entry)
-                continue
-            if reported_port is None:
-                reported_port = port
-            if entry['port'] == port:
-                matched.append(entry)
-                hosts = {str(host).lower().rstrip('.') for host in
-                         (own.get('hostname') or entry.get('hostname'), own.get('report_host')) if host}
-                if hosts and entry['host'].lower().rstrip('.') in hosts:
-                    direct.append(entry)
-        # Prefer (1) matching reported port and host, (2) matching reported port
-        # (or unknown server port, which provides no contrary evidence), then
-        # (3) every alias when port forwarding leaves no port match. Within
-        # each step, prefer direct sessions (routed is False) over routed or
-        # unreadable ones, then break ties by the oldest saved update
-        # timestamp, then profile id.
-        eligible = direct or matched or unknown
-        fallback_note = not eligible
-        first = min(eligible or aliases, key=lambda entry: (
-                    0 if entry.get('routed') is False else 1,
-                    stored.get(entry['profile_id'], {}).get('updated_at') or '',
-                    entry['profile_id']))
-        fallback_port = _map_port(facts.get(first['profile_id'], {}).get('port')) or reported_port
+    for aliases in connection_groups.alias_sets(entries, facts):
+        first, fallback_note, _ = connection_groups.alias_choice(aliases, profiles or [], facts, linked=linked)
         for entry in aliases:
             if entry is first:
                 continue
-            message = ('%s and %s reach the same server (same server_uuid); one may be a router or proxy port.' %
-                       (first['profile_name'], entry['profile_name']))
-            if fallback_note and fallback_port is not None:
-                message += (" No saved connection uses the server's reported port %d; "
-                            "%s was kept as the server and the others are treated as aliases." %
-                            (fallback_port, first['profile_name']))
+            uuid_field = 'server_uuid' if _uuid(first.get('server_uuid')) else 'wsrep_gcomm_uuid'
+            message = ('%s and %s reach the same server (same %s); one may be a router or proxy port.' %
+                       (first['profile_name'], entry['profile_name'], uuid_field))
+            if fallback_note:
+                message += ' Ownership is ambiguous; no node identity was saved.'
             entry['duplicate_of'] = first['profile_id']
             entry['message'] += ' ' + message
             notes.append({'profile_id': entry['profile_id'], 'message': message})
@@ -1827,6 +1800,7 @@ def read_group(store, group_name, section, active_member_profile_id,
     request_seconds = ACCOUNTS_REQUEST_SECONDS if section == 'accounts' else REQUEST_SECONDS
     deadline = started + request_seconds
     facts = {}
+    pending_identity = {}
 
     def _record_member_failure(profile, exc, began):
         if not isinstance(exc, (ConnectorError, ValueError, OSError)):
@@ -1843,7 +1817,7 @@ def read_group(store, group_name, section, active_member_profile_id,
         entry['elapsed_s'] = round(time.monotonic() - began, 3)
         return entry, None, None, connection_groups.safe_problem(exc), False
 
-    def _finalize_member(profile, entry, variables, conn, transport, exclusion):
+    def _finalize_member(profile, entry, variables, conn, transport, exclusion, observation=None, cluster_local=None):
         # Optional inventory readers may catch a failure, but cannot
         # make mixed-server data or a failed transport usable again.
         if isinstance(conn, dbops.TargetEvidenceConnection):
@@ -1858,16 +1832,45 @@ def read_group(store, group_name, section, active_member_profile_id,
             active_cluster = 'galera'
         facts[profile['id']] = dict(role=entry['role'], state=entry['state'],
             gr_group=_uuid(variables.get('group_replication_group_name')), active_cluster=active_cluster,
+            wsrep_node_uuid=_uuid(variables.get('wsrep_gcomm_uuid')),
             hostname=variables.get('hostname'), report_host=variables.get('report_host'),
             port=_map_port((conn.variables or {}).get('port'))
             if isinstance(conn, dbops.TargetEvidenceConnection) else None)
+        # Map has a richer bound probe and publishes it after this check.
+        # Members/Parameters already read these local states in _member_facts.
+        if section in ('members', 'parameters'):
+            identity = {}
+            if entry['role'] == 'node':
+                identity = connection_groups.identity_from_probe(dict(kind='database',
+                    cluster_kind='pxc' if entry['product'] == 'Percona XtraDB Cluster' else 'galera',
+                    cluster_identity=variables.get('wsrep_cluster_state_uuid'),
+                    cluster_name=variables.get('wsrep_cluster_name'),
+                    wsrep_node_uuid=variables.get('wsrep_gcomm_uuid'), server_uuid=entry.get('server_uuid'),
+                    last_state=entry.get('state'), last_role='node'))
+            elif _uuid(variables.get('group_replication_group_name')) and 'state' in (cluster_local or {}):
+                group = _uuid(variables['group_replication_group_name'])
+                role = cluster_local.get('role')
+                identity = connection_groups.identity_from_probe(dict(kind='database',
+                    cluster_kind='group_replication', cluster_identity=group,
+                    server_uuid=entry.get('server_uuid'), last_state=cluster_local['state'],
+                    last_role=role), profile.get('topology_identity'))
+            elif entry['role'] in ('proxy', 'cache', 'standalone', 'source', 'replica'):
+                identity = connection_groups.identity_from_probe(dict(
+                    kind={'proxy': 'proxysql', 'cache': 'readyset'}.get(entry['role'], 'database'),
+                    cluster_kind='none', server_uuid=entry.get('server_uuid'),
+                    channels=entry.get('channels') or [], last_role=entry['role']))
+            # Even without a readable role, routing and duplicate evidence can
+            # invalidate old identity. An empty ordinary identity writes nothing.
+            pending_identity[profile['id']] = (identity, observation, conn._login_guard)
         if entry['message'].startswith('Not read:'):
             entry['message'] = exclusion or 'Read from this member.'
 
     def _open_and_identify(profile, stack):
         entry, position, exclusion = _entry(profile), None, None
         multi_primary = False
+        cluster_local = {}
         began = time.monotonic()
+        observation = connection_groups.begin_read(store, profile).get('_topology_observation')
         # Reserve a complete query window. Queued members never log in with
         # too little time left for their first query, and are never retried.
         if deadline - began < QUERY_SECONDS:
@@ -1912,9 +1915,9 @@ def read_group(store, group_name, section, active_member_profile_id,
                 if any(str(preflight.get(key)) != str(observed.get(key)) or
                        str(variables.get(key)) != str(observed.get(key)) for key in keys):
                     raise ConnectorError('The member identity changed during the read.')
-                notes = _read_routed(conn, entry)
+                notes = _read_routed(conn, entry, variables)
                 if section in ('members', 'map', 'parameters'):
-                    position, member_notes = _member_facts(conn, entry, variables)
+                    position, member_notes = _member_facts(conn, entry, variables, cluster_local)
                     notes.extend(member_notes)
                     multi_primary = (entry['role'] in ('primary', 'secondary')
                                      and _on(variables.get('group_replication_single_primary_mode')) is False)
@@ -1924,6 +1927,7 @@ def read_group(store, group_name, section, active_member_profile_id,
                 'ok': True, 'profile': profile, 'entry': entry, 'position': position,
                 'exclusion': exclusion, 'multi_primary': multi_primary, 'conn': conn,
                 'transport': transport, 'variables': variables, 'began': began, 'stack': stack,
+                'observation': observation, 'cluster_local': cluster_local,
             }
         except _NotReached:
             entry['elapsed_s'] = round(time.monotonic() - began, 3)
@@ -1953,7 +1957,7 @@ def read_group(store, group_name, section, active_member_profile_id,
                                                 'on this server.' % (len(snapshot['items']), accounts_seconds))
                     elif section == 'plugins':
                         snapshot = _plugins(conn, entry)
-                _finalize_member(profile, entry, variables, conn, transport, exclusion)
+                _finalize_member(profile, entry, variables, conn, transport, exclusion, state['observation'], state['cluster_local'])
             except _NotReached:
                 exclusion = entry['message']
             except Exception as exc:
@@ -2011,9 +2015,12 @@ def read_group(store, group_name, section, active_member_profile_id,
                             variables, began = state['variables'], state['began']
                             try:
                                 probe, notes = _map_probe(conn, profile, entry, variables,
-                                                          has_readyset=has_readyset)
+                                                          has_readyset=has_readyset, cluster_local=state['cluster_local'])
                                 snapshot, exclusion = {'probe': probe, 'notes': notes}, None
                                 _finalize_member(profile, entry, variables, conn, transport, exclusion)
+                                facts[profile['id']]['wsrep_node_uuid'] = probe.get('wsrep_node_uuid')
+                                identity = connection_groups.identity_from_probe(probe, profile.get('topology_identity'))
+                                pending_identity[profile['id']] = (identity, state['observation'], conn._login_guard)
                                 entry['elapsed_s'] = round(time.monotonic() - began, 3)
                                 return entry, snapshot, position, exclusion, multi_primary
                             except _NotReached:
@@ -2038,7 +2045,24 @@ def read_group(store, group_name, section, active_member_profile_id,
         with ThreadPoolExecutor(max_workers=MAX_CONCURRENCY) as pool:
             results = list(pool.map(read_member, members))
     entries = [result[0] for result in results]
-    duplicate_notes = _duplicate_notes(entries, members, facts)
+    duplicate_notes = _duplicate_notes(entries, members, facts, linked=connection_groups.linked_node_profiles(store))
+    # Elect aliases before publishing: a routed endpoint does not own the
+    # backend's identity. Recheck each member's consent at the final sink.
+    publication_probes = {entry['profile_id']: dict(entry, **facts.get(entry['profile_id'], {}))
+                          for entry in entries if entry['outcome'] == 'read'}
+    for profile, result in zip(members, results):
+        entry = result[0]
+        pending = pending_identity.get(profile['id'])
+        if not pending or entry['outcome'] != 'read':
+            continue
+        identity, observation, consent_guard = pending
+        consent_guard()
+        try:
+            connection_groups.publish_identity(store, profile, publication_probes[profile['id']],
+                profiles=members, probes=list(publication_probes.values()), identity=identity,
+                observation=observation, active=active, require_password=True)
+        except Exception:
+            pass
     primary_id, primary_reason = _primary(entries, members, multi_primary=any(result[4] for result in results))
     if section in ('members', 'map'):
         positions = {entry['profile_id']: position for entry, snapshot, position, reason, multi in results}

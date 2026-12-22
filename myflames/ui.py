@@ -2354,11 +2354,30 @@ def _connect_response(payload, workspace):
     active_route = dict({k: active.get(k) for k in ENDPOINT_FIELDS}, profile_id=active["id"], group_name=group_name)
     active_guard = _group_login_guard(store, active_route)
 
+    pending_identity = {}
+
     def open_member(profile, with_facts):
+        observation = connection_groups.begin_read(store, profile).get('_topology_observation')
         with open_group_member(store, group_name, profile, active_guard) as opened:
             conn, options = opened
-            return _connection_test_report(conn, options, options.get("password")), \
-                _member_live_facts(conn) if with_facts else None
+            report = _connection_test_report(conn, options, options.get("password"))
+            facts = _member_live_facts(conn) if with_facts else None
+            # Optional metadata uses the same bound identity reader as Map;
+            # a failed observation must leave the previous facts untouched.
+            try:
+                from . import topology_links
+                deadline = time.monotonic() + topology_links.PROFILE_BUDGET_S
+                remaining = lambda: deadline - time.monotonic()
+                bounded = topology_links._ProbeBudgetConnection(conn, remaining)
+                probe = topology_links._probe_connection(bounded, profile, remaining, identity_only=True)
+                bounded.check()
+                conn._login_guard()
+                pending_identity[profile['id']] = (probe, observation, conn._login_guard)
+            except Exception:
+                # Like finish_read, optional metadata never fails discovery.
+                pass
+            conn._login_guard()
+            return report, facts
 
     others = [p for p in members if p["id"] != active["id"]]
     client_error = None
@@ -2403,6 +2422,34 @@ def _connect_response(payload, workspace):
             for pid, facts, ok in pool.map(probe_one, others[:max(0, _CONNECT_PROBE_BUDGET - 1)]):
                 facts_by_id[pid] = facts
                 reachable[pid] = ok
+    # All probes finish before alias election. No routed or duplicate profile
+    # acquires backend identity, even when its read completed first.
+    eligible = []
+    for profile in members:
+        pending = pending_identity.get(profile['id'])
+        if not pending:
+            continue
+        data, observation, member_guard = pending
+        try:
+            active_guard()
+            member_guard()
+            if profile['id'] != active['id']:
+                fresh = store.get('profile', profile['id'])
+                if not fresh or not fresh.get('remember_password'):
+                    continue
+            eligible.append((profile, data, observation, member_guard))
+        except Exception:
+            pass
+    probes = [item[1] for item in eligible]
+    for profile, data, observation, member_guard in eligible:
+        try:
+            active_guard()
+            member_guard()
+            connection_groups.publish_identity(store, profile, data, profiles=members,
+                probes=probes, observation=observation, active=active,
+                require_password=profile['id'] != active['id'])
+        except Exception:
+            pass
     if discovery is None:
         # The first member (in saved order) that answered the probe becomes the
         # active member; its probe login already holds the discovery report.
@@ -3049,7 +3096,7 @@ def _action_plan(kind, module, conn, payload, target=None, group_checks=None):
     return module.plan_action(report, payload.get("action"), payload.get("target"), payload.get("value"))
 
 
-def _action_target(payload, connection, kind, store):
+def _action_target(payload, connection, kind, store, *, active_snapshot=None):
     """The group member a cluster action targets, checked against the store.
 
     A target other than the active member exists only inside a group
@@ -3085,6 +3132,8 @@ def _action_target(payload, connection, kind, store):
         raise ValueError("The target server is not in the active topology.")
     if target_profile_id != active.get("id") and not target.get("remember_password"):
         raise ValueError("The target server has no saved password. Save its password before reviewing a cluster action.")
+    if active_snapshot is not None:
+        active_snapshot.update(active)
     return target
 
 
@@ -3160,7 +3209,8 @@ def _action_response(path, payload, workspace):
                                    else None, policy=dbops.policy_summary(decision))
 
         try:
-            target_profile = _action_target(payload, plain, kind, workspace.store)
+            active_profile = {} if planning else None
+            target_profile = _action_target(payload, plain, kind, workspace.store, active_snapshot=active_profile)
         except ValueError as exc:
             if planning:
                 raise
@@ -3323,17 +3373,63 @@ def _action_response(path, payload, workspace):
                     action_connection = conn
                     plan = _action_plan(kind, module, conn, payload, target=binding,
                                         group_checks=group_checks if routed or bootstrap_group else None)
+                    if routed:
+                        from .connection_groups import routing_evidence
+                        from .perf_common import Reader
+                        from .topology_links import _DB_VARS_SQL
+                        # Bind routing evidence to one node and compare it with
+                        # the node just reviewed before publishing anything.
+                        bound = dbops.TargetEvidenceConnection(conn)
+                        values = Reader(bound, module.CLUSTER_TAG).pairs(_DB_VARS_SQL)
+                        target_probe = dict(routing_evidence(bound, values), profile_id=target_profile["id"],
+                                            **plan["expect"]["target"]["server_identity"])
+                        bound.check()
+                        live_identity = plan["expect"]["target"]["server_identity"]
+                        observed = dict(server_uuid=values.get("server_uuid"),
+                                        wsrep_node_uuid=(bound.variables or {}).get("wsrep_gcomm_uuid"))
+                        if any(observed.get(key) != value for key, value in live_identity.items()):
+                            raise ValueError("The target server's identity changed. Nothing was sent. "
+                                             "Try reviewing the action again.")
                 action_connection = None
                 candidate_expected = (plan.get("expect") or {}).get("replica_candidate")
                 if routed:
                     current_target()
                     live_identity = plan["expect"]["target"]["server_identity"]
+                    from .connection_groups import publish_identity
+                    save_refusal = ("Could not save the target server's identity. Nothing was sent. "
+                                    "Try reviewing the action again.")
                     try:
-                        workspace.store.record_topology_identity(target_profile["id"], live_identity,
-                                                                  expected=target_profile, observation=observation)
+                        profiles = workspace.store.list("profile")
                     except Exception:
-                        raise ValueError("Could not save the target server's identity. Nothing was sent. "
-                                         "Try reviewing the action again.") from None
+                        raise ValueError(save_refusal) from None
+                    publication = dict(profiles=profiles, identity=live_identity, observation=observation,
+                                       active=active_profile,
+                                       require_password=target_profile["id"] != active_profile["id"])
+                    if target_probe.get("routed") is True:
+                        publish_identity(workspace.store, target_profile, target_probe, **publication)
+                        raise ValueError("This connection goes through MySQL Router. Nothing was sent. "
+                                         "Review node actions on a saved connection to the node itself.")
+                    # Saved claims are conflicts, not live election evidence.
+                    # They have no routing or endpoint facts and cannot lose to
+                    # the target's live hints. This check opens no other member.
+                    conflict = next((p for p in profiles
+                        if p["id"] != target_profile["id"] and p.get("group") == target_profile.get("group")
+                        and any(target_probe.get(key) and target_probe[key] ==
+                                (p.get("topology_identity") or {}).get(key)
+                                for key in ("server_uuid", "wsrep_node_uuid"))), None)
+                    if conflict:
+                        raise ValueError("%s already identifies this server. Nothing was sent. Review the action there."
+                                         % (conflict.get("name") or conflict["id"]))
+                    try:
+                        published = publish_identity(workspace.store, target_profile, target_probe,
+                                                     **publication)
+                        stored = workspace.store.get("profile", target_profile["id"])
+                        if not published or not stored or any(
+                                (stored.get("topology_identity") or {}).get(key) != value
+                                for key, value in live_identity.items()):
+                            raise ValueError("Target identity was not published.")
+                    except Exception:
+                        raise ValueError(save_refusal) from None
                     # Persist the actual node identity before issuing the token, so
                     # apply can rebuild the whole binding before looking up a secret.
                     binding = dict(binding, server_identity=live_identity)

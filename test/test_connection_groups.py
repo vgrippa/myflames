@@ -164,7 +164,7 @@ class TestGroupStore(GroupCase):
         before_current, before_other = self.store._profile('current'), self.store._profile('other')
         report = CF.report('ic-8.4-healthy')
         profiles, selected = cg.request_profiles(self.store, self.request(current))
-        cg.finish_read(self.store, report, self.request(current), profiles, selected)
+        cg.finish_read(self.store, report, self.request(current), profiles, selected, cg.begin_read(self.store, selected))
         identity = self.store._profile('current')['topology_identity']
         self.assertEqual(identity['cluster_id'], report['metadata']['cluster_id'])
         self.assertEqual(identity['gr_group_name'], report['cluster']['uuid'])
@@ -180,7 +180,7 @@ class TestGroupStore(GroupCase):
         self.assertNotIn('topology_identity', self.store._profile('other'))
         # An endpoint edit in flight invalidates the evidence, as well as consent.
         self.store.save('profile', dict(current, host='replacement'), 'current', password='replacement', remember=True)
-        cg.finish_read(self.store, report, self.request(current), profiles, selected)
+        cg.finish_read(self.store, report, self.request(current), profiles, selected, cg.begin_read(self.store, selected))
         self.assertNotIn('topology_identity', self.store._profile('current'))
 
     def test_endpoint_and_group_edits_revoke_prepared_login(self):
@@ -219,18 +219,18 @@ class TestEvidence(GroupCase):
 
     def test_all_evidence_types_ranked_with_join_without_logins(self):
         current = self.save('current', 'mine')
-        report = {'kind': 'innodb_cluster', 'server': {'server_uuid': 'uuid-current'},
-                  'cluster': {'uuid': 'gr', 'name': 'mfcluster'}, 'metadata': {'cluster_id': 'ic'},
+        report = {'kind': 'innodb_cluster', 'server': {'server_uuid': '11111111-1111-4111-8111-111111111111'},
+                  'cluster': {'uuid': '33333333-3333-4333-8333-333333333333', 'name': 'mfcluster'}, 'metadata': {'cluster_id': 'ic'},
                   'clusterset': {'id': 'cs', 'name': 'set'},
-                  'channels': [{'source': {'uuid': 'source'}}],
+                  'channels': [{'source': {'uuid': '22222222-2222-4222-8222-222222222222'}}],
                   'members': [{'host': 'address.example', 'port': 3306}]}
-        identities = [('same_group_replication_group', {'gr_group_name': 'gr'}),
+        identities = [('same_group_replication_group', {'gr_group_name': '33333333-3333-4333-8333-333333333333'}),
                       ('same_innodb_cluster', {'cluster_id': 'ic'}),
                       ('same_clusterset', {'clusterset_id': 'cs'}),
-                      ('same_galera_cluster', {'wsrep_cluster_uuid': 'galera'}),
-                      ('replication_source', {'server_uuid': 'source'}),
-                      ('replica_of_this_server', {'source_uuids': ['uuid-current']}),
-                      ('same_server', {'server_uuid': 'uuid-current'}),
+                      ('same_galera_cluster', {'wsrep_cluster_uuid': '44444444-4444-4444-8444-444444444444'}),
+                      ('replication_source', {'server_uuid': '22222222-2222-4222-8222-222222222222'}),
+                      ('replica_of_this_server', {'source_uuids': ['11111111-1111-4111-8111-111111111111']}),
+                      ('same_server', {'server_uuid': '11111111-1111-4111-8111-111111111111'}),
                       ('address_named_by_this_server', {})]
         profiles = []
         for i, (evidence, identity) in enumerate(identities):
@@ -240,7 +240,7 @@ class TestEvidence(GroupCase):
         # Mixed identity is synthetic, solely to exercise the specified ranking.
         with mock.patch.object(rp, 'profile_opener', side_effect=AssertionError('suggestion login')):
             group = cg.describe(report, list(reversed(profiles)), current,
-                                identity={'wsrep_cluster_uuid': 'galera'})
+                                identity={'wsrep_cluster_uuid': '44444444-4444-4444-8444-444444444444'})
         self.assertEqual([p['evidence'] for p in group['suggestions']], [e for e, _ in identities])
         self.assertEqual(group['join'], [{'group': 'existing', 'evidence': 'same_innodb_cluster',
                                          'evidence_text': 'Same InnoDB Cluster (ic).'}])
@@ -487,8 +487,8 @@ class TestReadConsent(GroupCase):
                             report = ui.api_response('/api/live/' + path, {'connection': connection}, workspace)
                         self.assertEqual(opened, ['inside.example'] if mode == 'group' else [])
                         self.assertEqual([c[0][0] for c in record.call_args_list],
-                                         ['current', 'inside'] if mode == 'group' else
-                                         ['current'] if mode == 'no_group' else [])
+                                         ((['current'] if path in ('cluster', 'replication') else []) + ['inside']) if mode == 'group' else
+                                         ['current'] if mode == 'no_group' and path in ('cluster', 'replication') else [])
                         self.assertNotIn('topology_identity', report)
                         if mode == 'group':
                             self.assertEqual(self.store._profile('inside')['topology_identity']['server_uuid'],
@@ -677,6 +677,183 @@ class TestPeerIdentityRecording(GroupCase):
         self.assertCountEqual(self.opened, [p['host'] for p in self.profiles] + [self.profiles[0]['host']])
         self.assertEqual(len(tl._probe_attempts), 2)
 
+    def test_recreated_group_rejects_pending_peer_identity(self):
+        original = cg.finish_read
+        def finishing(store, report, connection, profiles, current, identity=None):
+            store.delete_connection_group('G')
+            store.save_connection_group('G', [p['id'] for p in profiles])
+            return original(store, report, connection, profiles, current, identity)
+        with mock.patch.object(cg, 'finish_read', side_effect=finishing):
+            self.read()
+        self.assertNotIn('topology_identity', self.store._profile('db-2'))
+        self.assertNotIn('topology_identity', self.store._profile('db-3'))
+
+    def test_stopped_galera_peer_does_not_reuse_a_successful_probe_as_read(self):
+        for fixture in ('galera-11.8-healthy', 'pxc-8.4-healthy'):
+            with self.subTest(fixture=fixture):
+                tl._reset_cache_for_tests()
+                self.opened.clear()
+                healthy = CF.report(fixture)
+                peers = [m for m in healthy['members'] if not m['local']]
+                stopped = peers[-1]
+                state = {'stopped': False}
+
+                def edit(sql, text, unused_index):
+                    # Derive a clean departure from one capture, preserving
+                    # the cluster and surviving node identities across reads.
+                    if not state['stopped'] or text is None:
+                        return text
+                    if sql == cluster.CLUSTER_TAG + cluster.WSREP_STATUS_SQL:
+                        return CF.set_pairs(text, {
+                            'wsrep_cluster_size': '2',
+                            'wsrep_incoming_addresses': ','.join(
+                                m['address'] for m in healthy['members'] if m != stopped),
+                        })
+                    if sql in (cluster.CLUSTER_TAG + cluster.WSREP_MEMBERS_SQL,
+                               cluster.CLUSTER_TAG + cluster.PXC_VIEW_SQL):
+                        return CF.batch([row for row in CF.parse(text) if stopped['uuid'] not in row])
+                    return text
+
+                class Peer(FakeProbeConn):
+                    def _answer(peer, sql, extra_flags=None, timeout=None):
+                        text = super()._answer(sql, extra_flags, timeout)
+                        if sql.replace(tl.TOPOLOGY_TAG, '').strip() == tl._WSREP_STATUS_SQL:
+                            text += CF.batch([['wsrep_cluster_state_uuid', healthy['cluster']['uuid']],
+                                              ['wsrep_local_state_comment', 'Synced']])
+                        return text
+
+                self.local = CF.recorded(fixture, edit=edit)[0]
+                self.peers = {
+                    profile['host']: Peer('database', wsrep=True, hostname=member['host'],
+                        port=member['port'] or 3306, gcomm_uuid=member['uuid'],
+                        version=healthy['server_version'], version_comment=healthy['server_product'],
+                        wsrep_members=[[m['uuid'], m['name'], m['address']] for m in healthy['members']])
+                    for profile, member in zip(self.profiles[1:], peers)
+                }
+                first = self.read()
+                self.assertEqual([r['outcome'] for r in first['connection_group']['read']], ['read', 'read'])
+                self.assertEqual(len(tl._probe_attempts), 2)
+                state['stopped'] = True
+                self.opened.clear()
+                # A cached peer must not be contacted again, even to confirm
+                # the down state already evident in the active member's read.
+                for peer in self.peers.values():
+                    peer.run = mock.Mock(side_effect=AssertionError('Unexpected peer re-probe'))
+                report = self.read()
+                self.assertNotIn(stopped['uuid'], [m['uuid'] for m in report['members']])
+                outcomes = {r['id']: r for r in report['connection_group']['read']}
+                self.assertEqual(outcomes['db-3']['outcome'], 'not_reached')
+                self.assertIn('not in the component', outcomes['db-3']['message'])
+                self.assertEqual(outcomes['db-2']['outcome'], 'read')
+                self.assertEqual(self.opened, [self.profiles[0]['host']])
+                self.assertEqual(len(tl._probe_attempts), 2)
+                self.assertEqual(tl._probe_reprobes, {})
+                # A later complete view can include the node again. The
+                # presentation correction must not poison the shared cache.
+                state['stopped'] = False
+                recovered = self.read()
+                self.assertEqual([r['outcome'] for r in recovered['connection_group']['read']], ['read', 'read'])
+
+    def test_galera_read_reconciliation_requires_unambiguous_current_membership(self):
+        for case in ('unbound', 'unavailable', 'incomplete_status', 'non_primary', 'incomplete_members',
+                     'unknown_uuid', 'duplicate_uuid', 'other_cluster', 'unknown_cluster',
+                     'unknown_node', 'upstream', 'present', 'restarted_at_same_address', 'failed'):
+            with self.subTest(case=case):
+                report = CF.report('galera-11.8-healthy')
+                departed = report['members'].pop()
+                report['cluster']['size'] = 2
+                probe = dict(kind='database', cluster_kind='galera',
+                             cluster_identity=report['cluster']['uuid'], wsrep_node_uuid=departed['uuid'],
+                             hostname=departed['host'], port=3306)
+                if case == 'unbound':
+                    report._galera_bound = False
+                elif case == 'unavailable':
+                    report['available'] = False
+                elif case == 'incomplete_status':
+                    report['galera']['incomplete'] = ['wsrep_cluster_size']
+                elif case == 'non_primary':
+                    report['cluster']['component'] = 'non-Primary'
+                elif case == 'incomplete_members':
+                    report['cluster']['size'] = 3
+                elif case == 'unknown_uuid':
+                    report['members'][1]['uuid'] = None
+                elif case == 'duplicate_uuid':
+                    report['members'][1]['uuid'] = report['members'][0]['uuid']
+                elif case == 'other_cluster':
+                    probe['cluster_identity'] = CF.SERVER_UUIDS[0]
+                elif case == 'unknown_cluster':
+                    probe['cluster_identity'] = None
+                elif case == 'unknown_node':
+                    probe['wsrep_node_uuid'] = None
+                elif case == 'upstream':
+                    probe['kind'] = 'readyset'
+                elif case == 'present':
+                    probe['wsrep_node_uuid'] = report['members'][1]['uuid']
+                elif case == 'restarted_at_same_address':
+                    report['members'][1].update(host=departed['host'], port=3306)
+                scope = cg.GroupScope(self.profiles, self.profiles[0])
+                outcome = 'failed' if case == 'failed' else 'read'
+                scope.record(self.profiles[2], outcome, 'original', {'_alias_probe': probe})
+                cluster._reconcile_galera_reads(report, scope, self.profiles[0]['host'])
+                self.assertEqual(scope.read[0]['outcome'], outcome)
+                self.assertEqual(scope.read[0]['message'], 'original')
+
+    def test_sibling_probe_routed_and_alias_profiles_do_not_publish(self):
+        self.peers['db-2.example'].cfg.update(hostname='db-2.example', connect_attrs=[[0]])
+        self.peers['db-3.example'].cfg.update(uuid=CF.SERVER_UUIDS[1], hostname='db-2.example',
+                                           connect_attrs=[[0]])
+        self.read()
+        self.assertIn('topology_identity', self.store._profile('db-2'))
+        self.assertNotIn('topology_identity', self.store._profile('db-3'))
+        tl._reset_cache_for_tests()
+        self.peers['db-3.example'].cfg.update(uuid=CF.SERVER_UUIDS[2], connect_attrs=[[1]])
+        self.read()
+        self.assertNotIn('topology_identity', self.store._profile('db-3'))
+
+    def test_sibling_galera_aliases_use_node_uuid_without_server_uuid(self):
+        for pid in ('db-2', 'db-3'):
+            self.peers[pid + '.example'].cfg.update(wsrep=True, version='11.4.14-MariaDB',
+                version_comment='MariaDB Server', gcomm_uuid=CF.SERVER_UUIDS[1],
+                hostname='db-2.example', gr_group='')
+        self.read()
+        self.assertEqual(self.store._profile('db-2')['topology_identity']['wsrep_node_uuid'], CF.SERVER_UUIDS[1])
+        self.assertNotIn('topology_identity', self.store._profile('db-3'))
+
+    def test_sibling_alias_of_active_report_does_not_publish(self):
+        self.profiles[0] = self.store.save('profile', dict(self.profiles[0], host='db-1'),
+            'db-1', password='test-password', remember=True)
+        self.connection = dict(self.request(self.profiles[0]), group_name='G')
+        self.peers['db-2.example'].cfg.update(uuid=CF.SERVER_UUIDS[0], hostname='db-1')
+        self.read()
+        self.assertEqual(self.store._profile('db-1')['topology_identity']['server_uuid'], CF.SERVER_UUIDS[0])
+        self.assertNotIn('topology_identity', self.store._profile('db-2'))
+
+    def test_sibling_probe_preserves_same_group_metadata(self):
+        group = 'aaaaaaaa-1111-4111-8111-111111111111'
+        self.peers['db-2.example'].cfg['gr_group'] = group
+        metadata = dict(cluster_kind='innodb_cluster', cluster_name='production',
+            cluster_id='cluster-metadata', clusterset_id='set-metadata',
+            clusterset_name='production-set', router_hosts=['router.example:6446'])
+        self.store.record_topology_identity('db-2', dict(metadata, gr_group_name=group,
+            server_uuid=CF.SERVER_UUIDS[1]))
+        self.read()
+        saved = self.store._profile('db-2')['topology_identity']
+        for key, value in metadata.items():
+            self.assertEqual(saved[key], value, key)
+
+    def test_sibling_probe_kind_change_clears_cluster_identity(self):
+        for kind in ('proxysql', 'readyset'):
+            with self.subTest(kind=kind):
+                tl._reset_cache_for_tests()
+                self.store.record_topology_identity('db-2', dict(cluster_kind='galera',
+                    wsrep_cluster_uuid=CF.SERVER_UUIDS[1], last_role='node', last_state='Synced'))
+                self.peers['db-2.example'] = FakeProbeConn(kind)
+                self.read()
+                saved = self.store._profile('db-2')['topology_identity']
+                self.assertNotIn('wsrep_cluster_uuid', saved)
+                self.assertNotIn('cluster_kind', saved)
+                self.assertEqual(saved['last_role'], 'proxy' if kind == 'proxysql' else 'cache')
+
     def test_cached_probe_never_overwrites_a_newer_stored_identity(self):
         self.read()
         self.assertEqual(self.store._profile('db-2')['topology_identity']['server_uuid'], CF.SERVER_UUIDS[1])
@@ -733,24 +910,23 @@ class TestPeerIdentityRecording(GroupCase):
                              (profile['name'], profile['host']))
             validate(report, json.loads((ROOT / 'docs/schemas/cluster-1.0.json').read_text(encoding='utf-8')))
 
-    def test_wrong_backend_uuid_belongs_only_to_its_profile_and_duplicates_fail_closed(self):
-        self.peers[self.profiles[1]['host']].cfg['uuid'] = CF.SERVER_UUIDS[2]
+    def test_wrong_backend_uuid_alias_never_supplies_an_action_target(self):
+        self.peers[self.profiles[1]['host']].cfg.update(uuid=CF.SERVER_UUIDS[2], hostname='db-3.example')
+        self.peers[self.profiles[2]['host']].cfg['hostname'] = 'db-3.example'
         report = self.read()
-        self.assertEqual(self.store._profile('db-2')['topology_identity']['server_uuid'], CF.SERVER_UUIDS[2])
+        self.assertNotIn('topology_identity', self.store._profile('db-2'))
         self.assertEqual(self.store._profile('db-3')['topology_identity']['server_uuid'], CF.SERVER_UUIDS[2])
         self.assertEqual(self.store._profile('db-1')['topology_identity']['server_uuid'], CF.SERVER_UUIDS[0])
         for index in (1, 2):
             member = next(m for m in report['members'] if m['uuid'] == CF.SERVER_UUIDS[index])
             action = next(a for a in member['actions'] if a['id'] == 'stop_member')
-            self.assertFalse(action['enabled'])
-            self.assertIsNone(action['target']['profile_id'])
             if index == 2:
-                self.assertEqual(action['why_not'], 'db-2 and db-3 both reach this member.')
-                self.assertEqual(action['fix'],
-                                 'A MySQL Router or ProxySQL connection reaches whichever server is primary. '
-                                 'Connect to db-2 to act on this member, or keep only one of them in the topology.')
+                self.assertTrue(action['enabled'])
+                self.assertEqual(action['target']['profile_id'], 'db-3')
             else:
-                self.assertEqual(action['why_not'], 'Add a saved connection for db-2 to this topology.')
+                self.assertFalse(action['enabled'])
+                self.assertIsNone(action['target']['profile_id'])
+                self.assertEqual(action['why_not'], 'No saved connection in this topology is confirmed as db-2 yet.')
         self.assertEqual(len(self.opened), 3)
 
     def test_ungrouped_read_never_records_peer_identities_or_opens_peers(self):
@@ -859,12 +1035,183 @@ class TestPeerIdentityRecording(GroupCase):
 
 
 class TestReviewRegressions(GroupCase):
+    def test_probe_kind_changes_clear_incompatible_saved_identity(self):
+        old = dict(server_uuid='aaaaaaaa-0000-4000-8000-000000000001',
+                   wsrep_cluster_uuid='bbbbbbbb-0000-4000-8000-000000000002',
+                   wsrep_node_uuid='cccccccc-0000-4000-8000-000000000003',
+                   cluster_kind='galera', cluster_name='old', cluster_id='metadata',
+                   clusterset_id='set', member_role='primary', last_role='node', last_state='Synced')
+        for kind, cluster_kind in (('proxysql', None), ('readyset', None),
+                                   ('database', 'none'), ('database', 'group_replication')):
+            with self.subTest(kind=kind, cluster=cluster_kind):
+                profile = self.save('kind-change', 'G')
+                self.store.record_topology_identity(profile['id'], old)
+                probe = dict(kind=kind, cluster_kind=cluster_kind, channels=[],
+                             server_uuid=old['server_uuid'], cluster_identity=old['wsrep_cluster_uuid'])
+                self.store.record_topology_identity(profile['id'], cg.identity_from_probe(probe))
+                saved = self.store.get('profile', profile['id'])['topology_identity']
+                for field in ('wsrep_cluster_uuid', 'wsrep_node_uuid', 'cluster_id',
+                              'clusterset_id', 'member_role', 'last_state'):
+                    self.assertNotIn(field, saved)
+                if kind != 'database':
+                    self.assertNotIn('server_uuid', saved)
+                if cluster_kind == 'group_replication':
+                    self.assertEqual(saved['gr_group_name'], old['wsrep_cluster_uuid'])
+                else:
+                    self.assertNotIn('cluster_kind', saved)
+
+    def test_report_nil_and_invalid_uuids_cannot_establish_membership(self):
+        for name in ('galera-11.8-healthy', 'ic-8.4-healthy'):
+            for bad in ('not-a-uuid', '00000000-0000-0000-0000-000000000000'):
+                with self.subTest(name=name, bad=bad):
+                    current = self.save('invalid-report')
+                    report = CF.report(name)
+                    report['cluster']['uuid'] = bad
+                    report['server']['server_uuid'] = bad
+                    if isinstance(report.get('galera'), dict):
+                        report['galera']['gcomm_uuid'] = bad
+                    report['channels'] = [{'source': {'uuid': bad}}]
+                    saved = self.finish(current, report, dict(server_uuid=bad,
+                        gr_group_name=bad, wsrep_cluster_uuid=bad, wsrep_node_uuid=bad,
+                        source_uuids=[bad]))
+                    for key in ('server_uuid', 'gr_group_name', 'wsrep_cluster_uuid', 'wsrep_node_uuid',
+                                'cluster_kind', 'last_role', 'member_role', 'last_seen_at'):
+                        self.assertNotIn(key, saved)
+                    self.assertFalse(saved.get('source_uuids'))
+
+    def test_source_uuid_is_canonical_in_probe_and_report(self):
+        uuid = 'AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE'
+        probe = cg.identity_from_probe(dict(kind='database', cluster_kind='none',
+            server_uuid=uuid, channels=[{'source_uuid': uuid}]))
+        self.assertEqual(probe['server_uuid'], uuid.lower())
+        self.assertEqual(probe['source_uuids'], [uuid.lower()])
+        report = cg.identity_from_report({'server_uuid': uuid, 'channels': [{'source': {'uuid': uuid}}]})
+        self.assertEqual(report['server_uuid'], uuid.lower())
+        self.assertEqual(report['source_uuids'], [uuid.lower()])
+
+    def test_probe_group_or_server_change_clears_metadata(self):
+        previous = dict(cluster_kind='innodb_cluster', gr_group_name=CF.SERVER_UUIDS[0],
+            server_uuid=CF.SERVER_UUIDS[1], cluster_id='cluster', clusterset_id='set',
+            clusterset_name='set-name', router_hosts=['router'])
+        for group, server in ((CF.SERVER_UUIDS[2], CF.SERVER_UUIDS[1]),
+                              (CF.SERVER_UUIDS[0], CF.SERVER_UUIDS[2])):
+            result = cg.identity_from_probe(dict(kind='database', cluster_kind='group_replication',
+                cluster_identity=group, server_uuid=server), previous)
+            for key in ('cluster_id', 'clusterset_id', 'clusterset_name', 'router_hosts'):
+                self.assertIn(key, result)
+                self.assertIsNone(result[key])
+
+    def test_galera_probe_clears_old_group_replication_identity(self):
+        profile = self.save('family-change', 'G')
+        old_group = 'aaaaaaaa-0000-4000-8000-000000000001'
+        new_group = 'bbbbbbbb-0000-4000-8000-000000000002'
+        self.store.record_topology_identity(profile['id'], dict(gr_group_name=old_group,
+            cluster_kind='innodb_cluster', cluster_id='old-metadata', clusterset_id='old-set',
+            member_role='primary', router_hosts=['old-router']))
+        self.store.record_topology_identity(profile['id'], cg.identity_from_probe(dict(
+            kind='database', cluster_kind='galera', cluster_identity=new_group, last_role='node')))
+        saved = self.store.get('profile', profile['id'])['topology_identity']
+        self.assertEqual(saved['wsrep_cluster_uuid'], new_group)
+        for field in ('gr_group_name', 'cluster_id', 'clusterset_id', 'member_role', 'router_hosts'):
+            self.assertNotIn(field, saved)
+
+    def test_probe_without_cluster_verdict_preserves_uninspected_identity(self):
+        current = self.save('unknown-cluster', 'G')
+        previous = dict(gr_group_name='aaaaaaaa-0000-4000-8000-000000000001',
+                        cluster_kind='group_replication', last_state='ONLINE', last_role='primary')
+        self.store.record_topology_identity(current['id'], previous)
+        self.store.record_topology_identity(current['id'], cg.identity_from_probe(dict(kind='database')))
+        saved = self.store.get('profile', current['id'])['topology_identity']
+        for field, value in previous.items():
+            self.assertEqual(saved[field], value)
+        self.assertEqual(cg.identity_from_probe(dict(kind='proxysql', available=False)), {})
+
+    def test_probe_identity_refuses_invalid_and_nil_uuids(self):
+        for bad in ('invalid', '00000000-0000-0000-0000-000000000000', '', None):
+            for kind in ('galera', 'pxc', 'group_replication'):
+                with self.subTest(value=bad, kind=kind):
+                    identity = cg.identity_from_probe(dict(kind='database', cluster_kind=kind,
+                        cluster_identity=bad, wsrep_node_uuid=bad, server_uuid=bad,
+                        last_state='ONLINE', last_role='primary'))
+                    for field in ('server_uuid', 'wsrep_node_uuid', 'wsrep_cluster_uuid', 'gr_group_name',
+                                  'cluster_kind', 'cluster_name', 'last_state', 'last_role', 'member_role'):
+                        self.assertIsNone(identity.get(field))
+
     """Regression and abuse cases for the 3.4.3 connection-group review."""
 
     def finish(self, profile, report, identity=None):
         profiles, current = cg.request_profiles(self.store, self.request(profile))
-        cg.finish_read(self.store, report, self.request(profile), profiles, current, identity)
+        cg.finish_read(self.store, report, self.request(profile), profiles, current,
+                       dict(cg.begin_read(self.store, current), **(identity or {})))
         return self.store._profile(profile['id']).get('topology_identity', {})
+
+    def test_last_cluster_state_round_trip_update_and_failed_read(self):
+        from myflames import workspace_store
+        current = self.save('current')
+        report = CF.report('galera-11.8-healthy')
+        t1, t2 = '2026-12-21T10:00:00+00:00', '2026-12-21T11:00:00+00:00'
+        before = self.store._profile('current')
+        updated = self.store.get('profile', 'current')['updated_at']
+        with mock.patch.object(workspace_store, '_now', return_value=t1):
+            first = self.finish(current, report)
+        self.assertEqual(first['last_state'], 'Synced')
+        self.assertEqual(first['last_role'], 'node')
+        self.assertEqual(first['last_seen_at'], t1)
+        self.assertEqual(WorkspaceStore()._profile('current')['topology_identity'], first)
+        report['galera']['metrics']['local_state_comment'] = 'Donor/Desynced'
+        with mock.patch.object(workspace_store, '_now', return_value=t2):
+            second = self.finish(current, report)
+        self.assertEqual(second['last_state'], 'Donor/Desynced')
+        self.assertEqual(second['last_seen_at'], t2)
+        self.assertEqual(self.finish(current, {'schema_version': 'cluster-1.1', 'available': False}), second)
+        self.assertEqual(self.store.get('profile', 'current')['updated_at'], updated)
+        self.assertEqual(self.store._profile('current')['secret_ref'], before['secret_ref'])
+
+    def test_last_cluster_state_is_allowlisted_and_never_accepts_secrets_or_client_time(self):
+        current = self.save('current')
+        self.store.record_topology_identity(current['id'], dict(cluster_kind='galera', wsrep_cluster_uuid='aaaaaaaa-0000-4000-8000-000000000001',
+            last_state='test-password', last_role='x' * 10000, last_seen_at='forged', password='test-password'))
+        saved = self.store._profile('current')['topology_identity']
+        self.assertNotIn('last_state', saved)
+        self.assertNotIn('last_role', saved)
+        self.assertNotEqual(saved['last_seen_at'], 'forged')
+        self.assertNotIn('test-password', json.dumps(saved))
+        self.store.record_topology_identity(current['id'], {'last_state': ['Synced'], 'last_role': {'role': 'node'}})
+        self.assertNotIn('last_state', self.store._profile('current')['topology_identity'])
+
+    def test_last_cluster_state_obeys_observation_order_and_other_view_merge(self):
+        current = self.save('current')
+        old = self.store.begin_topology_observation()
+        new = self.store.begin_topology_observation()
+        identity = dict(cluster_kind='galera', wsrep_cluster_uuid='aaaaaaaa-0000-4000-8000-000000000001', last_state='Synced', last_role='node')
+        self.store.record_topology_identity('current', identity, expected=current, observation=new)
+        first = self.store._profile('current')['topology_identity']
+        self.store.record_topology_identity('current', dict(identity, last_state='Joined'), expected=current, observation=old)
+        self.assertEqual(self.store._profile('current')['topology_identity'], first)
+        self.store.record_topology_identity('current', {'source_uuids': ['source']}, expected=current)
+        merged = self.store._profile('current')['topology_identity']
+        for key in ('last_state', 'last_role', 'last_seen_at'):
+            self.assertEqual(merged[key], first[key])
+
+    def test_role_only_observation_does_not_refresh_old_cluster_state(self):
+        from myflames import workspace_store
+        current = self.save('current')
+        first = self.finish(current, CF.report('galera-11.8-healthy'))
+        with mock.patch.object(workspace_store, '_now', return_value='2030-01-01T00:00:00+00:00'):
+            self.store.record_topology_identity('current', {'last_role': 'proxy'})
+        saved = self.store._profile('current')['topology_identity']
+        self.assertEqual(saved['last_seen_at'], first['last_seen_at'])
+        self.assertEqual(saved['last_role'], 'proxy')
+
+    def test_last_gr_state_comes_from_local_member_only(self):
+        current = self.save('current')
+        report = CF.report('ic-8.4-healthy')
+        for member in report['members']:
+            member['state'] = 'RECOVERING' if member.get('local') else 'ERROR'
+        saved = self.finish(current, report)
+        self.assertEqual(saved['last_state'], 'RECOVERING')
+        local = next(member for member in report['members'] if member.get('local'))
+        self.assertEqual(saved['last_role'], local['role'].lower())
 
     def test_cluster_read_clears_departed_cluster_evidence(self):
         current = self.save('current')
@@ -984,13 +1331,13 @@ class TestReviewRegressions(GroupCase):
         current = self.save('current')
         clustered = CF.report('ic-8.4-healthy')
         initial = self.finish(current, clustered)
-        replication = {'schema_version': 'replication-1.0', 'channels': [{'source': {'uuid': 'source'}}]}
+        replication = {'schema_version': 'replication-1.0', 'channels': [{'source': {'uuid': CF.SERVER_UUIDS[1]}}]}
         stored = self.finish(current, replication, {'server_uuid': initial['server_uuid']})
         self.assertEqual(stored['cluster_id'], initial['cluster_id'])
         self.assertEqual(stored['gr_group_name'], initial['gr_group_name'])
-        self.assertEqual(stored['source_uuids'], ['source'])
+        self.assertEqual(stored['source_uuids'], [CF.SERVER_UUIDS[1]])
         stored = self.finish(current, clustered)
-        self.assertEqual(stored['source_uuids'], ['source'])
+        self.assertEqual(stored['source_uuids'], [CF.SERVER_UUIDS[1]])
         stored = self.finish(current, dict(replication, channels=[]))
         self.assertEqual(stored.get('source_uuids', []), [])
         self.assertEqual(stored['cluster_id'], initial['cluster_id'])
@@ -1003,10 +1350,10 @@ class TestReviewRegressions(GroupCase):
         initial = self.finish(current, clustered)
         self.assertTrue(initial['cluster_id'])
         self.assertTrue(initial['gr_group_name'])
-        replication = {'schema_version': 'replication-1.0', 'channels': [{'source': {'uuid': 'new-source'}}]}
-        stored = self.finish(current, replication, {'server_uuid': 'new-server-uuid'})
+        replication = {'schema_version': 'replication-1.0', 'channels': [{'source': {'uuid': CF.SERVER_UUIDS[1]}}]}
+        stored = self.finish(current, replication, {'server_uuid': CF.SERVER_UUIDS[2]})
         self.assertEqual({key: value for key, value in stored.items() if not key.endswith('recorded_at')},
-                         {'server_uuid': 'new-server-uuid', 'source_uuids': ['new-source']})
+                         {'server_uuid': CF.SERVER_UUIDS[2], 'source_uuids': [CF.SERVER_UUIDS[1]]})
         self.assertEqual(cg.describe(clustered, [self.store.get('profile', 'current')])['suggestions'], [])
 
     def test_pxc_binding_ignores_first_server_uuid_record_and_preserves_node_identity(self):
@@ -1069,7 +1416,7 @@ class TestReviewRegressions(GroupCase):
         report = {'schema_version': 'cluster-1.0', 'kind': 'innodb_cluster',
                   'server': {'server_uuid': huge}, 'cluster': {'name': huge, 'uuid': huge},
                   'metadata': {'cluster_id': huge}, 'clusterset': {'id': huge, 'name': huge},
-                  'channels': [{'source': {'uuid': 'source-%d' % i}} for i in range(50)]}
+                  'channels': [{'source': {'uuid': 'aaaaaaaa-0000-4000-8000-%012d' % i}} for i in range(50)]}
         stored = self.finish(current, report, {'wsrep_cluster_uuid': huge})
         for field in ('server_uuid', 'cluster_name', 'cluster_id', 'gr_group_name',
                       'clusterset_id', 'clusterset_name', 'wsrep_cluster_uuid', 'source_uuids'):
@@ -1079,7 +1426,10 @@ class TestReviewRegressions(GroupCase):
     def test_identity_limits_do_not_truncate_or_keep_previous_invalid_values(self):
         current = self.save('current')
         accepted = {field: 'a' * 128 for field in cg.IDENTITY_FIELDS}
-        accepted['source_uuids'] = ['uuid-%d' % i for i in range(32)]
+        for field in ('server_uuid', 'gr_group_name', 'wsrep_cluster_uuid', 'wsrep_node_uuid'):
+            accepted[field] = 'aaaaaaaa-0000-4000-8000-000000000001'
+        accepted['cluster_kind'] = 'innodb_cluster'
+        accepted['source_uuids'] = ['aaaaaaaa-0000-4000-8000-%012d' % i for i in range(32)]
         self.store.record_topology_identity(current['id'], accepted)
         stored = self.store._profile(current['id'])['topology_identity']
         for field, value in accepted.items():
@@ -1089,7 +1439,8 @@ class TestReviewRegressions(GroupCase):
             invalid['source_uuids'] = sources
             self.store.record_topology_identity(current['id'], invalid)
             stored = self.store._profile(current['id'])['topology_identity']
-            self.assertFalse(set(stored) & set(accepted), stored)
+            self.assertFalse(set(stored) & (set(accepted) - {'source_uuids'}), stored)
+            self.assertEqual(stored.get('source_uuids', []), [])
 
     def test_each_probe_login_rechecks_consent_endpoint_and_password(self):
         for change in ('peer_group', 'current_group', 'host', 'user', 'ssh_host', 'password', 'store_error'):
@@ -1800,6 +2151,36 @@ class TestGroupConnect(GroupCase):
         _FakeMemberConn.reset(uuids=self.UUIDS)
         self.workspace = types.SimpleNamespace(store=self.store)
 
+    def test_g7_revoked_connect_peer_cannot_vote_against_active(self):
+        self.save('dev-a', group='G')
+        peer = self.save('prod-b', group='G', ssh_host='linked-node')
+        exit_member = _FakeMemberConn.__exit__
+        uuid = self.UUIDS['dev-a.example']
+        for revoke in ('password', 'group'):
+            with self.subTest(revoke=revoke):
+                self.store.save('profile', dict(peer), peer['id'], password='test-password', remember=True)
+                self.store.invalidate_topology_identity('dev-a')
+
+                def revoke_after_probe(conn, *args):
+                    result = exit_member(conn, *args)
+                    if conn.host == 'prod-b.example':
+                        if revoke == 'password':
+                            self.store.forget_password(peer['id'])
+                        else:
+                            self.store.assign_profile_group([peer['id']], 'Elsewhere')
+                    return result
+
+                def probe(conn, profile, *args, **kwargs):
+                    return dict(profile_id=profile['id'], available=True, kind='database',
+                                server_uuid=uuid, routed=None)
+
+                with mock.patch.object(_FakeMemberConn, '__exit__', revoke_after_probe), \
+                        mock.patch.object(tl, '_probe_connection', side_effect=probe):
+                    self.connect({'group_name': 'G', 'active_member_profile_id': 'dev-a',
+                                  'probe_members': True}, self.workspace)
+                self.assertEqual(self.store._profile('dev-a')['topology_identity']['server_uuid'], uuid)
+                self.assertNotIn('topology_identity', self.store._profile(peer['id']))
+
     def test_group_name_validation_and_member_choice(self):
         self.save('dev-a', group='G', type='development')
         self.save('prod-b', group='G')
@@ -2348,6 +2729,202 @@ class TestStrictProfileRead(unittest.TestCase):
         with self.assertRaises(connection_groups.ProfileStoreUnavailable) as caught:
             connection_groups.request_profiles(BrokenStore(), connection, strict=True)
         self.assertIsInstance(caught.exception, connection_groups.ProfileReadError)
+
+
+
+
+class TestG6IdentityBoundary(GroupCase):
+    """G5 finding titles below identify the original publication regressions."""
+    U = 'aaaaaaaa-0000-4000-8000-000000000001'
+    G = 'bbbbbbbb-0000-4000-8000-000000000001'
+    H = 'cccccccc-0000-4000-8000-000000000001'
+
+    def test_g7_explicit_node_link_precedes_negative_router_attributes(self):
+        profiles = [dict(id='alias'), dict(id='node')]
+        probes = [dict(profile_id='alias', server_uuid=self.U, routed=False),
+                  dict(profile_id='node', server_uuid=self.U, routed=None)]
+        for link in ('linked', 'ssh_host'):
+            with self.subTest(link=link):
+                profiles[1]['ssh_host'] = 'node' if link == 'ssh_host' else None
+                linked = {'node'} if link == 'linked' else set()
+                self.assertEqual(cg.alias_choice(probes, profiles, linked=linked)[0]['profile_id'], 'node')
+                probes[1]['routed'] = True
+                self.assertEqual(cg.alias_choice(probes, profiles, linked=linked)[0]['profile_id'], 'alias')
+                probes[1]['routed'] = None
+
+    def test_g7_failed_probe_is_excluded_from_alias_sets(self):
+        probes = [dict(profile_id='failed', server_uuid=self.U, available=False),
+                  dict(profile_id='node', server_uuid=self.U, available=True)]
+        self.assertEqual(cg.alias_sets(probes), [])
+
+    def test_g7_failed_active_probe_cannot_suppress_valid_sibling(self):
+        p, q = self.save('active', 'G', ssh_host='active'), self.save('node', 'G')
+        scope = cg.GroupScope([p, q], p)
+        scope.record(q, 'read', identity=dict(cg.begin_read(self.store, q), _topology_probe=dict(
+            profile_id=q['id'], kind='database', server_uuid=self.U, routed=None, available=True)))
+        self.publish_report(p, {'available': False}, scope.read, [p, q])
+        self.assertNotIn('topology_identity', self.store._profile(p['id']))
+        self.assertEqual(self.store._profile(q['id'])['topology_identity']['server_uuid'], self.U)
+
+    def publish_report(self, profile, probe, reads=(), profiles=None):
+        identity = dict(cg.begin_read(self.store, profile), server_uuid=self.U, _topology_probe=probe)
+        report = dict(schema_version='replication-1.0', available=True, channels=[],
+                      connection_group={'read': list(reads)})
+        cg.finish_read(self.store, report, self.request(profile), profiles or [profile], profile, identity)
+        return self.store._profile(profile['id']).get('topology_identity', {})
+
+    def test_g6_storage_rejects_control_bidi_and_invalid_uuid_fields(self):
+        # record_topology_identity persists unvalidated control/BiDi characters and UUIDs.
+        p = self.save('direct', 'G')
+        for bad in ('prod\x00', 'prod\u202e', 'prod\ud800', 'x' * 129):
+            with self.subTest(bad=repr(bad)):
+                self.store.record_topology_identity(p['id'], dict(server_uuid=self.U.upper(),
+                    gr_group_name='00000000-0000-0000-0000-000000000000', wsrep_node_uuid='invalid',
+                    cluster_name=bad, cluster_id=bad, clusterset_id=bad, clusterset_name=bad,
+                    cluster_kind='unknown', router_hosts=['router\u0085'],
+                    source_uuids=[self.G.upper(), 'invalid', '00000000-0000-0000-0000-000000000000']))
+                saved = self.store._profile(p['id'])['topology_identity']
+                self.assertEqual(saved['server_uuid'], self.U)
+                self.assertEqual(saved['source_uuids'], [self.G])
+                self.assertFalse(set(saved) & {'cluster_name', 'cluster_id', 'clusterset_id',
+                    'clusterset_name', 'cluster_kind', 'router_hosts', 'gr_group_name', 'wsrep_node_uuid'})
+
+    def test_g6_trusted_alias_preferences_precede_server_reported_addresses(self):
+        # Server-reported addresses override trusted alias preferences.
+        profiles = [dict(id='alias', host='alias', port=3307), dict(id='node', host='10.0.0.1', port=3306)]
+        for routed in (None, False, True):
+            probes = [dict(profile_id='alias', server_uuid=self.U, hostname='alias', report_host='alias', port=3307, routed=routed),
+                      dict(profile_id='node', server_uuid=self.U, hostname='hidden', port=3306, routed=False)]
+            first, _, _ = cg.alias_choice(probes, profiles, linked={'node'})
+            self.assertEqual(first['profile_id'], 'node')
+
+    def test_g6_ambiguous_ownership_publishes_nothing(self):
+        p, q = self.save('a', 'G'), self.save('b', 'G')
+        read = cg._ProfileRead(q)
+        read.update(outcome='read')
+        probe = dict(profile_id=q['id'], kind='database', server_uuid=self.U)
+        read.identity = dict(cg.begin_read(self.store, q), _topology_probe=probe)
+        read.alias_probe = probe
+        self.publish_report(p, {}, [read], [p, q])
+        self.assertNotIn('topology_identity', self.store._profile(p['id']))
+        self.assertNotIn('topology_identity', self.store._profile(q['id']))
+
+    def test_g6_cached_sibling_remains_in_final_alias_election(self):
+        # Cached sibling probes disappear from the final alias election.
+        p, q = self.save('alias', 'G'), self.save('node', 'G', ssh_host='ssh-node')
+        read = cg._ProfileRead(q)
+        read.update(outcome='read')
+        probe = dict(profile_id=q['id'], kind='database', server_uuid=self.U, routed=False)
+        scope = cg.GroupScope([p, q], p)
+        scope.record(q, 'read', identity={'_alias_probe': probe})
+        result = self.publish_report(p, {'routed': None}, scope.read, [p, q])
+        self.assertNotIn('server_uuid', result)
+        self.assertNotIn('topology_identity', self.store._profile(q['id']), 'cached evidence is never republished')
+
+    def test_g6_recognized_router_invalidates_previously_saved_backend(self):
+        # Recognized routers and aliases retain previously saved backend identity.
+        p = self.save('router', 'G')
+        self.store.record_topology_identity(p['id'], {'server_uuid': self.U, 'gr_group_name': self.G})
+        self.publish_report(p, {'routed': True})
+        self.assertNotIn('topology_identity', self.store._profile(p['id']))
+
+    def test_g6_recognized_alias_invalidates_previously_saved_backend(self):
+        p, q = self.save('alias', 'G'), self.save('node', 'G', ssh_host='node')
+        self.store.record_topology_identity(p['id'], {'server_uuid': self.U})
+        scope = cg.GroupScope([p, q], p)
+        scope.record(q, 'read', identity={'_alias_probe': dict(profile_id=q['id'], kind='database',
+                                                            server_uuid=self.U, routed=False)})
+        self.publish_report(p, {'routed': None}, scope.read, [p, q])
+        self.assertNotIn('topology_identity', self.store._profile(p['id']))
+
+    def test_g6_failed_observation_preserves_old_identity(self):
+        p = self.save('router', 'G')
+        self.store.record_topology_identity(p['id'], {'server_uuid': self.U})
+        before = self.store._profile(p['id'])['topology_identity']
+        self.publish_report(p, {'available': False, 'routed': True})
+        self.assertEqual(self.store._profile(p['id'])['topology_identity'], before)
+
+    def test_g6_topology_recreation_race_at_storage_boundary(self):
+        # Topology recreation can race the final identity write.
+        p = self.save('node', 'G')
+        original = self.store.record_topology_identity
+        def record(*args, **kwargs):
+            self.store.delete_connection_group('G')
+            self.store.save_connection_group('G', [p['id']])
+            return original(*args, **kwargs)
+        with mock.patch.object(self.store, 'record_topology_identity', side_effect=record):
+            self.publish_report(p, {'routed': False})
+        self.assertNotIn('topology_identity', self.store._profile(p['id']))
+
+    def test_g6_active_topology_generation_checked_in_member_transaction(self):
+        p, q = self.save('active', 'G'), self.save('peer', 'G')
+        scope = cg.GroupScope([p, q], p)
+        scope.record(q, 'read', identity=dict(cg.begin_read(self.store, q), _topology_probe=dict(
+            profile_id=q['id'], kind='database', server_uuid=self.H, routed=False)))
+        original = self.store.record_topology_identity
+        def record(pid, *args, **kwargs):
+            if pid == q['id']:
+                self.store.assign_profile_group([p['id']], 'Elsewhere')
+            return original(pid, *args, **kwargs)
+        with mock.patch.object(self.store, 'record_topology_identity', side_effect=record):
+            self.publish_report(p, {'routed': False}, scope.read, [p, q])
+        self.assertNotIn('topology_identity', self.store._profile(q['id']))
+
+    def test_g6_metadata_preservation_uses_committed_row_not_snapshot(self):
+        # identity_from_probe same-group metadata preservation uses a stale caller snapshot.
+        p = self.save('node', 'G')
+        old = dict(server_uuid=self.U, gr_group_name=self.G, cluster_kind='innodb_cluster', cluster_id='old')
+        self.store.record_topology_identity(p['id'], old)
+        self.store.record_topology_identity(p['id'], dict(old, gr_group_name=self.H, cluster_id='new', clusterset_id='new-cs'))
+        candidate = cg.identity_from_probe(dict(kind='database', server_uuid=self.U,
+            cluster_kind='group_replication', cluster_identity=self.G), previous=old)
+        self.store.record_topology_identity(p['id'], candidate)
+        saved = self.store._profile(p['id'])['topology_identity']
+        self.assertEqual(saved['gr_group_name'], self.G)
+        self.assertNotIn('cluster_id', saved)
+        self.assertNotIn('clusterset_id', saved)
+
+    def test_g6_same_group_probe_can_upgrade_innodb_cluster_kind(self):
+        p = self.save('node', 'G')
+        old = dict(server_uuid=self.U, gr_group_name=self.G, cluster_kind='group_replication')
+        self.store.record_topology_identity(p['id'], old)
+        self.store.record_topology_identity(p['id'], cg.identity_from_probe(dict(kind='database',
+            server_uuid=self.U, cluster_kind='innodb_cluster', cluster_identity=self.G), previous=old))
+        self.assertEqual(self.store._profile(p['id'])['topology_identity']['cluster_kind'], 'innodb_cluster')
+
+    def test_g6_clusterset_route_without_bound_probe_cannot_publish(self):
+        # ClusterSet route discovery publishes unvalidated, un-elected, un-observed server_uuid.
+        p, q = self.save('active', 'G'), self.save('route', 'G')
+        scope = cg.GroupScope([p, q], p)
+        scope.record(q, 'read', identity={'server_uuid': self.H})
+        self.publish_report(p, {'routed': False}, scope.read, [p, q])
+        self.assertNotIn('topology_identity', self.store._profile(q['id']))
+
+    def test_g6_active_cluster_read_carries_routing_evidence(self):
+        # Active Cluster reports publish without routing evidence.
+        p = self.save('router', 'G')
+        scenario = copy.deepcopy(CF.SCENARIOS['gr-8.4-two-members'])
+        scenario['variables'].update(performance_schema='ON', performance_schema_session_connect_attrs_size='512')
+        class Routed(CF.ScenarioConn):
+            def _answer(self, sql):
+                if 'FROM performance_schema.session_connect_attrs' in sql:
+                    return CF.batch([[3, 1]])
+                return super()._answer(sql)
+        identity = cg.begin_read(self.store, p)
+        report = cluster.read_status(Routed(scenario), _identity=identity)
+        self.assertTrue(identity.get('_topology_probe', {}).get('routed'))
+        cg.finish_read(self.store, report, self.request(p), [p], p, identity)
+        self.assertNotIn('topology_identity', self.store._profile(p['id']))
+
+    def test_g6_active_replication_read_carries_routing_evidence(self):
+        p = self.save('router', 'G')
+        conn = LocalDatabase()
+        conn.cfg.update(connect_attrs=[[3, 1]])
+        identity = cg.begin_read(self.store, p)
+        report = rp.read_status(conn, _identity=identity)
+        self.assertTrue(identity.get('_topology_probe', {}).get('routed'))
+        cg.finish_read(self.store, report, self.request(p), [p], p, identity)
+        self.assertNotIn('topology_identity', self.store._profile(p['id']))
 
 
 if __name__ == '__main__':

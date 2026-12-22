@@ -45,9 +45,10 @@ from .topology_group import MAX_CONCURRENCY, QUERY_SECONDS, REQUEST_SECONDS, _uu
 SCHEMA_VERSION = 'galera-peers-1.0'
 TAG = '/*myflames:cluster*/ '
 VARIABLE_NAMES = (
+    'performance_schema', 'performance_schema_session_connect_attrs_size',
     'version', 'version_comment', 'server_id', 'server_uuid', 'server_uid', 'hostname', 'port',
     'wsrep_on', 'wsrep_provider', 'wsrep_node_name', 'wsrep_desync', 'pxc_maint_mode',
-    'wsrep_cluster_address', 'wsrep_node_address', 'wsrep_node_incoming_address', 'report_host',
+    'wsrep_cluster_name', 'wsrep_cluster_address', 'wsrep_node_address', 'wsrep_node_incoming_address', 'report_host',
     'datadir', 'wsrep_data_home_dir', 'wsrep_provider_options', 'wsrep_provider_pc_bootstrap',
 )
 VARIABLES_SQL = 'SHOW GLOBAL VARIABLES WHERE Variable_name IN (%s)' % ', '.join(
@@ -415,6 +416,9 @@ def _read_sample(conn, deadline, log_unexpected):
     _agrees(bound.variables or {}, variables, status)
     if status.get('wsrep_gcomm_uuid') and not _uuid(status['wsrep_gcomm_uuid']):
         raise _Mismatch()
+    from .connection_groups import routing_evidence
+    variables['_routing'] = routing_evidence(bound, variables)
+    bound.check()
     return variables, status, True
 
 
@@ -527,9 +531,23 @@ def _nodes(peers):
             for group in _groups(peers).values()]
 
 
-def _mark_duplicates(peers, active_id):
+def _mark_duplicates(peers, active_id, profiles=(), probes=(), linked=()):
     seen = {}
-    ordered = sorted(peers, key=lambda peer: peer['profile_id'] != active_id)
+    # Display and publication use the same trusted election. Keep the active
+    # preference only for legacy callers without bound observation facts.
+    elected = set()
+    connection_groups.mark_probe_aliases(probes, profiles, linked=linked)
+    for aliases in connection_groups.alias_sets(probes):
+        first, _, _ = connection_groups.alias_choice(aliases, profiles, linked=linked)
+        elected.add(first['profile_id'])
+    for peer in peers:
+        if peer['profile_id'] in elected and peer.get('outcome') == 'duplicate_of':
+            owner = next((other for other in peers if other.get('node_uuid') == peer.get('node_uuid')
+                          and other.get('outcome') == 'skipped_active' and other.get('member_key')), None)
+            if owner:
+                peer.update(outcome='read', member_key=owner['member_key'])
+    ordered = sorted(peers, key=lambda peer: (peer['profile_id'] not in elected,
+                                              peer['profile_id'] != active_id))
     for peer in ordered:
         uuid = peer.get('node_uuid')
         if not uuid or peer.get('outcome') not in _OBSERVED:
@@ -543,6 +561,8 @@ def _mark_duplicates(peers, active_id):
                     finding.pop('member', None)
             peer['message'] = _text('%s: the same node was also read through saved connection %s.' %
                                    (_label(peer), seen[uuid]['profile_name']), 512)
+            if any(probe.get('_alias_ambiguous') and probe['profile_id'] == peer['profile_id'] for probe in probes):
+                peer['message'] += ' Ownership is ambiguous; no node identity was saved.'
         elif peer['outcome'] == 'duplicate_of':
             # No alias can borrow the failed active read's proof, including
             # later aliases. A downgraded route must never enter seen.
@@ -695,6 +715,7 @@ def read_peers(store, group_name, active_member_profile_id, expected_current,
     guard()
     taken_at, deadline = now(), time.monotonic() + REQUEST_SECONDS
     current_view = False
+    pending_identity, pending_lock = {}, threading.Lock()
 
     def read_one(profile):
         nonlocal current_view
@@ -709,6 +730,8 @@ def read_peers(store, group_name, active_member_profile_id, expected_current,
         if not reuse_active and not profile.get('remember_password'):
             entry.update(outcome='no_password', message='This saved connection has no saved password.')
             return entry
+        observation = None
+        consent_guard = guard
         try:
             # This must run before open_group_member retrieves a queued secret.
             guard()
@@ -717,6 +740,10 @@ def read_peers(store, group_name, active_member_profile_id, expected_current,
             if reuse_active:
                 if recovery:
                     _recovery_client_hint(active_conn, report)
+                else:
+                    # Reserve an observation only right before a bound read starts;
+                    # recovery and skipped members never reserve a slot.
+                    observation = connection_groups.begin_read(store, profile).get('_topology_observation')
                 variables, status, proved = _read_sample(active_conn, deadline, log_member_error)
                 guard()
             else:
@@ -748,8 +775,11 @@ def read_peers(store, group_name, active_member_profile_id, expected_current,
                     login_guard()
                     if recovery:
                         _recovery_client_hint(conn, report)
+                    else:
+                        observation = connection_groups.begin_read(store, profile).get('_topology_observation')
                     variables, status, proved = _read_sample(conn, deadline, log_member_error)
                     consent_guard()
+            routing = variables.pop('_routing', {})
             sample_report = _recovery_report(variables, status) if recovery else report
             _fill_sample(entry, variables, status, sample_report, active=active or recovery, proved=proved,
                          current_view=current_view)
@@ -762,6 +792,23 @@ def read_peers(store, group_name, active_member_profile_id, expected_current,
             elif active and not recovery:
                 current_view = (entry['outcome'] == 'skipped_active' and not entry['incomplete']
                                 and _current_uuid_view(report, status))
+            if proved and not recovery and not entry['incomplete'] and entry['outcome'] in ('read', 'skipped_active', 'duplicate_of'):
+                consent_guard()
+                guard()
+                valid_variables = _valid_values(variables)
+                valid_status = _valid_values(status)
+                probe = dict(routing, profile_id=profile['id'],
+                    kind='database',
+                    cluster_kind=cluster.galera_kind(valid_variables),
+                    cluster_name=valid_variables.get('wsrep_cluster_name'),
+                    cluster_identity=valid_status.get('wsrep_cluster_state_uuid'),
+                    wsrep_node_uuid=valid_status.get('wsrep_gcomm_uuid'),
+                    server_uuid=valid_variables.get('server_uuid'),
+                    last_state=valid_status.get('wsrep_local_state_comment'),
+                    last_role='node',
+                )
+                with pending_lock:
+                    pending_identity[profile['id']] = (probe, observation, consent_guard)
         except _NoPassword:
             entry.update(outcome='no_password', message='This saved connection has no saved password.')
         except _NotReached:
@@ -815,7 +862,37 @@ def read_peers(store, group_name, active_member_profile_id, expected_current,
                 entry.update(outcome='no_password', message='This saved connection has no saved password.')
                 by_id[profile['id']] = entry
         peers = [by_id[profile['id']] for profile in members]
-        _mark_duplicates(peers, active_member_profile_id)
+        probes = [pending_identity[entry['profile_id']][0] for entry in peers
+                  if entry['profile_id'] in pending_identity
+                  and entry['outcome'] in ('read', 'skipped_active', 'duplicate_of')
+                  and not entry.get('incomplete')]
+        _mark_duplicates(peers, active_member_profile_id, members, probes,
+                         connection_groups.linked_node_profiles(store))
+        if not recovery and pending_identity:
+            # Publish only after final consent validation and alias marking so
+            # revoked peers, aborted reads and duplicate routes never save identity.
+            for profile, entry in zip(members, peers):
+                pending = pending_identity.get(profile['id'])
+                if (not pending or entry['outcome'] not in ('read', 'skipped_active', 'duplicate_of')
+                        or entry.get('incomplete')):
+                    continue
+                probe, observation, member_guard = pending
+                try:
+                    guard()
+                    member_guard()
+                    if profile['id'] != active_member_profile_id or active_conn is None:
+                        fresh = store.get('profile', profile['id'])
+                        if not isinstance(fresh, dict) or not fresh.get('remember_password'):
+                            continue
+                except connection_groups.ProfileReadError:
+                    guard()
+                    continue
+                try:
+                    connection_groups.publish_identity(store, profile, probe, profiles=members, probes=probes,
+                        observation=observation, active=_active,
+                        require_password=profile['id'] != active_member_profile_id or active_conn is None)
+                except Exception:
+                    pass
         notes = [note for peer in peers for note in peer['notes']]
         notes.extend(_sequence_notes(report, peers))
         return dict(schema=SCHEMA_VERSION, read_at=taken_at, peers=peers,

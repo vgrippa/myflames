@@ -255,38 +255,61 @@ class TestWorkspaceStore(unittest.TestCase):
         self.store.save_session(state, 0)
         self.assertEqual(WorkspaceStore(self.path).load_session()['state'], expected)
 
+    def test_g7_deleted_member_with_active_snapshot_is_a_clean_refusal(self):
+        active = self.store.save('profile', dict(name='active', host='active', user='u', group='G'), 'active')
+        member = self.store.save('profile', dict(name='member', host='member', user='u', group='G'), 'member')
+        observation = self.store.begin_topology_observation()
+        self.store.delete('profile', member['id'])
+        self.store.record_topology_identity(member['id'], {'server_uuid': 'aaaaaaaa-0000-4000-8000-000000000001'},
+                                            expected=member, observation=observation, active=active)
+        self.assertIsNone(self.store.get('profile', member['id']))
+
+    def test_g7_member_and_active_must_share_group_generation(self):
+        active = self.store.save('profile', dict(name='active', host='active', user='u', group='G'), 'active')
+        member = self.store.save('profile', dict(name='member', host='member', user='u', group='G'), 'member')
+        # Model an old topology row beside a newly created group incarnation.
+        with contextlib.closing(self.store._connect()) as conn, conn:
+            row = conn.execute('SELECT payload FROM records WHERE id=?', (member['id'],)).fetchone()
+            value = json.loads(row[0])
+            value['group_generation'] = 'old-generation'
+            conn.execute('UPDATE records SET payload=? WHERE id=?', (json.dumps(value), member['id']))
+        member = self.store.get('profile', member['id'])
+        self.store.record_topology_identity(member['id'], {'server_uuid': 'aaaaaaaa-0000-4000-8000-000000000001'},
+                                            expected=member, active=active)
+        self.assertNotIn('topology_identity', self.store.get('profile', member['id']))
+
     def test_topology_observations_keep_start_order_across_store_instances(self):
         profile = self.store.save('profile', {'name': 'db', 'host': 'db.example', 'user': 'monitor'}, 'db')
         older = self.store.begin_topology_observation()
         reopened = WorkspaceStore(self.path)
         newer = reopened.begin_topology_observation()
-        reopened.record_topology_identity('db', {'server_uuid': 'new'}, expected=profile, observation=newer)
+        reopened.record_topology_identity('db', {'server_uuid': 'aaaaaaaa-0000-4000-8000-000000000001'}, expected=profile, observation=newer)
         before = reopened._profile('db', include_updated=True)
-        self.store.record_topology_identity('db', {'server_uuid': 'old'}, expected=profile, observation=older)
+        self.store.record_topology_identity('db', {'server_uuid': 'aaaaaaaa-0000-4000-8000-000000000002'}, expected=profile, observation=older)
         self.assertEqual(self.store._profile('db', include_updated=True), before)
         # Equal observations are idempotent, even if a caller supplies new data.
-        self.store.record_topology_identity('db', {'server_uuid': 'replay'}, expected=profile, observation=newer)
+        self.store.record_topology_identity('db', {'server_uuid': 'aaaaaaaa-0000-4000-8000-000000000003'}, expected=profile, observation=newer)
         self.assertEqual(self.store._profile('db', include_updated=True), before)
-        self.store.record_topology_identity('db', {'server_uuid': 'direct'}, expected=profile)
-        self.assertEqual(self.store._profile('db')['topology_identity']['server_uuid'], 'direct')
+        self.store.record_topology_identity('db', {'server_uuid': 'aaaaaaaa-0000-4000-8000-000000000004'}, expected=profile)
+        self.assertEqual(self.store._profile('db')['topology_identity']['server_uuid'], 'aaaaaaaa-0000-4000-8000-000000000004')
 
     def test_topology_observation_rejects_tokens_from_another_store(self):
         self.store.save('profile', {'name': 'db', 'host': 'db.example', 'user': 'monitor'}, 'db')
         other = WorkspaceStore(self.path.parent / 'other.sqlite3')
         observation = other.begin_topology_observation()
-        self.store.record_topology_identity('db', {'server_uuid': 'foreign'}, observation=observation)
+        self.store.record_topology_identity('db', {'server_uuid': 'aaaaaaaa-0000-4000-8000-000000000005'}, observation=observation)
         self.assertNotIn('topology_identity', self.store._profile('db'))
 
     def test_newer_reserved_observation_can_finish_after_an_older_probe(self):
         profile = self.store.save('profile', {'name': 'db', 'host': 'db.example', 'user': 'monitor'}, 'db')
         older = workspace_store._topology_probe_observation(profile)
         newer = self.store.begin_topology_observation()
-        self.store.record_topology_identity('db', {'server_uuid': 'old', '_topology_observation': older},
+        self.store.record_topology_identity('db', {'server_uuid': 'aaaaaaaa-0000-4000-8000-000000000002', '_topology_observation': older},
                                             expected=profile)
-        self.store.record_topology_identity('db', {'server_uuid': 'new'}, expected=profile, observation=newer)
+        self.store.record_topology_identity('db', {'server_uuid': 'aaaaaaaa-0000-4000-8000-000000000001'}, expected=profile, observation=newer)
         before = self.store._profile('db', include_updated=True)
-        self.assertEqual(before['topology_identity']['server_uuid'], 'new')
-        self.store.record_topology_identity('db', {'server_uuid': 'replay', '_topology_observation': older},
+        self.assertEqual(before['topology_identity']['server_uuid'], 'aaaaaaaa-0000-4000-8000-000000000001')
+        self.store.record_topology_identity('db', {'server_uuid': 'aaaaaaaa-0000-4000-8000-000000000003', '_topology_observation': older},
                                             expected=profile)
         self.assertEqual(self.store._profile('db', include_updated=True), before)
 
@@ -296,9 +319,9 @@ class TestWorkspaceStore(unittest.TestCase):
         # A separate workspace process has an unrelated monotonic origin.
         with patch.object(workspace_store, '_TOPOLOGY_EPOCH', 'another-process'):
             reopened = WorkspaceStore(self.path)
-            reopened.record_topology_identity('db', {'server_uuid': 'new'}, expected=profile)
+            reopened.record_topology_identity('db', {'server_uuid': 'aaaaaaaa-0000-4000-8000-000000000001'}, expected=profile)
         before = self.store._profile('db', include_updated=True)
-        self.store.record_topology_identity('db', {'server_uuid': 'old', '_topology_observation': older},
+        self.store.record_topology_identity('db', {'server_uuid': 'aaaaaaaa-0000-4000-8000-000000000002', '_topology_observation': older},
                                             expected=profile)
         self.assertEqual(self.store._profile('db', include_updated=True), before)
 

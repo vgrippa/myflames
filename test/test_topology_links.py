@@ -211,6 +211,8 @@ class FakeProbeConn(object):
             raise ConnectorError("ERROR 1146 (42S02): Table 'global_variables' doesn't exist")
         if s.startswith("SHOW GLOBAL VARIABLES"):
             vmap = self._variables()
+            vmap.update(performance_schema=self.cfg.get('performance_schema', 'ON'),
+                        performance_schema_session_connect_attrs_size=self.cfg.get('attrs_size', '512'))
             return batch_rows([[k, v] for k, v in vmap.items() if v != ""])
         if "INNODB_CLUSTER_METADATA" in upper:
             return batch_rows([["mysql_innodb_cluster_metadata"]]) if self.cfg.get("innodb_cluster") else ""
@@ -228,7 +230,10 @@ class FakeProbeConn(object):
         if "SHOW REPLICAS" in upper or "SHOW SLAVE HOSTS" in upper:
             return xml_rows(self.cfg.get("replicas", []))
         if "SESSION_CONNECT_ATTRS" in upper:
-            return batch_rows(self.cfg.get("connect_attrs", []))
+            rows = self.cfg.get("connect_attrs", [])
+            if 'COALESCE(SUM' in s:
+                rows = [[max(1, row[0]), row[0]] if len(row) == 1 else row for row in rows]
+            return batch_rows(rows)
         if "_READYSET_HEARTBEAT" in upper:
             return batch_rows([[1]]) if self.cfg.get("heartbeat") else ""
         return ""
@@ -236,6 +241,24 @@ class FakeProbeConn(object):
 
 class TestProbeChannels(unittest.TestCase):
     """Probe identity fields preserve the engine's UUID/server-ID distinction."""
+
+    def test_galera_probe_validates_cluster_uuid_and_keeps_its_family(self):
+        cluster_uuid = 'aaaaaaaa-1111-2222-3333-444444444444'
+        for value in (cluster_uuid.upper(), 'invalid', '00000000-0000-0000-0000-000000000000'):
+            with self.subTest(value=value):
+                class StatusConnection(FakeProbeConn):
+                    def _answer(self, sql, extra_flags=None, timeout=None):
+                        result = super(StatusConnection, self)._answer(sql, extra_flags, timeout)
+                        if sql.replace(topology_links.TOPOLOGY_TAG, '').strip() == topology_links._WSREP_STATUS_SQL:
+                            result += batch_rows([['wsrep_cluster_state_uuid', value],
+                                                  ['wsrep_local_state_comment', 'Synced']])
+                        return result
+                conn = StatusConnection('database', wsrep=True, gr_group='bbbbbbbb-1111-2222-3333-444444444444')
+                result = topology_links._probe_connection(conn, {'id': 'peer'})
+                self.assertEqual(result['cluster_kind'], 'galera')
+                self.assertEqual(result['cluster_identity'], cluster_uuid if value == cluster_uuid.upper() else None)
+                self.assertEqual(result['last_state'], 'Synced')
+                self.assertEqual(result['last_role'], 'node')
 
     def test_connected_fixture_status_allows_cluster_size_change_with_node_uuid(self):
         # A proved node UUID binds the node; its component size may change
@@ -2337,7 +2360,9 @@ class TestProbeRefresh(unittest.TestCase):
 
         class SlowPeer(FakeProbeConn):
             def _answer(self, sql, extra_flags=None, timeout=None):
-                if self.cfg.get('slow'):
+                # Keep the original slow-query schedule; the new routing
+                # attribute check is instantaneous in this synthetic clock.
+                if self.cfg.get('slow') and 'FROM performance_schema.session_connect_attrs' not in sql:
                     clock[0] += min(0.4, timeout)
                 return super(SlowPeer, self)._answer(sql, extra_flags, timeout)
 
@@ -2414,6 +2439,37 @@ class TestProbeRefresh(unittest.TestCase):
         self.assertEqual(notes, [])
         self.assertEqual(opened, ['source'])
         self.assertEqual(next(row['wsrep_node_uuid'] for row in data if row['profile_id'] == 'peer'), self.UUID_C)
+
+
+
+
+class TestG6RoutingEvidence(unittest.TestCase):
+    def test_g6_disabled_or_empty_connect_attributes_are_unknown(self):
+        # _probe_connection misclassifies routed sessions as direct with PFS OFF/size 0.
+        for config in ({'performance_schema': 'OFF'}, {'attrs_size': '0'}, {'connect_attrs': [[0, 0]]}):
+            with self.subTest(config=config):
+                conn = FakeProbeConn('database', **dict({'connect_attrs': [[0, 0]]}, **config))
+                probe = topology_links._probe_connection(conn, {'id': 'p', 'host': 'db', 'port': 3306}, identity_only=True)
+                self.assertIsNone(probe['routed'])
+                if 'connect_attrs' not in config:
+                    self.assertFalse(any('FROM performance_schema.session_connect_attrs' in sql for sql, _, _ in conn.calls))
+
+    def test_g6_nonempty_attributes_without_router_marker_are_direct(self):
+        conn = FakeProbeConn('database', connect_attrs=[[3, 0]])
+        probe = topology_links._probe_connection(conn, {'id': 'p', 'host': 'db', 'port': 3306}, identity_only=True)
+        self.assertIs(probe['routed'], False)
+
+    def test_g6_bound_readyset_comment_refuses_mysql_attribute_read(self):
+        # _probe_connection runs session_connect_attrs on Readyset after initial detection.
+        class Changed(FakeProbeConn):
+            def _answer(self, sql, extra_flags=None, timeout=None):
+                if sql.strip() == 'SELECT @@version_comment':
+                    return xml_rows([{'@@version_comment': 'MySQL Community Server'}])
+                return super()._answer(sql, extra_flags, timeout)
+        conn = Changed('database', version_comment='Readyset', connect_attrs=[[3, 0]])
+        with self.assertRaises(ConnectorError):
+            topology_links._probe_connection(conn, {'id': 'p', 'host': 'db', 'port': 3306}, identity_only=True)
+        self.assertFalse(any('FROM performance_schema.session_connect_attrs' in sql for sql, _, _ in conn.calls))
 
 
 if __name__ == "__main__":

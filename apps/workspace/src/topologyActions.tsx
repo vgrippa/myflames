@@ -198,7 +198,9 @@ export function useTopologyActions({
         targetLabel,
         message: info.message,
         code: info.code,
-        fix: info.fix,
+        fix: info.code === "incomplete_inventory" && actionId === "galera_rejoin"
+          ? `${info.fix || "Record the node's installation facts."} Open Recover a stopped cluster… → Collect evidence → Installation… to record the provider state directory.`
+          : info.fix,
         sudoers_line: info.sudoers_line,
       });
     } finally {

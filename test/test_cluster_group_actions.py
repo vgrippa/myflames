@@ -90,6 +90,14 @@ class GroupActionTests(unittest.TestCase):
         def factory(**options):
             self.opened.append(dict(options))
             conn = self.clients[options['host']]
+            # Older captures predate the action planner's routing projection.
+            # Reuse their captured variable rows; missing attribute capacity
+            # remains unknown, never synthetic proof of a direct connection.
+            if hasattr(conn.conn, 'answers'):
+                from myflames.topology_links import _DB_VARS_SQL
+                answers = conn.conn.answers
+                answers.setdefault(cluster.CLUSTER_TAG + _DB_VARS_SQL,
+                                   answers[cluster.CLUSTER_TAG + cluster._preflight_variables_sql()])
             # As in the real connector, action_checks sees the target's SSH.
             conn.ssh_host = options.get('ssh_host')
             return conn
@@ -380,7 +388,7 @@ class GroupActionTests(unittest.TestCase):
         with mock.patch.object(self.store, 'record_topology_identity', wraps=self.store.record_topology_identity) as record:
             plan = self.plan(target_profile_id=action['target']['profile_id'])
         record.assert_called_once_with(self.target['id'], {'server_uuid': F.SERVER_UUIDS[1]},
-                                       expected=before, observation=mock.ANY)
+                                       expected=before, observation=mock.ANY, active=self.active, require_password=True)
         self.assertIsNotNone(record.call_args[1]['observation'])
         self.assertEqual(self.store.get('profile', self.target['id'])['topology_identity']['server_uuid'],
                          F.SERVER_UUIDS[1])
@@ -711,6 +719,170 @@ class GroupActionTests(unittest.TestCase):
         self.assertEqual(stored['topology_identity']['server_uuid'], F.SERVER_UUIDS[1])
         self.assertEqual(plan['expect']['target'], ui._action_target_binding(stored, self.connection))
         self.assertEqual(self.apply(plan)['status'], 'done')
+
+    def routing_attributes(self, routers):
+        """Supply this session's Router attributes through the real SQL reader."""
+        client = self.clients['db-2'].conn
+        client.scenario['variables'].update(performance_schema='ON',
+                                           performance_schema_session_connect_attrs_size='512')
+        answer = client._answer
+
+        def with_attributes(sql):
+            if sql.startswith('SELECT COUNT(*), COALESCE(SUM(ATTR_NAME IN'):
+                return '4\t%d\n' % routers
+            return answer(sql)
+
+        patcher = mock.patch.object(client, '_answer', side_effect=with_attributes)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_planning_router_never_stores_backend_identity_or_issues_token(self):
+        self.routing_attributes(1)
+        error = None
+        try:
+            self.plan()
+        except ValueError as exc:
+            error = exc
+        self.assertNotIn('topology_identity', self.store.get('profile', self.target['id']))
+        self.assertEqual(len(ui._review_tokens(self.workspace).entries), 0)
+        self.assert_no_writes()
+        self.assertIsInstance(error, ValueError)
+        self.assertEqual(str(error), 'This connection goes through MySQL Router. Nothing was sent. '
+                         'Review node actions on a saved connection to the node itself.')
+
+    def test_planning_alias_never_stores_backend_identity_or_issues_token(self):
+        # A saved node claim blocks publication by an alias with unknown routing.
+        self.store.record_topology_identity(self.target['id'], {'server_uuid': None})
+        node = self.store.save('profile', dict(name='node', host='node', port=3306, user='dba',
+                                             group='G', ssh_host='bastion'), 'node')
+        before = self.store.get('profile', self.target['id'])['topology_identity']
+        plan_action = ui._action_plan
+
+        def claim_during_plan(*args, **kwargs):
+            plan = plan_action(*args, **kwargs)
+            # A concurrent read can publish the node after action checks finish.
+            self.store.record_topology_identity(node['id'], {'server_uuid': F.SERVER_UUIDS[1]})
+            return plan
+
+        error = None
+        with mock.patch.object(ui, '_action_plan', side_effect=claim_during_plan):
+            try:
+                self.plan()
+            except ValueError as exc:
+                error = exc
+        self.assertEqual(self.store.get('profile', self.target['id'])['topology_identity'], before)
+        self.assertEqual(self.store.get('profile', node['id'])['topology_identity']['server_uuid'], F.SERVER_UUIDS[1])
+        self.assertEqual([entry['host'] for entry in self.opened], ['db-2'])
+        self.assertEqual(len(ui._review_tokens(self.workspace).entries), 0)
+        self.assert_no_writes()
+        self.assertIsInstance(error, ValueError)
+        self.assertEqual(str(error), 'node already identifies this server. Nothing was sent. Review the action there.')
+
+    def test_planning_direct_session_stores_backend_identity_before_token(self):
+        self.routing_attributes(0)
+        self.store.record_topology_identity(self.target['id'], {'server_uuid': None})
+        plan = self.plan()
+        self.assertEqual(self.store.get('profile', self.target['id'])['topology_identity']['server_uuid'],
+                         F.SERVER_UUIDS[1])
+        self.assertTrue(plan['review_token'])
+        self.assert_no_writes()
+
+    def test_planning_silent_storage_refusal_issues_no_token(self):
+        self.store.record_topology_identity(self.target['id'], {'server_uuid': None})
+        with mock.patch.object(self.store, 'record_topology_identity', return_value=None), \
+                self.assertRaisesRegex(ValueError, 'Could not save the target server'):
+            self.plan()
+        self.assertNotIn('server_uuid', self.store.get('profile', self.target['id'])['topology_identity'])
+        self.assertEqual(len(ui._review_tokens(self.workspace).entries), 0)
+        self.assert_no_writes()
+
+    def test_g7_planning_storage_rechecks_active_and_saved_password(self):
+        for revoke in ('active_group', 'target_password'):
+            with self.subTest(revoke=revoke):
+                self.store.assign_profile_group([self.active['id']], 'G')
+                self.store.save('profile', dict(self.target), self.target['id'],
+                                password='secret-db-2', remember=True)
+                self.store.record_topology_identity(self.target['id'], {'server_uuid': None})
+                before = self.store.get('profile', self.target['id'])['topology_identity']
+                record = self.store.record_topology_identity
+
+                def revoke_at_storage(*args, **kwargs):
+                    if revoke == 'active_group':
+                        self.store.assign_profile_group([self.active['id']], 'Elsewhere')
+                    else:
+                        self.store.forget_password(self.target['id'])
+                    return record(*args, **kwargs)
+
+                with mock.patch.object(self.store, 'record_topology_identity', side_effect=revoke_at_storage), \
+                        self.assertRaisesRegex(ValueError, 'Could not save the target server'):
+                    self.plan()
+                self.assertEqual(self.store.get('profile', self.target['id'])['topology_identity'], before)
+                self.assertEqual(len(ui._review_tokens(self.workspace).entries), 0)
+                self.assert_no_writes()
+
+    def test_g7_saved_unlinked_claim_refuses_unknown_and_negative_routing(self):
+        node = self.store.save('profile', dict(name='Saved node name', host='node', port=3306,
+                                             user='dba', group='G'), 'node')
+        plan_action = ui._action_plan
+        for routed in (None, False):
+            with self.subTest(routed=routed):
+                if routed is False:
+                    self.routing_attributes(0)
+                self.store.record_topology_identity(node['id'], {'server_uuid': None})
+                self.store.record_topology_identity(self.target['id'], {'server_uuid': None})
+                before = self.store.get('profile', self.target['id'])['topology_identity']
+
+                def claim_after_plan(*args, **kwargs):
+                    plan = plan_action(*args, **kwargs)
+                    self.store.record_topology_identity(node['id'], {'server_uuid': F.SERVER_UUIDS[1]})
+                    return plan
+
+                with mock.patch.object(ui, '_action_plan', side_effect=claim_after_plan), \
+                        self.assertRaises(ValueError) as caught:
+                    self.plan()
+                self.assertEqual(str(caught.exception), 'Saved node name already identifies this server. '
+                                 'Nothing was sent. Review the action there.')
+                self.assertEqual(self.store.get('profile', self.target['id'])['topology_identity'], before)
+                self.assertEqual(len(ui._review_tokens(self.workspace).entries), 0)
+                self.assertEqual({entry['host'] for entry in self.opened}, {'db-2'})
+                self.assert_no_writes()
+
+    def test_g7_saved_galera_node_claim_refuses_before_publication(self):
+        client = self.clients['db-2'] = MemberClient(F.conn('galera-11.8-healthy'))
+        report = cluster.read_status(client)
+        local = next(member for member in report['members'] if member['local'])
+        node = self.store.save('profile', dict(name='Saved Galera node', host='node', user='dba', group='G'), 'node')
+        before = self.store.get('profile', self.target['id'])['topology_identity']
+        plan_action = ui._action_plan
+
+        def claim_after_plan(*args, **kwargs):
+            plan = plan_action(*args, **kwargs)
+            self.store.record_topology_identity(node['id'], {'wsrep_node_uuid': local['uuid']})
+            return plan
+
+        with mock.patch.object(ui, '_action_plan', side_effect=claim_after_plan), \
+                self.assertRaisesRegex(ValueError, 'Saved Galera node already identifies this server'):
+            self.plan(action='desync_node', member_key=local['key'])
+        self.assertEqual(self.store.get('profile', self.target['id'])['topology_identity'], before)
+        self.assertEqual(len(ui._review_tokens(self.workspace).entries), 0)
+        self.assertEqual([entry['host'] for entry in self.opened], ['db-2'])
+        self.assert_no_writes()
+
+    def test_planning_routing_read_changed_node_never_publishes(self):
+        before = self.store.get('profile', self.target['id'])['topology_identity']
+        plan_action = ui._action_plan
+
+        def change_after_plan(*args, **kwargs):
+            plan = plan_action(*args, **kwargs)
+            self.clients['db-2'].conn.scenario['variables']['server_uuid'] = F.SERVER_UUIDS[2]
+            return plan
+
+        with mock.patch.object(ui, '_action_plan', side_effect=change_after_plan), \
+                self.assertRaisesRegex(ValueError, "The target server's identity changed"):
+            self.plan()
+        self.assertEqual(self.store.get('profile', self.target['id'])['topology_identity'], before)
+        self.assertEqual(len(ui._review_tokens(self.workspace).entries), 0)
+        self.assert_no_writes()
 
     def test_f6_omitting_target_does_not_turn_db2_review_into_db1_write(self):
         plan = self.plan()

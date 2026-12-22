@@ -1369,8 +1369,8 @@ class Writes(object):
         self.conn = conn
         self.host, self.port, self.user, self.password = '127.0.0.1', 34101, 'mf_admin', 'pw-secret'
 
-    def run(self, sql, extra_flags=None, timeout=None):
-        return self.conn.run(sql, extra_flags)
+    def run(self, sql, extra_flags=None, timeout=None, **kwargs):
+        return self.conn.run(sql, extra_flags, timeout=timeout, **kwargs)
 
     def run_write(self, sql, extra_flags=None, timeout=None):
         raise AssertionError('sent through the mysql client: ' + sql)
@@ -1443,7 +1443,7 @@ class Endpoints(Home):
             def __exit__(self, *exc):
                 pass
 
-            def run(self, sql, extra_flags=None, timeout=None):
+            def run(self, sql, extra_flags=None, timeout=None, **kwargs):
                 guard = getattr(self, '_login_guard', None)
                 if guard:
                     guard()

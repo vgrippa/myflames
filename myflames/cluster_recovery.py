@@ -1056,9 +1056,13 @@ def _public(session, workspace):
             row['limits'].append('Installation: %s, %s.' % (identity, source))
         if any(_node_matches_audit_row(node, workspace, record) for record in shutdown_unknowns):
             row['limits'].append(SHUTDOWN_NODE_LIMIT)
+        row['limits'] = list(dict.fromkeys(row['limits']))
+        needs = list(dict.fromkeys(
+            list(verdict['needs']) + [p for p in (node.get('file_problems') or []) if p not in row['limits']]
+        ))
         row.update(node=key, evidence=evidence, install=dict(install,
                    provenance=provenance), verdict=verdict['verdict'],
-                   why=verdict['why'], needs=verdict['needs'] + list(node.get('file_problems') or []))
+                   why=verdict['why'], needs=needs)
         nodes.append(row)
     return {'schema': SCHEMA, 'session': session['id'], 'expires_in': max(0, int(TTL - (time.monotonic() - session['born']))),
             'group_name': session['group'], 'collected_at': session['collected_at'],

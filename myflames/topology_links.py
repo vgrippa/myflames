@@ -41,7 +41,7 @@ from .endpoints import (
     split_host_port,
 )
 from .perf_common import Reader, named_rows, reason
-from .server_info import galera_enabled, is_readyset_comment, product_identity
+from .server_info import galera_enabled, is_readyset_comment, product_identity, server_version_tuple
 
 TOPOLOGY_TAG = "/*myflames:topology*/ "
 CACHE_SIZE = 64
@@ -58,11 +58,12 @@ _READYSET_META_RE = re.compile(r"readyset-meta:\s*(\{.*\})", re.I | re.S)
 _DB_VARS_SQL = (
     "SHOW GLOBAL VARIABLES WHERE Variable_name IN ("
     "'version','version_comment','hostname','port','report_host','report_port',"
-    "'server_id','server_uuid','read_only','super_read_only',"
+    "'server_id','server_uuid','read_only','super_read_only','performance_schema','performance_schema_session_connect_attrs_size',"
     "'wsrep_on','wsrep_provider','wsrep_cluster_name','wsrep_cluster_address','wsrep_node_name','wsrep_node_incoming_address',"
     "'group_replication_group_name','gtid_mode')"
 )
-_WSREP_STATUS_SQL = "SHOW GLOBAL STATUS LIKE 'wsrep_gcomm_uuid'"
+_WSREP_STATUS_SQL = ("SHOW GLOBAL STATUS WHERE Variable_name IN "
+                     "('wsrep_gcomm_uuid','wsrep_cluster_state_uuid','wsrep_local_state_comment')")
 _WSREP_MEMBERS_SQL = "SELECT node_uuid, node_name, node_incoming_address FROM mysql.wsrep_cluster_members"
 _GR_MEMBERS_SQL = (
     "SELECT MEMBER_ID, MEMBER_HOST, MEMBER_PORT, MEMBER_STATE, MEMBER_ROLE "
@@ -366,7 +367,7 @@ def _probe_readyset(conn, base):
     return base
 
 
-def _probe_connection(conn, profile, remaining=None):
+def _probe_connection(conn, profile, remaining=None, identity_only=False, routing=None):
     """Read a lightweight, bounded identity + topology summary from *conn*."""
     base = {
         "profile_id": profile.get("id"),
@@ -466,12 +467,24 @@ def _probe_connection(conn, profile, remaining=None):
         v_fallback = reader.rows("SELECT @@version", timeout=QUERY_TIMEOUT_S)
         version = _text(v_fallback[0][0]) if v_fallback and v_fallback[0] else None
     vcomment = _text(variables.get("version_comment")) or comment
+    if is_readyset_comment(vcomment or '') or is_readyset_comment((conn.variables or {}).get('version_comment') or ''):
+        raise ConnectorError('The member identity changed during the read.')
     ident = product_identity(version or "", vcomment or "")
+
+    from .connection_groups import routing_evidence
+    # Router attributes belong to this bound session. A routed profile may
+    # describe its backend, but must never store that backend as its own node.
+    base.update(hostname=_text(variables.get('hostname')), port=_int(variables.get('port')),
+                report_host=_text(variables.get('report_host')), routed=None)
+    if routing is not None:
+        base['routed'] = routing.get('routed')
+    else:
+        base.update(routing_evidence(conn, variables))
 
     cluster_kind = "none"
     cluster_name = None
     cluster_members = []
-    gr_group = _text(variables.get("group_replication_group_name"))
+    gr_group = _uuid_key(variables.get("group_replication_group_name"))
     if galera_enabled(variables):
         cluster_kind = "pxc" if "percona xtradb cluster" in (vcomment or "").lower() else "galera"
         cluster_name = _text(variables.get("wsrep_cluster_name"))
@@ -481,9 +494,12 @@ def _probe_connection(conn, profile, remaining=None):
         if timeout <= 0:
             raise ConnectorError("Topology read budget was reached.")
         status = reader.rows(_WSREP_STATUS_SQL, timeout=timeout)
-        base["wsrep_node_uuid"] = next((_text(r[1]) for r in status
+        own_status = {r[0]: r[1] for r in status if len(r) > 1}
+        base.update(cluster_identity=_uuid_key(own_status.get("wsrep_cluster_state_uuid")),
+                    last_state=own_status.get("wsrep_local_state_comment"), last_role="node")
+        base["wsrep_node_uuid"] = next((_uuid_key(r[1]) for r in status
                                          if len(r) > 1 and r[0] == "wsrep_gcomm_uuid"), None)
-        if base['wsrep_node_uuid'] != _text(conn.variables.get('wsrep_gcomm_uuid')):
+        if base['wsrep_node_uuid'] != _uuid_key(conn.variables.get('wsrep_gcomm_uuid')):
             raise ConnectorError("The Galera node identity changed during the topology read.")
         try:
             mrows = reader.rows(_WSREP_MEMBERS_SQL, timeout=QUERY_TIMEOUT_S)
@@ -505,15 +521,29 @@ def _probe_connection(conn, profile, remaining=None):
         except ConnectorError:
             pass
         try:
-            mrows = reader.rows(_GR_MEMBERS_SQL, timeout=QUERY_TIMEOUT_S)
+            # MEMBER_ROLE arrived in MySQL 8.0.2; the Map reader uses the
+            # same four-column projection for 5.7 and early 8.0.
+            has_roles = server_version_tuple(version or "") >= (8, 0, 2)
+            sql = _GR_MEMBERS_SQL if has_roles else _GR_MEMBERS_SQL.replace(", MEMBER_ROLE", "")
+            mrows = reader.rows(sql, timeout=QUERY_TIMEOUT_S)
             for r in mrows:
-                if len(r) >= 5:
+                if len(r) >= (5 if has_roles else 4):
                     cluster_members.append({
                         "uuid": _text(r[0]), "host": _text(r[1]), "port": _int(r[2]),
-                        "state": _text(r[3]), "role": _text(r[4]),
+                        "state": _text(r[3]), "role": _text(r[4]) if has_roles else None,
                     })
         except ConnectorError:
             pass
+
+    if cluster_kind in ("group_replication", "innodb_cluster"):
+        base['cluster_identity'] = gr_group
+        local = next((m for m in cluster_members if m.get('uuid') == variables.get('server_uuid')), {})
+        base.update(last_state=local.get('state'), last_role=(local.get('role') or '').lower()
+                    if local.get('state') in ('ONLINE', 'RECOVERING', 'UNREACHABLE') else None)
+    if identity_only:
+        conn.check()
+        return dict(base, kind='database', server_uuid=variables.get('server_uuid'),
+                    cluster_kind=cluster_kind, cluster_name=cluster_name)
 
     channels = []
     replica_sqls = (
@@ -789,6 +819,7 @@ def probe_saved_profiles(profiles=(), open_profile=None, skip_profile_id=None, c
             _invalidate_probe(entry, disputed)
             observed[index] = (profile,) + read_profile(profile)
 
+    resolved = []
     for profile, entry, fresh in observed:
         if entry is not None:
             with _cache_lock:
@@ -797,16 +828,19 @@ def probe_saved_profiles(profiles=(), open_profile=None, skip_profile_id=None, c
                 # Another request may have invalidated this result while we
                 # read siblings. Share its pending or failed replacement too.
                 entry, fresh = read_profile(profile)
+        resolved.append((profile, entry, fresh))
+    local_data = {profile['id']: dict(entry['data']) for profile, entry, _ in resolved
+                  if entry and entry.get('data')}
+    for profile, entry, fresh in resolved:
         if entry and entry.get("data"):
-            data = entry["data"]
-            identity = None
-            if fresh and data.get("kind") == "database":
-                # This private evidence follows the original probe through
-                # pending waits and cache hits. Publication is not a new read.
-                identity = {field: data.get(field) for field in ('server_uuid', 'wsrep_node_uuid')}
-                identity['_topology_observation'] = entry['observation']
+            data = local_data[profile['id']]
+            # Cache hits are private election evidence only. Final publication
+            # includes the active observation and the current saved node links.
+            identity = {'_alias_probe': data}
+            if fresh and data.get('kind') in ('database', 'proxysql', 'readyset'):
+                identity.update(_topology_probe=data, _topology_observation=entry['observation'])
             record_read(open_profile, profile, "read", identity=identity)
-            probed.append(entry["data"])
+            probed.append(data)
         elif entry and entry.get("problem"):
             outcome = "failed" if entry['kept'] else "not_reached"
             record_read(open_profile, profile, outcome, entry["problem"])

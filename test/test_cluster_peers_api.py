@@ -311,6 +311,8 @@ class ClusterPeersAPITests(GroupCase):
         self.assertEqual(status, 400, result)
         self.assertNotIn('peers', result)
         self.assertNotIn(last + '.example', [conn.host for conn in self.clients.instances])
+        for pid in self.names:
+            self.assertNotIn('topology_identity', self.store._profile(pid))
 
     def test_finished_peer_losing_consent_cannot_publish_its_sample(self):
         first, last = [pid for pid in self.group_order() if pid != self.active['id']]
@@ -329,6 +331,7 @@ class ClusterPeersAPITests(GroupCase):
         self.assertTrue(all(value is None for value in removed['metrics'].values()))
         self.assertEqual(removed['findings'], [])
         self.assertNotIn('not_ready', [finding['id'] for finding in result['findings']])
+        self.assertNotIn('topology_identity', self.store._profile(first))
 
     def test_group_revoked_after_pool_exit_refuses_publication(self):
         original = galera_peers.ThreadPoolExecutor
@@ -342,6 +345,8 @@ class ClusterPeersAPITests(GroupCase):
             status, result = self.post()
         self.assertEqual(status, 400, result)
         self.assertNotIn('peers', result)
+        for pid in self.names:
+            self.assertNotIn('topology_identity', self.store._profile(pid))
 
     def test_read_is_cancellable_and_not_a_server_refresh_or_write(self):
         self.assertIn(PATH, ui._CANCELLABLE_READ_PATHS)
@@ -363,44 +368,107 @@ class ClusterPeersAPITests(GroupCase):
                 self.read()
         self.assertEqual({host for host, _, _, _ in self.clients.calls}, {self.active['host']})
 
-    def test_read_does_not_change_profiles_or_persist_topology_identity(self):
-        before = self.store.list('profile')
-        private = {row['id']: self.store._profile(row['id']) for row in before}
+    def test_read_updates_only_allowed_topology_identity_fields_for_consenting_peers(self):
+        outsider = self.save('outsider', 'H', type='development')
+        before = {row['id']: row for row in self.store.list('profile')}
+        private = {pid: self.store._profile(pid, include_updated=True) for pid in before}
+        allowed_keys = {
+            'cluster_kind', 'cluster_name', 'wsrep_cluster_uuid', 'wsrep_node_uuid',
+            'server_uuid', 'last_state', 'last_role', 'last_seen_at',
+            'cluster_recorded_at', 'server_recorded_at', 'recorded_at',
+        }
         with self.transport(), \
                 mock.patch.object(self.store, 'record_topology_identity', wraps=self.store.record_topology_identity) as record, \
                 mock.patch.object(connection_groups, 'finish_read', wraps=connection_groups.finish_read) as finish, \
                 mock.patch.object(cluster, 'attach_topology_tiers', wraps=cluster.attach_topology_tiers) as tiers, \
                 mock.patch.object(cluster, 'with_actions', wraps=cluster.with_actions) as actions:
             self.assert_schema(self.read())
-        self.assertEqual(self.store.list('profile'), before)
-        self.assertEqual({row['id']: self.store._profile(row['id']) for row in before}, private)
-        for call in (record, finish, tiers, actions):
+        for call in (finish, tiers, actions):
             call.assert_not_called()
+        self.assertEqual({call[0][0] for call in record.call_args_list}, set(self.names))
+        self.assertEqual(record.call_count, len(self.names))
+        after_public = {row['id']: row for row in self.store.list('profile')}
+        self.assertEqual(set(after_public), set(before))
+        self.assertEqual(after_public[outsider['id']], before[outsider['id']])
+        self.assertEqual(self.store._profile(outsider['id'], include_updated=True), private[outsider['id']])
+        self.assertNotIn('topology_identity', self.store._profile(outsider['id']))
+        for pid in self.names:
+            pub = dict(after_public[pid])
+            priv = dict(self.store._profile(pid, include_updated=True))
+            identity = pub.pop('topology_identity')
+            self.assertEqual(priv.pop('topology_identity'), identity)
+            self.assertEqual(pub, before[pid])
+            self.assertEqual(priv, private[pid])
+            self.assertLessEqual(set(identity), allowed_keys)
+            answer = self.answers[pid + '.example']
+            self.assertEqual(identity['cluster_kind'], 'galera')
+            self.assertEqual(identity['cluster_name'], answer['variables']['wsrep_cluster_name'])
+            self.assertEqual(identity['wsrep_cluster_uuid'], answer['status']['wsrep_cluster_state_uuid'].lower())
+            self.assertEqual(identity['wsrep_node_uuid'], answer['status']['wsrep_gcomm_uuid'].lower())
+            self.assertEqual(identity['last_state'], 'Synced')
+            self.assertEqual(identity['last_role'], 'node')
+            self.assertTrue(identity.get('last_seen_at'))
+            self.assertNotIn('test-password', json.dumps(identity))
 
-    def test_peer_read_reserves_no_observation_and_writes_no_store_row(self):
-        # A peers read is a pure read: it must not commit a topology
-        # observation token or any other store row.
-        def clock():
+    def test_peer_read_reserves_observations_only_for_queried_members_and_writes_no_extra_rows(self):
+        self.store.save('profile', dict(name='no-pw', host='no-pw.example', port=3306, user='dba',
+                                        type='development'), 'no-pw', remember=False)
+        self.store.assign_profile_group(['no-pw'], 'G')
+        outsider = self.save('outsider', 'H', type='development')
+
+        def inspect_store():
             conn = self.store._connect()
             try:
-                return self.store._topology_clock(conn)
+                clock = self.store._topology_clock(conn)
+                obs = {row[0] for row in conn.execute('SELECT profile_id FROM topology_observations').fetchall()}
+                records = set(conn.execute('SELECT kind, id FROM records').fetchall())
+                return clock, obs, records
             finally:
                 conn.close()
-        clock_before = clock()
+
+        # Unavailable / non-Galera active reports reserve no observation and write nothing.
+        active_answer = self.answers[self.active['host']]
+        saved_active = copy.deepcopy(active_answer)
+        active_answer['variables'].update(wsrep_on='OFF', wsrep_provider='none')
+        clock_before, obs_before, records_before = inspect_store()
         with self.transport(), \
                 mock.patch.object(connection_groups, 'begin_read', wraps=connection_groups.begin_read) as begin, \
                 mock.patch.object(self.store, 'begin_topology_observation',
                                   wraps=self.store.begin_topology_observation) as observation, \
                 mock.patch.object(self.store, 'save', wraps=self.store.save) as save, \
                 mock.patch.object(self.store, 'delete', wraps=self.store.delete) as delete:
-            self.assert_schema(self.read())
-        begin.assert_not_called()
-        observation.assert_not_called()
+            unavailable = self.assert_schema(self.read())
+        self.assertIs(unavailable['available'], False)
+        for call in (begin, observation, save, delete):
+            call.assert_not_called()
+        clock_after_unavail, obs_after_unavail, records_after_unavail = inspect_store()
+        self.assertEqual(clock_after_unavail['sequence'], clock_before['sequence'])
+        self.assertEqual(obs_after_unavail, obs_before)
+        self.assertEqual(records_after_unavail, records_before)
+        active_answer.clear()
+        active_answer.update(saved_active)
+
+        # Healthy peer read reserves one observation per actually queried member
+        # only (never for no-pw or outsider) and creates or deletes no records rows.
+        with self.transport(), \
+                mock.patch.object(connection_groups, 'begin_read', wraps=connection_groups.begin_read) as begin, \
+                mock.patch.object(self.store, 'begin_topology_observation',
+                                  wraps=self.store.begin_topology_observation) as observation, \
+                mock.patch.object(self.store, 'save', wraps=self.store.save) as save, \
+                mock.patch.object(self.store, 'delete', wraps=self.store.delete) as delete:
+            result = self.assert_schema(self.read())
+        self.assertTrue(result['available'])
+        self.assertEqual(begin.call_count, len(self.names))
+        self.assertEqual({call[0][1]['id'] for call in begin.call_args_list}, set(self.names))
+        self.assertEqual(observation.call_count, len(self.names))
         save.assert_not_called()
         delete.assert_not_called()
-        # The observation clock sequence is unchanged (no row is persisted
-        # either; the store uuid of an empty clock is a fresh random value).
-        self.assertEqual(clock()['sequence'], clock_before['sequence'])
+        clock_after, obs_after, records_after = inspect_store()
+        self.assertEqual(clock_after['sequence'], clock_before['sequence'] + len(self.names))
+        self.assertEqual(obs_after, set(self.names))
+        self.assertEqual(records_after, records_before)
+        self.assertNotIn('topology_identity', self.store._profile('no-pw'))
+        self.assertNotIn('topology_identity', self.store._profile(outsider['id']))
 
     def test_saved_secret_reference_rotation_changes_single_flight_snapshot(self):
         keys = []

@@ -3602,7 +3602,7 @@ GUIDES.push(
     await rec.caption("Collect evidence");
     await rec.hold(3000);
     await rec.caption("galera-2: Paste… grastate.dat");
-    await clickText(page, 'dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-node-actions button', "Paste…");
+    await clickText(page, 'dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-node-actions > button', "Paste…");
     await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-paste textarea");
     await pasteEvidenceText(page, "dialog.cluster-recovery[open] .cluster-recovery-paste textarea", GRASTATE_PASTE);
     await rec.hold(1600);
@@ -3611,7 +3611,7 @@ GUIDES.push(
     await page.waitForFunction(() => document.querySelector('dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-position')?.textContent.includes("1234"));
     await rec.hold(1500);
     await rec.caption("galera-2: Paste… gvwstate.dat");
-    await clickText(page, 'dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-node-actions button', "Paste…");
+    await clickText(page, 'dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-node-actions > button', "Paste…");
     await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-paste select");
     await page.select("dialog.cluster-recovery[open] .cluster-recovery-paste select", "gvwstate_paste");
     await pasteEvidenceText(page, "dialog.cluster-recovery[open] .cluster-recovery-paste textarea", GVWSTATE_PASTE);
@@ -3626,7 +3626,9 @@ GUIDES.push(
     await rec.caption("");
     await rec.hold(3000);
     await rec.caption("galera-2: Show commands");
-    await clickText(page, 'dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-node-actions button', "Show commands");
+    await page.click('dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-more-btn');
+    await page.waitForSelector('dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-menu [role="menuitem"]', { visible: true });
+    await clickText(page, 'dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-menu [role="menuitem"]', "Show commands");
     await page.waitForSelector("dialog.cluster-recovery-chooser[open]", { timeout: 10000 });
     await rec.hold(1800);
     await rec.caption("Apply");

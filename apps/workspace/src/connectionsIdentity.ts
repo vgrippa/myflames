@@ -20,6 +20,9 @@ export type TopologyIdentity = {
   source_uuids?: string[];
   router_hosts?: string[];
   recorded_at?: string;
+  last_seen_at?: string;
+  last_state?: string;
+  last_role?: string;
   /** When each view last read its own facts; recorded_at is only the headline time. */
   cluster_recorded_at?: string;
   replication_recorded_at?: string;
@@ -58,7 +61,7 @@ export function cleanIdentity(raw: unknown): TopologyIdentity | null {
   const out: TopologyIdentity = {};
   for (const key of ["server_uuid", "gr_group_name", "cluster_kind", "cluster_name", "cluster_id", "clusterset_id",
     "clusterset_name", "wsrep_cluster_uuid", "wsrep_node_uuid", "member_role", "recorded_at",
-    "cluster_recorded_at", "replication_recorded_at", "server_recorded_at"] as const) {
+    "cluster_recorded_at", "replication_recorded_at", "server_recorded_at", "last_seen_at", "last_state", "last_role"] as const) {
     if (text(r[key])) out[key] = text(r[key]);
   }
   if (Array.isArray(r.source_uuids)) out.source_uuids = list(r.source_uuids);
