@@ -14001,8 +14001,9 @@ Contract for the Home > Connections pane (`Connections.tsx`, `ConnectionsHub.tsx
     saving with that revision through `remoteAccessSave` just as
     `RemoteSettings.tsx` does so concurrent changes conflict instead of
     overwriting), `"Add connection"`, and `"Add SSH connection…"`.
-- **Sticky In use bar (`ConnectionsInUse.tsx`, `.cinuse`)**: renders above the
-  scope and search bar in every view, naming the active single saved or unsaved
+- **In use bar (`ConnectionsInUse.tsx`, `.cinuse`)**: renders above the
+  scope and search bar in every view and scrolls with the Connections area
+  (never floating over the list), naming the active single saved or unsaved
   connection (`"In use"`, with `"Show"` and optional `"Stack"`), the active
   whole topology (`"In use · topology"`, cluster kind/name, member count,
   `"Active member"`, `SafetyTags`, `"Show"`, `"Stack"` and `"Open Topology

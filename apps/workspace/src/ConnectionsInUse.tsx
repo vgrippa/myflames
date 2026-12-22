@@ -1,8 +1,9 @@
 // The "In use" bar at the top of the Connections area: the connection (or
-// topology) the workspace runs on, always visible whatever the view, scope,
-// search, scroll or collapsed groups. "Show" selects it and brings it on
-// screen; "Stack" opens its topology's Stack. An unsaved connection in use is
-// named too ("Not saved"). Presentational; saved metadata only, no session.
+// topology) the workspace runs on, shown in every view, scope, search and
+// collapsed state, at the top of the area; it scrolls with the list. "Show"
+// selects it and brings it on screen; "Stack" opens its topology's Stack. An
+// unsaved connection in use is named too ("Not saved"). Presentational; saved
+// metadata only, no session.
 import { Icon } from "./components";
 import { SafetyTags } from "./Connections";
 import { clusterText, membersOf, topologyCluster } from "./connectionsIdentity";

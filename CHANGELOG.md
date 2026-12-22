@@ -10,6 +10,7 @@ This file lists the changes merged since the last release. Add an entry under [U
 ### Improvements
 
 - Every sheet and dialog has a close button at its top right, on macOS, Windows and Linux, and says why when closing is blocked (such as while a request is pending). The bottom **Cancel** stays only in reviews that change a server or delete something.
+- The **In use** bar in Home > **Connections** scrolls with the list instead of floating over it.
 
 ### Bug fixes
 

@@ -573,12 +573,9 @@
   box-shadow: 0 0 0 2px color-mix(in srgb, currentColor 30%, transparent);
 }
 
-/* The In use bar, above the scope and search row in every view; it sticks to the
-   top of the scrolling area, so the connection in use never scrolls away. */
+/* The In use bar sits at the top of the Connections area in every view, above
+   the scope and search row, and scrolls with it. */
 .cinuse {
-  position: sticky;
-  top: var(--space-2);
-  z-index: 3;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -638,7 +635,6 @@
 .cinuse-actions { display: inline-flex; flex: none; gap: var(--space-1-5); margin-left: auto; }
 
 .cinuse.is-none {
-  position: static;
   background: transparent;
   border: 1px dashed var(--line-strong);
   box-shadow: none;

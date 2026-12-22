@@ -402,6 +402,59 @@ try {
   await h.close();
 }
 
+// In use bar sits in page flow and scrolls away with the Connections scroll
+// container (never floating over the list), checked while a connection or
+// topology is in use (never .is-none).
+async function assertInUseBarScrolls(page) {
+  await page.waitForSelector('[data-testid="connections-in-use"]:not(.is-none)', { visible: true });
+  const inUseScroll = await page.evaluate(() => {
+    const bar = document.querySelector('[data-testid="connections-in-use"]');
+    if (!bar) return { error: "missing bar" };
+    const isNone = bar.classList.contains("is-none");
+    const position = getComputedStyle(bar).position;
+    const candidates = [];
+    for (let el = bar.parentElement; el; el = el.parentElement) candidates.push(el);
+    if (document.scrollingElement && !candidates.includes(document.scrollingElement)) {
+      candidates.push(document.scrollingElement);
+    }
+    const scroller = candidates.find((el) => {
+      if (el.scrollHeight <= el.clientHeight + 1) return false;
+      const before = el.scrollTop;
+      el.scrollTop = before + 1;
+      const moved = el.scrollTop !== before;
+      el.scrollTop = before;
+      return moved;
+    });
+    if (!scroller) return { error: "no scrollable ancestor", position, isNone };
+    const barHeight = bar.getBoundingClientRect().height;
+    const beforeScroll = scroller.scrollTop;
+    const beforeTop = bar.getBoundingClientRect().top;
+    const delta = Math.ceil(barHeight) + 60;
+    scroller.scrollTop = beforeScroll + delta;
+    const afterScroll = scroller.scrollTop;
+    const afterTop = bar.getBoundingClientRect().top;
+    scroller.scrollTop = beforeScroll;
+    return {
+      isNone,
+      position,
+      barHeight,
+      scrolledBy: afterScroll - beforeScroll,
+      topDelta: beforeTop - afterTop,
+      scrollerTag: scroller.tagName,
+      scrollerClass: scroller.className,
+    };
+  });
+  assert.ok(!inUseScroll.error, `In use bar scroll check failed: ${JSON.stringify(inUseScroll)}`);
+  assert.equal(inUseScroll.isNone, false, `In use bar must be active, not .is-none: ${JSON.stringify(inUseScroll)}`);
+  assert.notEqual(inUseScroll.position, "sticky", "In use bar must not be sticky");
+  assert.notEqual(inUseScroll.position, "fixed", "In use bar must not be fixed");
+  assert.ok(inUseScroll.scrolledBy > inUseScroll.barHeight, `Connections container scrolled by more than bar height: ${JSON.stringify(inUseScroll)}`);
+  assert.ok(
+    Math.abs(inUseScroll.topDelta - inUseScroll.scrolledBy) <= 2,
+    `In use bar top moved by the scroll amount: ${JSON.stringify(inUseScroll)}`,
+  );
+}
+
 // Server-reported cluster text must sit in a <bdi> (direction isolation), never as a direct text child of its holder.
 async function assertBdiHolds(page, selector, expected, label) {
   const got = await page.$eval(selector, (el) => ({
@@ -1276,6 +1329,9 @@ try {
   assert.equal(rCalls.connect.length, connectsBeforeUse + 1, "Use topology sends one group open request");
   assert.deepEqual(rCalls.connect.at(-1), { group_name: "IcProd", probe_members: true }, "Use topology never sends allow_unreachable");
   await page.waitForSelector(`${icGroupSel}.is-topology-in-use`);
+  await pick3("All connections");
+  await page.waitForSelector(".connections .cgrid [data-ckey='topology:GaleraProd']", { visible: true });
+  await assertInUseBarScrolls(page);
   await pick3("GaleraProd");
   await page.waitForSelector(".connections .cgrid [data-ckey='topology:GaleraProd']", { visible: true });
   const checksBefore10d = rCalls.check.length;
