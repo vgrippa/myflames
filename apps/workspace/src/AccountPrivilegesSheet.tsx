@@ -7,8 +7,7 @@ import { actionLabel } from "./privilegeLabels";
 /**
  * Account and privileges of the connection in use: the account a new session
  * logs in as, its active roles, its grants and the actions it is denied or
- * that SHOW GRANTS cannot verify. Opened from the connection picker or the
- * command palette; greyed actions keep their own reasons where they appear.
+ * that SHOW GRANTS cannot verify. Opened from the connection picker or command palette; greyed actions keep their own reasons where they appear.
  */
 export function AccountPrivilegesSheet({ name, hasConnection, onClose }: {
   /** Name of the connection in use, for the lead line. */

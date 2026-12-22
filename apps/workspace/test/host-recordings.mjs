@@ -285,7 +285,10 @@ try {
   assert.deepEqual(await page.$$eval(`${view("host")} .host-checks [data-diagnostic]`, (els) => els.map((e) => e.dataset.diagnostic)), ["host_io_pressure", "host_swap"], "problems first");
   const threads = await page.$$eval(`${view("host")} [aria-label="mysqld threads by kind"] tbody tr`, (rows) => rows.map((r) => r.textContent));
   assert.ok(/connection.*12.*88/.test(threads[0]), threads[0]);
-  assert.match(await text(`${view("host")} .host-section:nth-of-type(2)`), /lower is better|Lower is better/i);
+  assert.match(await text(`${view("host")} .host-section:nth-of-type(2)`), /CPU over the window; 100% is one full CPU \(lower is better\)/);
+  assert.match(await text(`${view("host")} [aria-labelledby="host-pressure-h"]`), /lower is better.*0 means no stall/i);
+  assert.match(await text(`${view("host")} [aria-labelledby="host-network-h"]`), /lower is better, 0 is healthy/i);
+  assert.equal(await text(`${view("host")} [data-action="open-recordings"]`), "Record CPU over time (eBPF)");
   assert.match(await text(view("host")), /\/proc\/1234\/io/, "unreadable files are listed");
   assert.equal((await text(view("host"))).includes("— "), false, "no em dash joins phrases");
   await noOverflow("host 1440");
@@ -559,7 +562,7 @@ try {
   await h.view("health");
   await page.waitForSelector(`${view("health")} .health-host [data-diagnostic="host:host_io_pressure"]`, { visible: true });
   assert.match(await text(`${view("health")} .health-host`), /Disk pressure/);
-  assert.match(await text(`${view("health")} .health-host .grouped-aside`), /Lower pressure is better/);
+  assert.match(await h.popover("About Health"), /Lower pressure is better/);
   assert.equal(hostRead().length, beforeAll + 1, "Recordings and Health add no host reads after Refresh all");
   await shoot("health");
   await h.select(`${view("health")} [data-diagnostic="host:host_io_pressure"]`);
@@ -568,7 +571,7 @@ try {
   if (await page.$(".detail-back")) await page.click(".detail-back");
   await h.refresh();
   await page.waitForSelector(`${view("health")} [data-host-state="no_session"]`, { visible: true });
-  assert.match(await text(`${view("health")} [data-host-state="no_session"]`), /Host: not read\. The Remote management SSH session is not open/);
+  assert.match(await text(`${view("health")} [data-host-state="no_session"]`), /Host: not read\. The Remote management SSH session is not open, and Health never opens one\. Open Host/);
   assert.equal(await page.$(`${view("health")} .health-host`), null);
   const sshBefore = calls.readiness.length;
   await page.click(`${view("health")} [data-action="open-host"]`);

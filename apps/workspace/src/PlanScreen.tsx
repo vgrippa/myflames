@@ -6,7 +6,7 @@ import { DuckdbPlanCaption, ShowDuckdbPlan, type OpenDuckdbSql } from "./DuckdbP
 import { digestSource, number, time, type DuckdbProfileTarget, type Comparison, type Operator, type Plan, type View } from "./api";
 import { Icon } from "./components";
 import { copyFeedback, copyToClipboardResult } from "./clipboard";
-import { Checkbox, ActionButton, ExportMenu, ActionStatus, useAction, closePopovers, Disclosure, NotesButton, Popover, Segmented, Select } from "./kit";
+import { Checkbox, ActionButton, ExportMenu, ActionStatus, useAction, closePopovers, Disclosure, InfoPopover, NotesButton, Pill, Popover, Segmented, Select } from "./kit";
 import { changeExact, changeText, matchText, pairTitle, severityText, statusText, timingBasisText } from "./compareText";
 import { engineName, metrics, views } from "./planDisplay";
 import { lazyComponent } from "./lazy";
@@ -326,7 +326,13 @@ export function PlanScreen({
             role="status">{misestimateNote}</div>
           {active.analysis.source.engine === "mariadb" && !!active.capture?.duckdb?.tables.length && (
             <div className="notice duckdb-plan-notice" role="note">
-              This query reads DuckDB tables ({active.capture.duckdb.tables.slice(0, 3).join(", ")}{active.capture.duckdb.tables.length > 3 ? `, and ${active.capture.duckdb.tables.length - 3} more` : ""}). MariaDB's EXPLAIN shows its own row-by-row plan, not what DuckDB runs.{" "}
+              <span className="duckdb-plan-lead">
+              <Pill tone="info">DuckDB tables</Pill>
+              <span className="duckdb-plan-tables">{active.capture.duckdb.tables.slice(0, 3).join(", ")}{active.capture.duckdb.tables.length > 3 ? `, and ${active.capture.duckdb.tables.length - 3} more` : ""}</span>
+              <InfoPopover label="About DuckDB tables">
+                <p>This query reads DuckDB tables. MariaDB's EXPLAIN shows its own row-by-row plan, not what DuckDB runs.</p>
+              </InfoPopover>
+              </span>
               <ShowDuckdbPlan key={active.id} target={duckdbTarget} onOpenSql={onOpenSql} />
             </div>
           )}

@@ -1700,6 +1700,7 @@ details[open] > summary > .strip-text {
   padding: var(--space-3) var(--space-5);
   overflow-wrap: anywhere;
 }
+.duckdb-plan-lead { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; }
 .duckdb-plan-caption { border-bottom: 1px solid var(--line); font-size: var(--text-sm); padding-block: var(--space-2); }
 .duckdb-plan-caption p { margin: var(--space-1) 0 0; max-width: 70ch; }
 .duckdb-plan-action {

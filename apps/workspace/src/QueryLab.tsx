@@ -2801,8 +2801,8 @@ export const QueryLab = forwardRef<
           onOpenInstruments={onOpenInstruments ? () => onOpenInstruments("consumer:events_statements_history") : undefined} />}
         {rt.analysis.measured && rt.analysis.previous && onCompareCaptures && <ActionButton small data-action="compare-measurement"
           busy={openingPlan} busyLabel="Opening…" onClick={() => void compareMeasurement()}>Compare plans</ActionButton>}
-        <p>Measured: the statement ran {rt.analysis.capture.measurements.count} time(s).
-          {rt.analysis.capture.measurements.median_ms != null && ` Median: ${resultDuration(rt.analysis.capture.measurements.median_ms)}.`}</p>
+        <p>Measured: {rt.analysis.capture.measurements.count} {rt.analysis.capture.measurements.count === 1 ? "run" : "runs"}
+          {rt.analysis.capture.measurements.median_ms != null && ` · median ${resultDuration(rt.analysis.capture.measurements.median_ms)}`}</p>
         <ActionButton small busy={openingPlan} busyLabel="Opening…" onClick={() => void openAnalysis()}>Explore</ActionButton>
         <details className="sent-sql"><summary>SQL analyzed</summary><pre>{rt.analysis.capture.query}</pre></details>
       </>}
@@ -3233,7 +3233,9 @@ export const QueryLab = forwardRef<
                 >
                   <div className="execution-options plan-options" aria-label="Run analysis settings" role="group">
                     <span className="plan-options-label">Run analysis</span>
-                    <p className="hint">Executes the SELECT {repeat} time(s) in a read-only transaction; each run is limited to {timeout} s.</p>
+                    <p className="hint" title={`Executes the SELECT ${repeat} time(s) in a read-only transaction; each run is limited to ${timeout} s.`}>
+                      Read-only · {repeat} {repeat === 1 ? "run" : "runs"} · {timeout} s limit
+                    </p>
                     <label className="field inline-field">
                       Time limit per run
                       <NumberField

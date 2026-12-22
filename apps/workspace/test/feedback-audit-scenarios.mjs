@@ -89,7 +89,7 @@ export const SCENARIOS = [
     target: async (page) => waitVisible(page, ".settings-page .settings-update-status .update-check-button"),
   },
   {
-    name: "home-test-connection", label: "Test connection (form)", owner: "Connections.tsx", place: "home", away: "plans", connection: false,
+    name: "home-test-connection", label: "Test connection (form)", owner: "ConnectionsView.tsx", place: "home", away: "plans", connection: false,
     paths: ["/api/connection/test"],
     setup: async ({ page }) => {
       await goPlace(page, "home");
@@ -99,7 +99,7 @@ export const SCENARIOS = [
     target: byText("Test connection"),
   },
   {
-    name: "home-save-connection", label: "Save connection", owner: "Connections.tsx", place: "home", away: "plans", connection: false,
+    name: "home-save-connection", label: "Save connection", owner: "ConnectionsView.tsx", place: "home", away: "plans", connection: false,
     paths: ["/api/profiles/save"],
     setup: async ({ page }) => {
       await goPlace(page, "home");

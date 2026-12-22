@@ -94,8 +94,6 @@ export function AboutDialog({
           ["Databases", "MySQL and MariaDB"],
           ["License", "Apache-2.0"],
         ]} /></div>
-        {/* Privacy in one line: what the app contacts, and only when. It
-            replaces the top bar's former Local badge. */}
         <section className="about-section about-privacy" aria-label="Privacy">
           <span>Local-first</span>
           <InfoPopover label="About privacy"><p>myflames contacts only your database servers, official release pages when it checks for updates (at start and once a day while that setting is on, or when you ask), and news feeds when shown and turned on.</p></InfoPopover>

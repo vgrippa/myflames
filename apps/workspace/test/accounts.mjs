@@ -666,6 +666,11 @@ try {
   assert.deepEqual(probes.compact[0].privileges, ["INSERT", "UPDATE"]);
 
   await inspect();
+  assert.ok(
+    (await page.$$eval(".account-inspector .account-note", els => els.map(e => e.textContent)))
+      .some(t => t.includes("No privilege catalog; inherited grants and restrictions omitted. Empty means no direct grant read.")),
+    "fallback GrantMatrix without privilege_catalog shows no-catalog and omitted-grants note",
+  );
   await assertObjectHistory(page, "account");
   assert.equal(count("audit/object"), 1, "one local lookup on inspector open");
   assert.equal(await h.text(".accounts-view .summary-text"), "Accounts read · 2 users · 1 role", "the read result precedes the pluralized counts");
@@ -1021,7 +1026,23 @@ try {
   await click("Toggle read-only"); await h.refresh(); await inspect();
   assert.equal(await page.$eval('[data-privilege-action="create_user"]', e => e.getAttribute("aria-disabled")), "true");
   assert.equal(await page.$eval(".account-matrix input", e => e.getAttribute("aria-disabled")), "true");
+  await page.select('.account-inspector select[aria-label="Grant level"]', "database");
+  const readOnlyNotes = await page.$$eval(".view-inspector .account-note", els => els.map(e => e.textContent.trim()).filter(t => t.includes("read-only")));
+  assert.equal(readOnlyNotes.length, 1, "read-only note appears once in the inspector");
+  await page.select('.account-inspector select[aria-label="Grant level"]', "global");
   await click("Toggle read-only"); await h.refresh(); await inspect();
+  // Unverified privileges note appears at most once across actions and inspector tabs.
+  const prevLock = actions.lock_account, prevGrant = actions.grant;
+  actions.lock_account = unknown; actions.grant = unknown;
+  await click("Fresh privileges");
+  await page.waitForFunction(() => [...document.querySelectorAll(".view-inspector .account-note")].some(e => e.textContent.includes("Privileges unverified")));
+  assert.equal(await page.$$eval(".view-inspector .account-note", els => els.filter(e => e.textContent.includes("Privileges unverified")).length), 1);
+  actions.lock_account = allowed;
+  await click("Fresh privileges");
+  await page.waitForFunction(() => [...document.querySelectorAll(".account-inspector .account-note")].some(e => e.textContent.includes("Privileges unverified")));
+  assert.equal(await page.$$eval(".view-inspector .account-note", els => els.filter(e => e.textContent.includes("Privileges unverified")).length), 1);
+  actions.lock_account = prevLock; actions.grant = prevGrant;
+  await click("Fresh privileges");
 
   // MariaDB uses the same random-password control and once-only result.
   engine = "mariadb"; list.engine = engine; list.version = "11.4.13-MariaDB";
@@ -1429,6 +1450,8 @@ try {
   await page.waitForFunction(() => document.querySelector(".account-matrix") &&
     document.querySelector(".inspector-title")?.textContent.includes("reader"));
   const catalogOnlyNotes = await page.$$eval(".account-inspector .account-note", els => els.map(e => e.textContent));
+  assert.ok(catalogOnlyNotes.some(t => t.includes("Inherited grants and restrictions omitted; empty means no direct grant read.")),
+    "fallback GrantMatrix with catalog shows omitted-grants note without No privilege catalog");
   assert.equal(catalogOnlyNotes.some(t => /No privilege catalog/i.test(t)), false,
     "No privilege catalog is hidden when catalog is present");
   await backToAccounts();

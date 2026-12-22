@@ -122,7 +122,10 @@ try {
   nextCapture = { ...capture, duckdb: { ...metadata, tables: ['duck_lab.events', 'duck_lab.b', 'duck_lab.c', 'duck_lab.d'] } };
   await analyze();
   assert.match(await h.text('.duckdb-plan-notice'), /duck_lab.events, duck_lab.b, duck_lab.c, and 1 more/);
-  assert.match(await h.text('.duckdb-plan-notice'), /MariaDB's EXPLAIN shows its own row-by-row plan, not what DuckDB runs/);
+  assert.match(await h.text('.duckdb-plan-notice'), /DuckDB tables/);
+  await page.click('.duckdb-plan-notice button[aria-label="About DuckDB tables"]');
+  await page.waitForFunction(() => /MariaDB's EXPLAIN shows its own row-by-row plan, not what DuckDB runs/.test(document.body.textContent || ''));
+  await page.keyboard.press('Escape');
 
   preparation = { ...preparation, available: false, reason: 'Use an account with SUPER to show DuckDB\'s plan.', statement: null };
   await h.button("Show DuckDB's plan", '.duckdb-plan-notice ');
@@ -138,7 +141,7 @@ try {
   await page.keyboard.press('Escape');
   // A new privileges answer (a refresh after a GRANT) supersedes that refusal.
   await h.setPrivileges({ duckdb_profile: privilegeAnswer('allowed', 'SUPER') });
-  await page.waitForFunction(() => document.querySelector('.duckdb-plan-notice button')?.getAttribute('aria-disabled') === 'false');
+  await page.waitForFunction(() => document.querySelector('.duckdb-plan-notice button:not(.info-button)')?.getAttribute('aria-disabled') === 'false');
   assert.equal(calls('live/duckdb-profile/prepare').length, preparedCount, 'a privileges refresh prepares nothing by itself');
   // The same answer again, from a fresh report, also clears a new refusal.
   await h.button("Show DuckDB's plan", '.duckdb-plan-notice ');
@@ -147,14 +150,14 @@ try {
   await page.keyboard.press('Escape');
   await page.waitForSelector('.duckdb-plan-notice button[aria-disabled=true]');
   await h.setPrivileges({ duckdb_profile: privilegeAnswer('allowed', 'SUPER') });
-  await page.waitForFunction(() => document.querySelector('.duckdb-plan-notice button')?.getAttribute('aria-disabled') === 'false');
+  await page.waitForFunction(() => document.querySelector('.duckdb-plan-notice button:not(.info-button)')?.getAttribute('aria-disabled') === 'false');
   await h.setPrivileges({});
 
   // The previous popover mounted the real shared host. A new capture must
   // retain focus while preparing and open its first refusal after busy clears.
   await analyze();
   prepareDelay = 600;
-  const anchor = '.duckdb-plan-notice button';
+  const anchor = '.duckdb-plan-notice button:not(.info-button)';
   const beforeBusy = calls('live/duckdb-profile/prepare').length;
   await page.focus(anchor);
   await page.keyboard.press('Enter');

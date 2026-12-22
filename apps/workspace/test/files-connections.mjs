@@ -190,7 +190,7 @@ try {
   assert.equal(await page.$('.ssh-connection-main[aria-current="page"]'), null, 'no connection is selected on the first visit');
   await page.waitForSelector('.files-place-main .view-empty');
   assert.match(await page.$eval('.files-place-main .view-empty', (el) => el.textContent || ''),
-    /Choose an SSH connection to browse its files\./, 'the empty pane asks to choose an SSH connection');
+    /Choose an SSH connection/, 'the empty pane asks to choose an SSH connection');
 
   // ---- Selection: Tab reaches row 1, arrows move focus without connecting; click/Enter open -----
   assert.equal(await page.$eval(row(1), (el) => el.tabIndex), 0, 'first row gets tabIndex 0 when nothing is selected');
@@ -328,7 +328,7 @@ try {
   await sleep(300);
   assert.equal(remoteLists().length, remoteBeforeDelete, 'deleting the open connection never opens another one');
   await page.waitForSelector('.files-place-main .view-empty');
-  assert.match(await page.$eval('.files-place-main .view-empty', (el) => el.textContent || ''), /Choose an SSH connection to browse its files\./,
+  assert.match(await page.$eval('.files-place-main .view-empty', (el) => el.textContent || ''), /Choose an SSH connection/,
     'the main area asks for a connection after the delete');
   assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.dataset.rowKey), 'cc33',
     'focus moves to the nearest surviving row');
@@ -352,8 +352,8 @@ try {
   await page.click('#reload');
   await page.waitForSelector('.files-place-main .view-empty');
   assert.match(await page.$eval('.files-place-main .view-empty', (el) => el.textContent || ''),
-    /Save an SSH connection to move files between this computer and a server\./, 'the main area explains the place in one sentence');
-  assert.match(await page.$eval('.files-place-main .view-empty h3', (el) => el.textContent || ''), /No SSH connections/);
+    /Add an SSH connection/, 'the main area offers to add a connection');
+  assert.match(await page.$eval('.files-place-main .view-empty h3', (el) => el.textContent || ''), /Add an SSH connection/);
   assert.equal(await page.$('.ssh-connections-head .button'), null, 'no duplicate New in the list header while empty');
   assert.match(await page.$eval('.ssh-connections-empty', (el) => el.textContent || ''), /None saved yet\./);
   assert.equal(await page.$eval('.files-place-main', (el) => el.getAttribute('aria-label')), 'File transfer');
@@ -711,7 +711,7 @@ try {
   await sleep(300);
   assert.equal(remoteRequests().length, remoteBeforeClearedReload, 'reload without a remembered selection sends no /api/files/remote/* request');
   assert.equal(await page.$('.ssh-connection-main[aria-current="page"]'), null, 'nothing is selected without a remembered id');
-  assert.match(await page.$eval('.files-place-main .view-empty', (el) => el.textContent || ''), /Choose an SSH connection to browse its files\./);
+  assert.match(await page.$eval('.files-place-main .view-empty', (el) => el.textContent || ''), /Choose an SSH connection/);
 
   // A remembered id that no longer exists never falls back to another server.
   await page.evaluate(() => localStorage.setItem('myflames.files.selected', 'gone-id'));
@@ -722,7 +722,7 @@ try {
   assert.equal(remoteRequests().length, remoteBeforeMissingReload, 'missing remembered selection sends no /api/files/remote/* request');
   assert.equal(await page.$('.ssh-connection-main[aria-current="page"]'), null, 'missing remembered selection selects nothing');
   assert.match(await page.$eval('.files-place-main .view-empty', (el) => el.textContent || ''),
-    /The SSH connection that was open was deleted\. Choose a connection\./, 'missing remembered selection keeps the deleted-connection message');
+    /The SSH connection that was open was deleted\./, 'missing remembered selection keeps the deleted-connection message');
   assert.equal(await page.evaluate(() => localStorage.getItem('myflames.files.selected') || ''), '', 'missing remembered selection is cleared');
 
   // Row menu Open opens the connection, and an existing remembered selection reopens on reload.
@@ -750,7 +750,7 @@ try {
   assert.equal(remoteRequests().length, remoteBeforeOpenDelete, 'deleting the open connection opens no other');
   await page.waitForSelector('.files-place-main .view-empty');
   assert.match(await page.$eval('.files-place-main .view-empty', (el) => el.textContent || ''),
-    /Choose an SSH connection to browse its files\./);
+    /Choose an SSH connection/);
   route('/api/ssh/connections/list', okList);
   await reloadList();
 

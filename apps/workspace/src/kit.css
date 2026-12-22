@@ -803,7 +803,7 @@
 }
 /* Selected objects use the full available width, including on a phone.
    The retained list remains mounted to keep its sort, filters and scroll. */
-.view-main[hidden], .toolbar-controls[hidden] { display: none; }
+.view-main[hidden], .toolbar-controls[hidden], .view-inspector[hidden] { display: none; }
 .view-inspector.is-detail {
   position: static;
   flex: 1 1 auto;

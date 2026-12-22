@@ -15,7 +15,7 @@ import { connectionKey, connectionLabel, endpointKey, useConnectionReads, type B
 import { ConnectionTypeBand, TYPE_LABEL, useWritePolicy } from "./Connections";
 import { bytes, SchemaPicker, useSchemaCatalog } from "./PerfShared";
 import {
-  ActionButton, ActionStatus, useAction, useSince, writeFailure, Checkbox, ConfirmSheet, DataTable, Fields, FormGrid, FormRow, InspectorSection,
+  ActionButton, ActionStatus, useAction, useSince, writeFailure, Checkbox, ConfirmSheet, DataTable, FactStrip, Fields, FormGrid, FormRow, InspectorSection,
   NumberField, PrerequisiteGate, Segmented, Select, StatusPill, SummaryLine,
   ToolbarButton, ViewLayout, ViewStatus,
   type Column, type InspectorContent, type Selection, type Tone,
@@ -463,9 +463,6 @@ export function MaintenanceView({ connection, disabled, onBack, selection, secti
     physical_backup_requires_local_files: rawOffered?.physical_backup_requires_local_files === true,
   } } : null;
   const targetReport = memory.targets?.key === key ? memory.targets.report : null;
-  /** A target the installed MySQL Shell cannot check (shell.ok false). */
-  const shellBlocked = (t: UpgradeTarget) => !!t.shell && !t.shell.ok;
-  const shellNeeds = (t: UpgradeTarget) => t.shell?.needs ? `needs MySQL Shell ${t.shell.needs} or newer` : "needs a newer MySQL Shell";
   // The newest release can need a newer MySQL Shell than the installed one:
   // suggest the newest target the installed Shell can actually check.
   const suggestedTarget = targetReport
@@ -1014,8 +1011,8 @@ export function MaintenanceView({ connection, disabled, onBack, selection, secti
   const upgradeNotes = section === "upgrade" && upgrade ? upgrade.limitations : undefined;
   return <>
     <ViewLayout id="maintenance" title="Maintenance" className="ops-view" onBack={onBack} controls={controls} onRefresh={section === "tools" ? () => { void loadTools(); } : undefined} refreshLabel="Detect again" refreshDisabled={disabled || busy || !!reads.loading} loading={!!reads.loading} inspector={inspector} otherConnection={other}
-      inspectorEmpty={<p>Select a tool, a finding or a check to see its details here.</p>}
-      info={<><p>Detect the MySQL and MariaDB tools on this computer, check an upgrade, or dump, restore or clone the connection in use.</p><p>The upgrade check and every preflight only read. A dump, restore or clone starts only after you review its exact commands and confirm (restore and clone also ask you to type the target), and it is recorded in the Audit log.</p></>}
+      inspectorEmpty={<p>Select a tool, finding or check.</p>}
+      info={<><p>Detect the MySQL and MariaDB tools on this computer, check an upgrade, or dump, restore or clone the connection in use.</p><p>The upgrade check and every preflight only read (an upgrade check does not guarantee an upgrade is safe). A dump, restore or clone checks first, then starts only after you review its exact commands and confirm (restore and clone also ask you to type the target), and it is recorded in the Audit log.</p></>}
       status={<><ViewStatus loading={readKind === "tools" && tools && !checkingUpdates ? reads.loading : ""} error={statusError} errorCode={failure?.key === key || readKind === "preflight" ? "" : reads.errorCode}
         onStop={reads.loading ? reads.stop : undefined} onRetry={reads.error && readKind !== "preflight" && failure?.key !== key ? retryRead : undefined} doneAt={reads.doneAt}>{failure?.key === key && failure.poll && <button className="text-button" type="button" onClick={() => { setFailure(null); setPollRetry((n) => n + 1); }}>Retry status</button>}</ViewStatus>
         {startLeft && busy && sheet && <section className="ops-job" aria-label={`${SECTION_LABEL[sheet.report.operation]} start on ${sheet.label}`}>
@@ -1053,7 +1050,7 @@ export function MaintenanceView({ connection, disabled, onBack, selection, secti
           <UpgradeTargetNotes report={targetReport} chosen={chosenTarget} loading={targetsLoading} error={targetsError?.key === key ? targetsError.text : ""} />
           <Checkbox checked={!preferShell} onChange={(v) => setPreferShell(!v)}>Partial check without MySQL Shell (native subset)</Checkbox>
         </>)}
-        <div className="ops-actions"><ReadAction busy={checking} busyLabel="Checking…" gate={privilegeResult()} write={false} className="primary" disabled={formDisabled || detecting || !VERSION.test(version)} blocked={missingPrivileges.upgrade_check} onClick={() => { void runUpgrade(); }}>Check upgrade</ReadAction>{readStatus("upgrade")}<span className="hint">Only reads. Never says an upgrade is safe.</span></div>
+        <div className="ops-actions"><ReadAction busy={checking} busyLabel="Checking…" gate={privilegeResult()} write={false} className="primary" disabled={formDisabled || detecting || !VERSION.test(version)} blocked={missingPrivileges.upgrade_check} onClick={() => { void runUpgrade(); }}>Check upgrade</ReadAction>{readStatus("upgrade")}<span className="hint">Read-only</span></div>
         {upgrade && <>
           {upgrade.method === "mariadb_upgrade_guidance" ? <div className="ops-result">{upgrade.limitations.map((line, i) => <p key={i}>{line}</p>)}</div> : <DataTable id="maintenance.upgrade" label="Upgrade findings" columns={findingColumns} rows={findings} rowKey={(r) => `finding:${r.row}`} selection={selection} defaultSort={{ key: "result", dir: "desc" }} />}
           {upgrade.manual_checks.length > 0 && <details className="ops-details"><summary>Manual checks ({upgrade.manual_checks.length.toLocaleString()})</summary><pre className="ops-pre">{JSON.stringify(upgrade.manual_checks, null, 2)}</pre></details>}
@@ -1092,7 +1089,7 @@ export function MaintenanceView({ connection, disabled, onBack, selection, secti
                   : schemaTables.error ? `Could not read the tables of ${oneSchema}: ${schemaTables.error}`
                     : schemaTables.loading && !schemaTables.tables.length ? `Reading the tables of ${oneSchema}…`
                       : tables.length ? `${tables.length.toLocaleString()} of ${schemaTables.truncated ? `${schemaTables.tables.length.toLocaleString()}+` : schemaTables.tables.length.toLocaleString()} tables.`
-                        : `Every table of ${oneSchema}; choose tables to dump only those.`}
+                        : "All tables by default"}
               </p>
               {(missingTables.length ? missingTables : !schemaTables.truncated && !schemaTables.loading && !schemaTables.error ? unknownTables : []).map(name =>
                 <button key={name} type="button" className="text-button" onClick={() => removeTables([name])}>Remove {name} from the selection</button>)}
@@ -1107,7 +1104,7 @@ export function MaintenanceView({ connection, disabled, onBack, selection, secti
               <Select id="ops-dump-tool" label="Tool" value={sqlDump ? "sql" : "auto"} options={dumpToolOptions} onChange={(v) => setSqlDump(v === "sql")} />
             )}
           </FormRow>
-          {tools.server.flavor === "villagesql" && <p className="hint">MySQL Shell cannot dump VillageSQL custom data types (for example vsql_vector.SVECTOR); use mysqldump.</p>}
+          {tools.server.flavor === "villagesql" && <p className="hint">MySQL Shell cannot dump VillageSQL custom types; use mysqldump.</p>}
           <div className={`ops-folder-check${folderFailure ? " ops-invalid" : ""}`} role="group" aria-label="Output folder" aria-invalid={!!folderFailure || undefined}><DumpFolderField key={`dump:${key}`} value={directory} stem={dumpStem} onChange={changeDirectory} onPicking={picking => { directoryEdit.current++; setDirectoryPicking(picking); }} disabled={formDisabled} />{directoryError && <p className="form-error" role="alert">{directoryError}</p>}{folderFailure && <p className="form-error">{folderFailure.reason}</p>}</div>
         </FormGrid>
         <details className="ops-dump-options"><summary>Options{dumpToolName ? ` for ${dumpToolName}` : ""}{dumpCapabilities && <span className="hint">{optionsSummary(dumpCapabilities, dumpOptions, dumpToolName === "mysqlsh" ? threads : undefined) || "Tool defaults"}</span>}</summary>
@@ -1118,7 +1115,7 @@ export function MaintenanceView({ connection, disabled, onBack, selection, secti
       {section === "restore" && tools && form(<>
         <div className="ops-target"><span>Restores into</span><strong>{connectionLabel(connection)}</strong></div>
         <FolderField key={`restore:${key}`} label="Dump folder" value={restoreDirectory} onChange={setRestoreDirectory} disabled={formDisabled}
-          hint={folderInfo?.error ? folderInfo.error : "A completed myflames dump with its checksummed manifest."} />
+          hint={folderInfo?.error ? folderInfo.error : "myflames dump folder"} />
         <details><summary>Options</summary>
           {remapDenied ? (
             <label className="ops-field"><span>Default database</span>
@@ -1127,7 +1124,7 @@ export function MaintenanceView({ connection, disabled, onBack, selection, secti
             </label>
           ) : catalog.error ? (
             <FormField label="Default database" value={restoreSchema} onChange={setRestoreSchema} placeholder="As in the dump"
-              hint={`Could not list databases (${catalog.error}). Type a name, or leave it empty. SQL dumps can name other databases; this does not confine the restore.`} />
+              hint={`Could not list databases (${catalog.error}); SQL dumps can name other databases.`} />
           ) : <>
             <label className="ops-field"><span>Default database</span>
               <Select label="Default database" value={restoreNew ? NEW_DATABASE : restoreSchema}
@@ -1147,28 +1144,28 @@ export function MaintenanceView({ connection, disabled, onBack, selection, secti
         </details>
       </>)}
       {section === "clone" && tools && (!tools.offered.clone ? <PrerequisiteGate>{tools.server.engine === "mariadb" ? "MariaDB has no clone plugin: copy a server with mariadb-backup on its host instead." : "Clone is not offered for this server version."}</PrerequisiteGate> : form(<>
-        <div className="ops-target"><span>Recipient (the connection in use)</span><strong>{connectionLabel(connection)}</strong></div>
+        <div className="ops-target"><span>Recipient (this connection)</span><strong>{connectionLabel(connection)}</strong></div>
         {(savedDonors.length > 0 || donorGone) && <label className="ops-field"><span>Fill from saved connection</span>
           <Select label="Fill from saved connection" value={filledFrom?.id || ""} onChange={fillDonor}
             options={[["", "Choose a connection"], ...savedDonors.map((p): [string, string] => [p.id, `${p.name} · ${p.host}:${p.port}`]),
               ...(donorGone && filledFrom ? [[filledFrom.id, deletedConnectionLabel(filledFrom.id)] as [string, string]] : [])]} />
           <span className="hint" aria-live="polite">{filledFrom
             ? donorGone
-              ? `Filled from ${filledFrom.name}, which was deleted; the copied fields stay. Enter the password.`
-              : `Filled from ${filledFrom.name}${filledFrom.raised ? "; TLS set to Required, which clone needs" : ""}. Enter the password.`
-            : "Fills host, port, user and TLS, never a password."}</span>
+              ? `Filled from ${filledFrom.name} (deleted); enter password.`
+              : `Filled from ${filledFrom.name}${filledFrom.raised ? " (TLS set to Required)" : ""}; enter password.`
+            : "Copies host, port, user, TLS."}</span>
         </label>}
         <FormField label="Donor host" value={donor.host} onChange={(v) => setDonor({ ...donor, host: v })} />
         <label className="ops-field"><span>Donor port</span><NumberField min={1} max={65535} value={donor.port} onChange={(v) => setDonor({ ...donor, port: +v })} /></label>
         <FormField label="Donor user" value={donor.user} onChange={(v) => setDonor({ ...donor, user: v })} />
-        <FormField label="Donor password" type="password" value={donor.password || ""} onChange={(v) => setDonor({ ...donor, password: v })} hint="Kept in this page only, never saved." />
-        <FormField label="Donor address as the recipient reaches it" value={donorAddress} onChange={setDonorAddress} placeholder="host:port" hint="Only when it differs from the host and port above." />
+        <FormField label="Donor password" type="password" value={donor.password || ""} onChange={(v) => setDonor({ ...donor, password: v })} hint="Page only, not saved" />
+        <FormField label="Donor address as the recipient reaches it" value={donorAddress} onChange={setDonorAddress} placeholder="host:port" hint="If different" />
         <label className="ops-field"><span>Mode</span><Select label="Mode" value={cloneMode} options={[["in_place", "Replace the recipient's data"], ["directory", "Into a new data directory"]]} onChange={(v) => setCloneMode(v === "directory" ? "directory" : "in_place")} /></label>
-        {cloneMode === "directory" ? <FormField wide label="Data directory" value={dataDirectory} onChange={setDataDirectory} placeholder="/var/lib/mysql-clone" hint="Absolute path on the recipient host. It must not exist and must be outside its data directory." /> : <p className="ops-warning">Replacing the recipient's data drops all its user data and restarts the server. This cannot be undone.</p>}
+        {cloneMode === "directory" ? <FormField wide label="Data directory" value={dataDirectory} onChange={setDataDirectory} placeholder="/var/lib/mysql-clone" hint="New absolute path outside datadir" /> : <p className="ops-warning">Replacing the recipient's data drops all its user data and restarts the server. This cannot be undone.</p>}
         <details><summary>Donor TLS</summary><label className="ops-field"><span>TLS mode</span><Select label="TLS mode" value={donor.ssl_mode || "REQUIRED"} options={[["REQUIRED", "Required"], ["VERIFY_CA", "Verify CA"], ["VERIFY_IDENTITY", "Verify identity"]]} onChange={(v) => setDonor({ ...donor, ssl_mode: v })} /></label><FormField label="CA file" value={donor.ssl_ca || ""} onChange={(v) => setDonor({ ...donor, ssl_ca: v })} /></details>
       </>))}
       </div>
-      {operation && tools && (operation !== "clone" || tools.offered.clone) && <div className="ops-actions"><ReadAction busy={preparing} busyLabel="Checking…" action={operation === "clone" ? "clone_recipient" : operation === "restore" ? "restore" : undefined} gate={operationGate} className="primary" disabled={formDisabled || detecting || !canPrepare} blocked={blocked || privilegeBlock} onClick={() => { void prepare(); }}>{`Start ${operation}…`}</ReadAction>{readStatus("preflight")}{activeJob ? <JobSummary job={activeJob.report} onShow={() => { onSection(activeJob.report.operation); setFocusJob(activeJob.report.id || ""); }} /> : operation === "dump" && noDumpTool ? <span className="hint">{noToolSentence("dump")}</span> : operation === "restore" && noLoadTool ? <span className="hint">{noToolSentence("load")}</span> : !blocked && !privilegeBlock && <span className="hint">Checks first (reads only), then shows the exact commands for you to confirm.</span>}</div>}
+      {operation && tools && (operation !== "clone" || tools.offered.clone) && <div className="ops-actions"><ReadAction busy={preparing} busyLabel="Checking…" action={operation === "clone" ? "clone_recipient" : operation === "restore" ? "restore" : undefined} gate={operationGate} className="primary" disabled={formDisabled || detecting || !canPrepare} blocked={blocked || privilegeBlock} onClick={() => { void prepare(); }}>{`Start ${operation}…`}</ReadAction>{readStatus("preflight")}{activeJob && <JobSummary job={activeJob.report} onShow={() => { onSection(activeJob.report.operation); setFocusJob(activeJob.report.id || ""); }} />}</div>}
       {notice && <p className="ops-note" role="status">{notice}</p>}
       <section ref={resultRef} className={`ops-preflight-result${preflightError || failedChecks.length ? " has-result" : ""}`} role="alert" tabIndex={-1}>
         {preflightError && <><p>Start {operation} is blocked: {preflightError} Fix the fields, then click Start {operation}… again.</p><button type="button" className="text-button" onClick={() => focusFix({ check: "input", status: "failed", reason: preflightError })}>Review fields</button></>}
@@ -1246,11 +1243,14 @@ export function MaintenanceView({ connection, disabled, onBack, selection, secti
 }
 
 const INSTALL_HINT: Record<string, string> = { high: "", medium: " (likely)", low: " (uncertain)" };
+/** A target the installed MySQL Shell cannot check (shell.ok false). */
+const shellBlocked = (t: UpgradeTarget) => !!t.shell && !t.shell.ok;
+const shellNeeds = (t: UpgradeTarget) => t.shell?.needs ? `needs MySQL Shell ${t.shell.needs} or newer` : "needs a newer MySQL Shell";
 
 /** Where the target list came from, how the server was installed and what that means for the upgrade. */
 function UpgradeTargetNotes({ report, chosen, loading, error }: { report: UpgradeTargets | null; chosen?: UpgradeTarget; loading: boolean; error: string }) {
-  if (loading && !report) return <p className="hint ops-targets" role="status">Reading the releases this server can upgrade to…</p>;
-  if (!report) return error ? <p className="hint ops-targets">Could not list target versions ({error}). Choose Other version… to type one.</p> : null;
+  if (loading && !report) return <p className="hint ops-targets" role="status">Reading releases…</p>;
+  if (!report) return error ? <p className="hint ops-targets">Could not list target versions ({error}); choose Other version… to type one.</p> : null;
   const { install, source, guidance } = report;
   // Only a Percona line name (ps-84-lts) fills the placeholder; a function replacer keeps "$" literal.
   const repository = chosen?.repository && /^ps-[0-9a-z]{2}(?:-lts|-innovation)?$/.test(chosen.repository) ? chosen.repository : "";
@@ -1259,28 +1259,32 @@ function UpgradeTargetNotes({ report, chosen, loading, error }: { report: Upgrad
   const read = source.checked_at ? ` · read ${source.checked_at.slice(11, 16)} UTC` : "";
   const releaseNotes = upgradeLinkUrl(chosen?.url);
   const guide = upgradeLinkUrl(guidance.url);
+  const facts: [string, ReactNode][] = [
+    ["Installed from", `${install.label}${INSTALL_HINT[install.confidence]}`],
+    ["Source", `${source.label}${source.kind !== "none" ? `${read} · ${report.targets.length.toLocaleString()} ${report.targets.length === 1 ? "release" : "releases"}` : ""}${source.error && source.kind !== "bundled" ? ` (partly read: ${source.error})` : ""}`],
+  ];
+  if (chosen) facts.push(["Target", <>
+    {chosen.version}{chosen.date ? ` (${chosen.date})` : ""} · {chosen.path_label}
+    {chosen.docker_only ? " · Docker image only" : ""}
+    {chosen.packages?.length ? ` · ${chosen.packages.join(", ")}` : ""}
+    {chosen.shell && !chosen.shell.ok ? ` · ${shellNeeds(chosen)}` : ""}
+    {releaseNotes && <> · <a href={releaseNotes} target="_blank" rel="noopener noreferrer">Release notes</a></>}
+  </>]);
+  const hasEvidence = install.evidence.length > 0 || install.container || report.not_direct.length > 0 || report.unclassified.length > 0 || (report.unavailable || []).length > 0;
+  const hasDetails = !!guidance.text || report.notes.length > 0 || hasEvidence;
   return <div className="ops-targets">
-    <p className="hint">
-      <strong>Installed from: {install.label}{INSTALL_HINT[install.confidence]}</strong>
-      {" · "}{source.label}{source.kind !== "none" && `${read} · ${report.targets.length.toLocaleString()} ${report.targets.length === 1 ? "release" : "releases"} offered`}
-      {source.error && source.kind !== "bundled" ? ` (partly read: ${source.error})` : ""}
-    </p>
-    {guidance.text && <p className="hint">{guidance.text}{guide && <> <a href={guide} target="_blank" rel="noopener noreferrer">{guide.includes("percona") ? "percona-release guide" : "Repository guide"}</a></>}</p>}
+    <FactStrip label="Upgrade target" facts={facts} />
     {command && <Commands text={command} label="Repository setup command" />}
-    {chosen && <p className="hint">
-      {chosen.version}{chosen.date ? ` (${chosen.date})` : ""}: {chosen.path_label}{chosen.docker_only ? " · Docker image only" : ""}{chosen.packages?.length ? ` · packages for ${chosen.packages.join(", ")}` : ""}
-      {chosen.shell && !chosen.shell.ok ? ` · needs MySQL Shell ${chosen.shell.needs || "newer than the server"} or newer for the full check` : ""}
-      {releaseNotes && <> · <a href={releaseNotes} target="_blank" rel="noopener noreferrer">Release notes</a></>}
-    </p>}
-    {report.notes.map((note, i) => <p key={i} className="hint">{note}</p>)}
-    {(install.evidence.length > 0 || report.not_direct.length > 0 || report.unclassified.length > 0 || (report.unavailable || []).length > 0) && <details className="ops-details">
+    {hasDetails && <details className="ops-details">
       <summary>How this was decided</summary>
-      <ul className="ops-evidence">
+      {guidance.text && <p className="hint">{guidance.text}{guide && <> <a href={guide} target="_blank" rel="noopener noreferrer">{guide.includes("percona") ? "percona-release guide" : "Repository guide"}</a></>}</p>}
+      {report.notes.map((note, i) => <p key={i} className="hint">{note}</p>)}
+      {hasEvidence && <ul className="ops-evidence">
         {install.evidence.map((e, i) => <li key={`e${i}`}>{e}</li>)}
         {install.container && <li>The host name looks like a container ID.</li>}
         {[...report.not_direct, ...report.unclassified].map((n) => <li key={`n${n.series}`}>{n.series} (newest {n.newest}): {n.reason}</li>)}
         {(report.unavailable || []).map((u) => <li key={`u${u.version}`}>{u.version}: {u.reason}</li>)}
-      </ul>
+      </ul>}
     </details>}
   </div>;
 }

@@ -258,7 +258,7 @@ export function HostView({
             </button>
           }
         >
-          The host's CPU, memory, disks and network over {interval} s. Reading opens the linked SSH connection.
+          Host CPU, memory, disks, and network ({interval} s via SSH).
         </EmptyState>
       )}
       {host && (
@@ -281,7 +281,6 @@ export function HostView({
             <MetricTile rowKey="tile:disk" label={worstDisk ? `Busiest disk (${worstDisk.partition || worstDisk.device})` : "Busiest disk"} value={pct(worstDisk?.util_pct ?? null, 0)} unit="%"
               tone={tone(worstDisk?.util_pct ?? null, 70, 95)} compare="Lower is better" attrs={{ "data-metric": "disk" }} />
           </TileGrid>
-          <p className="hint host-direction">Every tile says which way is better. Colors appear only past a rule of thumb; the checks below say why.</p>
           {diagnostics.length > 0 && (
             <GroupedList id="host-checks-h" title="Checks" className="host-checks">
               {[...diagnostics].sort((a, b) => rank(a.status) - rank(b.status)).map((x) => (
@@ -292,17 +291,17 @@ export function HostView({
           )}
           <section className="host-section" aria-labelledby="host-threads-h">
             <h3 id="host-threads-h">mysqld threads by kind</h3>
-            <p className="hint">CPU over the window. 100 is one full CPU. Lower is better.{host.mysqld?.threads_truncated ? " Only the first 4,096 threads were read." : ""}</p>
+            <p className="hint">CPU over the window; 100% is one full CPU (lower is better).{host.mysqld?.threads_truncated ? " Only the first 4,096 threads were read." : ""}</p>
             <ThreadTable report={host} />
           </section>
           <section className="host-section" aria-labelledby="host-disks-h">
             <h3 id="host-disks-h">Disks</h3>
-            <p className="hint">The disks that hold the data, redo log, binary log and temporary files. Busy and wait: lower is better. Free space: higher is better.</p>
+            <p className="hint">Database, redo, binary, and temporary files. Busy and wait: lower; free space: higher.</p>
             <DiskTable disks={host.disks} />
           </section>
           <section className="host-section" aria-labelledby="host-pressure-h">
             <h3 id="host-pressure-h">Pressure</h3>
-            <p className="hint">The share of the window in which tasks stalled for a resource (PSI). Lower is better; 0 means no stall.</p>
+            <p className="hint">Resource stall time (PSI); lower is better, 0 means no stall.</p>
             <Fields
               label="Pressure"
               rows={(["cpu", "memory", "io"] as const).map((k) => {
@@ -314,7 +313,7 @@ export function HostView({
           </section>
           <section className="host-section" aria-labelledby="host-network-h">
             <h3 id="host-network-h">Network</h3>
-            <p className="hint">Listen queue overflows and drops: lower is better, 0 is healthy. Retransmitted segments: lower is better.</p>
+            <p className="hint">Listen queue overflows, drops, and retransmitted segments (lower is better, 0 is healthy).</p>
             <Fields
               label="Network"
               rows={[
@@ -337,8 +336,7 @@ export function HostView({
           </Disclosure>
           {onOpenView && (
             <p className="hint">
-              To see where mysqld spends its time on this host,{" "}
-              <button type="button" className="text-button" data-action="open-recordings" onClick={() => onOpenView("recordings")}>open Recordings</button>.
+              <button type="button" className="text-button" data-action="open-recordings" onClick={() => onOpenView("recordings")}>Record CPU over time (eBPF)</button>
             </p>
           )}
         </>

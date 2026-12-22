@@ -1200,10 +1200,10 @@ export function HealthView({
       info={
         <>
           <p>
-            Two samples of SHOW GLOBAL STATUS a few seconds apart: diagnostics (is the buffer pool full or still
-            warming, does the redo log fit the write rate) and the key rates, each with a rule of thumb.
+            Two SHOW GLOBAL STATUS samples: diagnostics (buffer pool, redo rate) and key rates, each a rule of thumb.
+            Select a row or tile for its rule. Performance Schema is not needed.
           </p>
-          <p>Statuses are rules of thumb, not verdicts. Select a row or a tile for what it measures and its rule. Performance Schema is not needed.</p>
+          <p>With an open SSH session, Host adds the database host's own CPU, memory, disks and network. Lower pressure is better.</p>
         </>
       }
       controls={
@@ -1451,7 +1451,7 @@ export function HealthView({
               </button>
             }
           >
-            Samples SHOW GLOBAL STATUS twice, {interval} s apart. It only reads.
+            Two SHOW GLOBAL STATUS samples ({interval} s).
           </EmptyState>
         )}
         {report && s && (
@@ -1557,7 +1557,6 @@ export function HealthView({
                 id="health-host-h"
                 title="Host"
                 className="health-diagnostics health-host"
-                aside={<span className="health-diag-count">The database host's own CPU, memory, disks and network. Lower pressure is better.</span>}
               >
                 {hostDiagnostics.map((x) => (
                   <GroupedRow
@@ -1578,9 +1577,8 @@ export function HealthView({
             {hostNoSession && (
               <section className="health-host-note" data-host-state="no_session" aria-label="Host">
                 <p className="hint">
-                  Host: not read. {hostNoSession.reason || "The Remote management SSH session is not open, and Health never opens one."}{" "}
+                  Host: not read.{hostNoSession.reason ? ` ${hostNoSession.reason}` : ""}{" "}
                   <button type="button" className="text-button" data-action="open-host" onClick={() => onOpenView("host")}>Open Host</button>
-                  {" "}to read it with a click.
                 </p>
               </section>
             )}

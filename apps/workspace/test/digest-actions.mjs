@@ -597,7 +597,7 @@ try {
   assert.equal(await text(".main-nav button.active"), "Query editor", "the analysis stays in the Query editor");
   assert.equal(await activeTab(), "Top #4 · customers");
   assert.match(await text(".results-tabs [data-key=plan]"), /Analysis/);
-  assert.match(await text(".plan-pane"), /the statement ran 3 time/);
+  assert.match(await text(".plan-pane"), /Measured: 3 runs/);
   assert.equal(starts.length, 2);
   sent = starts[1];
   assert.equal(sent.mode, "analyze");

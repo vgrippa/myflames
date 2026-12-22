@@ -196,6 +196,7 @@ try {
   await page.waitForSelector('.home-launcher > .connections');
   connectionsLoad = 'pass'; releaseConnections();
   await page.waitForSelector('#connections-table');
+  await page.waitForFunction(() => document.activeElement?.id === 'connections-table');
   assert.equal(await page.$('.connections .inspector'), null, 'leaving Home cancels a pending Add request');
   for (const theme of ['light', 'dark']) for (const width of [1440, 720]) {
     await page.setViewport({ width, height: 900 });

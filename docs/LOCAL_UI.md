@@ -308,8 +308,7 @@ large-schema consent applies only to the same connection and scope.
 While it runs the top bar shows its progress and **Stop**
 (Escape also stops it) and each view waiting or reading shows a spinner in the
 list of views; a view whose own Refresh is already reading the same thing is
-joined, not read twice. Afterwards one line says "4 of 5 views refreshed; Locks
-failed"; it opens the list of views with each outcome and when it was refreshed.
+joined, not read twice. Afterwards one line says "4 of 5 refreshed · 1 failed" (naming the failed views in its tooltip); it opens the list of views with each outcome and when it was refreshed.
 A view that failed or was not reached keeps its previous report, gets a mark in
 the list of views, and shows the reason in one line above it, until a newer
 report replaces it (its own Refresh); the list keeps what the run did. A view
@@ -1366,12 +1365,10 @@ passwords are never saved in it),
 every news read; its hint says the headlines come from Planet MySQL and the
 MariaDB Foundation, read over HTTPS while Home is open), the **Audit log** (see
 [Audit log](#audit-log)), and **About myflames**, a window
-with the version, the license, one privacy line (myflames contacts only your
-database servers, official release pages when it checks for updates (at start
-and once a day while that setting is on, or when you ask),
-and news feeds when shown and turned on), and the credits (Brendan Gregg's
-FlameGraph and Tanel Poder's SQL Plan FlameGraphs). Close is its default button, and in a
-short window its text scrolls while Close stays in view. The
+with the version, the license and credits (Brendan Gregg's FlameGraph and
+Tanel Poder's SQL Plan FlameGraphs). The close button is at the top right.
+An (i) popover explains what myflames contacts: your database servers, official
+release pages for update checks, and news feeds when shown and turned on. The
 top bar names the place once (Server and Workload name the view in the view
 header, Plans names the plan in the plan header, and Replication, Cluster,
 Tuning, Query digest and Database diagram, one view each, name the place in their view header only) and has one sidebar

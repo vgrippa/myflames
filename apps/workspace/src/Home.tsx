@@ -99,7 +99,7 @@ export function Home({
           {saved === null && !error && <p className="empty-small" role="status">Loading investigations…</p>}
           {!plans.length && !recent.length && !queries.length && saved !== null && (
             <div className="home-start" aria-label="Get started">
-              <p>No recent work yet. Import a plan from the top bar, or start with the sample.</p>
+              <p>No recent work yet.</p>
               <div className="home-start-actions">
                 <button className="button sample-card" disabled={busy} onClick={onSample}>Explore sample plan</button>
               </div>
