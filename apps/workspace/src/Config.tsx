@@ -7,11 +7,12 @@ import { useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode 
 import { api, formatNumber, revokeReview, type ConfigCheck, type ConfigReport, type ConfigParameter, type Connection } from "./api";
 import { sqlLiteral } from "./sqlIdent";
 import { uptime } from "./Health";
-import { connectionKey, connectionLabel, useConnectionReads, type Bound } from "./binding";
+import { abortViewReads, connectionKey, connectionLabel, hasRevealedConfigSecrets, redactConfigReport, useConnectionReads, type Bound } from "./binding";
 import { useOpenRead } from "./viewOnScreen";
 import { PrivilegeConfirmLabel, privilegeResult, targetPrivilege, usePrivilege } from "./privileges";
 import { ConnectionTypeBand, useWritePolicy } from "./Connections";
 import { CopySql, bytes, engineLabel } from "./PerfShared";
+import { namedProductLabel } from "./serverIdentity";
 import { ObjectChanges, parameterUndo } from "./ObjectChanges";
 import {
   ActionStatus,
@@ -35,6 +36,7 @@ import {
   SummaryLine,
   ViewLayout,
   ViewStatus,
+  loadClip,
   useInspector,
   useSince,
   writeFailure,
@@ -43,6 +45,7 @@ import {
 } from "./kit";
 import "./config.css";
 import { ServerCompareHost } from "./ServerCompare";
+import { currentUiPreferences, openParameterPrivacySettings, subscribeUiPreferences, useUiPreferences } from "./uiPreferences";
 
 // ---- variables.py contract ----------------------------------------------------------
 
@@ -148,6 +151,102 @@ const MODES: Record<VariableMode, { label: string; hint: string; verb: string; c
   },
 };
 
+const SINGLE_MODE_FACT: Record<VariableMode, string> = {
+  global: "Applies now, until the server restarts",
+  persist: "Applies now and after restart",
+  persist_only: "Applies at the next restart; the running value stays",
+  session: "Applies to the Query editor tab’s session",
+  reset_persist: "Removes the value from mysqld-auto.cnf; the running value stays",
+};
+
+/** Short engine version for the single-variable sheet ("MySQL 8.4.11", "MariaDB 11.4.13"). */
+export function shortEngineLabel(report: { engine: string | null; server_version: string | null; server_product?: string | null; server_base?: string | null }): string {
+  const named = namedProductLabel(report.server_version, report.server_base, report.server_product);
+  if (named) return named;
+  const prefix = report.server_product || (report.engine === "mariadb" ? "MariaDB" : "MySQL");
+  const version = report.server_version?.match(/^\s*(\d+\.\d+\.\d+)/)?.[1] || report.server_version || "?";
+  return `${prefix} ${version}`;
+}
+
+/** Relative time since a variable snapshot ("read 4 s ago"); exact ISO goes in title. */
+export function relativeReadTime(iso: string, now = Date.now()): string {
+  const time = Date.parse(iso);
+  if (!Number.isFinite(time)) return iso;
+  const seconds = Math.max(0, Math.floor((now - time) / 1000));
+  if (seconds < 1) return "read just now";
+  if (seconds < 60) return `read ${seconds} s ago`;
+  if (seconds < 3600) return `read ${Math.floor(seconds / 60)} min ago`;
+  if (seconds < 86400) return `read ${Math.floor(seconds / 3600)} h ago`;
+  return `read ${Math.floor(seconds / 86400)} d ago`;
+}
+
+function RelativeReadTime({ iso }: { iso: string }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [iso]);
+  return <time dateTime={iso} title={iso}>{relativeReadTime(iso, now)}</time>;
+}
+
+function normalizeBool(v: string): string | null {
+  const u = v.trim().toUpperCase();
+  if (["1", "ON", "TRUE", "YES"].includes(u)) return "ON";
+  if (["0", "OFF", "FALSE", "NO"].includes(u)) return "OFF";
+  return null;
+}
+
+/** Whether two variable values represent the same server value for this type. */
+export function sameVariableValue(type: VariableInfo["type"], a: string | null | undefined, b: string | null | undefined): boolean {
+  if (a === undefined || b === undefined) return false;
+  if (a === null || b === null) return a === null && b === null;
+  if (type === "boolean") {
+    const ba = normalizeBool(a), bb = normalizeBool(b);
+    return ba !== null && bb !== null ? ba === bb : a.trim().toLowerCase() === b.trim().toLowerCase();
+  }
+  if (type === "bytes" || type === "integer") {
+    const ta = a.trim(), tb = b.trim();
+    if (ta === tb) return true;
+    if (/^[+-]?\d+$/.test(ta) && /^[+-]?\d+$/.test(tb)) return BigInt(ta) === BigInt(tb);
+    return false;
+  }
+  if (type === "double") {
+    const ta = a.trim(), tb = b.trim();
+    if (ta === tb) return true;
+    if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(ta) && /^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(tb)) {
+      const na = Number(ta), nb = Number(tb);
+      return Number.isFinite(na) && Number.isFinite(nb) && na === nb;
+    }
+    return false;
+  }
+  if (type === "enum") return a.trim().toLowerCase() === b.trim().toLowerCase();
+  if (type === "set") {
+    const norm = (s: string) => [...new Set(s.split(",").map(x => x.trim().toLowerCase()).filter(Boolean))].sort().join(",");
+    return norm(a) === norm(b);
+  }
+  return a === b;
+}
+
+/** True when a ready write plan would leave every target scope at its current value. */
+export function isNoChangePlan(plan: VariablePlan | null): boolean {
+  if (!plan || plan.status !== "ready") return false;
+  if (plan.sensitive || plan.variable?.sensitive) return false;
+  if (plan.mode === "session" || plan.mode === "reset_persist") return false;
+  // DEFAULT (requested !== null, value === null) is an explicit reset request, not SQL NULL.
+  if (plan.requested !== null && plan.value === null) return false;
+  const type = plan.variable?.type ?? null;
+  const target = plan.requested === null ? null : plan.value;
+  const persistedState = plan.before.persisted_state;
+  const persistedPresent = persistedState ? persistedState.state === "present" : plan.before.persisted !== null;
+  const persistedBefore = persistedState ? persistedState.value : plan.before.persisted;
+  if (plan.mode === "global") return sameVariableValue(type, target, plan.before.global);
+  if (plan.mode === "persist_only") return persistedPresent && sameVariableValue(type, target, persistedBefore);
+  if (plan.mode === "persist") {
+    return sameVariableValue(type, target, plan.before.global) && persistedPresent && sameVariableValue(type, target, persistedBefore);
+  }
+  return false;
+}
+
 /** Hand off the server-generated SQL verbatim, with its statement terminator.
  * This action never calls the apply endpoint. The editor owns execution. */
 export function openSessionSql(plan: VariablePlan, onOpenSql?: (sql: string) => void): boolean {
@@ -182,9 +281,10 @@ export function formattedValue(type: VariableInfo["type"], value: string | null 
   return { text: value };
 }
 
-function valueSpan(type: VariableInfo["type"], value: string | null | undefined, name?: string) {
+function valueSpan(type: VariableInfo["type"], value: string | null | undefined, name?: string, sensitive?: boolean) {
   const f = formattedValue(type, value, name);
-  return <span title={f.raw}>{f.text}</span>;
+  const secretCopy = sensitive && value !== null && value !== undefined && value !== "[redacted]" ? "[redacted]" : undefined;
+  return <span data-secret-copy={secretCopy} title={sensitive ? "Current value" : f.raw}>{f.text}</span>;
 }
 
 /** A value as the server shows it; sizes also in KiB, MiB, GiB. */
@@ -234,23 +334,23 @@ const SENSITIVE_VALUE_HINT = "The current value is hidden. Type the complete new
 function rangeHint(info: VariableInfo) {
   if (info.sensitive) return SENSITIVE_VALUE_HINT;
   const fmt = (n: number | null) => (n === null ? "?" : info.type === "bytes" ? bytes(n) : n.toLocaleString());
-  const range = info.min !== null || info.max !== null ? ` from ${fmt(info.min)} to ${fmt(info.max)}` : "";
+  const range = info.min !== null || info.max !== null ? `${fmt(info.min)}–${fmt(info.max)}` : "";
   switch (info.type) {
     case "bytes":
-      return `Bytes${range}; K, M, G and T are converted. DEFAULT restores the server's default.`;
+      return range ? `${range} · K, M, G, T or DEFAULT` : "Bytes (K, M, G, T) or DEFAULT";
     case "integer":
-      return `A whole number${range}. DEFAULT restores the server's default.`;
+      return range ? `${range} · integer or DEFAULT` : "Integer or DEFAULT";
     case "double":
-      return `A number${range}.`;
+      return range ? `${range} · number` : "Number";
     case "set":
-      return info.values ? `A comma list of: ${info.values.join(", ")}.` : "A comma list.";
+      return info.values ? `Comma list: ${info.values.join(", ")}` : "Comma list";
     case "flagset":
-      return "A comma list of flag=on or flag=off; flags not named keep their value.";
+      return "Comma list of flag=on or flag=off";
     case "boolean":
     case "enum":
       return "";
     default:
-      return "The server checks the value.";
+      return "";
   }
 }
 
@@ -313,13 +413,14 @@ function SetValueField({ info, value, onChange, id, hintId, disabled, label }: {
 
 /** The value control for the variable's type. */
 function ValueField({ info, value, onChange, id, hintId, disabled, label }: { info: Pick<VariableInfo, "type" | "values">; value: string; onChange: (v: string) => void; id: string; hintId: string; disabled: boolean; label?: string }) {
+  const describedBy = hintId || undefined;
   if (info.type === "boolean")
-    return <button id={id} type="button" role="switch" aria-checked={value === "ON"} aria-label={label} aria-describedby={hintId}
+    return <button id={id} type="button" role="switch" aria-checked={value === "ON"} aria-label={label} aria-describedby={describedBy}
       className="config-switch" disabled={disabled} onClick={() => onChange(value === "ON" ? "OFF" : "ON")}>
       <span className="config-switch-track" aria-hidden="true"><span /></span><span>{value === "ON" ? "On" : "Off"}</span>
     </button>;
   if (info.type === "enum" && info.values?.length)
-    return <Select id={id} label={label} value={value} options={info.values.map((v) => [v, v] as [string, string])} onChange={onChange} disabled={disabled} describedBy={hintId} />;
+    return <Select id={id} label={label} value={value} options={info.values.map((v) => [v, v] as [string, string])} onChange={onChange} disabled={disabled} describedBy={describedBy} />;
   if (info.type === "set" && info.values?.length)
     return <SetValueField info={{ type: info.type, values: info.values }} value={value} onChange={onChange} id={id} hintId={hintId} disabled={disabled} label={label} />;
   return (
@@ -331,7 +432,7 @@ function ValueField({ info, value, onChange, id, hintId, disabled, label }: { in
       spellCheck={false}
       autoComplete="off"
       inputMode={info.type === "integer" || info.type === "double" || info.type === "bytes" ? "decimal" : undefined}
-      aria-describedby={hintId}
+      aria-describedby={describedBy}
       aria-label={label}
       onChange={(e) => onChange(e.target.value)}
     />
@@ -343,6 +444,17 @@ function privilegeText(p: NonNullable<VariablePlan["privileges"]>) {
   const allowed = p.checked === false && p.allowed !== true ? null : p.allowed;
   const state = allowed === true ? (p.via ? `your grants include ${p.via}` : "permission confirmed") : allowed === false ? "your grants do not seem to include it" : "permission could not be verified; the server decides";
   return `${p.need} (${state}).${p.note ? ` ${p.note}` : ""}`;
+}
+
+export function shortPrivilegeText(p: NonNullable<VariablePlan["privileges"]>): string {
+  if (p.need === "no privilege" && p.allowed === true) return "None needed";
+  const allowed = p.checked === false && p.allowed !== true ? null : p.allowed;
+  if (allowed === true) {
+    const granted = p.via && p.via !== "no privilege needed" ? p.via : p.need;
+    return `${granted} ✓`;
+  }
+  if (allowed === false) return `Missing ${p.need}`;
+  return `${p.need} (unverified)`;
 }
 
 /** The review token a plan's expect carries, when it carries one. */
@@ -498,6 +610,7 @@ function VariableSheet({
   // generic restricted-variable answer. Wait for this mode's exact hint.
   const gate = current && plan?.privileges ? targetPrivilege(generic, plan.privileges) : privilegeResult();
   const ready = !needsValue && !undoUnavailable && current && !!mode && plan?.status === "ready";
+  const noChange = ready && isNoChangePlan(plan);
   const stale = activeKey !== via.key;
   const refused = current && plan?.policy?.action === "refuse";
   const blocked = policy?.blocked || (via.connection.read_only ? "This connection is read-only." : "");
@@ -541,7 +654,7 @@ function VariableSheet({
       if (ready && plan && !info?.sensitive && !stale && !busy && openSessionSql(plan, onOpenSql)) releaseTokens();
       return;
     }
-    if (!ready || !plan || !mode || stale || refused || sending.current || blocked || gate.disabledReason) return;
+    if (!ready || noChange || !plan || !mode || stale || refused || sending.current || blocked || gate.disabledReason) return;
     sending.current = true;
     setBusy(true);
     const base = { name, mode, type: info?.type ?? null, result: null };
@@ -584,13 +697,26 @@ function VariableSheet({
   }
 
   const modes = info ? MODE_ORDER.filter((m) => modeAvailable(info, m) && (!request.exactMode || m === request.mode)) : [];
-  const confirmLabel = mode ? MODES[mode].confirm : "No change at runtime";
+  const confirmLabel = noChange ? "No change" : mode ? MODES[mode].confirm : "No change at runtime";
   let lock = "";
   if (undoReason) lock = undoReason;
   else if (stale) lock = "The connection in use changed after this sheet opened. Close it and open Review change again.";
   else if (mode === "session") lock = !onOpenSql ? "Query editor is unavailable. Copy the statement to your query tab." : "";
   else if (blocked) lock = blocked;
   else if (refused) lock = plan?.policy?.text || "This connection is read-only in myflames.";
+
+  const hasRereadNote = mode !== "session" && (!info || !!mode);
+  const policyNote = current && mode && mode !== "session" && plan?.policy && !refused ? plan.policy.text : "";
+  const privilegeNote = current && plan?.privileges ? privilegeText(plan.privileges) : "";
+  const hasSheetInfo = hasRereadNote || !!policyNote || !!privilegeNote;
+  const fullServer = info ? engineLabel(info) : "";
+  const shortServer = info ? shortEngineLabel(info) : "";
+  const baseHint = info ? rangeHint(info) : "";
+  const typedText = info?.type === "string" ? value : value.trim();
+  const sendsHint = info && current && !isNull && !info.sensitive && plan?.display && plan.value !== null && plan.value !== typedText
+    ? `Sends ${plan.display}.`
+    : "";
+  const fieldHint = [baseHint, sendsHint].filter(Boolean).join(" · ");
 
   // Keep the owner mounted while hidden: Close never cancels or repeats a send.
   if (left) return null;
@@ -600,21 +726,28 @@ function VariableSheet({
       band={<ConnectionTypeBand connection={via.connection} label={via.label} />}
       eyebrow={verb}
       title={mode === "reset_persist" ? `Remove ${name} from mysqld-auto.cnf?` : info && !mode && info.exists ? `Change ${name} at the next restart?` : `Change ${name}?`}
+      info={hasSheetInfo ? (
+        <>
+          {hasRereadNote && <p>Check the statement before you send it. Right before sending, myflames reads the variable again and stops if it changed.</p>}
+          {policyNote && <p>{policyNote}</p>}
+          {privilegeNote && <p>Permissions: {privilegeNote}</p>}
+        </>
+      ) : undefined}
+      infoLabel="About this change"
       description={
         mode === "session" ? "Open this statement in the current Query editor tab without running it." : info && !mode && info.exists
-          ? "This setting changes only when the server starts, so myflames has nothing to send."
-          : "Check the statement before you send it. Right before sending, myflames reads the variable again and stops if it changed."
+          ? "Changes only when the server starts; nothing to send."
+          : undefined
       }
       busy={busy}
       busyLabel="Applying…"
       progress="Waiting for the server to apply the change"
       onLeave={() => onLeave(since ?? Date.now())}
       leaveText="The change may still be running. Close does not stop it; its outcome shows in Parameters."
-      // Nothing to send (no mode): no privilege applies, so no gate on the label.
-      confirmLabel={mode && mode !== "session" ? <PrivilegeConfirmLabel gate={gate} showStatus={false}>{confirmLabel}</PrivilegeConfirmLabel> : confirmLabel}
-      cancelButton={mode !== "session" && (!info || !!mode)}
-      confirmTone={mode === "session" ? "primary" : tone}
-      confirmDisabled={!ready || stale || (mode === "session" ? !onOpenSql : refused || !!blocked)}
+      // Nothing to send (no mode or no change): no privilege applies, so no gate on the label.
+      confirmLabel={!noChange && mode && mode !== "session" ? <PrivilegeConfirmLabel gate={gate} showStatus={false}>{confirmLabel}</PrivilegeConfirmLabel> : confirmLabel}
+      cancelButton={mode !== "session" && (!info || !!mode)} confirmTone={mode === "session" ? "primary" : tone}
+      confirmDisabled={!ready || noChange || stale || (mode === "session" ? !onOpenSql : refused || !!blocked)}
       onCancel={cancel}
       onConfirm={() => void confirm()}
     >
@@ -633,8 +766,8 @@ function VariableSheet({
           <dl className="variable-facts">
             <div>
               <dt>Server</dt>
-              <dd>
-                {via.label} · {engineLabel(info)}
+              <dd title={fullServer !== shortServer ? fullServer : undefined}>
+                {shortServer}
               </dd>
             </div>
             {current && plan && (
@@ -652,11 +785,11 @@ function VariableSheet({
                     <dd>{persistedText(info.type, plan.before.persisted_state, plan.before.persisted)}</dd>
                   </div>
                 )}
-                <div><dt>Read at</dt><dd>{info.read_at ? <time dateTime={info.read_at}>{info.read_at}</time> : "not recorded"}</dd></div>
+                <div><dt>Read at</dt><dd>{info.read_at ? <RelativeReadTime iso={info.read_at} /> : "not recorded"}</dd></div>
               </>
             )}
           </dl>
-          {modes.length > 0 ? (
+          {modes.length > 1 ? (
             <fieldset className="variable-modes" disabled={busy}>
               <legend>When it applies</legend>
               {modes.map((m) => (
@@ -669,6 +802,8 @@ function VariableSheet({
                 </label>
               ))}
             </fieldset>
+          ) : modes.length === 1 ? (
+            <p className="variable-mode-fact">{SINGLE_MODE_FACT[modes[0]]}</p>
           ) : (
             info.exists && !request.exactMode && (
               <p className="variable-note" role="note">
@@ -688,20 +823,18 @@ function VariableSheet({
               source stays until the next restart.
             </p>
           )}
-          {info.engine === "mariadb" && modes.length > 0 && (
-            <p className="hint variable-note">MariaDB has no SET PERSIST: to keep a value after a restart, copy the option file line below.</p>
-          )}
           {info.exists && mode !== "reset_persist" && (
             <div className="variable-field">
               <label htmlFor={valueId}>New value</label>
-              <ValueField info={info} value={value} onChange={v => { setValue(v); setValueEntered(true); }} id={valueId} hintId={hintId} disabled={busy || isNull} />
+              <ValueField info={info} value={value} onChange={v => { setValue(v); setValueEntered(true); }} id={valueId} hintId={fieldHint ? hintId : ""} disabled={busy || isNull} />
               {info.nullable && (
                 <label><input type="checkbox" checked={isNull} disabled={busy} onChange={(e) => setIsNull(e.target.checked)} /> Set SQL NULL</label>
               )}
-              <span id={hintId} className="hint">
-                {rangeHint(info)}
-                {current && plan?.display && plan.display !== value ? ` Sends ${plan.display}.` : ""}
-              </span>
+              {fieldHint && (
+                <span id={hintId} className="hint">
+                  {fieldHint}
+                </span>
+              )}
             </div>
           )}
           {planning && (
@@ -714,23 +847,25 @@ function VariableSheet({
               {planError}
             </Notice>
           )}
-          {current && plan && !undoUnavailable && <PlanDetails plan={plan} onUseMode={(m) => setMode(m)} canUse={(m) => modes.includes(m)} />}
+          {current && plan && !undoUnavailable && <PlanDetails plan={plan} onUseMode={(m) => setMode(m)} canUse={(m) => modes.includes(m)} noChange={noChange} singleMode={modes.length === 1} />}
           {lock && (
             <p className="variable-problems" role="alert">
               {lock}
             </p>
           )}
-          {current && mode && mode !== "session" && plan?.policy && !refused && <p className="hint variable-policy">{plan.policy.text}</p>}
         </>
       )}
     </ConfirmSheet>
   );
 }
 
-function PlanDetails({ plan, onUseMode, canUse }: { plan: VariablePlan; onUseMode: (m: VariableMode) => void; canUse: (m: VariableMode) => boolean }) {
+function PlanDetails({ plan, onUseMode, canUse, noChange = false, singleMode = false }: { plan: VariablePlan; onUseMode: (m: VariableMode) => void; canUse: (m: VariableMode) => boolean; noChange?: boolean; singleMode?: boolean }) {
   const alt = plan.alternative;
   // Without a mode that can change it now, the sheet already says why; the alternative says what to do.
   const problems = plan.problems.filter((p) => !(alt && p.code === "mode_unavailable" && !canUse(plan.mode)));
+  const fullPriv = plan.privileges ? privilegeText(plan.privileges) : "Permission could not be verified. The server decides whether this change is allowed.";
+  const showEffect = !noChange && !!plan.effect && (!singleMode || plan.mode === "reset_persist");
+  const showUndo = !noChange && plan.mode !== "session" && plan.undo.length > 0;
   return (
     <div className="variable-plan">
       {problems.length > 0 && (
@@ -755,7 +890,7 @@ function PlanDetails({ plan, onUseMode, canUse }: { plan: VariablePlan; onUseMod
         <dl className="variable-facts variable-permissions">
           <div>
             <dt>Permissions</dt>
-            <dd>{plan.privileges ? privilegeText(plan.privileges) : "Permission could not be verified. The server decides whether this change is allowed."}</dd>
+            <dd title={fullPriv}>{plan.privileges ? shortPrivilegeText(plan.privileges) : "Unverified (server decides)"}</dd>
           </div>
         </dl>
       )}
@@ -765,22 +900,24 @@ function PlanDetails({ plan, onUseMode, canUse }: { plan: VariablePlan; onUseMod
           <pre className="variable-statement" tabIndex={0} aria-label="The exact statement">
             <code>{plan.statement};</code>
           </pre>
-          <dl className="variable-facts">
-            {plan.effect && (
-              <div>
-                <dt>Effect</dt>
-                <dd>{plan.mode === "session" ? "Run this statement in the Query editor to affect that tab’s session." : plan.effect.text}</dd>
-              </div>
-            )}
-            {plan.mode !== "session" && plan.undo.length > 0 && (
-              <div>
-                <dt>Undo</dt>
-                <dd>
-                  <code>{plan.undo.join(" ")}</code>
-                </dd>
-              </div>
-            )}
-          </dl>
+          {(showEffect || showUndo) && (
+            <dl className="variable-facts">
+              {showEffect && plan.effect && (
+                <div>
+                  <dt>Effect</dt>
+                  <dd>{plan.mode === "session" ? "Run this statement in the Query editor to affect that tab’s session." : plan.effect.text}</dd>
+                </div>
+              )}
+              {showUndo && (
+                <div>
+                  <dt>Undo</dt>
+                  <dd>
+                    <code>{plan.undo.join(" ")}</code>
+                  </dd>
+                </div>
+              )}
+            </dl>
+          )}
           {plan.caveats.length > 0 && (
             <ul className="variable-caveats">
               {plan.caveats.map((c) => (
@@ -788,8 +925,11 @@ function PlanDetails({ plan, onUseMode, canUse }: { plan: VariablePlan; onUseMod
               ))}
             </ul>
           )}
-          {plan.engine === "mariadb" && plan.config_line && plan.mode !== "session" && (
-            <CopySql sql={plan.config_line} label={`Option file line for ${plan.name}`} />
+          {!hasSetPersist(plan.engine, plan.server_version) && plan.config_line && plan.mode !== "session" && (
+            <div className="variable-option-file">
+              <span className="variable-label">Keep after restart: add to the option file</span>
+              <CopySql sql={plan.config_line} label={`Option file line for ${plan.name}`} />
+            </div>
           )}
         </>
       )}
@@ -1216,20 +1356,38 @@ function sourceText(p: ConfigParameter) {
   return [p.source_label || p.source || "Unknown", details].filter(Boolean).join(" · ");
 }
 
-/** The single recommendation for a parameter: the most severe finding, its
- * reason, the suggested change and one caveat line. */
+/** One short line for a parameter recommendation, derived from existing check fields. */
+export function recommendationSummary(check: Pick<ConfigCheck, "key" | "why" | "action">): string {
+  if (check.key === "redo") {
+    const holds = check.why.match(/holds about ([^;,.]+?)(?:\s+at that rate)/i)?.[1]?.trim();
+    const target = check.action?.text?.match(/\(([^)]+)\)/)?.[1]?.replace(/\s+total$/i, "").replace(/\.0(?=\s)/, "").trim();
+    if (holds && target) return `Holds ${holds} of redo; target 1 h → ${target}`;
+    if (holds) return `Holds ${holds} of redo; target 1 h`;
+  }
+  const obs = check.why.replace(/\s*Rule of thumb:[\s\S]*$/i, "").trim();
+  const first = obs.match(/^.*?[.!?](?=\s+[A-Z(]|$)/s)?.[0] || obs || check.action?.text?.trim().match(/^.*?[.!?](?=\s+[A-Z(]|$)/s)?.[0] || "";
+  return first.length > 160 ? `${first.slice(0, 159).trimEnd()}…` : first;
+}
+
+/** The single recommendation for a parameter: the most severe finding, one
+ * short line, the suggested changes and a closed-by-default Why disclosure. */
 function ParameterRecommendation({ name, flagged }: { name: string; flagged: ConfigCheck[] }) {
   const [check, ...others] = flagged;
   // Additive names metadata is absent from older config-1.0 payloads.
   const action: (NonNullable<ConfigCheck["action"]> & { names?: string[] }) | null = check.action;
+  const summary = recommendationSummary(check);
+  const hasDetails = Boolean((check.why && check.why !== summary) || action?.text || check.caveat);
   return <InspectorSection title="Recommendation">
     <div className="parameter-finding" data-check={check.key}>
       <p className="parameter-finding-head"><StatusPill tone={check.status} /><strong>{check.label}</strong></p>
-      <p>{check.why}</p>
-      {action?.text && <p>{action.text}</p>}
+      {summary && <p className="parameter-finding-summary">{summary}</p>}
       {action?.sql && <CopySql sql={action.sql} names={action.names} label={`Suggested statement for ${name}`} />}
       {action?.config && <CopySql sql={action.config} names={action.names} label={`Option file line for ${name}`} />}
-      {check.caveat && <p className="hint">{check.caveat}</p>}
+      {hasDetails && <Disclosure title="Why" className="parameter-finding-why">
+        {check.why && <p>{check.why}</p>}
+        {action?.text && <p>{action.text}</p>}
+        {check.caveat && <p className="hint">{check.caveat}</p>}
+      </Disclosure>}
       {others.length > 0 && <p className="hint">Also flagged: {others.map(c => c.label).join(", ")}.</p>}
     </div>
   </InspectorSection>;
@@ -1247,6 +1405,7 @@ function ConfigListView({ connection, disabled, onBack, selection, report: bound
   /** Versions > Parameter history for a parameter (the release catalog; reads no server). */
   onVersionHistory?: (name: string, engine: "mysql" | "mariadb" | null) => void;
 }) {
+  const hideSecrets = useUiPreferences().hide_secret_parameter_values;
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState("all");
   const [editing, setEditing] = useState(false);
@@ -1270,7 +1429,49 @@ function ConfigListView({ connection, disabled, onBack, selection, report: bound
   const loading = !!reads.loading;
   const report = bound?.report ?? null;
   const other = bound && bound.key !== reads.key ? bound.label : null;
-  const parameters = useMemo(() => report ? parametersOf(report) : [], [report]);
+  const [privacyEpoch, setPrivacyEpoch] = useState(0);
+  const lastHideSecrets = useRef(hideSecrets);
+  const boundRef = useRef(bound);
+  boundRef.current = bound;
+  const onReportRef = useRef(onReport);
+  onReportRef.current = onReport;
+  useEffect(() => {
+    const onPrivacy = (hide: boolean) => {
+      if (lastHideSecrets.current !== hide) {
+        lastHideSecrets.current = hide;
+        reads.stop();
+        abortViewReads("config");
+        setPrivacyEpoch(n => n + 1);
+      }
+      if (hide) {
+        const cur = boundRef.current;
+        if (cur && hasRevealedConfigSecrets(cur.report)) {
+          onReportRef.current({ ...cur, report: redactConfigReport(cur.report) });
+        }
+        setBatch(old => old ? {
+          ...old,
+          rows: old.rows.map(r => r.parameter.sensitive
+            ? { ...r, parameter: { ...r.parameter, value: r.parameter.value === null ? null : "[redacted]", default: r.parameter.default === null ? null : "[redacted]" } }
+            : r),
+        } : old);
+      }
+    };
+    onPrivacy(currentUiPreferences().hide_secret_parameter_values);
+    return subscribeUiPreferences(next => onPrivacy(next.hide_secret_parameter_values));
+  }, [reads.stop]);
+  useEffect(() => {
+    if (hideSecrets && bound && hasRevealedConfigSecrets(bound.report)) {
+      onReport({ ...bound, report: redactConfigReport(bound.report) });
+    }
+  }, [hideSecrets, bound, onReport]);
+  useEffect(() => {
+    if (!hideSecrets) void loadClip();
+  }, [hideSecrets]);
+  // Hide cached values immediately, including a late reply from a previous choice.
+  const parameters = useMemo(() => report ? parametersOf(report).map(p =>
+    hideSecrets && p.sensitive
+      ? { ...p, value: p.value === null ? null : "[redacted]", default: p.default === null ? null : "[redacted]" }
+      : p) : [], [report, hideSecrets]);
   const checkMap = useMemo(() => new Map(report?.checks.map(c => [c.key, c]) || []), [report]);
   const recommendation = (p: ConfigParameter) => p.checks.map(k => checkMap.get(k)).find(c => c?.status === "problem") || p.checks.map(k => checkMap.get(k)).find(c => c?.status === "watch");
   const actionsOff = disabled || loading || !!other || !!change || !!batch;
@@ -1279,9 +1480,22 @@ function ConfigListView({ connection, disabled, onBack, selection, report: bound
 
   async function load(force = false) {
     if (disabled) return;
-    await reads.run("config", "Reading parameters…", (c, signal) => api<ConfigReport>("live/config", { connection: c }, signal), onReport, { force });
+    const startedHide = currentUiPreferences().hide_secret_parameter_values;
+    await reads.run(
+      `config:${startedHide}`,
+      "Reading parameters…",
+      (c, signal) => api<ConfigReport>("live/config", { connection: c }, signal),
+      (next) => {
+        const hideNow = currentUiPreferences().hide_secret_parameter_values;
+        if (hideNow !== startedHide || (hideNow && hasRevealedConfigSecrets(next.report))) return;
+        onReport(next);
+      },
+      { force },
+    );
   }
-  useOpenRead({ key: reads.key, reportKey: bound?.key, ready: !disabled, busy: loading || reads.running(), read: () => { void load(); } });
+  useOpenRead({ key: `${reads.key}:${hideSecrets}:${privacyEpoch}`,
+    reportKey: bound && !!bound.report.secrets_shown === !hideSecrets ? `${bound.key}:${hideSecrets}:${privacyEpoch}` : null,
+    ready: !disabled, busy: loading || reads.running(), read: () => { void load(true); } });
   useEffect(() => {
     setDrafts({}); setEditing(false); setPreview(false); setFilter("all"); setFocusName("");
     setNote(null); setBatchResults([]);
@@ -1363,12 +1577,13 @@ function ConfigListView({ connection, disabled, onBack, selection, report: bound
       const reason = unmodifiable(p, report?.engine || null);
       if (!editing || reason) {
         const f = formattedValue(p.type, p.value, p.name);
-        return <span title={reason || (p.truncated ? "Value truncated" : f.raw || f.text)}>{f.text}{p.truncated ? "…" : ""}</span>;
+        const secretCopy = p.sensitive && p.value !== null && p.value !== "[redacted]" ? "[redacted]" : undefined;
+        return <span data-secret-copy={secretCopy} title={p.sensitive ? "Current value" : reason || (p.truncated ? "Value truncated" : f.raw || f.text)}>{f.text}{p.truncated ? "…" : ""}</span>;
       }
       const id = `parameter-value-${p.name}`;
       return <span className={`parameter-cell-editor${p.sensitive ? " parameter-cell-editor-sensitive" : ""}`} onKeyDown={e => e.stopPropagation()} onClick={e => e.stopPropagation()}>
         {staged && drafts[p.name] === "DEFAULT" ? <code>DEFAULT</code> : <ValueField info={p} label={p.name} value={staged ? drafts[p.name] : draftValue(p)} onChange={v => stage(p, v)} id={id} hintId={`${id}-hint`} disabled={editOff} />}
-        {staged && <><span className="hint parameter-current" title={`Current value: ${valueText(p.type, p.value)}`}>{valueText(p.type, p.value)}</span><button type="button" className="text-button" aria-label={`Discard ${p.name}`} onClick={() => discard(p.name)}>Discard</button></>}
+        {staged && <><span className="hint parameter-current" data-secret-copy={p.sensitive && p.value !== null && p.value !== "[redacted]" ? "[redacted]" : undefined} title={p.sensitive ? "Current value" : `Current value: ${valueText(p.type, p.value)}`}>{valueText(p.type, p.value)}</span><button type="button" className="text-button" aria-label={`Discard ${p.name}`} onClick={() => discard(p.name)}>Discard</button></>}
         <span className={p.sensitive ? "hint" : "account-sr"} id={`${id}-hint`}>{p.sensitive ? SENSITIVE_VALUE_HINT : `${p.name}. ${allowedValues(p)}`}</span>
       </span>;
     } },
@@ -1389,7 +1604,7 @@ function ConfigListView({ connection, disabled, onBack, selection, report: bound
     const doc = documentationLink(p.documentation);
     const line = oneLine(p, checks);
     inspector = { key: p.name, title: p.name,
-      meta: <>{valueSpan(p.type, p.value, p.name)}{flagged[0] && <StatusPill tone={flagged[0].status} />}</>,
+      meta: <>{valueSpan(p.type, p.value, p.name, p.sensitive)}{flagged[0] && <StatusPill tone={flagged[0].status} />}</>,
       actions: <div className="config-actions">
         <button type="button" className="button primary" disabled={editOff || !!reason} title={offTitle || reason || undefined} onClick={() => editParameter(p)}>Stage value for review</button>
         {resettable && <button type="button" className="button" disabled={editOff || !!reason} title={offTitle || reason || undefined} onClick={() => { setEditing(true); stage(p, "DEFAULT"); sharedInspector?.setOpen(false); setPreview(true); }}>Reset to default</button>}
@@ -1402,12 +1617,12 @@ function ConfigListView({ connection, disabled, onBack, selection, report: bound
       body: <>
         <div className="parameter-about">
           {line ? <p className="parameter-summary">{line}</p> : !doc && <p className="hint">The server gives no description for this parameter.</p>}
-          {doc && <p className="parameter-docs"><a href={doc.url} target="_blank" rel="noreferrer" data-doc-link={p.name}>Documentation<span className="visually-hidden"> for {p.name}, opens in your browser</span></a><span className="hint">{doc.source}</span></p>}
+          {doc && <p className="parameter-docs"><a href={doc.url} target="_blank" rel="noreferrer" data-doc-link={p.name}>{doc.source}<span className="visually-hidden"> for {p.name}, opens in your browser</span></a></p>}
         </div>
         <InspectorSection title="Current value">
           <Fields label={`${p.name} facts`} rows={[
-            ["Value", valueSpan(p.type, p.value, p.name)],
-            ["Default", p.default === null ? "Unknown" : valueSpan(p.type, p.default, p.name)],
+            ["Value", valueSpan(p.type, p.value, p.name, p.sensitive)],
+            ["Default", p.default === null ? "Unknown" : valueSpan(p.type, p.default, p.name, p.sensitive)],
             ["Source", sourceText(p)],
             ["Changes", changeTiming(p, report.engine)],
             ["Allowed", allowedValues(p) || "Unknown"],
@@ -1434,14 +1649,22 @@ function ConfigListView({ connection, disabled, onBack, selection, report: bound
   if (report?.parameters && !report.parameters.complete) notes.push("The parameter catalog is incomplete. Some parameters or metadata could not be read.");
   return <ViewLayout id="config" title="Parameters" className="config-panel" onBack={onBack}
     info={<><p>Every server parameter, with its allowed values, source and when it applies.</p><p>Edit stages local drafts. Preview changes, then review every exact statement before applying. Recommendations are rules of thumb; select a parameter for its recommendation and a link to the official documentation.</p></>}
-    controls={<>{compareControls}{report && <>
+    controls={<>{compareControls}{!hideSecrets && <button type="button" className="button small"
+      onClick={openParameterPrivacySettings}>Secrets shown</button>}{report && <>
       <SearchField label="Filter parameters" value={search} onChange={setSearch} placeholder="Filter parameters" />
       <ToolbarSelect label="Show" value={filter} options={[["all", "All"], ["modified", "Modified"], ["dynamic", "Dynamic"], ["static", "Static"], ["recommendations", "Recommendations"], ...(editing ? [["pending", "Pending"] as [string, string]] : [])]} onChange={setFilter} />
       {!editing ? <button type="button" className="button primary" data-action="edit-parameters" disabled={editOff} title={offTitle || (loading ? "Reading parameters…" : undefined)} onClick={() => setEditing(true)}>Edit</button> : <>
         <button type="button" className="button" onClick={cancelEditing}>Cancel</button>
         <button type="button" className="button" aria-expanded={preview} onClick={() => setPreview(v => !v)}>Preview changes ({pending.length})</button>
         <button type="button" className="button primary" disabled={editOff || pending.length === 0 || pending.length > BATCH_LIMIT} title={pending.length > BATCH_LIMIT ? `Review at most ${BATCH_LIMIT} changes at once.` : offTitle || undefined}
-          onClick={() => { if (!editOff && pending.length && pending.length <= BATCH_LIMIT) setBatch({ rows: pending, via: { connection, key: reads.key, label: connectionLabel(connection) }, engine: report.engine, serverVersion: report.server_version }); }}>Review and apply ({pending.length})</button>
+          onClick={() => {
+            if (!editOff && pending.length && pending.length <= BATCH_LIMIT) {
+              const safeRows = pending.map(r => r.parameter.sensitive
+                ? { ...r, parameter: { ...r.parameter, value: r.parameter.value === null ? null : "[redacted]", default: r.parameter.default === null ? null : "[redacted]" } }
+                : r);
+              setBatch({ rows: safeRows, via: { connection, key: reads.key, label: connectionLabel(connection) }, engine: report.engine, serverVersion: report.server_version });
+            }
+          }}>Review and apply ({pending.length})</button>
       </>}
     </>}</>}
     onRefresh={() => void load()} refreshDisabled={disabled} loading={loading} otherConnection={other}
@@ -1472,8 +1695,12 @@ function ConfigListView({ connection, disabled, onBack, selection, report: bound
       {preview && editing && <section className="parameter-preview" aria-label="Preview changes"><h3>Preview changes ({pending.length})</h3>
         <DataTable label="Pending parameter changes" rows={pending} rowKey={r => r.parameter.name} columns={[
           { key: "name", label: "Name", primary: true, render: r => <code>{r.parameter.name}</code> },
-          { key: "current", label: "Current value", render: r => valueText(r.parameter.type, r.parameter.value) },
-          { key: "new", label: "New value", render: r => valueText(r.parameter.type, r.value) },
+          { key: "current", label: "Current value", render: r => r.parameter.sensitive && r.parameter.value !== null && r.parameter.value !== "[redacted]"
+            ? <span data-secret-copy="[redacted]">{valueText(r.parameter.type, r.parameter.value)}</span>
+            : valueText(r.parameter.type, r.parameter.value) },
+          { key: "new", label: "New value", render: r => r.parameter.sensitive && r.value !== "DEFAULT"
+            ? <span data-secret-copy="[redacted]">{valueText(r.parameter.type, r.value)}</span>
+            : valueText(r.parameter.type, r.value) },
           { key: "apply", label: "Apply type", render: r => applyType(r.parameter) },
           { key: "when", label: "When it applies", flex: true, render: r => whenApplies(r.parameter) },
           { key: "remove", label: "Remove", render: r => <button type="button" className="text-button" aria-label={`Remove ${r.parameter.name} from preview`} onClick={() => discard(r.parameter.name)}>Remove</button> },
@@ -1481,7 +1708,18 @@ function ConfigListView({ connection, disabled, onBack, selection, report: bound
       </section>}
       <DataTable id="parameters.all" label="Parameters" columns={columns} rows={rows} rowKey={p => p.name} selection={selection} compact={sharedInspector?.sheet ?? false} detailColumns={["allowed", "type", "description"]}
         rowClass={p => Object.prototype.hasOwnProperty.call(drafts, p.name) ? "parameter-staged" : ""} empty="No parameters match this filter."
-        rowContextMenu={(p, { copy }) => [
+        copyCellText={(p, col, text) => {
+          if (col?.key === "value" && p.sensitive && (currentUiPreferences().hide_secret_parameter_values || !report?.secrets_shown)) {
+            return p.value === null ? "SQL NULL" : "[redacted]";
+          }
+          return text;
+        }}
+        rowContextMenu={(p, { copy }) => {
+          const currentValueCopy = () =>
+            p.sensitive && (currentUiPreferences().hide_secret_parameter_values || !report?.secrets_shown || (editing && !Object.prototype.hasOwnProperty.call(drafts, p.name)))
+              ? (p.value === null ? "SQL NULL" : "[redacted]")
+              : valueText(p.type, p.value);
+          return [
           ...(p.modifiable !== "none" ? [{
             label: "Edit parameter value…",
             icon: "edit",
@@ -1504,16 +1742,16 @@ function ConfigListView({ connection, disabled, onBack, selection, report: bound
             onClick: () => void copy(p.name, "Copied variable name"),
           },
           {
-            label: `Copy current value (${valueText(p.type, p.value)})`,
+            label: p.sensitive ? "Copy current value" : `Copy current value (${currentValueCopy()})`,
             icon: "copy",
-            onClick: () => void copy(valueText(p.type, p.value), "Copied current value"),
+            onClick: () => void copy(currentValueCopy(), "Copied current value"),
           },
           ...(onOpenSql ? [{
             label: "Query in Editor (SHOW VARIABLES)",
             icon: "query",
             onClick: () => onOpenSql(`SHOW VARIABLES LIKE ${sqlLiteral(p.name)};`),
           }] : []),
-        ]} />
+        ]; }} />
     </>}
     {change && <VariableSheet request={change} activeKey={reads.key} left={changeLeft !== null}
       onLeave={at => { setChangeLeft(at); window.setTimeout(() => document.querySelector<HTMLElement>(".variable-pending .action-status")?.focus(), 0); }}

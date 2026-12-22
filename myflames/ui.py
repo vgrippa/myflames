@@ -395,10 +395,19 @@ def _discover_response(path, payload, workspace=None):
                                  all_instances=payload.get("all_instances", False))
             if path == "/api/live/config":
                 from .config_review import config_report
-                report = config_report(conn, parameters=True)
+                secret_values = {}
+                report = config_report(conn, parameters=True, secret_values=secret_values)
+                # Fail closed: without a workspace store or literal False the values stay hidden.
+                store = getattr(workspace, 'store', None)
+                prefs = store.ui_preferences() if store is not None else None
+                value = prefs.get('hide_secret_parameter_values', True) if isinstance(prefs, dict) else True
+                hide_secrets = value is not False
                 for item in (report.get("parameters") or {}).get("items") or []:
                     if isinstance(item, dict) and item.get("sensitive"):
                         _remember_sensitive_variable(workspace, payload.get("connection"), item.get("name"))
+                        if not hide_secrets and item['name'] in secret_values:
+                            item['value'] = secret_values[item['name']]
+                report['secrets_shown'] = not hide_secrets
                 return report
             if path == "/api/live/instruments":
                 from .ps_instruments import instruments_report

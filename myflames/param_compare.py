@@ -93,11 +93,12 @@ def normalize(value, kind=None):
     return ('text', text)
 
 
-def capture(conn, server=None, label='', full_provider_options=False):
+def capture(conn, server=None, label='', full_provider_options=False, secret_values=None):
     from .config_review import config_report
     from .perf_common import Reader
     conn = BoundedConnection(conn)
-    report = config_report(conn, parameters=True)
+    private = {'secret_values': secret_values} if secret_values is not None else {}
+    report = config_report(conn, parameters=True, **private)
     identity = {k: (server or {}).get(k) for k in ('host', 'port')}
     identity.update(host=identity['host'] or getattr(conn, 'host', 'localhost'),
                     port=identity['port'] or getattr(conn, 'port', 3306))
@@ -198,6 +199,45 @@ def compare(source, target, source_meta=None, target_meta=None):
             'counts': {s: sum(r['status'] == s for r in rows) for s in STATUS_TEXT},
             'identical': all(s.get('complete') and not s.get('error') for s in sides) and all(r['status'] == 'identical' for r in rows),
             'complete': all(s.get('complete') and not s.get('error') for s in sides)}
+
+
+class ScreenSnapshot(dict):
+    """A redacted snapshot with private live evidence outside its JSON fields."""
+
+    def __init__(self, snapshot, secret_values):
+        super().__init__(snapshot)
+        self.secret_values = secret_values
+
+
+def compare_screen(source, target, hide_secrets=True, source_meta=None, target_meta=None):
+    """Screen-only projection. Stored/file snapshots never supply live secrets.
+
+    Equality is exact, with no hash or value length sent to the renderer.
+    Missing, masked and truncated evidence remains Not compared.
+    """
+    hide_secrets = hide_secrets is not False
+    report = compare(source, target, source_meta, target_meta)
+    private = [getattr(side, 'secret_values', {}) for side in (source, target)]
+    for row in report['items']:
+        name = row['name']
+        if not any(row[side] and row[side].get('sensitive') for side in ('source', 'target')):
+            continue
+        known = all(name in values for values in private) and not any(
+            side.get('error') for side in (source, target))
+        row['hidden'] = hide_secrets
+        row['hidden_equal'] = private[0][name] == private[1][name] if known else None
+        if known:
+            row['status'] = 'identical' if row['hidden_equal'] else 'different'
+            row['status_text'] = ('Hidden · same' if row['hidden_equal'] else 'Hidden · differs') if hide_secrets else STATUS_TEXT[row['status']]
+            row.pop('reason', None)
+        if not hide_secrets:
+            for label, values in zip(('source', 'target'), private):
+                if row[label] is not None and name in values:
+                    row[label] = dict(row[label], value=values[name], redacted=False)
+    report['counts'] = {s: sum(row['status'] == s for row in report['items']) for s in STATUS_TEXT}
+    report['identical'] = report['complete'] and all(row['status'] == 'identical' for row in report['items'])
+    report['secrets_shown'] = not hide_secrets
+    return report
 
 
 def _many_snapshots(snapshots):

@@ -74,7 +74,7 @@ try {
   assert.match(rowMenu, /aria-disabled="true" title="This connection is read-only"/);
   assert.ok(rowMenu.indexOf('Kill query…') < rowMenu.indexOf('Copy cell'), 'copy follows the custom action');
   assert.doesNotMatch(rowMenu, / disabled=""/, 'explained disabled actions remain keyboard focusable');
-  const appBundle = await build({ stdin: { contents: 'export * from "./Connections"; export * from "./ConnectionsView"; export * from "./Home"; export { normalizeLab } from "./session";',
+  const appBundle = await build({ stdin: { contents: 'export * from "./Connections"; export { Connections } from "./ConnectionsView"; export * from "./Home"; export { normalizeLab } from "./session";',
       resolveDir: path.join(here, '../src'), loader: 'tsx' }, bundle: true, platform: 'node', format: 'cjs', write: false,
     loader: { '.css': 'empty' }, external: ['react', 'react-dom'], jsx: 'automatic' });
   const appOutput = path.join(directory, 'home.cjs');
@@ -407,6 +407,7 @@ try {
       configurable: true,
       value: {
         activeElement: null,
+        querySelectorAll: () => [],
         addEventListener(type, fn) { listeners.set(type, [...(listeners.get(type) || []), fn]); },
         removeEventListener(type, fn) { listeners.set(type, (listeners.get(type) || []).filter((f) => f !== fn)); },
       },
@@ -501,7 +502,9 @@ try {
       plugins: [{
         name: 'fail-clipboard-import',
         setup(b) {
-          b.onResolve({ filter: /^\.\/clipboard$/ }, () => ({ path: missingClip, external: true }));
+          b.onResolve({ filter: /^\.\/clipboard$/ }, (args) => (
+            args.kind === 'dynamic-import' ? { path: missingClip, external: true } : undefined
+          ));
         },
       }],
     });
@@ -556,6 +559,7 @@ try {
       activeElement: null,
       body: { appendChild(node) { statusNodes.add(node); if (node.id === 'myflames-copy-notice') appendedNotices++; } },
       createElement(tag) { return new StatusElement(tag); },
+      querySelectorAll() { return []; },
       addEventListener() {},
       removeEventListener() {},
       execCommand() { return false; },
@@ -690,6 +694,7 @@ try {
       const fakeDialog = {
         appendChild(node) { dialogNodes.add(node); statusNodes.add(node); },
       };
+      const previousQuerySelectorAll = statusDocument.querySelectorAll;
       statusDocument.querySelectorAll = (selector) => (selector === 'dialog[open]' ? [fakeDialog] : []);
       try {
         assert.equal(await clip.copyToClipboard('SELECT 1 \\G'), true);
@@ -700,7 +705,7 @@ try {
         expireNotices();
         assert.equal(visibleNotices().length, 0, 'R3-3: the notice still expires inside the dialog');
       } finally {
-        delete statusDocument.querySelectorAll;
+        statusDocument.querySelectorAll = previousQuerySelectorAll;
       }
       assert.equal(await clip.copyToClipboard('SELECT 1 \\G'), true);
       assert.equal(visibleNotices().length, 1, 'R3-3: without an open dialog the notice mounts in the page');

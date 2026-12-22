@@ -143,7 +143,7 @@ def _flavor(engine, flavor, globals_):
 
 def compute_parameters(engine, version_tuple, rows=None, info_rows=None, persisted_rows=None,
                        metadata_rows=None, catalog_rows=None, checks=None, notes=None, flavor=None, base=None,
-                       sensitive_names=None):
+                       sensitive_names=None, secret_values=None):
     """Build ``parameters-1.0`` from decoded positional rows, without I/O.
 
     Row order follows the SELECT constants above; ``rows`` is SHOW GLOBAL
@@ -211,6 +211,15 @@ def compute_parameters(engine, version_tuple, rows=None, info_rows=None, persist
             from . import alisql_duckdb_sysvars
             description = alisql_duckdb_sysvars.DESCRIPTIONS.get(name) or description
         is_sensitive = dbops.sensitive(name) or name in reported_sensitive
+        if is_sensitive and secret_values is not None:
+            # Private request-local evidence, never part of a report or snapshot.
+            # Keep masked, NULL and truncated reads unknown for equality.
+            from . import request_secrets
+            request_secrets.capture(value)
+            if (value is not None and value != dbops.REDACTED and
+                    not (value and set(value) == {'*'}) and
+                    not value_truncated(value, engine, catalog=catalog_rows is not None and not mysql)):
+                secret_values[name] = value
         default = variables._default(info)
         items.append({
             "name": name,
@@ -248,7 +257,7 @@ def _before_80(version_tuple):
     return any(version) and version < (8, 0, 0)
 
 
-def read_parameters(reader, server, notes, checks):
+def read_parameters(reader, server, notes, checks, secret_values=None):
     """Read each catalog independently so denied details do not hide values.
 
     Reader.optional records denied/missing-table notes and Reader.rows handles
@@ -276,6 +285,7 @@ def read_parameters(reader, server, notes, checks):
     notes.extend(n for n in local_notes if n not in notes)
     report = compute_parameters(server.engine, server.version_tuple, checks=checks, notes=local_notes,
                                 flavor=getattr(server, "flavor", None), base=getattr(server, "base", None),
+                                secret_values=secret_values,
                                 **data)
     if not resolved:
         # SQL NULL and the text NULL are still indistinguishable for some values.

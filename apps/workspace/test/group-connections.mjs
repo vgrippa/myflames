@@ -665,6 +665,54 @@ try {
   assert.ok(healthCalls.slice(sinceSwitch).every((c) => c.profile === "p-ic-1" && c.group === "mf-ic"),
     "every read since the switch names the shown member and the group");
   assert.ok(!healthCalls.some((c) => c.profile === "p-ic-3"), "no read ever logged in to another member");
+  async function assertHealthHeaderLayout(width) {
+    await page.setViewport({ width, height: 900 });
+    await page.waitForSelector(
+      width >= 1000
+        ? '.server-view[data-view="health"] .group-server-segmented'
+        : '.server-view[data-view="health"] .group-server-select',
+      { visible: true },
+    );
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const box = await page.evaluate(() => {
+      const header = document.querySelector('.server-view[data-view="health"] .view-toolbar');
+      const title = header?.querySelector(".view-title");
+      const strip = header?.querySelector(".view-server-row");
+      const segmented = strip?.querySelector(".group-server-segmented");
+      const refresh = header?.querySelector('.toolbar-end button[data-action="refresh"]');
+      const controls = [...(header?.querySelectorAll(".toolbar-controls > *") || [])]
+        .map((el) => ({ label: el.textContent?.trim() || el.tagName, rect: el.getBoundingClientRect().toJSON() }))
+        .filter((item) => item.rect.width > 0 && item.rect.height > 0);
+      return {
+        innerWidth,
+        header: header?.getBoundingClientRect().toJSON() || null,
+        title: title?.getBoundingClientRect().toJSON() || null,
+        strip: strip?.getBoundingClientRect().toJSON() || null,
+        stripOutsideTitle: !!(title && strip && !title.contains(strip)),
+        segmentedOverflowX: segmented ? getComputedStyle(segmented).overflowX : null,
+        refresh: refresh?.getBoundingClientRect().toJSON() || null,
+        controls,
+      };
+    });
+    const intersects = (a, b) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+    assert.ok(box.header && box.title && box.strip && box.refresh, `${width}px: Health header parts are present`);
+    assert.equal(box.stripOutsideTitle, true, `${width}px: the group server strip renders outside .view-title`);
+    assert.ok(box.controls.length >= 2, `${width}px: Health header controls are visible`);
+    assert.ok(box.strip.top >= box.title.bottom - 1, `${width}px: group strip sits under the title (${JSON.stringify({ title: box.title, strip: box.strip })})`);
+    assert.ok(!intersects(box.title, box.strip), `${width}px: title and group strip do not overlap`);
+    for (const control of box.controls) {
+      assert.ok(!intersects(control.rect, box.title), `${width}px: control "${control.label}" intersects title (${JSON.stringify(control.rect)} vs ${JSON.stringify(box.title)})`);
+      assert.ok(!intersects(control.rect, box.strip), `${width}px: control "${control.label}" intersects group strip (${JSON.stringify(control.rect)} vs ${JSON.stringify(box.strip)})`);
+    }
+    assert.ok(box.refresh.right <= box.header.right + 1 && box.refresh.right <= box.innerWidth + 1,
+      `${width}px: Refresh fits inside the header (${JSON.stringify({ refresh: box.refresh, header: box.header, innerWidth: box.innerWidth })})`);
+    if (box.segmentedOverflowX !== null) {
+      assert.equal(box.segmentedOverflowX, "auto", `${width}px: segmented control scrolls inside itself when too wide`);
+    }
+  }
+  await assertHealthHeaderLayout(1440);
+  await assertHealthHeaderLayout(720);
+  await page.setViewport({ width: 1440, height: 900 });
   await layoutMatrix(page, h.shots, "group-connections-server");
   await page.setViewport({ width: 1440, height: 900 });
   // Back to the primary for the removed-member checks below.

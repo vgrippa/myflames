@@ -13,7 +13,7 @@ import { appVersion } from "./api";
 import { ClientToolsDialog } from "./ClientTools";
 import { Icon, type IconName } from "./components";
 import { Checkbox, Select, SourceList } from "./kit";
-import { loadUiPreferences, setUiPreference, useUiPreferences, type UiPreferences } from "./uiPreferences";
+import { loadUiPreferences, setUiPreference, useUiPreferences, usePendingParameterHide, useFailedParameterHide, PARAMETER_HIDE_PENDING_MESSAGE, type UiPreferences } from "./uiPreferences";
 import { CODE_TEXT_SIZE_MAX, CODE_TEXT_SIZE_MIN, fontChoices, type FontKind } from "./fonts";
 import { NewsSetting } from "./HomeNews";
 import { QueryEditorSettings } from "./QueryEditorSettings";
@@ -272,6 +272,10 @@ export function SettingsPage({
   const preferences = useUiPreferences();
   const [preferencesReady, setPreferencesReady] = useState(false);
   const [zoomError, setZoomError] = useState("");
+  const privacyPending = usePendingParameterHide();
+  const privacyFailed = useFailedParameterHide();
+  const [privacyError, setPrivacyError] = useState("");
+  const [privacySaving, setPrivacySaving] = useState(false);
   const zoomRequest = useRef(0);
   useEffect(() => {
     let active = true;
@@ -280,6 +284,15 @@ export function SettingsPage({
     });
     return () => { active = false; zoomRequest.current++; };
   }, []);
+  async function saveParameterPrivacy(hide: boolean) {
+    setPrivacySaving(true); setPrivacyError("");
+    try { await setUiPreference("hide_secret_parameter_values", hide); }
+    catch (error) {
+      if (!hide) setPrivacyError(error instanceof Error && error.message === PARAMETER_HIDE_PENDING_MESSAGE
+        ? PARAMETER_HIDE_PENDING_MESSAGE : "Could not save; values stay hidden.");
+    }
+    finally { setPrivacySaving(false); }
+  }
   function saveZoomSpeed(value: string) {
     const request = ++zoomRequest.current;
     setZoomError("");
@@ -374,6 +387,16 @@ export function SettingsPage({
                 ? "Off for this launch (--no-restore); the saved workspace is kept."
                 : "Off clears the saved workspace. Passwords are never saved in it."}
             </p>
+            <div className="settings-option-row">
+              <Checkbox checked={preferences.hide_secret_parameter_values}
+                disabled={!ready || !preferencesReady || privacySaving}
+                onChange={hide => void saveParameterPrivacy(privacyPending ? true : hide)}>
+                Hide secret parameter values
+              </Checkbox>
+            </div>
+            <p className="hint">Applies to parameter screens; exports and snapshots always hide secrets.</p>
+            {privacyPending && privacyFailed && <p className="hint error" role="alert">Not saved yet; retrying <button type="button" className="text-button" disabled={privacySaving} onClick={() => void saveParameterPrivacy(true)}>Retry</button></p>}
+            {privacyError && <p className="hint error" role="alert">{privacyError}</p>}
             <div className="settings-option-row settings-select-row">
               <label htmlFor="diagram-zoom-speed">Diagram wheel zoom speed</label>
               <Select id="diagram-zoom-speed" value={preferences.diagram_zoom_speed}

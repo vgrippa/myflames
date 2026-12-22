@@ -7,7 +7,7 @@
 // from another connection stays on screen, greyed, with every action on it
 // turned off until it is refreshed on the connection in use.
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ApiError, type Connection } from "./api";
+import { ApiError, type ConfigReport, type Connection } from "./api";
 
 /** A report and the connection it was read from. */
 export type Bound<T> = {
@@ -186,6 +186,46 @@ export function lastViewRead(view: string, key: string): ViewRead | null {
 /** A read of these parameters for the connection *key* is on its way. */
 export function readRunning(key: string, params: string) {
   return inflight.has(`${key}|${params}`);
+}
+/** Abort every in-flight shared read belonging to *view* and advance its
+ * generation so no settled answer started before this call is accepted. */
+export function abortViewReads(view: string) {
+  nextGeneration(view);
+  for (const [id, shared] of [...inflight.entries()]) {
+    const sep = id.indexOf("|");
+    const params = sep < 0 ? id : id.slice(sep + 1);
+    if (readView(params) === view) {
+      inflight.delete(id);
+      shared.controller.abort();
+    }
+  }
+}
+/** True when a Parameters report carries revealed secret values or marks secrets shown. */
+export function hasRevealedConfigSecrets(report: ConfigReport | null | undefined): boolean {
+  if (!report) return false;
+  if (report.secrets_shown) return true;
+  return !!report.parameters?.items.some(
+    (p) => p.sensitive && ((p.value !== null && p.value !== "[redacted]") || (p.default !== null && p.default !== "[redacted]")),
+  );
+}
+/** Return a copy of *report* with every sensitive parameter value and default
+ * replaced by "[redacted]" (keeping SQL NULL as null) and secrets_shown false. */
+export function redactConfigReport(report: ConfigReport): ConfigReport {
+  const parameters = report.parameters
+    ? {
+        ...report.parameters,
+        items: report.parameters.items.map((p) =>
+          p.sensitive
+            ? {
+                ...p,
+                value: p.value === null ? null : "[redacted]",
+                default: p.default === null ? null : "[redacted]",
+              }
+            : p,
+        ),
+      }
+    : report.parameters;
+  return { ...report, secrets_shown: false, ...(parameters ? { parameters } : {}) };
 }
 /**
  * One request per connection and parameters at a time: a second caller

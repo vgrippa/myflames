@@ -40,12 +40,14 @@ class ApiTest(Isolated):
 
     def test_saved_password_resolved_separately_per_side(self):
         seen=[]
+        secret_maps=[]
         def fill(value):
             connection=dict(value['connection'])
             seen.append(connection['host'])
             connection['password']='secret-'+connection['host']
             return {'connection':connection}
-        def capture(conn,server):
+        def capture(conn,server,secret_values=None):
+            secret_maps.append(secret_values)
             return snapshot([item('x','1')],host=server['host'])
         with mock.patch.object(API,'MySQLConnection') as connect, mock.patch.object(P,'capture',side_effect=capture):
             report=API.response('/api/config/compare',{
@@ -53,6 +55,9 @@ class ApiTest(Isolated):
               'target':{'live':{'connection':{'host':'target','user':'root'}}}},self.store,fill)
         self.assertEqual(seen,['source','target'])
         self.assertEqual([c[1]['password'] for c in connect.call_args_list],['secret-source','secret-target'])
+        self.assertEqual(len(secret_maps),2)
+        self.assertTrue(all(isinstance(m,dict) for m in secret_maps))
+        self.assertIsNot(secret_maps[0],secret_maps[1])
         self.assertEqual(report['source']['server']['host'],'source')
         self.assertEqual(report['target']['server']['host'],'target')
         self.assertNotIn('secret-source',json.dumps(report))

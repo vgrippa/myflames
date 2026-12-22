@@ -180,6 +180,7 @@ async function browserSuite() {
         .catch(error => errors.push(`Font response failed: ${pathname} ${error}`));
     const body = JSON.parse(request.postData() || "{}"); seen.push({ pathname, body });
     if (pathname === "/api/auth/session") return void respond({ token: "fixture" });
+    if (pathname === "/api/settings/ui") return void respond({ preferences: { hide_secret_parameter_values: true } });
     if (pathname === "/api/live/config") return void respond(configFor(body.connection.host));
     if (pathname === "/api/config/versions") return void respond(mock.catalog());
     if (pathname === "/api/config/versions/compare") {

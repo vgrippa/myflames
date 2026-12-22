@@ -458,7 +458,7 @@ class TestWorkspaceStore(unittest.TestCase):
             self.assertEqual(WorkspaceStore(self.path).ui_preferences()['inspector_width'], width)
         for fmt in ('table', 'tree', 'json'):
             self.assertEqual(self.store.set_ui_preferences({'explain_format': fmt})['explain_format'], fmt)
-        for key in ('files_show_hidden', 'files_transfers_open'):
+        for key in ('files_show_hidden', 'files_transfers_open', 'hide_secret_parameter_values'):
             for flag in (True, False):
                 self.assertEqual(self.store.set_ui_preferences({key: flag})[key], flag)
         before = self.store.ui_preferences()

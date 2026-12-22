@@ -208,7 +208,7 @@ RULES = {
 # ---- sampling (talks to the server) ------------------------------------------
 
 
-def config_report(conn, parameters=False):
+def config_report(conn, parameters=False, secret_values=None):
     """Return ``config-1.0``, optionally with the bulk parameter catalog. Reads only."""
     reader = Reader(conn, CONFIG_TAG)
     notes = []
@@ -252,7 +252,8 @@ def config_report(conn, parameters=False):
     report = compute_config(server, status, raw, notes)
     if parameters:
         from .parameters import read_parameters
-        report["parameters"] = read_parameters(reader, server, report["notes"], report["checks"])
+        private = {"secret_values": secret_values} if secret_values is not None else {}
+        report["parameters"] = read_parameters(reader, server, report["notes"], report["checks"], **private)
     return report
 
 # ---- arithmetic (pure) ----------------------------------------------------------

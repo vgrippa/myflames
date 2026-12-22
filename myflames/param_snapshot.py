@@ -25,6 +25,13 @@ def _CREDENTIAL_URL(value):
 
 
 _CREDENTIAL_PAIR = re.compile(r'[^\s:/\\;=@]+:[^\s:/\\;]+')
+_UUID = r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}'
+# Galera's initial position is UUID:-1. MySQL GTID intervals and sets may
+# contain colons and commas; recognize the entire value, never a prefix.
+_REPLICATION_POSITION = re.compile(
+    r'(?:' + _UUID + r'(?::-?\d+)?|'
+    + _UUID + r'(?::\d+(?:-\d+)?)+(?:\s*,\s*'
+    + _UUID + r'(?::\d+(?:-\d+)?)+)*)')
 
 # Earlier snapshots inherited these config-review explanations. Remove the
 # known boilerplate on import as well as fixing capture's note provenance.
@@ -34,6 +41,8 @@ _CONFIG_NOTE_PREFIXES = ('Counters run from server start.', 'Statuses are rules 
 
 def _redact_parameter_value(value):
     if not isinstance(value, str):
+        return value
+    if _REPLICATION_POSITION.fullmatch(value.strip()):
         return value
     # Bare host:port and Windows paths are not evidence of credentials. Secret
     # variables still redact numeric passwords through the explicit inventory.
