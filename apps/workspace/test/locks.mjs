@@ -1144,6 +1144,74 @@ try {
   await page.waitForFunction(() => !document.querySelector(".view-inspector"));
   await page.setViewport({ width: 1440, height: 1000 });
 
+  // The row menu (right click, Shift+F10): the inspector's actions and Copy.
+  mocks["/api/live/locks"] = { status: 200, body: ddl };
+  await reload();
+  const menuItems = () => page.$$eval(".context-menu [role=menuitem]", (els) => els.map((e) => [
+    (e.querySelector(".context-menu-text > span") || [...e.children].find((c) => !c.matches(".context-menu-icon, .context-menu-shortcut")))?.textContent,
+    e.getAttribute("aria-disabled") === "true"]));
+  const killCallsBeforeMenu = killCalls().length;
+  /** Click the menu item whose label (not its hint) is *label*. */
+  const clickItem = async (label) => {
+    const items = await page.$$(".context-menu [role=menuitem]");
+    for (const item of items) {
+      const name = await item.evaluate((e) => (e.querySelector(".context-menu-text > span") ||
+        [...e.children].find((c) => !c.matches(".context-menu-icon, .context-menu-shortcut")))?.textContent);
+      if (name === label) return item.click();
+    }
+    throw new Error(`No menu item ${label}`);
+  };
+  const selectedBefore = await page.$$eval(`${view} [aria-selected=true], ${view} [aria-current=true]`, (els) => els.map((e) => e.dataset.rowKey));
+  await page.click(`${treeRow(53)} td.cell-flex`, { button: "right" });
+  await page.waitForSelector(".context-menu.lock-row-menu[role=menu]");
+  assert.match(await text(".context-menu .context-menu-header"), /^Connection 53Idle in transaction .+app@172\.17\.0\.1Blocks 2$/);
+  assert.deepEqual(await menuItems(), [
+    ["Kill query…", true], ["Kill connection…", false], ["Collapse branch", false], ["Copy SQL", false], ["Copy connection ID", false],
+  ]);
+  assert.match(await page.$eval(".context-menu [role=menuitem][aria-disabled=true]", (e) => e.title), /runs no statement now; Kill connection… ends it/);
+  assert.deepEqual(await page.$$eval(`${view} [aria-selected=true], ${view} [aria-current=true]`, (els) => els.map((e) => e.dataset.rowKey)), selectedBefore,
+    "a right click does not change the selection");
+  await clickItem("Copy connection ID");
+  await page.waitForFunction(() => !document.querySelector(".context-menu"));
+  await page.waitForFunction(() => /Copied the connection ID|Select the connection ID/.test(document.querySelector(".lock-copied")?.textContent || ""));
+  const copiedId = await page.evaluate(() => navigator.clipboard.readText().catch(() => ""));
+  if (copiedId) assert.equal(copiedId, "53");
+  // A running tree row offers Show plan; Collapse branch runs the chevron's toggle.
+  await page.click(`${treeRow(54)} td.cell-flex`, { button: "right" });
+  await page.waitForSelector(".context-menu.lock-row-menu");
+  assert.deepEqual((await menuItems()).map(([label]) => label), ["Show plan", "Collapse branch", "Copy SQL", "Copy connection ID"]);
+  await clickItem("Collapse branch");
+  await page.waitForFunction((v) => !document.querySelector(`${v} .lock-tree tr[data-connection="55"]`), {}, view);
+  assert.equal(await page.$eval(treeRow(54), (e) => e.getAttribute("aria-expanded")), "false");
+  await page.click(`${treeRow(54)} .tree-toggle`);
+  await page.waitForSelector(treeRow(55));
+  // Shift+F10 on a Waiting DDL blocker; Escape returns focus to the row.
+  const blockerButton = `${blockerRow} button.grouped-row`;
+  await page.focus(blockerButton);
+  const shiftF10 = async () => {
+    await page.keyboard.down("Shift");
+    await page.keyboard.press("F10");
+    await page.keyboard.up("Shift");
+    await page.waitForSelector(".context-menu.lock-row-menu");
+  };
+  await shiftF10();
+  assert.deepEqual((await menuItems()).map(([label]) => label), ["Kill query…", "Kill connection…", "Copy SQL", "Copy connection ID"]);
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".context-menu"));
+  await page.waitForFunction(() => document.activeElement?.matches('li[data-blocker="53"] button.grouped-row'));
+  // Kill connection… opens the Kill button's sheet (same review), then Cancel.
+  await shiftF10();
+  await clickItem("Kill connection…");
+  await page.waitForSelector("dialog.kill-dialog[open]");
+  assert.match(await text("dialog.kill-dialog"), /End connection 53\?/);
+  assert.equal(await page.$eval('input[name="kill-mode"][value="connection"]', (e) => e.checked), true);
+  assert.equal(await sheetLabel(), "Kill connection 53");
+  await killReviewed(page);
+  await page.locator(".sheet-actions ::-p-text(Cancel)").click();
+  await page.waitForFunction(() => !document.querySelector("dialog.kill-dialog"));
+  await page.waitForFunction(() => document.activeElement?.matches('li[data-blocker="53"] button.grouped-row'));
+  assert.equal(killCalls().length, killCallsBeforeMenu, "Cancel sends no KILL");
+
   // Nothing waiting.
   mocks["/api/live/locks"] = { status: 200, body: { ...mysql, blocking_tree: [], waits: [],
     summary: { ...mysql.summary, blocked_sessions: 0, root_blockers: 0, longest_wait_s: null } } };
@@ -1218,6 +1286,95 @@ try {
   await reload(); await select(blockerRow);
   await assertPrivilege(page, killButton, "unknown");
   assert.equal(await page.$eval(`${view} [data-action=refresh]`, e => e.disabled), false);
+
+  // Selected text in a blocking tree row keeps the native menu; refreshing the
+  // report or switching connections closes an open row menu even when the new
+  // report keeps the same tree path and connection ID.
+  if (await page.$(".detail-back")) await page.click(".detail-back");
+  mocks["/api/live/privileges"].body.actions = {};
+  mocks["/api/live/locks"] = { status: 200, body: ddl };
+  await reload();
+  const lockSelectionPrevented = await page.$eval(`${treeRow(53)} td.cell-flex`, (cell) => {
+    const range = document.createRange();
+    range.selectNodeContents(cell);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    const event = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: 20, clientY: 20 });
+    cell.dispatchEvent(event);
+    return event.defaultPrevented;
+  });
+  assert.equal(lockSelectionPrevented, false, "selected text in a Locks row keeps the native context menu");
+  assert.equal(await page.$(".context-menu.lock-row-menu"), null, "no Locks row menu opens over selected text");
+  await page.evaluate(() => window.getSelection()?.removeAllRanges());
+
+  // 1. Report refresh while the row menu is open closes it (even with the same path and connection ID).
+  let releaseRefresh;
+  const heldRefresh = new Promise((resolve) => { releaseRefresh = resolve; });
+  const refreshedReport = clone(ddl);
+  mocks["/api/live/locks"] = { status: 200, body: refreshedReport, wait: heldRefresh };
+  const callsBeforeRefresh = lockCalls().length;
+  await page.click(`${view} [data-action=refresh]`);
+  await page.waitForFunction(() => !!document.querySelector(".server-view[data-view=locks] .spinner"));
+  assert.equal(lockCalls().length, callsBeforeRefresh + 1);
+  await page.click(`${treeRow(53)} td.cell-flex`, { button: "right" });
+  await page.waitForSelector(".context-menu.lock-row-menu[role=menu]");
+  releaseRefresh();
+  await idle();
+  await page.waitForFunction(() => !document.querySelector(".context-menu.lock-row-menu"));
+  assert.equal(await page.$("dialog.kill-dialog"), null, "refreshing locks never opens a Kill sheet");
+
+  // 2. Switching connections while the row menu is open closes it and prevents any Kill sheet on the new server.
+  const secondProfileId = await page.evaluate(async () => {
+    const auth = await (await fetch("/api/auth/session", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Myflames-Bootstrap": "1",
+        "X-Myflames-Token": localStorage.getItem("myflames.session-proof") || "",
+      },
+      body: "{}",
+    })).json();
+    const saved = await (await fetch("/api/profiles/save", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Myflames-Token": auth.token },
+      body: JSON.stringify({ value: { name: "Other Server", host: "127.0.0.2", port: 3307, user: "root", ssl_mode: "PREFERRED", type: "development" } }),
+    })).json();
+    return saved.id;
+  });
+  assert.ok(secondProfileId, "saved second profile for connection-switch check");
+  await page.reload({ waitUntil: "networkidle0" });
+  await page.waitForFunction(() => document.querySelector(".session-status")?.dataset.state !== "loading");
+  if (!(await page.$("#server-nav-locks"))) await button("Server", ".main-nav ");
+  await page.waitForSelector(`${view} .lock-tree`);
+  mocks["/api/live/locks"] = { status: 200, body: { ...clone(ddl), server_identity: { server_uuid: "other-server-uuid" } } };
+  // Open the connection picker, then open the row menu via contextmenu (without pointerdown) so the menu
+  // is still open at the instant the connection switches.
+  await page.click(".window-toolbar .connection-pill");
+  await page.waitForSelector(`.window-toolbar .picker-choice[data-profile-id="${secondProfileId}"]`, { visible: true });
+  await page.$eval(`${treeRow(53)} td.cell-flex`, (cell) => {
+    cell.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: 40, clientY: 160 }));
+  });
+  await page.waitForSelector(".context-menu.lock-row-menu[role=menu]");
+  await page.$eval(`.window-toolbar .picker-choice[data-profile-id="${secondProfileId}"]`, (btn) => btn.click());
+  await page.waitForSelector(`${view}[data-other-connection=true]`);
+  await page.waitForFunction(() => !document.querySelector(".context-menu.lock-row-menu"));
+  assert.equal(await page.$("dialog.kill-dialog"), null, "switching connections closes the row menu without opening a Kill sheet");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".window-toolbar .picker-panel"));
+  // Reveal the previous server's report while on the new connection: the menu stays closed and right-click refuses to open it.
+  await page.click(`${view} [data-action=other-connection-show]`);
+  await page.waitForSelector(`${view} .other-connection`);
+  assert.equal(await page.$(".context-menu.lock-row-menu"), null, "revealing the old report does not reopen the row menu");
+  await page.$eval(`${treeRow(53)} td.cell-flex`, (cell) => {
+    cell.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: 40, clientY: 160 }));
+  });
+  assert.equal(await page.$(".context-menu.lock-row-menu"), null, "right-clicking another connection's report opens no row menu");
+  // Load the new server's report (same tree path and connection ID 53): the old menu stays closed.
+  await reload();
+  await page.waitForFunction((v) => document.querySelector(v)?.dataset.otherConnection !== "true", {}, view);
+  assert.equal(await page.$(".context-menu.lock-row-menu"), null, "loading the new server's matching report keeps the old menu closed");
+  assert.equal(await page.$("dialog.kill-dialog"), null, "no Kill sheet opens for the new server");
 
   assert.deepEqual(errors, []);
   console.log("Locks workflow passed. " + directory);

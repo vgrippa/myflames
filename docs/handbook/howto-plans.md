@@ -53,6 +53,7 @@ Good to know:
 - Self time excludes the time attributed to children. Stats adds self times across occurrences and loops, so it does not add inclusive parent and child times together.
 - An estimated plan cannot identify the slowest measured operator. Its missing timings stay unavailable.
 - Stats covers the whole original plan even when a chart branch is focused or collapsed.
+- Right-click any operator node in **Visual Explain**, **Flame graph**, **Execution tree** or **Bar chart** (or press Shift+F10) to inspect it, zoom or focus its branch, jump to **All occurrences**, open its linked lesson or copy its details.
 
 ## Read a VillageSQL nearest-neighbor (KNN) scan
 

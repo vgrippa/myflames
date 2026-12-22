@@ -4,7 +4,7 @@ The Query editor combines multi-tab SQL sessions, schema browsing, completion, f
 
 ## Work with SQL and results
 
-**New query tab** opens a tab. Right-click a tab, or press **Shift+F10** on it, to open the tab menu: **Rename…**, **Duplicate**, **Save query…**, **Open SQL file…**, **Close** and **Close others**.
+**New query tab** opens a tab. Right-click a tab, or press **Shift+F10** on it, to open the tab menu: **Rename…**, **Duplicate**, **Save query…**, **Open SQL file…**, **Close** and **Close others**. Right-clicking selected text anywhere in the workspace keeps the browser's **Copy** menu.
 
 Choose a connection and the tab's default **Database**, enter SQL, then run the statement or selection. Its database list is read only while the Query editor is on screen; it is read again after a run that creates or drops a database and when you open the list after more than 10 seconds, so a database created elsewhere shows up without a restart. Choosing a database with an open session sends `USE` there; **None** keeps that session's database until it closes, then starts the next session without one, including after restore. A tab with a session on another connection refuses a database change.
 

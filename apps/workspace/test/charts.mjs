@@ -545,6 +545,7 @@ try {
   assert.equal(await page.evaluate(() => window.messages.length), 1, 'parent-driven selection is not echoed');
   await viewSuite(browser, page, errors);
   await marksSuite(page);
+  await contextMenuSuite(page);
   assert.deepEqual(errors, []);
   console.log('Browser: mounting, two independent charts, scoped search and counts, keyboard, teach bridge, SVG export, drag suppression, initial selection, collapse, untrusted text, sandbox + CSP bridge passed');
 } finally {
@@ -1119,4 +1120,144 @@ async function marksSuite(page) {
   }, old);
   assert.equal(none, 0, 'no record, no marks');
   console.log('Browser: row-estimate marks in Visual Explain, tree, bar chart and flame graph (light and dark contrast, fit, underline follows zoom, reveal, MariaDB, old payloads) passed');
+}
+
+
+// ---- Operator node right-click and keyboard context-menu wiring ----------
+async function contextMenuSuite(page) {
+  const marks = JSON.parse(await fs.readFile(path.join(directory, 'marks.json'), 'utf8'));
+  await page.setContent('<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><div id="host"></div><script>' + bundle + '</script></body></html>');
+  const result = await page.evaluate((data) => {
+    const host = document.getElementById('host');
+    const out = {};
+    const nodeSelector = {
+      workbench: '.wb-node[data-node-id]',
+      flamegraph: '.frames > g[data-node-id]',
+      tree: '.tree-row[data-node-id]',
+      bargraph: 'rect.bar[data-node-id]',
+    };
+    for (const view of ['workbench', 'flamegraph', 'tree', 'bargraph']) {
+      host.textContent = '';
+      const events = [];
+      const handle = MyflamesCharts.mount(host, data, {
+        view,
+        width: 1200,
+        options: {
+          workspace: true,
+          onNodeContextMenu: (detail) => events.push(detail),
+        },
+      });
+      const svg = host.querySelector('svg');
+      const nodes = Array.from(svg.querySelectorAll(nodeSelector[view]));
+      const target = nodes.length > 1 ? nodes[1] : nodes[0];
+      const targetId = target.getAttribute('data-node-id');
+
+      // Right-click on the node: fires callback, prevents default, does not select or zoom or pan.
+      let wbBoxBefore = null;
+      let wbBoxAfterRightDrag = null;
+      let wbBoxAfterCtrlDrag = null;
+      if (view === 'workbench') {
+        const vp = svg.querySelector('.wb-viewport');
+        wbBoxBefore = vp.getAttribute('viewBox');
+        target.dispatchEvent(new PointerEvent('pointerdown', { button: 2, clientX: 200, clientY: 200, bubbles: true, cancelable: true }));
+        vp.dispatchEvent(new PointerEvent('pointermove', { button: 2, clientX: 260, clientY: 260, bubbles: true }));
+        vp.dispatchEvent(new PointerEvent('pointerup', { button: 2, clientX: 260, clientY: 260, bubbles: true }));
+        wbBoxAfterRightDrag = vp.getAttribute('viewBox');
+        target.dispatchEvent(new PointerEvent('pointerdown', { button: 0, ctrlKey: true, clientX: 200, clientY: 200, bubbles: true, cancelable: true }));
+        vp.dispatchEvent(new PointerEvent('pointermove', { button: 0, ctrlKey: true, clientX: 260, clientY: 260, bubbles: true }));
+        vp.dispatchEvent(new PointerEvent('pointerup', { button: 0, ctrlKey: true, clientX: 260, clientY: 260, bubbles: true }));
+        wbBoxAfterCtrlDrag = vp.getAttribute('viewBox');
+      }
+      const ctxEvent = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2, clientX: 120, clientY: 140 });
+      target.dispatchEvent(ctxEvent);
+      const rightClickCount = events.length;
+      const rightClickId = events[0]?.id;
+      const rightClickCoords = events[0] ? [events[0].x, events[0].y] : null;
+      const rightClickOpenerMatches = events[0]?.opener === target;
+      const selectedAfterRight = handle.selected();
+      const zoomedAfterRight = view === 'flamegraph' ? svg.hasAttribute('data-zoom') : false;
+
+      // Shift+F10 and ContextMenu key on focused node open the menu.
+      target.focus();
+      const shiftF10 = new KeyboardEvent('keydown', { key: 'F10', shiftKey: true, bubbles: true, cancelable: true });
+      target.dispatchEvent(shiftF10);
+      const ctxKey = new KeyboardEvent('keydown', { key: 'ContextMenu', bubbles: true, cancelable: true });
+      target.dispatchEvent(ctxKey);
+
+      // Right-click on chart background keeps native menu (defaultPrevented === false).
+      const bg = svg.querySelector('.mfc-background');
+      const bgEvent = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2, clientX: 10, clientY: 10 });
+      bg.dispatchEvent(bgEvent);
+
+      // Flame graph zoom callback and disabled reasons.
+      let flameChecks = null;
+      if (view === 'flamegraph') {
+        const rootFrame = nodes[0];
+        const rootCtx = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2, clientX: 50, clientY: 50 });
+        rootFrame.dispatchEvent(rootCtx);
+        const rootDisabledBeforeZoom = events.at(-1)?.zoomDisabledReason || '';
+        events[0].zoom();
+        const zoomedToTarget = svg.getAttribute('data-zoom');
+        const zoomedCtx = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2, clientX: 120, clientY: 140 });
+        target.dispatchEvent(zoomedCtx);
+        const targetDisabledWhileZoomed = events.at(-1)?.zoomDisabledReason || '';
+        flameChecks = { rootDisabledBeforeZoom, zoomedToTarget, targetDisabledWhileZoomed };
+      }
+      handle.destroy();
+
+      // Standalone / HTML report mount (no onNodeContextMenu): native menu stays on nodes too.
+      host.textContent = '';
+      const standalone = MyflamesCharts.mount(host, data, { view, width: 1200 });
+      const standaloneSvg = host.querySelector('svg');
+      const standaloneNode = Array.from(standaloneSvg.querySelectorAll(nodeSelector[view])).at(1) || standaloneSvg.querySelector(nodeSelector[view]);
+      const standaloneCtx = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2, clientX: 100, clientY: 100 });
+      standaloneNode.dispatchEvent(standaloneCtx);
+      const standaloneZoomed = view === 'flamegraph' ? standaloneSvg.hasAttribute('data-zoom') : false;
+      standalone.destroy();
+
+      out[view] = {
+        targetId,
+        rightClickPrevented: ctxEvent.defaultPrevented,
+        rightClickCount,
+        rightClickId,
+        rightClickCoords,
+        rightClickOpenerMatches,
+        selectedAfterRight,
+        zoomedAfterRight,
+        wbPanBlocked: view === 'workbench' ? (wbBoxBefore === wbBoxAfterRightDrag && wbBoxBefore === wbBoxAfterCtrlDrag) : true,
+        shiftF10Prevented: shiftF10.defaultPrevented,
+        ctxKeyPrevented: ctxKey.defaultPrevented,
+        totalEvents: events.length - (view === 'flamegraph' ? 2 : 0),
+        bgPrevented: bgEvent.defaultPrevented,
+        flameChecks,
+        standalonePrevented: standaloneCtx.defaultPrevented,
+        standaloneZoomed,
+      };
+    }
+    return out;
+  }, marks.mysql);
+
+  for (const view of ['workbench', 'flamegraph', 'tree', 'bargraph']) {
+    const r = result[view];
+    assert.equal(r.rightClickPrevented, true, view + ': node right-click calls preventDefault');
+    assert.equal(r.rightClickCount, 1, view + ': node right-click fires callback once');
+    assert.equal(r.rightClickId, r.targetId, view + ': callback receives node id');
+    assert.deepEqual(r.rightClickCoords, [120, 140], view + ': callback receives pointer coordinates');
+    assert.equal(r.rightClickOpenerMatches, true, view + ': callback receives node opener element');
+    assert.equal(r.selectedAfterRight, '', view + ': right-click does not change selection');
+    assert.equal(r.zoomedAfterRight, false, view + ': right-click does not start a flame zoom');
+    assert.equal(r.wbPanBlocked, true, view + ': right-click and Ctrl+click do not pan Visual Explain');
+    assert.equal(r.shiftF10Prevented, true, view + ': Shift+F10 opens node menu');
+    assert.equal(r.ctxKeyPrevented, true, view + ': ContextMenu key opens node menu');
+    assert.equal(r.totalEvents, 3, view + ': right-click + Shift+F10 + ContextMenu each fire once, background does not');
+    assert.equal(r.bgPrevented, false, view + ': chart background keeps native context menu');
+    assert.equal(r.standalonePrevented, false, view + ': standalone chart without callback keeps native menu');
+    assert.equal(r.standaloneZoomed, false, view + ': standalone flame graph does not zoom on right-click');
+    if (view === 'flamegraph') {
+      assert.match(r.flameChecks.rootDisabledBeforeZoom, /entire plan/i);
+      assert.equal(r.flameChecks.zoomedToTarget, r.targetId, 'flamegraph zoom callback zooms to branch');
+      assert.match(r.flameChecks.targetDisabledWhileZoomed, /Already zoomed/i);
+    }
+  }
+  console.log('Browser: operator node context-menu wiring across workbench, flamegraph, tree and bargraph passed');
 }

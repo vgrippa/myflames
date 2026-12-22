@@ -708,6 +708,189 @@ try {
       );
     }
   }
+
+  // Operator node right-click and Shift+F10 context menus across all four
+  // plan charts: items, facts header, no pan/zoom on right click, background
+  // native menu, focus return on Escape and Copy, plus branch/occurrences/lesson actions.
+  {
+    const origin = new URL(page.url()).origin;
+    await browser.defaultBrowserContext().overridePermissions(origin, ["clipboard-read", "clipboard-write"]);
+    const menuItems = () => page.$$eval('.context-menu[role="menu"][aria-label="Operator actions"] [role="menuitem"]', (els) =>
+      els.map((el) => ({
+        label: (el.querySelector(".context-menu-text > span:first-child")?.textContent || el.textContent || "").trim(),
+        disabled: el.getAttribute("aria-disabled") === "true" || el.disabled,
+        hint: el.querySelector(".context-menu-hint")?.textContent?.trim() || el.getAttribute("title") || "",
+      })),
+    );
+    const clickMenuItem = async (label) => {
+      const ok = await page.evaluate((wanted) => {
+        const items = [...document.querySelectorAll('.context-menu[role="menu"][aria-label="Operator actions"] [role="menuitem"]')];
+        const hit = items.find((el) => (el.querySelector(".context-menu-text > span:first-child")?.textContent || el.textContent || "").trim() === wanted);
+        if (!hit) return false;
+        hit.click();
+        return true;
+      }, label);
+      assert.equal(ok, true, `clicked operator menu item "${label}"`);
+    };
+    const chartChecks = [
+      ["Visual Explain", "workbench", C + ".wb-node[data-node-id]", "Focus branch"],
+      ["Flame graph", "flamegraph", C + ".frames > g[data-node-id]", "Zoom to this branch"],
+      ["Execution tree", "tree", C + ".tree-row[data-node-id]", "Focus branch"],
+      ["Bar chart", "bargraph", C + "rect.bar[data-node-id]", "Focus branch"],
+    ];
+    for (const [viewLabel, viewId, selector, branchLabel] of chartChecks) {
+      await button(viewLabel, C + ".chart-views ");
+      await page.waitForFunction((v) => document.querySelector(".plan-fold .plan-chart")?.dataset.view === v, {}, viewId);
+      await page.waitForSelector(selector);
+      if (viewId === "workbench") await fittedCanvas();
+      await page.$eval(".plan-canvas", (el) => { el.scrollIntoView({ block: "start" }); });
+      const picked = await page.$$eval(selector, (els) => {
+        const ordered = els.length > 1 ? [...els.slice(1), els[0]] : els;
+        for (const el of ordered) {
+          const r = el.getBoundingClientRect();
+          if (r.width < 4 || r.height < 4) continue;
+          const x = r.left + Math.min(20, r.width / 2);
+          const y = r.top + r.height / 2;
+          const hit = document.elementFromPoint(x, y);
+          if (hit && el.contains(hit)) return { id: el.getAttribute("data-node-id"), x, y };
+        }
+        const first = ordered[0];
+        const r = first.getBoundingClientRect();
+        const x = r.left + Math.min(20, r.width / 2);
+        const y = r.top + r.height / 2;
+        const hit = document.elementFromPoint(x, y);
+        return { id: first.getAttribute("data-node-id"), x, y, missed: hit?.outerHTML?.slice(0, 120) || "none" };
+      });
+      assert.equal(picked.missed, undefined, `${viewLabel}: picked operator node is hittable at (${picked.x}, ${picked.y}), got ${picked.missed}`);
+      const targetId = picked.id;
+      const nodeSel = `${selector}[data-node-id="${targetId}"]`;
+      const wbBoxBefore = viewId === "workbench"
+        ? await page.$eval(C + ".wb-viewport", (vp) => vp.getAttribute("viewBox"))
+        : null;
+      // Right-click opens the menu without panning Visual Explain or zooming Flame graph.
+      if (viewId === "workbench") {
+        await page.mouse.move(picked.x, picked.y);
+        await page.mouse.down({ button: "right" });
+        await page.mouse.move(picked.x + 15, picked.y + 8);
+        await page.mouse.up({ button: "right" });
+      } else {
+        await page.mouse.click(picked.x, picked.y, { button: "right" });
+      }
+      await page.waitForSelector('.context-menu[role="menu"][aria-label="Operator actions"].has-facts');
+      if (viewId === "workbench") {
+        assert.equal(await page.$eval(C + ".wb-viewport", (vp) => vp.getAttribute("viewBox")), wbBoxBefore,
+          "right-click drag on a Visual Explain card does not pan");
+      }
+      if (viewId === "flamegraph") {
+        assert.equal(await page.$eval(C + "svg.mfc-flame", (svg) => svg.hasAttribute("data-zoom")), false,
+          "right-click on a Flame graph frame does not zoom");
+      }
+      const headerCount = await page.$$eval('.context-menu[aria-label="Operator actions"] .context-menu-header > *', (els) => els.length);
+      assert.ok(headerCount >= 2 && headerCount <= 4, `${viewLabel}: menu header has 2 to 4 facts (${headerCount})`);
+      const items = await menuItems();
+      const labels = items.map((i) => i.label);
+      assert.equal(labels[0], "Inspect operator", `${viewLabel}: Inspect operator is first`);
+      assert.equal(labels[1], branchLabel, `${viewLabel}: ${branchLabel} is second`);
+      assert.ok(labels.includes("All occurrences"), `${viewLabel}: All occurrences present`);
+      assert.equal(labels.at(-1), "Copy operator details", `${viewLabel}: Copy operator details is last`);
+      // Escape closes the menu and returns focus to the operator node.
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => !document.querySelector('.context-menu[aria-label="Operator actions"]'));
+      assert.equal(
+        await page.evaluate(() => document.activeElement?.getAttribute("data-node-id")),
+        targetId,
+        `${viewLabel}: Escape returns focus to operator node`,
+      );
+      // Shift+F10 on the focused node opens the same menu; Copy copies details and keeps focus.
+      await page.keyboard.down("Shift");
+      await page.keyboard.press("F10");
+      await page.keyboard.up("Shift");
+      await page.waitForSelector('.context-menu[role="menu"][aria-label="Operator actions"]');
+      assert.deepEqual((await menuItems()).map((i) => i.label), labels, `${viewLabel}: Shift+F10 shows the same items`);
+      await clickMenuItem("Copy operator details");
+      await page.waitForFunction(() => document.querySelector(".table-copy-toast")?.textContent?.includes("Operator details copied"));
+      const copied = await page.evaluate(() => navigator.clipboard.readText());
+      assert.match(copied, /^Operation: /, `${viewLabel}: Copy operator details copies formatted operator details`);
+      assert.equal(
+        await page.evaluate(() => document.activeElement?.getAttribute("data-node-id")),
+        targetId,
+        `${viewLabel}: focus returns to node after Copy operator details`,
+      );
+      // Background keeps the native menu.
+      const bgPrevented = await page.$eval(C + "svg .mfc-background", (bg) => {
+        const ev = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: 10, clientY: 10 });
+        bg.dispatchEvent(ev);
+        return ev.defaultPrevented;
+      });
+      assert.equal(bgPrevented, false, `${viewLabel}: chart background keeps native context menu`);
+      assert.equal(await page.$('.context-menu[aria-label="Operator actions"]'), null, `${viewLabel}: background right-click opens no menu`);
+
+      // Flame graph Zoom to this branch action + disabled state once zoomed.
+      if (viewId === "flamegraph") {
+        await page.$eval(nodeSel, (el) => el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: 120, clientY: 120 })));
+        await page.waitForSelector('.context-menu[aria-label="Operator actions"]');
+        await clickMenuItem("Zoom to this branch");
+        await page.waitForFunction((c, id) => document.querySelector(c + "svg.mfc-flame")?.getAttribute("data-zoom") === id, {}, C, targetId);
+        assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-node-id")), targetId, "Flame graph zoom keeps focus on frame");
+        await page.$eval(nodeSel, (el) => el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: 120, clientY: 120 })));
+        await page.waitForSelector('.context-menu[aria-label="Operator actions"]');
+        const zoomedItem = (await menuItems()).find((i) => i.label === "Zoom to this branch");
+        assert.equal(zoomedItem?.disabled, true, "Zoom to this branch is disabled when already zoomed to that frame");
+        assert.match(zoomedItem?.hint || "", /Already zoomed/);
+        await page.keyboard.press("Escape");
+        await page.waitForFunction(() => !document.querySelector('.context-menu[aria-label="Operator actions"]'));
+        await page.$eval(C + ".fg-reset", (el) => el.click());
+      }
+    }
+
+    // Visual Explain menu actions: All occurrences, Inspect operator, Focus branch, Learn this operator.
+    await button("Visual Explain", C + ".chart-views ");
+    await page.waitForFunction(() => document.querySelector(".plan-fold .plan-chart")?.dataset.view === "workbench");
+    await page.waitForSelector(C + ".wb-node[data-node-id]");
+    const wbTarget = await page.$$eval(C + ".wb-node[data-node-id]", (els) => {
+      const picked = els.length > 1 ? els[1] : els[0];
+      return { id: picked.getAttribute("data-node-id"), label: picked.getAttribute("data-label") };
+    });
+    const wbNodeSel = `${C}.wb-node[data-node-id="${wbTarget.id}"]`;
+    await page.$eval(wbNodeSel, (el) => el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: 160, clientY: 160 })));
+    await page.waitForSelector('.context-menu[aria-label="Operator actions"]');
+    await clickMenuItem("All occurrences");
+    await page.waitForSelector('.plan-inspector section[aria-label="All occurrences"]');
+    await page.$eval(wbNodeSel, (el) => el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: 160, clientY: 160 })));
+    await page.waitForSelector('.context-menu[aria-label="Operator actions"]');
+    await clickMenuItem("Inspect operator");
+    await page.waitForSelector(".plan-inspector .inspector-fields");
+    assert.equal(await page.$eval(".operator-detail h3", (el) => el.textContent), wbTarget.label);
+    await page.$eval(wbNodeSel, (el) => el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: 160, clientY: 160 })));
+    await page.waitForSelector('.context-menu[aria-label="Operator actions"]');
+    await clickMenuItem("Focus branch");
+    await page.waitForFunction((id) => document.querySelector('select[aria-label="Focused branch"]')?.value === id, {}, wbTarget.id);
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-node-id")), wbTarget.id, "Focus branch returns focus to focused node");
+    await page.$eval(wbNodeSel, (el) => el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: 160, clientY: 160 })));
+    await page.waitForSelector('.context-menu[aria-label="Operator actions"]');
+    const focusedItem = (await menuItems()).find((i) => i.label === "Focus branch");
+    assert.equal(focusedItem?.disabled, true, "Focus branch is disabled when already focused on this branch");
+    assert.match(focusedItem?.hint || "", /Already focused/);
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => !document.querySelector('.context-menu[aria-label="Operator actions"]'));
+    await page.select('select[aria-label="Focused branch"]', "");
+    await page.waitForFunction(() => document.querySelector('select[aria-label="Focused branch"]')?.value === "");
+
+    // Learn this operator (on a node that carries a linked teach hook).
+    const teachIds = await page.$$eval(C + '.wb-node[data-teach-index]', (els) => els.map((e) => e.getAttribute("data-node-id")));
+    assert.ok(teachIds.length > 0, "sample plan has an operator with a teach lesson");
+    await page.$eval(`${C}.wb-node[data-node-id="${teachIds[0]}"]`, (el) =>
+      el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: 160, clientY: 160 })),
+    );
+    await page.waitForSelector('.context-menu[aria-label="Operator actions"]');
+    assert.ok((await menuItems()).some((i) => i.label === "Learn this operator" && !i.disabled), "Learn this operator is offered and enabled in Explore");
+    await clickMenuItem("Learn this operator");
+    await page.waitForFunction(() => !!Array.from(document.querySelectorAll("button")).find((b) => b.textContent.trim() === "Back to plan"));
+    await button("All lessons");
+    await page.waitForSelector('.lesson-card[data-lesson="full_scan"]');
+    await button("Plans", ".main-nav ");
+    await page.waitForSelector(C + ".wb-node[data-node-id]");
+  }
   await page.evaluate(() => window.scrollTo(0, 0));
   await page.screenshot({
     path: path.join(directory, "plan.png"),
@@ -979,6 +1162,27 @@ print(json.dumps(build_sidecar(root, analyze_plan(root), source_type="file", eng
   assert.ok(linked);
   await page.waitForFunction(() => !!document.querySelector('.compare-pane .plan-inspector .operator-detail'));
   assert.ok(await page.$$eval(".compare-pane .plan-inspector", (els) => els.length) >= 1, "a selected pair opens its plans' inspectors");
+  // Compare mode operator menu disables Explore-only actions with their reasons.
+  {
+    const cmpNodeId = await page.$eval('.compare-pane .wb-node[data-node-id]', (el) => {
+      el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: 180, clientY: 180 }));
+      return el.getAttribute("data-node-id");
+    });
+    await page.waitForSelector('.context-menu[role="menu"][aria-label="Operator actions"]');
+    const cmpItems = await page.$$eval('.context-menu[aria-label="Operator actions"] [role="menuitem"]', (els) =>
+      els.map((el) => ({
+        label: (el.querySelector(".context-menu-text > span:first-child")?.textContent || el.textContent || "").trim(),
+        disabled: el.getAttribute("aria-disabled") === "true" || el.disabled,
+        hint: el.querySelector(".context-menu-hint")?.textContent?.trim() || el.getAttribute("title") || "",
+      })),
+    );
+    const focusItem = cmpItems.find((i) => i.label === "Focus branch");
+    assert.equal(focusItem?.disabled, true, "Compare mode disables Focus branch");
+    assert.match(focusItem?.hint || "", /Open this plan in Explore/);
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => !document.querySelector('.context-menu[aria-label="Operator actions"]'));
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-node-id")), cmpNodeId, "Compare Escape returns focus to node");
+  }
   await exportPlan("JSON");
   assert.equal(
     JSON.parse(await downloaded("comparison.json")).schema_version,

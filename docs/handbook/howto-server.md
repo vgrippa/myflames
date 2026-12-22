@@ -54,6 +54,7 @@ Good to know:
 
 - **Kill query only** stops the running statement but leaves a longer transaction and its locks open, so blocked sessions can keep waiting; **Kill connection** rolls the transaction back, and the rollback itself can take a long time.
 - Ending another user's session needs CONNECTION_ADMIN or SUPER on MySQL, CONNECTION ADMIN on MariaDB. The sheet greys the action with the reason when a privilege is missing.
+- Right-click a blocking-tree or **Waiting DDL** row (or press Shift+F10) for **Show plan**, **Kill query…**, **Kill connection…**, branch toggles and copy actions.
 
 ## Find the heaviest statements and explain their plans
 
@@ -228,6 +229,7 @@ What you see: the account or its grants change as reviewed, and the change appea
 Good to know:
 
 - The typed name binds the review to that account, so a mistake in the list cannot redirect the grants.
+- Right-click an account row (or press Shift+F10) for lock, expire, password, rename, drop and copy actions.
 - To find privilege drift between two servers, open the **Compare** tab and pick another saved connection; accounts only on one side and differing grants are listed.
 
 ## Read host metrics and record a CPU profile
