@@ -105,7 +105,7 @@ function assertNoStaticLazyImports(text, file) {
       `${file} imports ${m[1]} statically and dynamically`);
   }
 }
-for (const file of ["main.tsx", "Connections.tsx", "Server.tsx", "QueryLab.tsx", "PlanScreen.tsx"])
+for (const file of ["main.tsx", "ConnectionsView.tsx", "Server.tsx", "QueryLab.tsx", "PlanScreen.tsx"])
   assertNoStaticLazyImports(await read(file), file);
 
 // Prove the guard covers all three shell imports, with both value forms,
@@ -118,6 +118,10 @@ for (const module of ["PlanScreen", "PlanChart", "ContextPanel"]) {
   assertNoStaticLazyImports(`${main}\nimport type { ${module} } from "./${module}";`, "main.tsx");
   assertNoStaticLazyImports(`${main}\nimport { type ${module} } from "./${module}";`, "main.tsx");
 }
+
+assert.ok(dynamicIn(main).includes("ConnectionsView"), "Home connections view loads dynamically");
+assert.match(main, /const Connections = lazyComponent\(\(\) => import\("\.\/ConnectionsView"\)/, "Home connections view uses lazyComponent");
+assert.match(main, /Connections\.preload\(\)/, "Home connections view preloads at startup");
 
 // Plans and Learn stay behind the same loading boundary as other places.
 for (const module of ["PlanScreen", "Teach"]) {
@@ -265,6 +269,7 @@ if (html) {
     assert.ok(!entryText.includes(marker), `entry chunk ${entry} includes CodeMirror marker ${marker}`);
 
   for (const [name, markers] of [
+    ["ConnectionsView", ["Loading the form…", "Remove connection?"]],
     ["PlanScreen", ["No plan is open", "Comparison measurements"]],
     ["Teach", ["myflames-lesson-focus", "Loading lesson"]],
     ["RemoteSettings", ["Remote management link saved.", "remote-check-result"]],

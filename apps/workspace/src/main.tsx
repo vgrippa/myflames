@@ -51,7 +51,6 @@ import { PLACES, Sidebar, SidebarToggle, type Place } from "./Sidebar";
 import {
   ConnectionPicker,
   ConnectionTypeStrip,
-  Connections,
   SafetyStatus,
   WritePolicyContext,
   connectionFields,
@@ -64,6 +63,8 @@ import {
 } from "./Connections";
 import { groupConnectionLabel } from "./binding";
 import { unavailableMemberConnection } from "./queryConnection";
+const Connections = lazyComponent(() => import("./ConnectionsView").then((m) => m.Connections));
+void Connections.preload().catch(() => {});
 const AccountPrivilegesSheet = lazyComponent(() => import("./AccountPrivilegesSheet").then((m) => m.AccountPrivilegesSheet));
 const GroupEditorSheet = lazyComponent(() => import("./GroupEditorSheet").then((m) => m.GroupEditorSheet));
 const FreshWorkspaceSheet = lazyComponent(() => import("./FreshWorkspaceSheet").then((m) => m.FreshWorkspaceSheet));

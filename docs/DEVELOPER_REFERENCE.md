@@ -2993,6 +2993,8 @@ How the split shell modules load and handle chunk errors:
   `CommandPalette` chunk from the shell's `WorkspaceActions` and typed query
   (`main.tsx` imports only `type WorkspaceCommand`). `CommandPalette` warms on
   toolbar hover/focus (`warmCommandPalette`) and loads in `preloadWhenIdle`.
+- Home's connections view (`ConnectionsView.tsx`) preloads alongside the shell
+  through `lazyComponent`; the policy and picker stay in `Connections.tsx`.
 - `ClientToolsDialog` warms on hover/focus of **Choose client tools…**;
   `ReadinessFacts` (`readiness.tsx`) preloads beside the first screen while
   `checkReadiness`, `copyReadiness`, `readinessLine` and `readinessHint` load

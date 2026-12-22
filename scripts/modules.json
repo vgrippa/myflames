@@ -650,6 +650,7 @@
         "apps/workspace/src/ConnectionFormSections.tsx",
         "apps/workspace/src/ConnectionGroupBar.tsx",
         "apps/workspace/src/Connections.tsx",
+        "apps/workspace/src/ConnectionsView.tsx",
         "apps/workspace/src/ConnectionsGrid.tsx",
         "apps/workspace/src/ConnectionsHub.tsx",
         "apps/workspace/src/ConnectionsInUse.tsx",
