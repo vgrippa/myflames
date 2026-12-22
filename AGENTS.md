@@ -14,6 +14,8 @@ Read the matching `SKILL.md` before working in an area. Skills are local to main
 
 Skills: accounts, animation-expert, brutal-review, db-operations, debugging, delegate, full-review, mysql-expert, progressive-ux, query-editor, release, replication, security, server-analysis, server-lifecycle, steve-jobs-persona, structured-output, sysvar-catalog, teaching, test-pro, ui-architecture, ui-review, ui-stress, viz-specialist, web-design, web-dev.
 
+Outside contributors without `.claude/skills/` start with [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md).
+
 ## Worker roles
 
 Any tool can play the roles in `.claude/agents/README.md` (mysql-correctness-reviewer, test-author, renderer-builder, teach-lesson-author). A security gate is two independent read-only reviews from one security brief, by Codex and Gemini at high reasoning; the Claude security-reviewer settles a Medium-or-higher disagreement between them, proves a claimed exploit, or stands in when a gate reviewer declines the brief. For a logic change, implement, run the MySQL correctness review and test author work in parallel, apply corrections, confirm tests pass, then ship. A change that crosses a trust boundary (local server, Electron shell, secrets, client subprocesses and the SQL they read, SQL the app builds, rendered server text, file paths, MCP tools, dependencies, third-party skills) also gets the security gate.

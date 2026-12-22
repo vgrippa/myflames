@@ -4,6 +4,10 @@ Thank you for your interest in contributing to myflames! This guide will help yo
 
 New here? Skim [ROADMAP.md](ROADMAP.md) first for the project's direction, what's already shipped, and the non-goals — it'll tell you whether an idea fits before you build it.
 
+## Working with a coding agent
+
+If you work with a coding agent (Codex, Claude Code, Gemini, or similar), have it read [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md) and [AGENTS.md](AGENTS.md) first. The guide maps each workspace place to its source files, API endpoints, Python modules, and browser suites, explains how to inspect only the relevant section of [docs/DEVELOPER_REFERENCE.md](docs/DEVELOPER_REFERENCE.md), and lists the fast checks and PR checklist (including [.github/pull_request_template.md](.github/pull_request_template.md)).
+
 ## Development setup
 
 ```bash
