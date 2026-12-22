@@ -947,6 +947,51 @@ try {
   assert.equal((await page.$$(".history-item")).length, 2);
   await page.type('.history-panel input[type=search]', "customers");
   await page.waitForFunction(() => document.querySelectorAll(".history-item").length === 1);
+  // History entry right-click and Shift+F10 menu: Insert at cursor, Copy SQL (no direct Run).
+  await page.evaluate(() => {
+    window.__historyCopied = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: async (v) => { window.__historyCopied.push(v); } },
+    });
+  });
+  await page.click(".history-item", { button: "right" });
+  await page.waitForSelector('.context-menu.has-facts[aria-label="History entry actions"]');
+  assert.deepEqual(
+    await texts('.context-menu[aria-label="History entry actions"] [role="menuitem"]'),
+    ["Insert at cursor", "Copy SQL"],
+  );
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".context-menu"));
+  await page.waitForFunction(() => document.activeElement?.matches(".history-item"));
+  await page.keyboard.down("Shift");
+  await page.keyboard.press("F10");
+  await page.keyboard.up("Shift");
+  await page.waitForSelector('.context-menu[aria-label="History entry actions"]');
+  await page.locator('.context-menu [role="menuitem"] ::-p-text(Copy SQL)').click();
+  await page.waitForFunction(() => (window.__historyCopied || []).at(-1) === "SELECT * FROM customers WHERE id = 7");
+  await page.waitForFunction(() => /Copied SQL\./.test(document.querySelector(".history-panel")?.textContent || ""));
+  const runsBeforeHistory = calls("/api/editor/run").length;
+  // Selected text inside a history item keeps the native context menu.
+  const historySelectionPrevented = await page.$eval(".history-item .history-sql", (el) => {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    const event = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: 20, clientY: 20 });
+    el.dispatchEvent(event);
+    return event.defaultPrevented;
+  });
+  assert.equal(historySelectionPrevented, false, "selected text in a history item keeps the native context menu");
+  assert.equal(await page.$(".context-menu"), null, "no history menu opens over selected text");
+  await page.evaluate(() => window.getSelection()?.removeAllRanges());
+  await page.click(".history-item", { button: "right" });
+  await page.waitForSelector('.context-menu[aria-label="History entry actions"]');
+  await page.locator('.context-menu [role="menuitem"] ::-p-text(Insert at cursor)').click();
+  await page.waitForFunction((sel) => document.querySelector(sel).value === "SELECT * FROM customers WHERE id = 7", {}, EDITOR);
+  assert.equal(calls("/api/editor/run").length, runsBeforeHistory, "history menu never runs SQL directly");
+  await setText("");
   await page.click(".history-item");
   await page.waitForFunction((sel) => document.querySelector(sel).value === "SELECT * FROM customers WHERE id = 7", {}, EDITOR);
   await page.click('button[aria-label="Hide the history"]');

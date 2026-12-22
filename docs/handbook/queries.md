@@ -46,7 +46,7 @@ In **Settings** (the gear at the bottom of the sidebar, **⌘,** / **Ctrl+,**, o
 
 **Explain** and **Run analysis** substitute `:name` placeholders with literal values from the tab's **Parameters**, a JSON object under **Parameters and execution conditions** in the **Run analysis options**; **Run** sends SQL as written. When a statement from **Top statements** or **Query digest** was recorded without its values, **Fill in values…** opens the **Fill in the values of** sheet; the values go into Parameters and nothing runs yet.
 
-**Save query…** in the tab menu keeps the tab's SQL with your saved queries. The side panel (the history button on the editor toolbar) has two tabs: **History** lists past runs on this computer, and **Saved** lists the queries you saved, in folders. Opening or inserting from either puts the SQL in a tab without running it.
+**Save query…** in the tab menu keeps the tab's SQL with your saved queries. The side panel (the history button on the editor toolbar) has two tabs: **History** lists past runs on this computer, and **Saved** lists the queries you saved, in folders. Opening or inserting from either puts the SQL in a tab without running it, and right-clicking (or pressing Shift+F10 on) a **History** entry offers **Insert at cursor** and **Copy SQL**.
 
 ## Results and exports
 

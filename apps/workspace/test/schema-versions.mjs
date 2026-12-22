@@ -570,6 +570,85 @@ try {
   await page.waitForFunction((b) => /connects directly/.test(document.querySelector(b)?.title || ""), {}, nowButton);
   assert.equal(await page.$eval(nowButton, (b) => b.disabled), true);
 
+  // 13. Right-click and Shift+F10 row context menus on Saved versions and Differences.
+  const ctx = ".context-menu[role=menu]";
+  const ctxItems = () => page.$$eval(`${ctx} [role=menuitem]`, (els) => els.map((e) => ({
+    label: (e.querySelector(".context-menu-text > span, :scope > span:not(.context-menu-icon):not(.context-menu-text)")?.textContent || "").trim(),
+    off: e.getAttribute("aria-disabled") === "true" || e.disabled,
+    disabledAttr: e.disabled,
+    hint: e.querySelector(".context-menu-hint")?.textContent || "",
+  })));
+  const ctxClick = async (label) => {
+    const handle = await page.evaluateHandle((m, l) => [...document.querySelectorAll(`${m} [role=menuitem]`)]
+      .find((e) => (e.querySelector(".context-menu-text > span, :scope > span:not(.context-menu-icon):not(.context-menu-text)")?.textContent || "").trim() === l), ctx, label);
+    await handle.asElement().click();
+  };
+  await page.click(`${v3Row} td[data-col="database"]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  const v3Menu = await ctxItems();
+  assert.deepEqual(v3Menu.map((i) => i.label), [
+    "Compare with the database now", "Compare with…", "Export", "Export as SQL…", "Rename…", "Delete…", "Copy cell",
+  ]);
+  const v3Now = v3Menu.find((i) => i.label === "Compare with the database now");
+  assert.equal(v3Now.off, true);
+  assert.equal(v3Now.disabledAttr, false, "disabled Compare with the database now stays focusable with its reason");
+  assert.match(v3Now.hint, /connects directly/);
+  await page.keyboard.press("Escape");
+  await page.waitForFunction((m) => !document.querySelector(m), {}, ctx);
+  await page.waitForFunction((s) => document.activeElement?.matches(s), {}, v3Row);
+
+  const v2Row = `.schema-versions-view tr[data-row-key="${made.v2.id}"]`;
+  await page.click(`${v2Row} td[data-col="database"]`);
+  await page.focus(v2Row);
+  await page.keyboard.down("Shift"); await page.keyboard.press("F10"); await page.keyboard.up("Shift");
+  await page.waitForSelector(ctx);
+  const v2Menu = await ctxItems();
+  assert.equal(v2Menu.find((i) => i.label === "Compare with the database now").off, false);
+  const deletesBefore = sent("/api/schema-versions/delete").length;
+  await ctxClick("Delete…");
+  await page.waitForSelector("dialog[open]");
+  assert.match(await h.text("dialog[open]"), /Delete version/);
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector("dialog[open]"));
+  assert.equal(sent("/api/schema-versions/delete").length, deletesBefore, "cancelling Delete… sends nothing");
+
+  await page.click("#schema-versions-tab-compare");
+  await page.click("#schema-compare-tab-differences");
+  const diffOrders = '.schema-versions-view tr[data-row-key="relation:orders"]';
+  await page.waitForSelector(diffOrders);
+  await page.evaluate(() => {
+    window.__svCopied = [];
+    window.__prevClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: (t) => { window.__svCopied.push(t); return Promise.resolve(); } },
+    });
+  });
+  await page.click(`${diffOrders} td[data-col="name"]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  assert.deepEqual((await ctxItems()).map((i) => i.label), ["Copy source definition", "Copy target definition", "Copy cell"]);
+  await ctxClick("Copy source definition");
+  await page.waitForSelector(".table-copy-toast");
+  const expectedOrdersDdl = made.report.objects.find((o) => o.key === "relation:orders").source_ddl;
+  assert.equal(await page.evaluate(() => window.__svCopied.at(-1)), expectedOrdersDdl);
+  await page.evaluate(() => {
+    if (window.__prevClipboard) Object.defineProperty(navigator, "clipboard", window.__prevClipboard);
+    else delete navigator.clipboard;
+    delete window.__svCopied;
+    delete window.__prevClipboard;
+  });
+
+  const diffAudit = '.schema-versions-view tr[data-row-key="relation:audit"]';
+  await page.focus(diffAudit);
+  await page.keyboard.down("Shift"); await page.keyboard.press("F10"); await page.keyboard.up("Shift");
+  await page.waitForSelector(ctx);
+  const auditMenu = await ctxItems();
+  assert.equal(auditMenu.find((i) => i.label === "Copy source definition").off, true);
+  assert.equal(auditMenu.find((i) => i.label === "Copy source definition").hint, "Not in the source");
+  assert.equal(auditMenu.find((i) => i.label === "Copy target definition").off, false);
+  await page.keyboard.press("Escape");
+  await page.waitForFunction((m) => !document.querySelector(m), {}, ctx);
+
   assert.deepEqual(errors, [], "no page errors");
   console.log("schema-versions: ok");
 } finally {

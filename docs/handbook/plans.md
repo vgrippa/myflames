@@ -71,7 +71,7 @@ Plan changes are evidence to investigate. Cache warmth, data distribution, concu
 
 **Save investigation** in the top bar keeps the open plans on this computer with a name, notes and tags, and marks one plan as the baseline. The top bar shows **Unsaved changes** while edits are pending and **Investigation saved** once they are kept.
 
-**Library > Investigations** lists the saved investigations. **Search investigations** filters by name, notes or tags. **Open all** opens an investigation's plans, **Compare to baseline** compares a chosen plan with the investigation's baseline plan, **Export** saves the investigation as a file and **Delete** removes it.
+**Library > Investigations** lists the saved investigations. **Search investigations** filters by name, notes or tags. **Open all** opens an investigation's plans, **Compare to baseline** compares a chosen plan with the investigation's baseline plan, **Export** saves the investigation as a file and **Delete** removes it. Right-clicking (or pressing Shift+F10 on) an **Open plans** row opens its plan, sets it as **Before** or **After** in **Compare**, or closes it; right-clicking an investigation or evidence item opens its row actions.
 
 ## Share a plan safely
 

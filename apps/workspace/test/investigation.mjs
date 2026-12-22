@@ -662,6 +662,67 @@ try {
     try { await fs.access(evDownloaded); break; } catch { await new Promise((r) => setTimeout(r, 50)); }
   }
   assert.match(await fs.readFile(evDownloaded, "utf8"), /Threads running: 57/, "the downloaded text is the evidence text");
+  // Evidence right-click and Shift+F10 menu: Open, Copy text, Download .txt.
+  await page.evaluate(() => {
+    window.__copied = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: async (v) => { window.__copied.push(v); } },
+    });
+  });
+  await page.click('.library-evidence [data-evidence-kind="watch"] button.grouped-row', { button: "right" });
+  await page.waitForSelector('.context-menu.has-facts[aria-label="Evidence Watch trigger snapshot actions"]');
+  assert.deepEqual(
+    await page.$$eval('.context-menu[aria-label="Evidence Watch trigger snapshot actions"] [role="menuitem"]',
+      (els) => els.map((e) => e.textContent.trim())),
+    ["Open", "Copy text", "Download .txt"],
+  );
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".context-menu"));
+  await page.waitForFunction(() => document.activeElement?.closest("[data-evidence-kind='watch']") !== null);
+  await page.keyboard.down("Shift");
+  await page.keyboard.press("F10");
+  await page.keyboard.up("Shift");
+  await page.waitForSelector('.context-menu[aria-label="Evidence Watch trigger snapshot actions"]');
+  await page.locator('.context-menu [role="menuitem"] ::-p-text(Copy text)').click();
+  await page.waitForFunction(() => (window.__copied || []).some((t) => /Threads running: 57/.test(t)));
+  await page.click('.library-evidence [data-evidence-kind="sessions"] button.grouped-row', { button: "right" });
+  await page.waitForSelector('.context-menu[aria-label="Evidence Processlist actions"]');
+  await page.locator('.context-menu [role="menuitem"] ::-p-text(Open)').click();
+  await page.waitForFunction(() => /#42 app shop/.test(document.querySelector(".library-evidence-text")?.textContent || ""));
+  await page.click('.library-evidence [data-evidence-kind="sessions"] button.grouped-row', { button: "right" });
+  await page.waitForSelector('.context-menu[aria-label="Evidence Processlist actions"]');
+  await page.locator('.context-menu [role="menuitem"] ::-p-text(Download .txt)').click();
+  const sessDownloaded = path.join(directory, "processlist-sessions-1.txt");
+  for (let i = 0; i < 100; i++) {
+    try { await fs.access(sessDownloaded); break; } catch { await new Promise((r) => setTimeout(r, 50)); }
+  }
+  assert.match(await fs.readFile(sessDownloaded, "utf8"), /#42 app shop/, "Download .txt saves the evidence text");
+  await page.click(".library-evidence-text", { button: "right" });
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(await page.$(".context-menu"), null, "evidence text keeps native menu");
+  // Selected text inside an evidence row keeps the native context menu.
+  const evidenceSelectionPrevented = await page.$eval('.library-evidence [data-evidence-id] .row-title', (el) => {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    const event = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: 20, clientY: 20 });
+    el.dispatchEvent(event);
+    return event.defaultPrevented;
+  });
+  assert.equal(evidenceSelectionPrevented, false, "selected text in an evidence row keeps the native context menu");
+  assert.equal(await page.$(".context-menu"), null, "no evidence menu opens over selected text");
+  await page.evaluate(() => window.getSelection()?.removeAllRanges());
+  await page.click(".library-item.is-selected", { button: "right" });
+  await page.waitForSelector('.context-menu[aria-label^="Investigation Capture:"]');
+  assert.deepEqual(
+    await page.$$eval('.context-menu [role="menuitem"]', (els) => els.map((e) => e.textContent.trim())),
+    ["Export", "Delete…"],
+  );
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".context-menu"));
   // The evidence view in light and dark, at the 720 px minimum window and 1440 px:
   // long lines scroll inside the text block, never the page.
   await page.click('.library-evidence [data-evidence-kind="sessions"]');
@@ -714,6 +775,49 @@ try {
   await page.keyboard.press("Backspace");
   await page.waitForFunction(() => document.querySelector(".library-detail h2")?.textContent?.includes("Index investigation"));
   assert.equal(await page.$$eval(".library-item", (els) => els.filter((e) => e.textContent.includes("prod-eu")).length), 0);
+  // Investigation right-click and Shift+F10 menu: Open all, Compare to baseline, Export, Delete…
+  await page.click(".library-item", { button: "right" });
+  await page.waitForSelector('.context-menu.has-facts[aria-label="Investigation Index investigation actions"]');
+  const invItems = await page.$$eval('.context-menu[aria-label="Investigation Index investigation actions"] [role="menuitem"]',
+    (els) => els.map((e) => ({
+      label: e.querySelector(".context-menu-text > span")?.textContent?.trim() ?? e.textContent.trim(),
+      disabled: e.getAttribute("aria-disabled"),
+      hint: e.querySelector(".context-menu-hint")?.textContent?.trim() ?? "",
+    })));
+  assert.deepEqual(invItems, [
+    { label: "Open all", disabled: null, hint: "" },
+    { label: "Compare to baseline", disabled: "true", hint: "Add a second plan to compare." },
+    { label: "Export", disabled: null, hint: "" },
+    { label: "Delete…", disabled: null, hint: "" },
+  ]);
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".context-menu"));
+  await page.waitForFunction(() => document.activeElement?.matches(".library-item"));
+  // Selected text inside an investigation row keeps the native context menu.
+  const invSelectionPrevented = await page.$eval(".library-item strong", (el) => {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    const event = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: 20, clientY: 20 });
+    el.dispatchEvent(event);
+    return event.defaultPrevented;
+  });
+  assert.equal(invSelectionPrevented, false, "selected text in an investigation row keeps the native context menu");
+  assert.equal(await page.$(".context-menu"), null, "no investigation menu opens over selected text");
+  await page.evaluate(() => window.getSelection()?.removeAllRanges());
+  await page.focus(".library-item");
+  await page.keyboard.down("Shift");
+  await page.keyboard.press("F10");
+  await page.keyboard.up("Shift");
+  await page.waitForSelector('.context-menu[aria-label="Investigation Index investigation actions"]');
+  await page.locator('.context-menu [role="menuitem"] ::-p-text(Delete…)').click();
+  await page.waitForSelector("dialog.confirm-sheet[open]");
+  assert.match(await page.$eval("dialog.confirm-sheet[open] h2", (e) => e.textContent), /Delete “Index investigation”\?/);
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector("dialog.confirm-sheet"));
+  await page.waitForFunction(() => document.activeElement?.matches(".library-item"));
   await button("Open all", ".library-actions ");
   await frame();
   assert.equal((await page.$$(".plan-item")).length, 1);
