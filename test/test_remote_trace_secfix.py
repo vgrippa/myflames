@@ -260,7 +260,7 @@ class RemoteTraceSecfixTests(TraceHarness):
         # Refusal message carrying both markers (hostname mismatch in _prove).
         self.sftp_files['/etc/hostname'] = ('bad-%s-%s\n' % (SSH_SECRET, SQL_SECRET)).encode('utf-8')
         self.default_sql['identity'][0][1] = 'sql-%s-%s' % (SSH_SECRET, SQL_SECRET)
-        ready_refused = remote_trace.readiness({'connection': self._conn_dict()}, self.workspace)
+        ready_refused = remote_trace.readiness({'connection': self._conn_dict(), 'open': True}, self.workspace)
         self.assertEqual(ready_refused['state'], 'unproved')
         self.assertNotIn(SSH_SECRET, ready_refused['reason'])
         self.assertNotIn(SQL_SECRET, ready_refused['reason'])

@@ -75,6 +75,7 @@ const recs = new Map(); // recording_id -> Recording the mock serves
 let nextId = 1;
 let healthBody = health;
 let readinessDelay = 0;
+let sshOpen = false;
 let refuseRun = false;
 let planReply = null; // () => {status, body}
 let hostReply = { status: 200, body: { host: hostReport, family, readiness } };
@@ -97,8 +98,12 @@ const h = await open("/api/remote/host", "host-recordings", {
   "/api/live/health": () => ({ status: 200, body: healthBody }),
   "/api/remote/trace/readiness": (body) => {
     calls.readiness.push(body);
-    assert.deepEqual(keys(body), ["connection"]);
-    return { status: 200, body: readiness, delay: readinessDelay };
+    assert.deepEqual(keys(body), ["connection", "open"]);
+    assert.equal(body.open, true, "every readiness request follows an explicit click");
+    if (body.open === true) sshOpen = true;
+    return { status: 200, body: sshOpen ? readiness : {
+      ...readiness, state: "no_session", reason: "Read host to open its SSH session.", catalog: [], ebpf: null,
+    }, delay: readinessDelay };
   },
   "/api/remote/trace/plan": (body) => {
     calls.plan.push(body);
@@ -201,19 +206,76 @@ try {
   await page.waitForSelector(`${view("recordings")} .gate`, { visible: true });
   assert.ok(await page.$(`${view("recordings")} .gate button[data-action="link-ssh-host"]`));
   assert.equal(calls.list.length, 0, "no link: even the list is not asked for");
+  assert.match(await text(`${view("recordings")} [data-recording-status][role="status"]`), /Recording status is unavailable/);
   await shoot("gate");
+
+  // Linked: opening Recordings lists local recordings without checking SSH.
+  links = { links: [{ profile_id: "p-db1", ssh_connection_id: "ssh-abc", unit: "mysql.service", state: "linked" }] };
+  recs.set("gate-active", { recording_id: "gate-active", catalog_id: "cpu_profile", state: "running",
+    started_at: new Date().toISOString(), duration_s: 120 });
+  await h.view("host");
+  await h.view("recordings");
+  const openSsh = `${view("recordings")} [data-action="open-ssh-session"]`;
+  const recordingStatus = `${view("recordings")} [data-recording-status][role="status"]`;
+  const emptyCheck = `${view("recordings")} .view-empty button.primary`;
+  await page.waitForSelector(emptyCheck, { visible: true });
+  assert.equal(calls.readiness.length, 0, "view open never requests readiness");
+  assert.equal(sshOpen, false, "view open cannot open SSH");
+  assert.equal(await text(emptyCheck), "Check this host");
+  await waitFor(async () => /cpu profile: recording on this host, \d+ s left/i.test(await text(recordingStatus)), "running status before checking the host");
+  assert.doesNotMatch(await text(recordingStatus), /Check this host|Refresh all|confirm its review/);
+  await page.click(`${view("recordings")} button[aria-label="About Recordings"]`);
+  await page.waitForSelector('.popover', { visible: true });
+  assert.match(await text('.popover'), /Check this host and Refresh all never start a recording/);
+  await page.keyboard.press("Escape");
+  recs.set("gate-active", { ...recs.get("gate-active"), state: "cancelled" });
+  await waitFor(async () => (await text(recordingStatus)) === "No recording is running on this host.", "idle status without explanatory text");
+  recs.delete("gate-active");
+  assert.equal(calls.readiness.length, 0, "polling local recording status never checks readiness");
+  await page.click(emptyCheck);
+  await page.waitForSelector(`${view("recordings")} .rec-card[data-catalog="cpu_profile"]`, { visible: true });
+  assert.equal(calls.readiness.length, 1, "the empty state's Check this host checks once");
+  assert.equal(calls.readiness.at(-1).open, true);
+  assert.equal(calls.plan.length, 0);
+  assert.equal(calls.run.length, 0, "checking never starts a recording");
+
+  // A fresh view can carry Host's no_session reading without checking again.
+  await page.reload({ waitUntil: "networkidle0" });
+  await page.locator('.main-nav button[data-place="home"]').click();
+  await page.waitForSelector("#connections-table", { visible: true });
+  await connectionAction(page, "db1-prod", "Use");
+  await h.workload();
+  await h.view("host");
+  sshOpen = false;
+  state.queue.push({ status: 200, body: { host: null, family: null, readiness: {
+    ...readiness, state: "no_session", reason: "The SSH session has expired.", catalog: [], ebpf: null,
+  } } });
+  await h.refresh();
+  await page.waitForSelector(`${view("host")} [data-host-state="no_session"]`, { visible: true });
+  await h.view("recordings");
+  await page.waitForSelector(openSsh, { visible: true });
+  assert.equal(calls.readiness.length, 1, "Host's no_session reading carries without a readiness request");
+  assert.equal(sshOpen, false);
+  assert.equal(await text(openSsh), "Open SSH session");
+  assert.match(await text(`${view("recordings")} .gate`), /myflames opens SSH only when you ask/);
+  await shoot("recordings-no-session");
+  await page.click(openSsh);
+  await page.waitForSelector(`${view("recordings")} .rec-card[data-catalog="cpu_profile"]`, { visible: true });
+  assert.equal(calls.readiness.length, 2, "Open SSH session performs one readiness check");
+  assert.equal(calls.readiness.at(-1).open, true);
+  assert.equal(calls.plan.length, 0);
+  assert.equal(calls.run.length, 0, "opening SSH never starts a recording");
 
   // ---- 2. Linked: Read host shows the numbers ------------------------------------
   links = { links: [{ profile_id: "p-db1", ssh_connection_id: "ssh-abc", unit: "mysql.service", state: "linked" }] };
   await h.view("host");
-  await page.waitForSelector(`${view("host")} .view-empty`, { visible: true });
-  assert.equal(hostRead().length, 0, "linked still reads nothing until the click");
-  await page.click(`${view("host")} .view-empty button.primary`);
+  const hostReadsBefore = hostRead().length;
+  await h.refresh();
   await page.waitForSelector(`${view("host")} .tile-grid`, { visible: true });
-  assert.equal(hostRead().length, 1);
-  assert.deepEqual(keys(hostRead()[0]), ["connection", "interval", "open"]);
-  assert.equal(hostRead()[0].open, true, "Read host is the click that may sign in");
-  assert.equal(hostRead()[0].interval, 10);
+  assert.equal(hostRead().length, hostReadsBefore + 1);
+  assert.deepEqual(keys(hostRead().at(-1)), ["connection", "interval", "open"]);
+  assert.equal(hostRead().at(-1).open, true, "Read host is the click that may sign in");
+  assert.equal(hostRead().at(-1).interval, 10);
   const tile = (metric) => text(`${view("host")} .tile-item[data-metric="${metric}"]`);
   assert.match(await tile("cpu"), /CPU busy45%.*Lower is better/s, "CPU busy = 100 - idle");
   assert.match(await tile("iowait"), /Waiting for disk6\.9%.*Lower is better/s);
@@ -256,7 +318,8 @@ try {
   // ---- 4. Recordings: readiness and catalog -----------------------------------------
   await h.view("recordings");
   await waitFor(() => calls.list.length >= 1, "the list of recordings");
-  assert.equal(calls.readiness.length, 0, "readiness waits for the click");
+  assert.equal(calls.readiness.length, 2, "returning to checked Recordings needs no further readiness request");
+  assert.match(await text(recordingStatus), /No recording is running on this host\./);
   // Host's reading already carried the readiness, so the catalog is there.
   await page.waitForSelector(`${view("recordings")} .rec-card[data-catalog="cpu_profile"]`, { visible: true });
   assert.match(await text(`${view("recordings")} [data-catalog="cpu_profile"] .pill`), /Low overhead/);
@@ -268,7 +331,8 @@ try {
   await page.click(`${view("recordings")} [data-catalog="syscalls"] input[type="checkbox"]`);
   assert.equal(await page.$eval(syscallsRecord, (b) => b.disabled), false);
   await clickText(view("recordings"), "Check this host");
-  await waitFor(() => calls.readiness.length === 1, "the readiness check");
+  await waitFor(() => calls.readiness.length === 3, "the readiness check");
+  assert.equal(calls.readiness.at(-1).open, true, "Check this host explicitly requests sign-in");
   await shoot("recordings-catalog");
   assert.equal(await page.$(`${view("recordings")} [data-recordings-env-keep]`), null, "no env_keep step when sudo keeps the settings");
 
@@ -286,7 +350,7 @@ try {
   const swapReadiness = (next) => { for (const key of Object.keys(readiness)) delete readiness[key]; Object.assign(readiness, structuredClone(next)); };
   swapReadiness(envReadiness);
   await clickText(view("recordings"), "Check this host");
-  await waitFor(() => calls.readiness.length === 2, "the env_keep readiness check");
+  await waitFor(() => calls.readiness.length === 4, "the env_keep readiness check");
   await page.waitForSelector(`${view("recordings")} [data-recordings-env-keep]`, { visible: true });
   const envText = await text(`${view("recordings")} [data-recordings-env-keep]`);
   assert.match(envText, /Defaults line to keep BPFTRACE_MAP_KEYS_MAX/);
@@ -310,7 +374,7 @@ try {
   planReply = null;
   swapReadiness(savedReadiness);
   await clickText(view("recordings"), "Check this host");
-  await waitFor(() => calls.readiness.length === 3, "the readiness check after the Defaults line");
+  await waitFor(() => calls.readiness.length === 5, "the readiness check after the Defaults line");
   await page.waitForSelector(`${view("recordings")} [data-recordings-env-keep]`, { hidden: true });
 
   // ---- 5. A refused plan --------------------------------------------------------------
@@ -369,11 +433,13 @@ try {
   assert.equal(calls.run[0].token, "tok-cpu_profile");
   assert.equal(await page.$eval(cpuRecord, (b) => b.disabled), true, "the host is busy while a recording runs");
   assert.match(await text(`${view("recordings")} [data-catalog="cpu_profile"] [data-why]`), /busy with|running on this host/);
+  assert.match(await text(recordingStatus), /CPU profile: recording on this host, \d+ s left/);
   // Resolving symbols, then done.
   const id1 = [...recs.keys()][0];
   recs.set(id1, { ...recs.get(id1), state: "resolving" });
   await page.waitForSelector(`${view("recordings")} .rec-active[data-state="resolving"]`, { visible: true, timeout: 8000 });
   assert.match(await text(`${view("recordings")} .rec-active`), /Resolving symbols/);
+  assert.match(await text(recordingStatus), /recording finished, resolving symbols/);
   assert.match(await text(`${view("recordings")} .rec-active`), /turning addresses into function names/);
   recs.set(id1, { ...stacksRec, recording_id: id1, catalog_id: "cpu_profile", context: contexts.partial });
   await page.waitForSelector(`${view("recordings")} .rec-chart svg.mfc-flame g[data-node-id]`, { visible: true, timeout: 10000 });
@@ -389,6 +455,7 @@ try {
   assert.match(await page.$eval(`${view("recordings")} [data-recording-context]`, (e) => e.title), /only digests present in both top-200 samples/);
   assert.ok(await page.$(`${view("recordings")} [data-recording-context] button`), "Open Top statements");
   assert.equal(await page.$(`${view("recordings")} .rec-active`), null, "nothing is running any more");
+  assert.match(await text(recordingStatus), /No recording is running on this host\./);
   await noOverflow("recordings 1440");
   await shoot("flamegraph");
   await clickText(view("recordings"), "Keep this recording");
@@ -493,7 +560,7 @@ try {
   await page.waitForSelector(`${view("health")} .health-host [data-diagnostic="host:host_io_pressure"]`, { visible: true });
   assert.match(await text(`${view("health")} .health-host`), /Disk pressure/);
   assert.match(await text(`${view("health")} .health-host .grouped-aside`), /Lower pressure is better/);
-  assert.equal(hostRead().length, 4, "Health never reads the host itself");
+  assert.equal(hostRead().length, beforeAll + 1, "Recordings and Health add no host reads after Refresh all");
   await shoot("health");
   await h.select(`${view("health")} [data-diagnostic="host:host_io_pressure"]`);
   assert.match(await h.inspector(), /Tasks waited on the disk/);

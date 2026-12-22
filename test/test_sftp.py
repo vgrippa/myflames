@@ -6,6 +6,7 @@ MySQL/MariaDB parsing is unchanged: this is an engine-independent SSH protocol.
 """
 import ast
 import collections
+import errno
 import hashlib
 import io
 import json
@@ -21,7 +22,7 @@ import time
 import unittest
 from unittest import mock
 
-from myflames import read_cancel, sftp, sftp_api as api, sftp_jobs as jobs, ssh_connections as ssh
+from myflames import host_metrics, read_cancel, secret_store, sftp, sftp_api as api, sftp_jobs as jobs, ssh_connections as ssh
 from myflames.workspace_store import WorkspaceStore
 
 SPEC = {'ssh_host': 'example.test', 'ssh_user': 'reader', 'ssh_port': 2222}
@@ -1347,6 +1348,160 @@ class TestApi(Isolated):
             api._expire(key, entry)
         session.close.assert_called_once()
         self.assertEqual(api._SESSIONS, {})
+
+    def test_cache_keeps_pin_modes_and_lookup_aliases_separate(self):
+        modes = ({}, {'pin_known_hosts': True, 'host_key_alias': '[example.test]:2222'},
+                 {'pin_known_hosts': True, 'host_key_alias': 'another-alias'})
+        sessions = [self.fake_session() for _ in modes]
+        with mock.patch.object(ssh, 'open_session', side_effect=sessions) as opener:
+            for options, wanted in zip(modes, sessions):
+                with api.cached_session(self.store, self.key, True, **options) as session:
+                    self.assertIs(session, wanted)
+            for options, wanted in zip(modes, sessions):
+                with api.cached_session(self.store, self.key, False, **options) as session:
+                    self.assertIs(session, wanted)
+                wanted.close.assert_not_called()
+            self.assertEqual(opener.call_count, 3)
+
+    def test_replaced_known_hosts_cannot_reuse_either_cached_trust_mode(self):
+        path = ssh.known_hosts_file(self.store)
+        modes = ({}, {'pin_known_hosts': True, 'host_key_alias': '[example.test]:2222'})
+        for replacement in ('in_place', 'atomic'):
+            with self.subTest(replacement=replacement):
+                api.close_sessions()
+                with open(path, 'wb') as stream:
+                    stream.write(b'example.test ssh-ed25519 OLDKEY\n')
+                sessions = [self.fake_session() for _ in range(4)]
+                with mock.patch.object(ssh, 'open_session', side_effect=sessions) as opener:
+                    for options in modes:
+                        with api.cached_session(self.store, self.key, True, **options):
+                            pass
+                    metadata = os.stat(path)
+                    destination = path + '.replacement' if replacement == 'atomic' else path
+                    with open(destination, 'wb') as stream:
+                        stream.write(b'example.test ssh-ed25519 NEWKEY\n')
+                    os.chmod(destination, 0o600)
+                    if replacement == 'atomic':
+                        os.replace(destination, path)
+                    # Same length and mtime: content identity must still change.
+                    os.utime(path, ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
+                    for options in modes:
+                        with api.cached_session(self.store, self.key, False, **options) as session:
+                            self.assertIsNone(session)
+                    for old in sessions[:2]:
+                        old.close.assert_called_once()
+                    for options, wanted in zip(modes, sessions[2:]):
+                        with api.cached_session(self.store, self.key, True, **options) as session:
+                            self.assertIs(session, wanted)
+                    self.assertEqual(opener.call_count, 4)
+
+    def test_cache_key_bounds_known_hosts_read_and_closes_fd_on_fdopen_error(self):
+        path = ssh.known_hosts_file(self.store)
+        session = self.fake_session()
+        with open(path, 'wb') as stream:
+            stream.write(b'#' * api.KNOWN_HOSTS_MAX_BYTES)
+        with mock.patch.object(ssh, 'open_session', return_value=session):
+            with api.cached_session(self.store, self.key, True) as active:
+                self.assertIs(active, session)
+        key = next(iter(sftp._SESSIONS))
+        self.assertIsInstance(key, sftp.SessionCacheKey)
+        self.assertEqual(key.known_hosts, path)
+        self.assertEqual(key.connection_id, self.key)
+        api.close_sessions()
+        with open(path, 'wb') as stream:
+            stream.write(b'#' * (api.KNOWN_HOSTS_MAX_BYTES + 1))
+        with mock.patch.object(ssh, 'open_session') as opener:
+            with self.assertRaisesRegex(ValueError, 'trusted host keys could not be read'):
+                with api.cached_session(self.store, self.key, True):
+                    self.fail('Oversized known_hosts must be refused.')
+            opener.assert_not_called()
+        self.assertEqual(dict(sftp._SESSIONS), {})
+        # An os.fdopen failure closes the descriptor opened by _open_private_file.
+        with open(path, 'wb') as stream:
+            stream.write(b'')
+        real_close = os.close
+        closed = []
+        with mock.patch.object(api.secret_store, '_open_private_file', return_value=(4242, False)), \
+                mock.patch.object(api.os, 'fdopen', side_effect=OSError('fdopen failed')), \
+                mock.patch.object(api.os, 'close', side_effect=lambda fd: closed.append(fd) if fd == 4242 else real_close(fd)):
+            with self.assertRaisesRegex(ValueError, 'trusted host keys could not be read'):
+                api._known_hosts_digest(path)
+        self.assertEqual(closed, [4242])
+
+    def test_cache_key_translates_known_hosts_oserror(self):
+        path = ssh.known_hosts_file(self.store)
+        profile = self.store.save('profile', {
+            'name': 'Remote DB', 'host': 'db.example', 'port': 3306, 'user': 'monitor',
+        })
+        self.store.remote_access_save(profile['id'], {'ssh_connection_id': self.key, 'unit': 'mysql.service'}, None)
+        real_open = secret_store._open_private_file
+        for exc in (FileNotFoundError('unlinked'), OSError(errno.ELOOP, 'symlink'), PermissionError('denied')):
+            def fail_on_read(target, flags, create=False, protect=True, failure=exc):
+                if target == path and flags == os.O_RDONLY and not create:
+                    raise failure
+                return real_open(target, flags, create=create, protect=protect)
+
+            with self.subTest(exc=exc), \
+                    mock.patch.object(secret_store, '_open_private_file', side_effect=fail_on_read):
+                with self.assertRaisesRegex(ValueError, 'trusted host keys could not be read'):
+                    api.api_listdir(self.store, self.key, '')
+                with host_metrics.session_for(self.store, profile['id']) as passive:
+                    self.assertIsNone(passive)
+        # An OSError while opening/protecting inside known_hosts_file also raises ValueError.
+        def fail_on_known_hosts(target, flags, create=False, protect=True):
+            if target == path:
+                raise PermissionError('denied')
+            return real_open(target, flags, create=create, protect=protect)
+
+        with mock.patch.object(secret_store, '_open_private_file', side_effect=fail_on_known_hosts):
+            with self.assertRaisesRegex(secret_store.SecretStoreError, 'trusted host keys could not be read'):
+                ssh.known_hosts_file(self.store)
+            with host_metrics.session_for(self.store, profile['id']) as passive:
+                self.assertIsNone(passive)
+
+    def test_drop_known_hosts_uses_named_key_and_ignores_shorter_tuples(self):
+        other_store = WorkspaceStore(os.path.join(self.root, 'other', 'workspace.sqlite3'))
+        other_key = ssh.save(other_store, {'connection': dict(self.draft, name='Other')})['connection']['id']
+        path1 = ssh.known_hosts_file(self.store)
+        path2 = ssh.known_hosts_file(other_store)
+        s1, s2 = self.fake_session(), self.fake_session()
+        with mock.patch.object(ssh, 'open_session', side_effect=[s1, s2]):
+            with api.cached_session(self.store, self.key, True, pin_known_hosts=True, host_key_alias='a'):
+                pass
+            with api.cached_session(other_store, other_key, True):
+                pass
+        short_entry = {'session': self.fake_session(), 'idle': 0.0, 'timer': None, 'lock': threading.Lock()}
+        wrapped_short = sftp.SessionCacheKey(('ssh-1', 'k'), False, None)
+        sftp._SESSIONS[('short', 'tuple')] = short_entry
+        sftp._SESSIONS[wrapped_short] = short_entry
+        sftp.drop_known_hosts(None)
+        s1.close.assert_not_called()
+        sftp.drop_known_hosts(path1)
+        s1.close.assert_called_once()
+        s2.close.assert_not_called()
+        short_entry['session'].close.assert_not_called()
+        self.assertIn(('short', 'tuple'), sftp._SESSIONS)
+        self.assertIn(wrapped_short, sftp._SESSIONS)
+        self.assertTrue(any(isinstance(k, sftp.SessionCacheKey) and k.known_hosts == path2 for k in sftp._SESSIONS))
+
+    def test_checked_lease_deletion_raises_session_changed_while_trust_error_stays_value_error(self):
+        record = ssh.get(self.store, self.key)
+        path = record['_known_hosts']
+        ssh.delete(self.store, self.key)
+        with self.assertRaises(api.SessionChanged):
+            with api.cached_session(self.store, self.key, True, expected_record=record):
+                pass
+        with self.assertRaisesRegex(ValueError, 'No SSH connection has that ID'):
+            with api.cached_session(self.store, self.key, True):
+                pass
+        # A trust-file error is never masked as SessionChanged.
+        restored = ssh.save(self.store, {'connection': self.draft})['connection']
+        saved = ssh.get(self.store, restored['id'])
+        os.unlink(path)
+        os.symlink(self.local('victim', b'x'), path)
+        with self.assertRaises(secret_store.SecretStoreError):
+            with api.cached_session(self.store, restored['id'], True, expected_record=saved):
+                pass
 
     def test_saved_edit_invalidates_browsing_session(self):
         first, second = self.fake_session(), self.fake_session()

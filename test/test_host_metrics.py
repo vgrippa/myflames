@@ -660,7 +660,7 @@ class TestSessionLease(unittest.TestCase):
     def setUp(self):
         sftp._SESSIONS.clear()
         self.addCleanup(self.cleanup)
-        record = {'id': 'ssh-1', 'updated_at': 'v1'}
+        record = {'id': 'ssh-1', 'updated_at': 'v1', 'host': 'example.test'}
         self.patches = [mock.patch.object(sftp_api.ssh_connections, 'get', lambda store, key: dict(record)),
                         mock.patch.object(sftp_api, '_cache_key', lambda record: ('ssh-1', 'k')),
                         mock.patch.object(sftp_api.request_secrets, 'capture', lambda value: None)]
@@ -708,10 +708,50 @@ class TestSessionLease(unittest.TestCase):
             with hm.session_for(self.store, 'p1') as session:
                 self.assertIsNone(session)
 
+    def test_passive_host_read_never_reuses_unpinned_files_session(self):
+        files, pinned = _FakeSftp(), _FakeSftp()
+        with mock.patch.object(sftp_api.ssh_connections, 'open_session', side_effect=[files, pinned]) as opener:
+            with sftp_api.cached_session(self.store, 'ssh-1', True) as session:
+                self.assertIs(session, files)
+            with hm.session_for(self.store, 'p1') as session:
+                self.assertIsNone(session)
+            with hm.session_for(self.store, 'p1', open_new=True) as session:
+                self.assertIs(session, pinned)
+            self.assertTrue(opener.call_args[1]['pin_known_hosts'])
+            self.assertEqual(opener.call_args[1]['host_key_alias'], 'example.test')
+            with hm.session_for(self.store, 'p1') as session:
+                self.assertIs(session, pinned)
+            with sftp_api.cached_session(self.store, 'ssh-1', False) as session:
+                self.assertIs(session, files)
+            self.assertEqual(opener.call_count, 2)
+            self.assertFalse(files.closed)
+            self.assertFalse(pinned.closed)
+
     def test_missing_ssh_connection_yields_none(self):
         with mock.patch.object(sftp_api.ssh_connections, 'get', side_effect=ValueError('No SSH connection has that ID.')):
             with hm.session_for(self.store, 'p1') as session:
                 self.assertIsNone(session)
+
+    def test_explicit_open_preserves_trust_and_saved_secret_failures(self):
+        failures = ('The SSH trusted-key file changed.',
+                    'The saved SSH secret is missing. Save it again or forget the saved secret.')
+        for message in failures:
+            with self.subTest(message=message), \
+                    mock.patch.object(sftp_api.ssh_connections, 'open_session', side_effect=ValueError(message)):
+                with self.assertRaisesRegex(ValueError, message):
+                    with hm.session_for(self.store, 'p1', open_new=True):
+                        self.fail('A failed sign-in must not yield a missing session.')
+                self.assertFalse(sftp._SESSIONS)
+
+    def test_checked_record_revision_cannot_be_replaced_before_open(self):
+        with mock.patch.object(sftp_api.ssh_connections, 'open_session') as opener:
+            with self.assertRaisesRegex(ValueError, 'SSH connection changed'):
+                with hm.session_for(self.store, 'p1', open_new=True,
+                                    expected_ssh={'id': 'ssh-1', 'updated_at': 'old'},
+                                    before_login=lambda: None, host_key_alias='example.test'):
+                    self.fail('The replacement SSH record must not be used.')
+            opener.assert_not_called()
+        self.assertFalse(sftp._SESSIONS)
 
     def test_caller_errors_still_propagate(self):
         with self.assertRaises(KeyError):

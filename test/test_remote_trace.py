@@ -16,8 +16,10 @@ from pathlib import Path
 from unittest import mock
 
 import myflames
-from myflames import galera_host, remote_actions, remote_service, remote_trace, sftp, sftp_api, ssh_connections
+from myflames import galera_host, host_metrics as real_host_metrics, remote_actions, remote_service, remote_trace, sftp, sftp_api, ssh_connections
 from test_remote_service_actions import RemoteActionsHarness, _FakeSqlConn, _fake_ssh_pubkey_line, _show_block
+
+_REAL_SFTP_SESSION = sftp.SftpSession
 
 
 class TraceHarness(RemoteActionsHarness):
@@ -56,7 +58,7 @@ class TraceHarness(RemoteActionsHarness):
         self.metrics.cached_session = mock.Mock(return_value=self.remote)
 
         @contextlib.contextmanager
-        def session_for(store, profile_id, open_new=False):
+        def session_for(store, profile_id, open_new=False, **kwargs):
             # host_metrics.session_for: a look-only lease unless open_new.
             remote = self.metrics.cached_session(store, profile_id)
             if remote is None and open_new:
@@ -167,6 +169,225 @@ class TraceHarness(RemoteActionsHarness):
         return remote_trace.get({'recording_id': started['recording_id']}, self.workspace)
 
 
+class CheckedSessionTests(TraceHarness):
+    """Real lease/opener/guard path, stopping before any SSH authentication."""
+
+    def setUp(self):
+        super().setUp()
+        # Agent authentication lets the real pre-spawn path run on Windows too.
+        ssh_connections.save(self.store, {'connection': {
+            'id': self.ssh['id'], 'name': self.ssh['name'], 'host': self.ssh['host'],
+            'port': self.ssh['port'], 'user': self.ssh['user'], 'auth': 'agent'}})
+        self.ssh = ssh_connections.get(self.store, self.ssh['id'])
+        patch = mock.patch.object(self.metrics, 'session_for', real_host_metrics.session_for)
+        patch.start()
+        self.addCleanup(patch.stop)
+        sftp_api.close_sessions()
+        self.addCleanup(sftp_api.close_sessions)
+
+    def call(self, operation, **extra_connection):
+        connection = dict(self._conn_dict(), **extra_connection)
+        if operation == 'host':
+            return remote_trace.host(dict(connection=connection, interval=5, open=True), self.workspace)
+        if operation == 'plan':
+            return remote_trace.plan(dict(connection=connection, catalog_id='cpu_profile',
+                                          options={'seconds': 5}), self.workspace)
+        return remote_trace.readiness(dict(connection=connection, open=True), self.workspace)
+
+    def assert_refused_at_spawn(self, operation, change, code):
+        def options(record, **kwargs):
+            self.assertEqual(record['host'], self.ssh['host'])
+            self.assertTrue(kwargs['pin_known_hosts'])
+            self.assertEqual(kwargs['host_key_alias'], 'db1.example')
+            # The lease has fetched the record and checked consent already.
+            # Mutate at the final transport setup step, before its login guard.
+            change()
+            return []
+
+        with mock.patch.object(sftp, 'SftpSession', _REAL_SFTP_SESSION), \
+                mock.patch.object(sftp, 'ssh_options', side_effect=options) as prepared, \
+                mock.patch.object(sftp, '_ssh_environment', return_value=({}, None)), \
+                mock.patch.object(sftp.subprocess, 'Popen') as authenticate:
+            if operation == 'readiness':
+                result = self.call(operation)
+                self.assertEqual(result['state'], code, result)
+            else:
+                with self.assertRaises(remote_actions.RemoteActionRefusal) as caught:
+                    self.call(operation)
+                self.assertEqual(caught.exception.code, code)
+            prepared.assert_called_once()
+            authenticate.assert_not_called()
+        self.assertFalse(sftp._SESSIONS, 'a refused opener must leave no cached session')
+
+    def test_every_explicit_opener_refuses_relink_before_authentication(self):
+        replacement = ssh_connections.save(self.store, {'connection': {
+            'name': 'DB2 SSH', 'host': 'db2.example', 'user': 'other', 'auth': 'password'},
+            'secret': 'other-host-secret'})['connection']
+
+        def relink():
+            self.store.remote_access_save('p1', {'ssh_connection_id': replacement['id'],
+                                               'unit': 'mysql.service'},
+                                          self.store.remote_access_get('p1')['revision'])
+
+        for operation in ('host', 'plan', 'readiness'):
+            with self.subTest(operation=operation):
+                self.store.remote_access_save('p1', {'ssh_connection_id': self.ssh['id'],
+                                                   'unit': 'mysql.service'},
+                                              self.store.remote_access_get('p1')['revision'])
+                self.assert_refused_at_spawn(operation, relink, 'link_changed')
+
+    def test_every_explicit_opener_refuses_host_key_change_before_authentication(self):
+        def change_key():
+            self.kh_path.write_text(_fake_ssh_pubkey_line('db1.example', b'replacement')[0])
+
+        for operation in ('host', 'plan', 'readiness'):
+            with self.subTest(operation=operation):
+                self.kh_path.write_text(self.kh_line)
+                self.assert_refused_at_spawn(operation, change_key, 'host_key_changed')
+
+    def test_every_explicit_opener_refuses_record_revision_change_before_authentication(self):
+        def change_record():
+            record = {key: self.ssh[key] for key in (
+                'name', 'host', 'port', 'user', 'auth', 'key_path', 'remote_dir', 'local_dir')}
+            record['name'] += ' edited'
+            self.store._write(ssh_connections.KIND, record, self.ssh['id'])
+
+        for operation in ('host', 'plan', 'readiness'):
+            with self.subTest(operation=operation):
+                self.ssh = ssh_connections.get(self.store, self.ssh['id'])
+                self.assert_refused_at_spawn(operation, change_record, 'ssh_changed')
+
+    def test_trust_failure_message_is_preserved_and_redacted_by_every_explicit_opener(self):
+        for operation in ('host', 'plan', 'readiness'):
+            with self.subTest(operation=operation), \
+                    mock.patch.object(sftp, 'SftpSession', side_effect=ValueError(
+                        'SSH trust check failed: session-password')):
+                with self.assertRaises(ValueError) as caught:
+                    self.call(operation, password='session-password')
+                self.assertIn('SSH trust check failed:', str(caught.exception))
+                self.assertNotIn('session-password', str(caught.exception))
+                self.assertIn('[redacted]', str(caught.exception))
+                self.assertFalse(sftp._SESSIONS)
+
+    def _live_remote(self):
+        self.remote.alive = lambda: True
+        self.remote.close = mock.Mock()
+        self.remote._password = None
+        return self.remote
+
+    def test_guarded_open_and_files_keep_separate_cached_sessions(self):
+        pinned = self._live_remote()
+        files = types.SimpleNamespace(alive=lambda: True, close=mock.Mock(), _password=None)
+        with mock.patch.object(sftp, 'SftpSession', side_effect=[pinned, files]) as constructor:
+            self.assertEqual(self.call('readiness')['state'], 'ready')
+            options = constructor.call_args[1]
+            self.assertTrue(options['pin_known_hosts'])
+            self.assertEqual(options['host_key_alias'], 'db1.example')
+            self.assertEqual(options['known_hosts'], str(self.kh_path))
+            with sftp_api._lease(self.store, self.ssh['id'], True) as remote:
+                self.assertIs(remote, files)
+            self.assertFalse(constructor.call_args[1]['pin_known_hosts'])
+            with real_host_metrics.session_for(self.store, 'p1') as remote:
+                self.assertIs(remote, pinned)
+            self.assertEqual(constructor.call_count, 2)
+            pinned.close.assert_not_called()
+            files.close.assert_not_called()
+
+    def test_every_explicit_opener_ignores_existing_unpinned_files_session(self):
+        from myflames import health
+        for operation in ('host', 'plan', 'readiness'):
+            sftp_api.close_sessions()
+            pinned = self._live_remote()
+            files = types.SimpleNamespace(alive=lambda: True, close=mock.Mock(), _password=None)
+            with self.subTest(operation=operation), \
+                    mock.patch.object(sftp, 'SftpSession', side_effect=[files, pinned]) as constructor, \
+                    mock.patch.object(remote_trace.read_cancel, 'wait'), \
+                    mock.patch.object(remote_trace, '_paths', return_value={}), \
+                    mock.patch.object(remote_trace, '_sql_variables', return_value={}), \
+                    mock.patch.object(health, 'take_sample', side_effect=[
+                        {'t': 10, 'status': {}}, {'t': 15, 'status': {}}]):
+                with sftp_api._lease(self.store, self.ssh['id'], True) as remote:
+                    self.assertIs(remote, files)
+                self.assertFalse(constructor.call_args[1]['pin_known_hosts'])
+                with real_host_metrics.session_for(self.store, 'p1') as remote:
+                    self.assertIsNone(remote)
+                result = self.call(operation)
+                if operation == 'readiness':
+                    self.assertEqual(result['state'], 'ready')
+                elif operation == 'plan':
+                    self.assertIn('token', result)
+                else:
+                    self.assertIn('host', result)
+                self.assertTrue(constructor.call_args[1]['pin_known_hosts'])
+                self.assertEqual(constructor.call_args[1]['host_key_alias'], 'db1.example')
+                with sftp_api._lease(self.store, self.ssh['id'], True) as remote:
+                    self.assertIs(remote, files)
+                self.assertEqual(constructor.call_count, 2)
+                files.close.assert_not_called()
+                pinned.close.assert_not_called()
+
+    def test_passive_readiness_checks_proof_before_sql_or_session(self):
+        files = types.SimpleNamespace(alive=lambda: True, close=mock.Mock(), _password=None)
+        with mock.patch.object(sftp, 'SftpSession', return_value=files) as constructor:
+            with sftp_api._lease(self.store, self.ssh['id'], True):
+                pass
+            with mock.patch.object(remote_trace, '_sql', side_effect=AssertionError('SQL or tunnel opened')) as sql, \
+                    mock.patch.object(remote_service, '_secret', side_effect=AssertionError('secret read')):
+                for extra in ({}, {'open': False}):
+                    result = remote_trace.readiness(dict(connection=self._conn_dict(), **extra), self.workspace)
+                    self.assertEqual(result['state'], 'no_session')
+                sql.assert_not_called()
+            with sftp_api._lease(self.store, self.ssh['id'], True) as remote:
+                self.assertIs(remote, files)
+            constructor.assert_called_once()
+            files.close.assert_not_called()
+        self.assertFalse(self.sql_opens)
+
+    def test_passive_readiness_refusal_keeps_both_live_sessions(self):
+        pinned = self._live_remote()
+        files = types.SimpleNamespace(alive=lambda: True, close=mock.Mock(), _password=None)
+        with mock.patch.object(sftp, 'SftpSession', side_effect=[files, pinned]) as constructor:
+            with sftp_api._lease(self.store, self.ssh['id'], True):
+                pass
+            self.assertEqual(self.call('readiness')['state'], 'ready')
+            self.proc_start += 1  # The process no longer matches the cached proof.
+            result = remote_trace.readiness({'connection': self._conn_dict()}, self.workspace)
+            self.assertEqual(result['state'], 'no_session')
+            with real_host_metrics.session_for(self.store, 'p1') as remote:
+                self.assertIs(remote, pinned)
+            with sftp_api._lease(self.store, self.ssh['id'], True) as remote:
+                self.assertIs(remote, files)
+            self.assertEqual(constructor.call_count, 2)
+            files.close.assert_not_called()
+            pinned.close.assert_not_called()
+
+    def test_saved_secret_disappearing_during_open_keeps_its_message(self):
+        ssh_connections.save(self.store, {'connection': {
+            'id': self.ssh['id'], 'name': self.ssh['name'], 'host': self.ssh['host'],
+            'port': self.ssh['port'], 'user': self.ssh['user'], 'auth': 'password'},
+            'secret': 'ssh-secret-value-99'})
+        self.ssh = ssh_connections.get(self.store, self.ssh['id'])
+        get_secret = ssh_connections.secret_store.get_secret
+        for operation in ('host', 'plan', 'readiness'):
+            reads = []
+
+            def disappearing(ref, backend=None):
+                if ref == self.ssh['secret_ref']:
+                    reads.append(ref)
+                    if len(reads) > 1:
+                        return None
+                return get_secret(ref, backend)
+
+            with self.subTest(operation=operation), \
+                    mock.patch.object(ssh_connections.secret_store, 'get_secret', side_effect=disappearing), \
+                    mock.patch.object(sftp, 'SftpSession') as authenticate:
+                with self.assertRaisesRegex(ValueError, 'saved SSH secret is missing'):
+                    self.call(operation)
+                self.assertEqual(len(reads), 2)
+                authenticate.assert_not_called()
+                self.assertFalse(sftp._SESSIONS)
+
+
 class TraceTests(TraceHarness):
     def test_review_binds_exact_program_and_run_never_replans_and_replay_is_audited(self):
         plan = self.planned()
@@ -265,8 +486,120 @@ class TraceTests(TraceHarness):
         with self.assertRaises(ValueError):
             self.planned()
         self.ebpf['sudo']['status'] = 'allowed'
-        self.assertEqual(remote_trace.readiness({'connection': self._conn_dict()}, self.workspace)['state'], 'ready')
+        self.assertEqual(remote_trace.readiness({'connection': self._conn_dict(), 'open': True}, self.workspace)['state'], 'ready')
         self.session_opener.assert_not_called()
+
+    def test_readiness_optional_open_is_strict_and_defaults_to_no_sign_in(self):
+        self.assertEqual(remote_trace.FIELDS['/api/remote/trace/readiness'], {'connection', 'open'})
+        self.metrics.cached_session.return_value = None
+        for extra in ({}, {'open': False}):
+            with self.subTest(extra=extra):
+                result = remote_trace.readiness(dict(connection=self._conn_dict(), **extra), self.workspace)
+                self.assertEqual(result['state'], 'no_session')
+                self.metrics.session_for.assert_not_called()
+        self.metrics.session_for.reset_mock()
+        for value in (None, 0, 1, 1.0, '', 'true', 'false', [], {}):
+            with self.subTest(value=value), self.assertRaises(remote_actions.RemoteActionRefusal) as raised:
+                remote_trace.readiness({'connection': self._conn_dict(), 'open': value}, self.workspace)
+            self.assertEqual(raised.exception.code, 'invalid_request')
+        for payload in ({'open': True}, {'connection': self._conn_dict(), 'open': True, 'extra': True}):
+            with self.assertRaises(remote_actions.RemoteActionRefusal) as raised:
+                remote_trace.readiness(payload, self.workspace)
+            self.assertEqual(raised.exception.code, 'invalid_request')
+        self.metrics.session_for.assert_not_called()
+        self.session_opener.assert_not_called()
+        self.assertFalse(self.sql_opens)
+
+    def test_readiness_explicit_open_rechecks_before_opening_once(self):
+        self.metrics.cached_session.return_value = None
+        current = remote_trace._current
+        checks = []
+
+        def checked(workspace, target):
+            current(workspace, target)
+            checks.append(self.metrics.session_for.call_count)
+
+        with mock.patch.object(remote_trace, '_current', side_effect=checked):
+            result = remote_trace.readiness({'connection': self._conn_dict(), 'open': True}, self.workspace)
+        self.assertEqual(result['state'], 'ready', result)
+        self.assertEqual(checks[0], 0, 'consent, link and key must be checked before the session lease')
+        self.metrics.session_for.assert_called_once_with(
+            self.store, 'p1', open_new=True, expected_ssh=self.ssh,
+            before_login=mock.ANY, host_key_alias='db1.example')
+        self.assertTrue(callable(self.metrics.session_for.call_args[1]['before_login']))
+        self.session_opener.assert_called_once_with(self.store, self.ssh['id'])
+        self.assertFalse(self.trace_commands, 'checking readiness cannot start a recording')
+
+    def _passive_readiness(self, expected_state, checked_at=None):
+        """Use an alive cached transport; any secret read or SSH exec is a bug."""
+        self.metrics.readiness.reset_mock()
+        self.session_opener.reset_mock()
+        self.metrics.session_for.reset_mock()
+        with mock.patch.object(remote_service, '_secret', side_effect=AssertionError('SSH secret read')) as secret, \
+                mock.patch.object(galera_host, 'run', side_effect=AssertionError('host command')) as run, \
+                mock.patch.object(ssh_connections, 'open_session', side_effect=AssertionError('SSH login')) as login:
+            for extra in ({}, {'open': False}):
+                with self.subTest(extra=extra):
+                    result = remote_trace.readiness(dict(connection=self._conn_dict(), **extra), self.workspace)
+                    self.assertEqual(result['state'], expected_state, result)
+                    if checked_at is not None:
+                        self.assertEqual(result['checked_at'], checked_at)
+                    if self.metrics.session_for.call_args is not None:
+                        self.assertFalse(self.metrics.session_for.call_args[1].get('open_new', False))
+            secret.assert_not_called()
+            run.assert_not_called()
+            login.assert_not_called()
+        self.session_opener.assert_not_called()
+        self.metrics.readiness.assert_not_called()
+        self.assertFalse(self.trace_commands)
+
+    def test_passive_readiness_with_files_only_session_never_reads_secret_or_runs_commands(self):
+        self._passive_readiness('no_session')
+
+    def test_passive_readiness_reuses_proof_without_secret_or_commands(self):
+        ready = remote_trace.readiness({'connection': self._conn_dict(), 'open': True}, self.workspace)
+        self.assertEqual(ready['state'], 'ready', ready)
+        self._passive_readiness('ready', ready['checked_at'])
+
+    def test_passive_readiness_refuses_stale_process_proof_without_secret_or_commands(self):
+        ready = remote_trace.readiness({'connection': self._conn_dict(), 'open': True}, self.workspace)
+        self.assertEqual(ready['state'], 'ready', ready)
+        self.proc_start += 1
+        self._passive_readiness('no_session')
+
+    def test_readiness_explicit_open_refuses_link_and_key_changes_before_session(self):
+        target = remote_trace._target(self.workspace, self._conn_dict())
+        self.kh_path.write_text(_fake_ssh_pubkey_line('db1.example', b'changed')[0])
+        with mock.patch.object(remote_trace, '_target', return_value=target):
+            result = remote_trace.readiness({'connection': self._conn_dict(), 'open': True}, self.workspace)
+        self.assertEqual(result['state'], 'host_key_changed')
+        self.kh_path.write_text(self.kh_line)
+        self.store.remote_access_save('p1',
+            {'ssh_connection_id': self.ssh['id'], 'unit': 'mysql.service'}, self.link['revision'])
+        with mock.patch.object(remote_trace, '_target', return_value=target):
+            result = remote_trace.readiness({'connection': self._conn_dict(), 'open': True}, self.workspace)
+        self.assertEqual(result['state'], 'link_changed')
+        self.metrics.session_for.assert_not_called()
+        self.session_opener.assert_not_called()
+
+    def test_readiness_explicit_open_without_session_refuses_no_link(self):
+        @contextlib.contextmanager
+        def missing(*args, **kwargs):
+            yield None
+        self.metrics.session_for.side_effect = missing
+        result = remote_trace.readiness({'connection': self._conn_dict(), 'open': True}, self.workspace)
+        self.assertEqual(result['state'], 'no_link')
+        self.assertFalse(self.sql_opens)
+
+    def test_readiness_sign_in_failure_redacts_known_secrets(self):
+        self.metrics.cached_session.return_value = None
+        self.session_opener.side_effect = ValueError('SSH failed: ssh-secret-value-99 session-password')
+        connection = dict(self._conn_dict(), password='session-password')
+        with self.assertRaises(ValueError) as raised:
+            remote_trace.readiness({'connection': connection, 'open': True}, self.workspace)
+        self.assertNotIn('ssh-secret-value-99', str(raised.exception))
+        self.assertNotIn('session-password', str(raised.exception))
+        self.assertIn('[redacted]', str(raised.exception))
 
     def test_bpftrace_error_text_explains_a_failed_recording(self):
         self.catalog.parse = mock.Mock(return_value={

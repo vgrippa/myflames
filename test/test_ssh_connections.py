@@ -762,6 +762,24 @@ class TestHostKeys(Isolated):
             self.assertEqual(stream.read(), expected)
         self.assertFalse(Path(self.root, '.ssh', 'known_hosts').exists())
 
+    def test_trusting_new_keys_drops_all_cached_sessions_using_the_file(self):
+        scan, _ = self.scan()
+        first = self.save()
+        alias = self.save({'name': 'Same host alias', 'host': 'alias.test'})
+        modes = ({}, {'pin_known_hosts': True, 'host_key_alias': 'example.test'})
+        sessions = [mock.Mock(_password=None) for _ in range(4)]
+        with mock.patch.object(ssh, 'open_session', side_effect=sessions) as opener:
+            for saved, options in ((first, modes[0]), (first, modes[1]), (alias, modes[0])):
+                with sftp_api.cached_session(self.store, saved['id'], True, **options):
+                    pass
+            self.assertEqual(ssh.trust(self.store, scan['token']), {'trusted': True, 'host': 'example.test'})
+            for old in sessions[:3]:
+                old.close.assert_called_once()
+            self.assertFalse(sftp._SESSIONS)
+            with sftp_api.cached_session(self.store, first['id'], True, **modes[1]) as session:
+                self.assertIs(session, sessions[3])
+            self.assertEqual(opener.call_count, 4)
+
     def test_token_expiry_boundary_and_workspace_binding(self):
         with mock.patch.object(ssh.time, 'monotonic', return_value=100):
             result, _ = self.scan()

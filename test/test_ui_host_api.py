@@ -1,13 +1,16 @@
 """Host/recording POST allowlists and Health's no-new-SSH boundary."""
+import contextlib
 import copy
+import errno
 import io
 import json
+import os
 import unittest
 from email.message import Message
 from unittest import mock
 
-from myflames import health, remote_trace, ui
-from test_remote_trace import TraceHarness
+from myflames import galera_host, health, remote_service, remote_trace, secret_store, sftp_api, ssh_connections, ui
+from test_remote_trace import TraceHarness, real_host_metrics
 
 
 class HostApiTests(TraceHarness):
@@ -39,6 +42,8 @@ class HostApiTests(TraceHarness):
     def test_all_routes_require_exact_keys_before_dispatch_and_auth(self):
         for path, fields in remote_trace.FIELDS.items():
             payload = {k: None for k in fields}
+            if 'open' in fields:
+                payload['open'] = False
             with self.subTest(path=path), mock.patch.object(remote_trace, 'response') as dispatch:
                 for bad in (dict(payload, extra=True), {}):
                     status, response = self.post(path, bad)
@@ -55,6 +60,145 @@ class HostApiTests(TraceHarness):
         self.assertIn('/api/remote/trace/cancel', ui._SQL_OUTCOME_PATHS)
         for path in remote_trace.PATHS:
             self.assertNotIn(path, ui._CONNECTION_PATHS)
+
+    def test_readiness_optional_open_through_http_without_session(self):
+        self.metrics.cached_session.return_value = None
+        with mock.patch.object(remote_service, '_secret') as secret, \
+                mock.patch.object(galera_host, 'run') as run:
+            for extra in ({}, {'open': False}):
+                with self.subTest(extra=extra):
+                    status, result = self.post('/api/remote/trace/readiness', dict(connection=self._conn_dict(), **extra))
+                    self.assertEqual(status, 200, result)
+                    self.assertEqual(result['state'], 'no_session')
+            secret.assert_not_called()
+            run.assert_not_called()
+        self.session_opener.assert_not_called()
+        status, result = self.post('/api/remote/trace/readiness', {'connection': self._conn_dict(), 'open': True})
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result['state'], 'ready', result)
+        self.session_opener.assert_called_once_with(self.store, self.ssh['id'])
+        self.assertFalse(self.trace_commands)
+
+    def test_ssh_edit_at_lease_acquisition_preserves_http_refusal_contract(self):
+        lease = sftp_api._lease
+
+        def changed(store, key, open_new, **options):
+            self.assertIsNotNone(options.get('expected_record'))
+            record = store.get(ssh_connections.KIND, key)
+            record.pop('id')
+            record.pop('updated_at')
+            record['name'] += ' edited'
+            store._write(ssh_connections.KIND, record, key)
+            return lease(store, key, open_new, **options)
+
+        cases = (('/api/remote/trace/readiness', {'open': True}, 200, 'state'),
+                 ('/api/remote/host', {'open': True, 'interval': 5}, 400, 'code'),
+                 ('/api/remote/trace/plan', {'catalog_id': 'cpu_profile', 'options': {'seconds': 5}}, 400, 'code'))
+        with mock.patch.object(self.metrics, 'session_for', real_host_metrics.session_for), \
+                mock.patch.object(sftp_api, '_lease', side_effect=changed), \
+                mock.patch.object(ssh_connections, 'open_session') as opener:
+            for path, options, expected_status, field in cases:
+                with self.subTest(path=path):
+                    status, result = self.post(path, dict(connection=self._conn_dict(), **options))
+                    self.assertEqual(status, expected_status, result)
+                    self.assertEqual(result[field], 'ssh_changed', result)
+            opener.assert_not_called()
+
+    def test_ssh_delete_at_lease_acquisition_preserves_http_refusal_contract(self):
+        lease = sftp_api._lease
+
+        def deleted(store, key, open_new, **options):
+            self.assertIsNotNone(options.get('expected_record'))
+            ssh_connections.delete(store, key)
+            return lease(store, key, open_new, **options)
+
+        cases = (('/api/remote/trace/readiness', {'open': True}, 200, 'state'),
+                 ('/api/remote/host', {'open': True, 'interval': 5}, 400, 'code'),
+                 ('/api/remote/trace/plan', {'catalog_id': 'cpu_profile', 'options': {'seconds': 5}}, 400, 'code'))
+        with mock.patch.object(self.metrics, 'session_for', real_host_metrics.session_for), \
+                mock.patch.object(sftp_api, '_lease', side_effect=deleted), \
+                mock.patch.object(ssh_connections, 'open_session') as opener:
+            for idx, (path, options, expected_status, field) in enumerate(cases):
+                with self.subTest(path=path):
+                    if idx > 0:
+                        self.ssh = ssh_connections.save(self.store, {'connection': {
+                            'name': 'DB1 SSH %d' % idx, 'host': 'db1.example', 'user': 'ops', 'auth': 'password'},
+                            'secret': 'ssh-secret-value-99'})['connection']
+                        self.link = self.store.remote_access_save('p1', {
+                            'ssh_connection_id': self.ssh['id'], 'unit': 'mysql.service'},
+                            self.store.remote_access_get('p1')['revision'])
+                    status, result = self.post(path, dict(connection=self._conn_dict(), **options))
+                    self.assertEqual(status, expected_status, result)
+                    self.assertEqual(result[field], 'ssh_changed', result)
+            opener.assert_not_called()
+
+    def test_unreadable_known_hosts_degrades_passive_health_and_report_and_returns_400_for_files(self):
+        self._record_proof()
+        real_open = secret_store._open_private_file
+
+        def fail_on_read(target, flags, create=False, protect=True):
+            if target == str(self.kh_path) and flags == os.O_RDONLY and not create:
+                raise OSError(errno.ELOOP, 'too many levels of symbolic links')
+            return real_open(target, flags, create=create, protect=protect)
+
+        @contextlib.contextmanager
+        def real_session(store, key):
+            with sftp_api._lease(store, key, True) as session:
+                yield session
+
+        with mock.patch.object(self.metrics, 'session_for', real_host_metrics.session_for), \
+                mock.patch.object(sftp_api, '_session', real_session), \
+                mock.patch.object(secret_store, '_open_private_file', side_effect=fail_on_read), \
+                mock.patch.object(health, 'health_report', return_value={'schema_version': 'health-1.0'}):
+            status, health_result = self.post('/api/live/health', {'connection': self._conn_dict(), 'interval': 5})
+            self.assertEqual(status, 200, health_result)
+            self.assertEqual(health_result['host']['state'], 'no_session')
+            report_result = ui._report_host(mock.Mock(), self._conn_dict(), self.workspace)
+            self.assertEqual(report_result['state'], 'no_session')
+            err_status, err_result = self.post('/api/files/remote/list', {'ssh': self.ssh['id'], 'path': ''})
+            self.assertEqual(err_status, 400, err_result)
+            self.assertIn('trusted host keys could not be read', err_result['error'])
+        # If the OSError race lands at _lease after _target/_host_keys succeeded,
+        # passive readiness degrades to no_session and explicit openers return 400.
+        lease = sftp_api._lease
+
+        @contextlib.contextmanager
+        def fail_lease_read(store, key, open_new, **options):
+            with mock.patch.object(secret_store, '_open_private_file', side_effect=fail_on_read):
+                with lease(store, key, open_new, **options) as session:
+                    yield session
+
+        with mock.patch.object(self.metrics, 'session_for', real_host_metrics.session_for), \
+                mock.patch.object(sftp_api, '_lease', side_effect=fail_lease_read):
+            status, passive_ready = self.post('/api/remote/trace/readiness',
+                                              {'connection': self._conn_dict(), 'open': False})
+            self.assertEqual(status, 200, passive_ready)
+            self.assertEqual(passive_ready['state'], 'no_session')
+            for path, payload in (('/api/remote/trace/readiness', {'connection': self._conn_dict(), 'open': True}),
+                                  ('/api/remote/host', {'connection': self._conn_dict(), 'interval': 5, 'open': True}),
+                                  ('/api/remote/trace/plan', {'connection': self._conn_dict(),
+                                                              'catalog_id': 'cpu_profile', 'options': {'seconds': 5}})):
+                with self.subTest(path=path):
+                    err_status, err_result = self.post(path, payload)
+                    self.assertEqual(err_status, 400, err_result)
+                    self.assertIn('trusted host keys could not be read', err_result['error'])
+
+    def test_readiness_http_rejects_invalid_fields_before_dispatch(self):
+        payloads = [{}, {'open': True}, {'connection': self._conn_dict(), 'extra': True}]
+        payloads.extend({'connection': self._conn_dict(), 'open': value}
+                        for value in (None, 0, 1, 1.0, '', 'true', 'false', [], {}))
+        with mock.patch.object(remote_trace, 'response') as dispatch, \
+                mock.patch.object(remote_service, '_secret') as secret:
+            for payload in payloads:
+                with self.subTest(payload=payload):
+                    status, result = self.post('/api/remote/trace/readiness', payload)
+                    self.assertEqual(status, 400, result)
+                    self.assertEqual(result['code'], 'invalid_request', result)
+            dispatch.assert_not_called()
+            secret.assert_not_called()
+        self.metrics.session_for.assert_not_called()
+        self.session_opener.assert_not_called()
+        self.assertFalse(self.sql_opens)
 
     def test_plan_run_get_save_delete_and_replay_through_http(self):
         payload = {'connection': self._conn_dict(), 'catalog_id': 'cpu_profile', 'options': {'seconds': 5}}
@@ -87,7 +231,7 @@ class HostApiTests(TraceHarness):
         report.assert_called_once()
 
     def _establish_session_proof(self):
-        ready = remote_trace.readiness({'connection': self._conn_dict()}, self.workspace)
+        ready = remote_trace.readiness({'connection': self._conn_dict(), 'open': True}, self.workspace)
         self.assertEqual(ready['state'], 'ready')
         self.ro_cmds.clear()
         self.session_opener.reset_mock()

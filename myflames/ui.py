@@ -3575,9 +3575,7 @@ def _session_capture_response(payload, workspace):
 def _remote_trace_response(path, payload, workspace):
     """Reject extra/missing keys before looking up any host or credential."""
     from . import remote_actions, remote_trace
-    expected = remote_trace.FIELDS[path]
-    if set(payload) != expected:
-        raise ValueError('Send exactly these fields: ' + ', '.join(sorted(expected)) + '.')
+    remote_trace.validate_request(path, payload)
     if workspace is None:
         raise ValueError('This operation requires a running workspace.')
     try:

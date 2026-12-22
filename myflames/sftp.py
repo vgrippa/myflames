@@ -61,6 +61,49 @@ _OPEN_SESSIONS_LOCK = threading.Lock()
 _CACHE_LOCK = threading.RLock()
 _SESSIONS = collections.OrderedDict()
 
+SessionRecordKey = collections.namedtuple(
+    'SessionRecordKey',
+    ('connection_id', 'spec', 'auth', 'key_path', 'known_hosts',
+     'secret_ref', 'updated_at', 'known_hosts_digest'),
+)
+
+
+class SessionCacheKey(collections.namedtuple(
+    'SessionCacheKey',
+    ('record', 'pin_known_hosts', 'host_key_alias'),
+)):
+    """Shared cache key binding connection settings, trust file and mode."""
+
+    @property
+    def connection_id(self):
+        record = self.record
+        if isinstance(record, SessionRecordKey):
+            return record.connection_id
+        return record[0] if isinstance(record, tuple) and record else None
+
+    @property
+    def known_hosts(self):
+        record = self.record
+        return record.known_hosts if isinstance(record, SessionRecordKey) else None
+
+
+def session_connection_id(cache_key):
+    """Return the SSH connection ID for a cache key, or None."""
+    if isinstance(cache_key, SessionCacheKey):
+        return cache_key.connection_id
+    if isinstance(cache_key, SessionRecordKey):
+        return cache_key.connection_id
+    return cache_key[0] if isinstance(cache_key, tuple) and cache_key else None
+
+
+def session_known_hosts(cache_key):
+    """Return the workspace trust path for a named cache key, or None."""
+    if isinstance(cache_key, SessionCacheKey):
+        return cache_key.known_hosts
+    if isinstance(cache_key, SessionRecordKey):
+        return cache_key.known_hosts
+    return None
+
 
 class SftpError(ConnectorError):
     """Protocol/transport error. ``code`` is the SFTP status, when supplied.
@@ -1331,7 +1374,21 @@ def drop(key):
     with _CACHE_LOCK:
         closing = []
         for cache_key, entry in list(_SESSIONS.items()):
-            if cache_key[0] == key:
+            if session_connection_id(cache_key) == key:
+                del _SESSIONS[cache_key]
+                closing.append(entry)
+    for entry in closing:
+        _close_entry(entry)
+
+
+def drop_known_hosts(path):
+    """Retire every cached trust mode using this workspace trust file."""
+    if path is None:
+        return
+    with _CACHE_LOCK:
+        closing = []
+        for cache_key, entry in list(_SESSIONS.items()):
+            if session_known_hosts(cache_key) == path:
                 del _SESSIONS[cache_key]
                 closing.append(entry)
     for entry in closing:

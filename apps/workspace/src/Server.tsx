@@ -1663,19 +1663,37 @@ export function Server({
     (refreshDiagramDatabase(diagram, diagramDatabase, activeKey) ? 1 : 0);
   const refreshDone = refreshHere ? refreshHere.views.filter((v) => outcome(v) === "ok").length : 0;
   const refreshFailed = refreshHere ? refreshHere.views.filter((v) => v.state === "failed") : [];
-  // While it runs: how far it got and the views being read now (a slow view is
-  // named, not hidden behind a count); then what it refreshed and what failed.
+  // Keep progress compact in the toolbar; the popover lists each view.
   const refreshReading = refreshHere && running ? refreshHere.views.filter((v) => v.state === "loading").map((v) => v.label) : [];
+  const refreshProgress = refreshHere && running
+    ? Math.min(refreshDone + 1, refreshHere.views.length)
+    : 0;
+  const refreshProgressText = refreshHere && running
+    ? `Refreshing ${refreshProgress} of ${refreshHere.views.length}`
+    : "";
+  const refreshProgressCompact = refreshHere && running
+    ? `${refreshProgress}/${refreshHere.views.length}`
+    : "";
+  const refreshFinishedLong = refreshHere && !running
+    ? `${refreshDone} of ${refreshHere.views.length} refreshed`
+    : "";
+  const refreshSuffix = refreshHere && !running
+    ? (refreshFailed.length ? ` · ${refreshFailed.length} failed` : "") +
+      (refreshHere.state === "stopped" && refreshDone + refreshFailed.length < refreshHere.views.length ? " · stopped" : "")
+    : "";
+  const refreshFinishedCompact = refreshHere && !running
+    ? refreshFailed.length ? `${refreshFailed.length} failed` : refreshSuffix.includes("stopped") ? "Stopped" : `${refreshDone}/${refreshHere.views.length}`
+    : "";
   const refreshText = !refreshHere
     ? ""
     : running
-      ? `Refreshing ${Math.min(refreshDone + 1, refreshHere.views.length)} of ${refreshHere.views.length}` +
-        (refreshReading.length
-          ? ` · ${refreshReading.slice(0, 3).join(", ")}${refreshReading.length > 3 ? ` and ${refreshReading.length - 3} more` : ""}`
-          : "") + "…"
-      : `${refreshDone} of ${refreshHere.views.length} ${refreshHere.views.length === 1 ? "view" : "views"} refreshed` +
-        (refreshFailed.length ? `; ${refreshFailed.map((v) => v.label).join(", ")} failed` : "") +
-        (refreshHere.state === "stopped" && refreshDone + refreshFailed.length < refreshHere.views.length ? "; stopped" : "");
+      ? refreshProgressText
+      : `${refreshFinishedLong}${refreshSuffix}`;
+  const refreshTitle = running
+    ? `${refreshProgressText}${refreshReading.length ? ` · ${refreshReading.join(", ")}` : ""}`
+    : refreshHere
+      ? `${refreshText}${refreshFailed.length ? `: ${refreshFailed.map((v) => v.label).join(", ")}` : ""}`
+      : "";
   // Announced once at the start and once at the end, never per view.
   const refreshAnnounce = !refreshHere ? "" : running
     ? `Refreshing ${refreshHere.views.length} ${refreshHere.views.length === 1 ? "view" : "views"} on ${refreshHere.label}…`
@@ -2522,9 +2540,20 @@ export function Server({
                   wide
                   className="refresh-all-anchor"
                   buttonClassName={`text-button refresh-all-status${refreshFailed.length ? " has-failures" : ""}`}
+                  buttonTitle={refreshTitle}
                   trigger={
                     <span>
-                      {refreshText}
+                      {running ? (
+                        <>
+                          <span className="refresh-all-progress-long" aria-hidden="true">{refreshProgressText}</span>
+                          <span className="refresh-all-progress-short" aria-hidden="true">{refreshProgressCompact}</span>
+                        </>
+                      ) : (
+                        <>
+                          <span className="refresh-all-finished-long" aria-hidden="true">{refreshFinishedLong}{refreshSuffix}</span>
+                          <span className="refresh-all-finished-short" aria-hidden="true">{refreshFinishedCompact}</span>
+                        </>
+                      )}
                       {running && refreshSeconds * 1000 >= ACTION_ELAPSED_AFTER_MS && (
                         <span className="action-elapsed" aria-hidden="true">{refreshSeconds} s so far</span>
                       )}

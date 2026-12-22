@@ -88,7 +88,7 @@ class ReadinessVersionSecretTests(TraceHarness):
         conn = dict(self._conn_dict(), password=self.secret)
         with mock.patch.object(remote_trace, '_prove',
                                return_value={'status': 'proved', 'pid': 104, 'start_time': 333}):
-            shown = remote_trace.readiness({'connection': conn}, self.workspace)
+            shown = remote_trace.readiness({'connection': conn, 'open': True}, self.workspace)
         self._assert_hidden(shown)
         self.assertEqual(shown['ebpf']['bpftrace']['version'], '[redacted]')
         # The capability keeps the validated version internally.
