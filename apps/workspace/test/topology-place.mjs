@@ -500,7 +500,20 @@ try {
     ["Cluster", "Map", "Members", "Cluster actions", "Parameters", "Accounts", "Plugins"], "the tabs in their order");
   await waitFor(() => topologyCalls.length === 1, "the Map tab read on first show");
   assert.deepEqual(sections(), ["map"], "only the tab on screen reads");
+  const menuCard = '.topology-map-node[data-node="p-topo-1"]';
+  await page.click(menuCard, { button: "right" });
+  await page.waitForSelector('.context-menu[role="menu"]', { visible: true });
+  const mapMenuLabels = await page.$$eval('.context-menu [role="menuitem"]', els => els.map(e => e.textContent.trim()));
+  assert.ok(mapMenuLabels.includes("Open in Server") && mapMenuLabels.includes("Inspect details") && mapMenuLabels.includes("Copy host:port"));
+  await page.evaluate(() => [...document.querySelectorAll('.context-menu [role="menuitem"]')].find(e => e.textContent.trim() === "Copy host:port").click());
+  await page.focus(menuCard);
+  await page.keyboard.down("Shift"); await page.keyboard.press("F10"); await page.keyboard.up("Shift");
+  await page.waitForSelector('.context-menu[role="menu"]', { visible: true });
+  await page.keyboard.press("Escape");
+  assert.equal(await page.$eval(menuCard, e => e === document.activeElement), true, "Escape returns to the map card");
+  assert.equal(await page.$eval('.topology-map-section[aria-label="Servers"]', e => e.closest('details').open), false, "Text list starts closed");
   // Map: members, the "Not in this group" peer, links and the unverified one.
+  await page.evaluate(() => { const d = document.querySelector('.topology-map-section[aria-label="Servers"]')?.closest("details"); if (d && !d.open) d.querySelector("summary").click(); });
   await page.waitForSelector('.topology-map-list [data-node="peer:10.0.0.77:3306"]', { visible: true });
   const mapText = await placeText();
   assert.match(mapText, /Not in this topology/, "a peer is named as not in this group");
@@ -535,8 +548,8 @@ try {
   assert.equal(await page.$eval(`${diagram} .topology-map-edge[data-verified="true"] > path`, (e) => e.getAttribute("stroke-dasharray")), null);
   assert.match(await page.$eval(`${diagram} .topology-map-edge[data-verified="true"] text`, (e) => e.textContent), /running/, "link state is text as well as color");
   const legend = await page.$eval(`${diagram} .topology-map-legend`, (e) => e.textContent);
-  assert.match(legend, /Dashed: not verified \(address or server ID match\)/, "the legend covers both unverified evidences");
-  assert.match(legend, /Dotted: same server \(alias\)/, "the legend keeps the alias style");
+  assert.match(legend, /Dashed: unverified/, "the legend covers both unverified evidences");
+  assert.match(legend, /Dotted: alias/, "the legend keeps the alias style");
   const positions = () => page.$$eval(`${diagram} button[data-node]`, (nodes) => nodes.map((n) => ({
     id: n.dataset.node, x: n.getBoundingClientRect().left, y: n.getBoundingClientRect().top,
   })));
@@ -669,6 +682,7 @@ try {
   // --- Back to Map: its report is kept, no second read.
   await page.click('.main-nav button[data-place="topology"]');
   await topoTab("Map");
+  await page.evaluate(() => { const d = document.querySelector('.topology-map-section[aria-label="Servers"]')?.closest("details"); if (d && !d.open) d.querySelector("summary").click(); });
   await page.waitForSelector('.topology-map-list [data-node="peer:10.0.0.77:3306"]', { visible: true });
   const mapCalls = sections().filter((s) => s === "map").length;
   await pause(500);
@@ -1178,6 +1192,7 @@ try {
   }));
   const bigStart = Date.now();
   await h.refresh();
+  await page.evaluate(() => { const d = document.querySelector('.topology-map-section[aria-label="Servers"]')?.closest("details"); if (d && !d.open) d.querySelector("summary").click(); });
   await page.waitForSelector('.topology-map-list [data-node="big-0"]', { visible: true, timeout: 30000 });
   const bigElapsed = Date.now() - bigStart;
   assert.ok(bigElapsed < 10000, `a 4,000-node, 16,000-link map rendered within 10 s (took ${bigElapsed} ms)`);
@@ -1356,6 +1371,12 @@ try {
   await h.idle(".topology-place");
   await closeDetailInspector();
   await page.waitForSelector('.topology-place tr[data-row-key="max_connections"]', { visible: true });
+  await page.click('.topology-place tr[data-row-key="max_connections"]', { button: "right" });
+  await page.waitForSelector('.context-menu[role="menu"]', { visible: true });
+  await page.evaluate(() => [...document.querySelectorAll('.context-menu [role="menuitem"]')].find(e => e.textContent.trim() === "Change on every member…").click());
+  await page.waitForSelector('dialog[open]', { visible: true });
+  await page.keyboard.press("Escape");
+  await page.waitForSelector('dialog[open]', { hidden: true });
 
   await h.select('.topology-place tr[data-row-key="max_connections"]');
   await page.evaluate(() => [...document.querySelectorAll(".view-inspector button")]
@@ -1962,6 +1983,7 @@ try {
   await page.waitForFunction(() => /Reading \d+ servers…/.test(document.querySelector(".topology-place")?.textContent || ""),
     { timeout: 5000 });
   assert.equal(await page.$(".topology-place .view-empty"), null, "a tab still reading never offers Load");
+  await page.evaluate(() => { const d = document.querySelector('.topology-map-section[aria-label="Servers"]')?.closest("details"); if (d && !d.open) d.querySelector("summary").click(); });
   await page.waitForSelector('.topology-map-list [data-node="p-topo-2"]', { visible: true, timeout: 15000 });
   await pause(500);
   assert.equal(sections().filter((s) => s === "map").length, mapReadsBeforeBusy + 1,

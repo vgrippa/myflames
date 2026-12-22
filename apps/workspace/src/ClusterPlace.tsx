@@ -51,7 +51,7 @@ import {
   type ClusterReport, type ClusterRouter, type ClusterSetCluster, type ClusterSetMember, type ClusterWindowRate, type ClusterWindowReport,
 } from "./clusterApi";
 import {
-  ClusterMark, ClusterTopology, GLOSSARY, instanceProfile, matchingProfile, namedGroupProfile, memberAddress, memberEngine,
+  clusterMemberMenu, clusterRouterMenu, ClusterMark, ClusterTopology, GLOSSARY, instanceProfile, matchingProfile, namedGroupProfile, memberAddress, memberEngine,
   memberEngineFull, memberFlow, memberKey, peerEngine, peerEngineFull, peerFlow, peerTone, routerKey, type LocalMarker,
 } from "./ClusterTopology";
 import { ClusterSetMap } from "./ClusterSetMap";
@@ -1370,7 +1370,8 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
                 columns={metadataMemberColumns} rows={metadataMembers}
                 rowKey={(m) => m.server_uuid || m.address || m.label || ""} selection={metadataSelection} />
             ) : (
-              <DataTable key={membersTable} id={membersTable} label={`Cluster ${noun.toLowerCase()}s`} columns={memberColumns} rows={members} rowKey={memberKey} selection={selection} />
+              <DataTable key={membersTable} id={membersTable} label={`Cluster ${noun.toLowerCase()}s`} columns={memberColumns} rows={members} rowKey={memberKey} selection={selection}
+                rowContextMenu={(m, { copy }) => clusterMemberMenu(m, profiles, connection.group_name, !stale, onSwitchConnection, openClusterActions, copy)} />
             )
           ) : (
             zoomPending ? pendingStatus : zoomKind === "metadata" && zoom ? (
@@ -1385,7 +1386,7 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
                 </ul>
               ) : <EmptyState icon="cluster" title="No routers recorded">No MySQL Router is recorded for {zoom.name} in the ClusterSet metadata.</EmptyState>
             ) : routers.length ? (
-              <DataTable key="cluster.routers" id="cluster.routers" label="Routers" columns={routerColumns} rows={routers} rowKey={(r) => routerKey(r, routers.indexOf(r))} selection={selection} />
+              <DataTable key="cluster.routers" id="cluster.routers" label="Routers" columns={routerColumns} rows={routers} rowKey={(r) => routerKey(r, routers.indexOf(r))} selection={selection} rowContextMenu={(r, { copy }) => clusterRouterMenu(r, copy)} />
             ) : <EmptyState icon="cluster" title="No routers registered">No MySQL Router is registered for this cluster in the InnoDB Cluster metadata.</EmptyState>
           )}
           {/* Every cluster-wide change, always: the mode switches and, in a

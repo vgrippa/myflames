@@ -6,7 +6,7 @@
 // the read could not compare are listed under the table with their reason,
 // and the backend's notes show once above it.
 import { useMemo, useState, type ReactNode } from "react";
-import { DataTable, Pill, Segmented, type Column, type Selection } from "./kit";
+import { DataTable, Pill, Segmented, type Column, type Selection, type TableContextAction } from "./kit";
 import type { DriftStatus, NotCompared, TopologyNote } from "./topologyApi";
 
 export type DriftMember = { id: string; name: string };
@@ -24,6 +24,7 @@ export function GroupDriftTable<T extends { status: DriftStatus }>({
   itemName,
   cell,
   selection,
+  rowContextMenu,
 }: {
   /** The table's own column layout (ColumnStoreContext), one per tab. */
   id: string;
@@ -42,6 +43,7 @@ export function GroupDriftTable<T extends { status: DriftStatus }>({
   /** The item's value on one compared member (null: not present there). */
   cell: (row: T, profileId: string) => ReactNode;
   selection: Selection;
+  rowContextMenu?: (row: T) => TableContextAction[];
 }) {
   const [show, setShow] = useState<"differences" | "all">("differences");
   const [search, setSearch] = useState("");
@@ -99,7 +101,7 @@ export function GroupDriftTable<T extends { status: DriftStatus }>({
           ))}
         </div>
       )}
-      <DataTable id={id} label={label} columns={columns} rows={filtered} rowKey={rowKey} selection={selection} />
+      <DataTable id={id} label={label} columns={columns} rows={filtered} rowKey={rowKey} selection={selection} rowContextMenu={rowContextMenu} />
       {notCompared.length > 0 && (
         <div className="drift-not-compared">
           <span className="drift-row-label">Not compared</span>

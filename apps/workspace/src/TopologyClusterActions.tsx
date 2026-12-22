@@ -288,7 +288,7 @@ export function TopologyClusterActions({ topologyName, data, fallbackKind = null
             : `Remote management on ${ready.linked} of ${ready.total} members`}
         </span>
         {!ready.ready && onOpenConnections && (
-          <button type="button" className="text-button" onClick={onOpenConnections}>Link SSH hosts in Connections</button>
+          <button type="button" className="text-button" onClick={onOpenConnections}>Link SSH hosts</button>
         )}
         {unread.size > 0 && onOpenMap && (
           <button type="button" className="text-button" data-action="topology-read-map" onClick={onOpenMap}
