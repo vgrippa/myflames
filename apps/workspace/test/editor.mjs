@@ -1663,7 +1663,7 @@ try {
   const B = await saveProfile({ name: "B", host: "127.0.0.1", port: 3307, user: "b" });
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await openConnectionPicker(page);
-  await page.waitForFunction((B) => !!document.querySelector(`.window-toolbar .connection-picker option[value="${B}"]`), {}, B);
+  await page.waitForFunction((B) => !!document.querySelector(`.window-toolbar .picker-choice[data-profile-id="${B}"]`), {}, B);
   // The open picker covers the tab strip's + button: close it first.
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => !document.querySelector(".window-toolbar .picker-panel"));

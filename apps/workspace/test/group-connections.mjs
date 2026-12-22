@@ -512,6 +512,13 @@ const waitFor = async (check, message) => {
 };
 const pillText = () => page.$eval(".window-toolbar .connection-pill", (e) => e.textContent.replace(/\s+/g, " ").trim());
 const statusText = () => page.$eval(".window-statusbar", (e) => e.textContent.replace(/\s+/g, " ").trim());
+const waitOpenTopology = async name => {
+  await openConnectionPicker(page);
+  await page.waitForFunction(n => [...document.querySelectorAll('.picker-panel .group-connection-row')]
+    .some(row => row.dataset.group === n && row.querySelector('[aria-current="true"]')), {}, name);
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => !document.querySelector('.picker-panel'));
+};
 // Use the public return-to-window path to see edits from another window.
 // Advance only the saved-list throttle, not the privilege refresh TTL. The app
 // throttles reloads to once a second measured from the last reload's own
@@ -536,7 +543,8 @@ const assertNoTabConnection = async () => {
   const before = h.state.privilegeReads.length;
   await openConnectionPicker(page);
   assert.equal(await page.$(".picker-panel .picker-account"), null, "no account from the window's connection is shown for an orphaned tab");
-  assert.match(await page.$eval(".picker-panel .picker-note", (e) => e.textContent), /This tab has no open connection\. Account and privileges are unavailable\./);
+  assert.equal(await page.$eval('.connection-pill-name', e => e.textContent), 'No connection');
+  assert.equal(await page.$('.window-toolbar .connection-pill .connection-group-tag'), null, "no topology chip beside No connection on an orphaned tab");
   await openAccountSheet(page);
   assert.match(await page.$eval("dialog.account-sheet .sheet-lead", (e) => e.textContent), /No connection in use/);
   assert.doesNotMatch(await page.$eval("dialog.account-sheet", (e) => e.textContent), /Connected as/);
@@ -565,7 +573,10 @@ try {
   await openConnectionPicker(page);
   await page.waitForSelector(".picker-panel .group-connections-section", { visible: true });
   const rowText = await page.$eval('.picker-panel .group-connection-row[data-group="mf-ic"]', (e) => e.textContent.replace(/\s+/g, " ").trim());
-  assert.match(rowText, /mf-ic\s*· 3 servers/, "the group row names the group and its server count");
+  assert.match(rowText, /mf-ic/, "the row names its topology");
+  assert.ok(await page.$('.picker-panel section[aria-label="Database connections"]'));
+  assert.equal(await page.$('.picker-panel input[aria-label="Search connections"]'), null, 'eight or fewer rows need no search');
+  assert.equal(await page.$('.picker-panel [data-action="edit-group"]'), null, 'topology editing stays outside the picker');
   const pill = await page.$eval('.picker-panel .group-connection-row[data-group="mf-ic"] .type-tag', (e) => e.textContent.trim());
   assert.equal(pill, "Production", "any Production member makes the group's pill Production");
   await page.keyboard.press("Escape");
@@ -573,10 +584,10 @@ try {
   // --- Open the group: one /api/connect with probe_members (an explicit open).
   await openConnectionPicker(page);
   await page.click('button[aria-label="Open topology mf-ic"]');
-  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology mf-ic"));
+  await waitOpenTopology("mf-ic");
   assert.equal(connectCalls.length, 1, "one connect call for the open");
   assert.deepEqual(connectCalls[0], { group_name: "mf-ic", probe_members: true });
-  assert.match(await pillText(), /Topology mf-ic · 3 servers/);
+  assert.match(await pillText(), /cluster-ic-2/);
   const status1 = await statusText();
   assert.match(status1, /Topology mf-ic · 3 servers/, "the status bar names the topology");
   assert.match(status1, /Production/, "the status bar shows the effective (strictest) safety");
@@ -584,10 +595,8 @@ try {
 
   // The backend picked the primary (p-ic-2) as the active member.
   await openConnectionPicker(page);
-  const activeNote = await page.$eval(".picker-panel .picker-note", (e) => e.textContent.trim());
-  assert.match(activeNote, /cluster-ic-2 is the active member/);
-  const chosen = await page.$eval('.picker-panel select[aria-label="Connection"]', (e) => e.value);
-  assert.equal(chosen, "group-connection", "the group has its own picker value, distinct from the active member");
+  assert.equal(await page.$eval('.connection-pill-name', e => e.textContent), 'cluster-ic-2');
+  assert.ok(await page.$('.picker-panel .group-connection-open[aria-current="true"]'));
   await page.keyboard.press("Escape");
 
   // --- Single-server places on a Group connection: the Server: control ------
@@ -637,7 +646,7 @@ try {
   assert.equal(await pressedSegment(), "cluster-ic-1", "the pressed segment follows the chosen member");
   assert.equal(await headerDetail(), "10.0.0.11:3306 · SECONDARY", "the header detail follows the chosen member");
   await openConnectionPicker(page);
-  assert.match(await page.$eval(".picker-panel .picker-note", (e) => e.textContent), /Account and privileges shown for cluster-ic-1\./,
+  assert.match(await page.$eval(".connection-pill-name", (e) => e.textContent), /^cluster-ic-1$/,
     "the picker names the member whose grants it shows, rather than the window's active member");
   await openAccountSheet(page);
   assert.equal(await page.$eval("dialog.account-sheet .sheet-lead", (e) => e.textContent), "cluster-ic-1",
@@ -688,9 +697,8 @@ try {
   assert.equal(editorRuns[0].connection.group_name, "mf-ic", "the request names the group for the membership re-check");
   assert.equal(editorRuns[0].connection.host, "10.0.0.12");
 
-  // --- Edit group… from the picker: rename and add a member.
-  await openConnectionPicker(page);
-  await page.click('.picker-panel button[aria-label="Edit topology mf-ic"]');
+  // --- Edit group… from the status bar: rename and add a member.
+  await page.click('.window-statusbar .statusbar-group-edit');
   await page.waitForSelector(sheet, { visible: true });
   assert.equal(await page.$eval(`${sheet} input[aria-label="Topology name"]`, (e) => e.value), "mf-ic");
   assert.deepEqual(await ticked(), [
@@ -715,7 +723,7 @@ try {
   // The Group connection followed the rename at once (a re-open, no probe).
   assert.equal(connectCalls.length, 2);
   assert.deepEqual(connectCalls[1], { group_name: "mf-icx", active_member_profile_id: "p-ic-2" });
-  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology mf-icx · 4 servers"));
+  await waitOpenTopology("mf-icx");
 
   // --- Edit group… from the status bar: remove the active member, it moves to the primary.
   await page.click(".window-statusbar .statusbar-group-edit");
@@ -730,10 +738,10 @@ try {
   // member the backend picked (the mock's new primary) and says so.
   assert.equal(connectCalls.length, 3);
   assert.deepEqual(connectCalls[2], { group_name: "mf-icx" });
-  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology mf-icx · 3 servers"));
+  await waitOpenTopology("mf-icx");
   await openConnectionPicker(page);
-  assert.match(await page.$eval(".picker-panel .picker-note", (e) => e.textContent.trim()), /moved to cluster-ic-1/);
-  assert.equal(await page.$eval('.picker-panel select[aria-label="Connection"]', (e) => e.value), "group-connection");
+  assert.match(await page.$eval(".connection-notice", (e) => e.textContent.trim()), /moved to cluster-ic-1/);
+  assert.ok(await page.$('.picker-panel .group-connection-open[aria-current="true"]'));
   // Layout of the open picker with its Group connections section.
   await layoutMatrix(page, h.shots, "group-connections-picker", { frame: ".picker-panel" });
   await page.setViewport({ width: 1440, height: 900 });
@@ -1056,13 +1064,22 @@ try {
   for (const id of ["p-ic-1", "p-ic-2", "p-ic-3", "p-solo"]) {
     await page.waitForSelector(`.connection-row[data-row-key="${id}"]`, { visible: true });
   }
-  // The topology is over: the active member stays as a plain connection.
+  // The topology is over: the orphaned member tab shows No connection with no
+  // topology chip, while the window keeps cluster-ic-1 active as a plain connection.
   await page.click('.main-nav button[data-place="query"]');
   await page.waitForSelector(".window-toolbar .connection-pill", { visible: true });
-  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("cluster-ic-1"));
+  await page.waitForFunction(() => document.querySelector('.connection-pill-name')?.textContent === 'No connection');
+  assert.equal(await page.$('.window-toolbar .connection-pill .connection-group-tag'), null, "no topology chip beside No connection after deleting the topology");
   assert.ok(!(await page.$(".window-statusbar .statusbar-group-edit")), "no Edit group… without an open topology");
   await h.server();
   await h.view("health");
+  await page.waitForFunction(() => document.querySelector('.window-toolbar .connection-pill-name')?.textContent === 'cluster-ic-1');
+  assert.equal(await page.$('.window-toolbar .connection-pill .connection-group-tag'), null, "deleting a topology clears its chip on the active plain connection");
+  await openConnectionPicker(page);
+  assert.equal(await page.$('.picker-panel .group-connections-section'), null, "no Topologies section after deleting all topologies");
+  assert.equal(await page.$eval('.picker-panel .picker-choice[aria-current="true"]', (e) => e.dataset.profileId), "p-ic-1", "cluster-ic-1 stays active as a plain connection");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".window-toolbar .picker-panel"));
   assert.equal(await page.$('.server-view[data-view="health"] .group-server-picker'), null, "deleting a group clears its member picker");
   assert.equal(await page.$('.server-view[data-view="health"] .group-server-note'), null, "deleting a group clears its removed-member notice");
 
@@ -1083,7 +1100,7 @@ try {
   await page.click('.main-nav button[data-place="query"]');
   await openConnectionPicker(page);
   await page.click('button[aria-label="Open topology mf-ic"]');
-  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology mf-ic · 2 servers"));
+  await waitOpenTopology("mf-ic");
   await openCluster(page);
   const clusterView = '.server-view[data-view="cluster"]';
   const review = "dialog.action-review[open]";
@@ -1229,7 +1246,10 @@ try {
   const openGroup = async (name) => {
     await openConnectionPicker(page);
     await page.click(`button[aria-label="Open topology ${name}"], button[aria-label="Refresh topology ${name}"]`);
-    await page.waitForFunction((n) => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes(`Topology ${n} ·`), {}, name);
+    await openConnectionPicker(page);
+    await page.waitForFunction(n => [...document.querySelectorAll('.picker-panel .group-connection-row')]
+      .some(row => row.dataset.group === n && row.querySelector('[aria-current="true"]')), {}, name);
+    await page.keyboard.press('Escape');
   };
   const chooseServer = async (id, scope = ".server-place") => {
     const select = `${scope} .group-server-select`;
@@ -1255,7 +1275,7 @@ try {
   await refreshProfileList();
   await page.waitForFunction(() => {
     const pill = document.querySelector(".window-toolbar .connection-pill")?.textContent || "";
-    return pill.includes("Development") && pill.includes("Read-only");
+    return pill.includes("Development") && !pill.includes("Read-only");
   });
   await page.waitForFunction(() => {
     const status = document.querySelector(".window-statusbar")?.textContent || "";
@@ -1269,6 +1289,7 @@ try {
   assert.equal(healthRequests.at(-1).connection.read_only, false, "a read-only active member does not relabel the writable member");
   await chooseServer("p-ic-1");
   await page.waitForFunction(() => document.querySelector(".window-statusbar")?.textContent.includes("Read-only"));
+  await page.waitForFunction(() => document.querySelector('.connection-pill')?.textContent.includes('Read-only'));
   const beforeFreshActiveRead = healthRequests.length;
   await h.refresh();
   await waitFor(() => healthRequests.length > beforeFreshActiveRead, "the active member did not read with its current policy");
@@ -1277,6 +1298,7 @@ try {
   await refreshProfileList();
   await chooseServer("p-ic-3");
   await page.waitForFunction(() => document.querySelector(".window-statusbar")?.textContent.includes("Read-only"));
+  await page.waitForFunction(() => document.querySelector('.connection-pill')?.textContent.includes('Read-only'));
 
   // Include a newly grouped Production profile even though it was not in the
   // snapshot returned by the earlier group open.
@@ -1431,7 +1453,7 @@ try {
   await page.waitForFunction(() => !document.querySelector('.editor-banner[data-banner="ended"]'));
   await chooseServer("p-ic-2", ".editor-connection");
   await openConnectionPicker(page);
-  assert.match(await page.$eval(".picker-panel .picker-note", (e) => e.textContent), /Account and privileges shown for db-3\./,
+  assert.match(await page.$eval(".connection-pill-name", (e) => e.textContent), /^db-3$/,
     "the picker identifies the tab's bound member, independent of both Server: and the window connection");
   await openAccountSheet(page);
   assert.equal(await page.$eval("dialog.account-sheet .sheet-lead", (e) => e.textContent), "db-3");
@@ -1493,9 +1515,14 @@ try {
   await waitFor(() => editorRuns.length > beforeRestore, "opening its group did not restore the member tab");
   assert.equal(editorRuns.at(-1).connection.profile_id, "p-ic-3");
 
-  // A typed password stays with the active member, including after a group edit.
+  // A refused password exposes recovery; the replacement stays with its member.
   await h.server(); await h.view("health");
   await chooseServer("p-ic-1");
+  h.state.privilegesFail = "Access denied for user 'dba'";
+  await openAccountSheet(page);
+  await page.locator('dialog.account-sheet button ::-p-text(Refresh privileges)').click();
+  await page.waitForSelector('dialog.account-sheet [role="alert"]');
+  await closeAccountSheet(page);
   await openConnectionPicker(page);
   await page.locator('.picker-panel button ::-p-text(Use a different password)').click();
   expectedActivePassword = "group-session-only";
@@ -1518,6 +1545,7 @@ try {
   await h.refresh();
   await waitFor(() => healthRequests.length > beforePeerRead, "the peer did not read");
   assert.equal(healthRequests.at(-1).connection.password, "", "another member never inherits the active member's password");
+  await chooseServer("p-ic-1");
   await openConnectionPicker(page);
   expectedActivePassword = "";
   await page.locator('.picker-panel button ::-p-text(Use saved password)').click();
@@ -1532,6 +1560,8 @@ try {
   await page.type(".picker-password", expectedActivePassword);
   await page.click(".picker-password-set");
   await page.keyboard.press("Escape");
+  h.state.privilegesFail = "";
+  await chooseServer("p-ic-3");
   connectActiveMember = "p-ic-3";
   await page.click(".window-statusbar .statusbar-group-edit");
   await page.waitForSelector(sheet, { visible: true });
@@ -1601,8 +1631,8 @@ try {
   await refreshProfileList();
   // The Open click closed the picker; re-open it to see the refreshed list.
   await openConnectionPicker(page);
-  await page.waitForFunction(() => [...document.querySelectorAll('.picker-panel select[aria-label="Connection"] option')]
-    .some((option) => option.value === "p-ic-1" && option.textContent.includes("db-1-current")));
+  await page.waitForFunction(() => [...document.querySelectorAll('.picker-panel .picker-choice[data-profile-id]')]
+    .some((option) => option.dataset.profileId === "p-ic-1" && option.textContent.includes("db-1-current")));
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => !document.querySelector(".window-toolbar .picker-panel"));
   holdGroupOpen = false;
@@ -1625,6 +1655,7 @@ try {
   await page.reload({ waitUntil: "networkidle0" });
   await page.click('.main-nav button[data-place="query"]');
   await openGroup("mf-ic");
+  await h.server(); await h.view("health");
   await page.click(".window-statusbar .statusbar-group-edit");
   await page.waitForSelector(sheet, { visible: true });
   for (let i = 0; i < 12; i++) await tick(`p-limit-${i}`);
@@ -1637,6 +1668,15 @@ try {
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => !document.querySelector("dialog.group-editor-sheet"));
 
+  await h.server(); await h.view('health');
+  const namedEndpoint = profiles.find(p => p.id === 'p-ic-1');
+  namedEndpoint.name = `${namedEndpoint.user}@${namedEndpoint.host}:${namedEndpoint.port}`;
+  await refreshProfileList();
+  await chooseConnection(page, namedEndpoint.id);
+  await page.waitForFunction(name => document.querySelector('.connection-pill-name')?.textContent === name, {}, namedEndpoint.name);
+  assert.equal((await pillText()).split(namedEndpoint.name).length - 1, 1, 'the pill never repeats an endpoint name');
+  assert.equal(await page.$('.connection-pill .picker-target'), null, 'address already in the name');
+  assert.equal((await page.$eval('.connection-pill', e => e.getAttribute('aria-label'))).split(namedEndpoint.name).length - 1, 1);
   console.log("group-connections: all checks passed");
 } finally {
   await h.close();

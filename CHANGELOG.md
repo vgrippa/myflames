@@ -10,9 +10,11 @@ This file lists the changes merged since the last release. Add an entry under [U
 ### Improvements
 
 - Every sheet and dialog has a close button at its top right, on macOS, Windows and Linux, and says why when closing is blocked (such as while a request is pending). The bottom **Cancel** stays only in reviews that change a server or delete something.
+- The **Connection in use** picker now groups choices under **Topologies**, **Database connections** and **Not saved**, marks the active entry with **In use**, and adds **Search connections** when more than eight items exist.
 - After you switch connections, a view no longer shows the previous server's report: it says it was not read on the connection in use yet, offers the view's own read, and shows the old report only if you ask.
 - The **In use** bar in Home > **Connections** scrolls with the list instead of floating over it.
 
 ### Bug fixes
 
 - Fixed an issue where the header of **Server > Health** for a group connection drew **Auto-refresh** over the member's name and cut off **Refresh**. The member picker now has its own row, and its label no longer repeats the address.
+- Fixed an issue where the **Connection in use** picker showed the topology or another member instead of the server the current place reads, repeated its address when already in the name, or offered the session password field for another member.

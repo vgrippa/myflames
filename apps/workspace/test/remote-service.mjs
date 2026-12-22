@@ -923,7 +923,7 @@ try {
   await h.server();
   await openConnectionPicker(page);
   await page.click('button[aria-label="Open topology prod-topo"]');
-  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent?.includes("Topology prod-topo · 2 servers"));
+  await page.waitForFunction(() => document.querySelector('.window-statusbar')?.textContent.includes("Topology prod-topo ·"));
   await h.view("service");
   // The active member is p-db1; Refresh reads for p-db1.
   await refreshServiceWith(FIXTURES.readyProved);

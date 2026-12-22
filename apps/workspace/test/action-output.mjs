@@ -347,7 +347,7 @@ try {
   await page.waitForSelector(".window-toolbar .connection-pill", { visible: true });
   await openConnectionPicker(page);
   await page.click('button[aria-label="Open topology production"]');
-  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology production"));
+  await page.waitForFunction(() => document.querySelector('.window-statusbar')?.textContent.includes("Topology production ·"));
   // A Group connection of unknown kind opens Topology on Map: choose its Cluster tab.
   await openCluster(page);
   // Loaded views retain the previous connection's report until Refresh.
@@ -992,7 +992,7 @@ try {
   await page.waitForSelector(".window-toolbar .connection-pill", { visible: true });
   await openConnectionPicker(page);
   await page.click('button[aria-label="Open topology production"]');
-  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology production"));
+  await page.waitForFunction(() => document.querySelector('.window-statusbar')?.textContent.includes("Topology production ·"));
   // A Group connection of unknown kind opens Topology on Map: choose its Cluster tab.
   await openCluster(page);
   await h2.refresh();

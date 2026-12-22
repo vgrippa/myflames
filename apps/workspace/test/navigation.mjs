@@ -1,5 +1,5 @@
 import { connectionAction, connectionRow, listView } from "./connection-helpers.mjs";
-import { chooseView, openConnectionPicker, openViewList } from "./chrome-helpers.mjs";
+import { chooseView, openConnectionPicker, openAccountSheet, openViewList } from "./chrome-helpers.mjs";
 // Workspace navigation: places and their active state, the open-plans list,
 // the single status indicator and the Settings page with the Audit log
 // (a screen with no active place) and About myflames
@@ -131,8 +131,14 @@ try {
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e)));
   // Every page of the suite (a second tab included) answers from these handlers.
+  let connectionsLoad = 'hold', releaseConnections;
+  const connectionsGate = new Promise(resolve => { releaseConnections = resolve; });
   const route = async (request) => {
     const pathname = new URL(request.url()).pathname;
+    if (/^\/assets\/ConnectionsView-[^/]+\.js$/.test(pathname)) {
+      if (connectionsLoad === 'hold') await connectionsGate;
+      if (connectionsLoad === 'fail') return request.abort('failed');
+    }
     const handler = handlers[pathname];
     if (!handler) {
       // A real session save can be paused while another tab saves a newer
@@ -155,8 +161,66 @@ try {
   await page.setRequestInterception(true);
   page.on("request", route);
   await page.setViewport({ width: 1440, height: 1000 });
-  await page.goto(url, { waitUntil: "networkidle0" });
+  await page.goto(url, { waitUntil: "domcontentloaded" });
+  await page.waitForSelector('.home-launcher > .connections');
+  await page.waitForSelector('.home-launcher > .connections [role="status"]');
+  const homeColumns = async () => page.evaluate(async () => {
+    await Promise.all(document.getAnimations().filter(animation =>
+      animation.effect?.getComputedTiming().iterations !== Infinity).map(animation => animation.finished.catch(() => {})));
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const connections = document.querySelector('.home-launcher > .connections').getBoundingClientRect();
+    const recent = document.querySelector('.home-launcher > .recent-work').getBoundingClientRect();
+    return { connectionLeft: connections.left, connectionWidth: connections.width, recentLeft: recent.left,
+      recentWidth: recent.width, recentTop: recent.top, connectionBottom: connections.bottom,
+      overflow: document.documentElement.scrollWidth > innerWidth };
+  });
+  const loadingColumns = new Map();
+  for (const theme of ['light', 'dark']) for (const width of [1440, 720]) {
+    await page.setViewport({ width, height: 900 });
+    await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
+    const columns = await homeColumns();
+    assert.equal(columns.overflow, false, `Home loading has no overflow at ${width}, ${theme}`);
+    if (width === 1440) assert.ok(columns.recentLeft >= columns.connectionLeft + columns.connectionWidth - 1);
+    else assert.ok(columns.recentTop >= columns.connectionBottom - 1, 'compact Home keeps the Connections row first');
+    loadingColumns.set(`${theme}:${width}`, columns);
+  }
+  // Picker requests are issued before either Connections or its nested List mounts.
+  await page.setViewport({ width: 1440, height: 900 });
+  await page.locator('.main-nav button ::-p-text(Server)').click();
+  await openConnectionPicker(page);
+  await page.locator('.connection-picker .picker-actions button ::-p-text(New connection…)').click();
+  await page.waitForSelector('.home-launcher > .connections');
+  await page.locator('.main-nav button ::-p-text(Server)').click();
+  await openConnectionPicker(page);
+  await page.locator('.connection-picker .picker-actions button ::-p-text(Manage connections…)').click();
+  await page.waitForSelector('.home-launcher > .connections');
+  connectionsLoad = 'pass'; releaseConnections();
+  await page.waitForSelector('#connections-table');
+  assert.equal(await page.$('.connections .inspector'), null, 'leaving Home cancels a pending Add request');
+  for (const theme of ['light', 'dark']) for (const width of [1440, 720]) {
+    await page.setViewport({ width, height: 900 });
+    await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
+    const columns = await homeColumns(), before = loadingColumns.get(`${theme}:${width}`);
+    for (const key of ['connectionLeft', 'connectionWidth', 'recentLeft', 'recentWidth'])
+      assert.ok(Math.abs(columns[key] - before[key]) <= 1, `Home ${key} stays fixed after loading at ${width}, ${theme}: ${before[key]} -> ${columns[key]}`);
+    assert.equal(columns.overflow, false);
+  }
+  connectionsLoad = 'fail';
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('.home-launcher > .connections [role="alert"]');
+  for (const width of [1440, 720]) {
+    await page.setViewport({ width, height: 900 });
+    const columns = await homeColumns(), before = loadingColumns.get(`dark:${width}`);
+    for (const key of ['connectionLeft', 'connectionWidth', 'recentLeft', 'recentWidth'])
+      assert.ok(Math.abs(columns[key] - before[key]) <= 1, `Home ${key} stays fixed after failure at ${width}`);
+    assert.equal(await page.$eval('.home-launcher > .connections button', node => node.textContent.trim()), 'Reload');
+  }
+  connectionsLoad = 'pass';
+  await page.setViewport({ width: 1440, height: 1000 });
+  await page.reload({ waitUntil: 'networkidle0' });
+  await page.waitForSelector('#connections-table');
   await page.waitForFunction(() => document.querySelector(".session-status")?.dataset.state !== "loading");
+  console.log('Home Connections loading and failure retain columns at 1440 and 720 px.');
 
   const button = (text, scope = "") => page.locator(`${scope}button ::-p-text(${text})`).click();
   const text = (selector) => page.$eval(selector, (e) => e.textContent);
@@ -322,7 +386,7 @@ try {
   assert.deepEqual(commands.filter(([l]) => l === "Database diagram" || l === "Query digest"),
     [["Query digest", "Places"], ["Database diagram", "Places"]], "one palette entry each, as places");
   assert.equal(commands.some(([l]) => l === "Compare plans"), false);
-  // Account and privileges is a palette action as well as a picker item.
+  // Account and privileges opens from the command palette.
   await page.type('input[aria-label="Search commands"]', "privileges");
   assert.deepEqual(await page.$$eval(".command-option", (els) => els.map((e) => [e.querySelector("span")?.textContent, e.querySelector("small")?.textContent])),
     [["Account and privileges", "Actions"]]);
@@ -456,6 +520,12 @@ try {
   assert.equal(aboutText.split("Performance workspace").length - 1, 1, "Performance workspace appears once");
   assert.equal(aboutText.split("MySQL and MariaDB").length - 1, 1, "MySQL and MariaDB appears once");
   assert.ok(await page.$(about + ' .dialog-heading [aria-label="Close"]'), "About has the shared title-row Close button");
+  const closePos = await page.$eval(about, (d) => {
+    const dlg = d.getBoundingClientRect();
+    const btn = d.querySelector('.dialog-heading [aria-label="Close"]')?.getBoundingClientRect();
+    return btn ? { rightGap: dlg.right - btn.right, topGap: btn.top - dlg.top } : null;
+  });
+  assert.ok(closePos && closePos.rightGap >= 0 && closePos.rightGap <= 32, `About Close button sits at the top right: ${JSON.stringify(closePos)}`);
   const version = await page.$eval('meta[name="myflames-version"]', (e) => e.content);
   assert.match(version, /^\d+\.\d+/, "the server fills in the package version");
   // About lists the version as a labelled field ("Version" row), the span holds the number.
@@ -1076,10 +1146,10 @@ try {
   const picker = ".window-toolbar .connection-picker";
   assert.equal(await page.$(picker + " select"), null, "connection options start closed");
   await openConnectionPicker(page);
-  assert.equal(await page.$eval(picker + " select", (e) => e.selectedOptions[0].textContent), "Prod");
+  assert.equal(await page.$eval(picker + ' .picker-choice[aria-current="true"] .picker-choice-name', e => e.textContent), "Prod");
   // New connection…, Manage connections… and Account and privileges live in the picker.
   assert.deepEqual(await texts(picker + " .picker-actions button"), ["New connection…", "Manage connections…", "Account and privileges…"]);
-  await button("Account and privileges…", picker + " ");
+  await openAccountSheet(page);
   await page.waitForSelector("dialog.account-sheet[open]");
   assert.match(await text("dialog.account-sheet .sheet-lead"), /^Prod$/);
   assert.ok(await page.$("dialog.account-sheet button ::-p-text(Refresh privileges)"), "Refresh privileges in the sheet");
@@ -1089,15 +1159,14 @@ try {
   await openConnectionPicker(page);
   assert.equal(await page.$eval('.window-statusbar [data-status="safety"]', (e) => [e.dataset.safety, e.querySelector('.safety-status-text').getAttribute("aria-label")].join(" ")),
     "production Production: every change on Prod asks first");
-  assert.match(await text(picker), /analyst@db\.prod:3306 · shop/);
-  assert.match(await text(picker + " .picker-state"), /Password saved in macOS Keychain/);
+  assert.match(await text(picker), /analyst@db\.prod:3306/);
+  assert.equal(await page.$(picker + " .picker-state"), null);
   assert.equal(await page.$(picker + " .picker-password"), null, "no password field when one is saved");
-  await button("Use a different password", picker + " ");
-  await page.waitForSelector(picker + " .picker-password");
+  assert.equal(await page.$(picker + " button ::-p-text(Use a different password)"), null, "saved working credentials need no override control");
   // Switching to a connection without a saved password asks for it inline.
-  await page.select(picker + " select", "p2");
+  await page.click(picker + ' .picker-choice[data-profile-id="p2"]');
   await page.waitForFunction((s) => /dev@db\.staging:3307/.test(document.querySelector(s).textContent), {}, picker);
-  assert.match(await text(picker + " .picker-state"), /No password entered/);
+  assert.ok(await page.$(picker + " .picker-password"));
   // Staging is Development: the footer says so (risky changes ask), a green dot in the picker.
   await page.waitForFunction(() => document.querySelector('.window-statusbar [data-status="safety"]')?.dataset.safety === "development");
   assert.match(await text('.window-statusbar [data-status="safety"]'), /^Development\s*· risky changes ask first$/);
@@ -1106,7 +1175,7 @@ try {
   await go("Workload");
   const serverPicker = ".window-toolbar .connection-picker";
   await openConnectionPicker(page);
-  assert.equal(await page.$eval(serverPicker + " select", (e) => e.value), "p2");
+  assert.equal(await page.$eval(serverPicker + ' .picker-choice[aria-current="true"]', e => e.dataset.profileId), "p2");
   assert.equal(await page.$eval(serverPicker + " .picker-password", (e) => e.value), "typed-secret");
   await chooseView(page, "top");
   // Top statements reads when it opens on screen (no Load button).

@@ -316,7 +316,7 @@ try {
 
   // 6. History that crosses connections says so instead of switching.
   await openConnectionPicker(page);
-  await page.select('.window-toolbar select[aria-label="Connection"]', "p2");
+  await page.$eval(`.window-toolbar .picker-choice[data-profile-id="${"p2"}"]`, e => e.click());
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => !document.querySelector(".window-toolbar .picker-panel"));
   await page.waitForFunction(() => [...document.querySelectorAll(".browser-tree .tree-label")].some((e) => e.textContent === "p_top_staging"));
@@ -333,7 +333,7 @@ try {
   assert.match(await text(".notice"), /was open on Local MySQL/, "the notice names the other connection");
   assert.match(await text(".notice"), /Nothing was switched/);
   await openConnectionPicker(page);
-  assert.equal(await page.$eval('.window-toolbar select[aria-label="Connection"]', (e) => e.value), "p2",
+  assert.equal(await page.$eval('.window-toolbar .picker-choice[aria-current="true"]', (e) => e.dataset.profileId), "p2",
     "the connection in use did not change");
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => !document.querySelector(".window-toolbar .picker-panel"));
@@ -394,7 +394,7 @@ try {
     });
     await page.waitForFunction((n) => window.__historyRace.requests.length === n, {}, count);
   };
-  const changeWhileOpen = (id) => page.select('.window-toolbar select[aria-label="Connection"]', id);
+  const changeWhileOpen = (id) => page.$eval(`.window-toolbar .picker-choice[data-profile-id="${id}"]`, e => e.click());
   await openConnectionPicker(page);
   await palette();
   await page.type('input[aria-label="Search commands"]', "race");
@@ -436,15 +436,14 @@ try {
   // that task gets a turn, so even a captured option must refuse selection.
   const beforeStalePick = (await page.$$(".query-tab")).length;
   await page.evaluate(() => {
-    const select = document.querySelector('.window-toolbar select[aria-label="Connection"]');
+    const row = document.querySelector('.window-toolbar .picker-choice[data-profile-id="p3"]');
     [...document.querySelectorAll(".command-option")].find((e) => e.textContent.includes("race_current_2")).click();
-    select.value = "p3";
-    select.dispatchEvent(new Event("change", { bubbles: true }));
+    row.click();
   });
   await page.waitForFunction(() => !document.querySelector("dialog.command-palette"));
   await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   assert.equal((await page.$$(".query-tab")).length, beforeStalePick, "a deferred stale selection opens no query tab");
-  assert.equal(await page.$eval('.window-toolbar select[aria-label="Connection"]', (e) => e.value), "p3");
+  assert.equal(await page.$eval('.window-toolbar .picker-choice[aria-current="true"]', (e) => e.dataset.profileId), "p3");
   await page.evaluate(() => window.__historyRace.restore());
 
   assert.deepEqual(errors, []);

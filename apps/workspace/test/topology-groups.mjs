@@ -539,12 +539,12 @@ try {
   assert.equal(pillGroup, "mf-ic", "Connection picker pill shows the active topology");
   await openConnectionPicker(page);
   const pickerOptionTexts = await page.$$eval(
-    '.window-toolbar select[aria-label="Connection"] option',
+    '.window-toolbar .picker-choice[data-profile-id] .picker-choice-name',
     (els) => els.map((e) => e.textContent.trim()),
   );
   assert.ok(
-    pickerOptionTexts.includes("cluster-ic-1 (mf-ic)"),
-    `Picker options include group name: ${pickerOptionTexts.join(", ")}`,
+    pickerOptionTexts.includes("cluster-ic-1"),
+    `Picker rows include the connection: ${pickerOptionTexts.join(", ")}`,
   );
   await page.keyboard.press("Escape");
 
@@ -1097,7 +1097,7 @@ try {
     // The picker lives in a connection place's toolbar, never on Home: check
     // the cleared identity here, on the Cluster place.
     await openConnectionPicker(page);
-    assert.equal(await page.$eval('.window-toolbar select[aria-label="Connection"]', (el) => el.value), "",
+    assert.equal(await page.$eval('.window-toolbar .picker-choice[aria-current="true"]', (e) => e.dataset.profileId), "",
       "Use without saving clears the saved profile identity");
     await page.keyboard.press("Escape");
     // Opening the place on a connection it has not read reads once on its own

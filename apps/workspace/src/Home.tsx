@@ -13,6 +13,14 @@ import "./home.css";
 // chunk keeps its headroom (docs/DEVELOPER_REFERENCE.md, "Bundle and lazy loading").
 const HomeNews = lazyComponent(() => import("./HomeNews").then((m) => m.HomeNews));
 
+/** Reserve the Connections grid slot through both loading and failure. */
+export function ConnectionsPlaceholder({ children }: { children: ReactNode }) {
+  return <section className="home-pane connections" aria-label="Connections">
+    <div className="pane-head"><h2>Connections</h2></div>
+    {children}
+  </section>;
+}
+
 export function Home({
   busy, plans, connections, onDropFile, onSample,
   onOpenPlan, onOpenBundle, onInvestigations, queryTabs = [], onOpenQuery,

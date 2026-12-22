@@ -85,6 +85,16 @@ try {
     return { connections: rect('.connections'), recent: rect('.recent-work'), table: rect('.connections .data-table-wrap'),
       visibleRows: [...document.querySelectorAll('.connection-row')].filter(el => { const b = el.getBoundingClientRect(); return b.top >= table.top && b.bottom <= Math.min(table.bottom, innerHeight); }).length };
   });
+  await exact('.main-nav button', 'Query editor');
+  await openConnectionPicker(page);
+  assert.ok(await page.$('.picker-panel section[aria-label="Database connections"]'));
+  assert.ok(await page.$('.picker-panel input[aria-label="Search connections"]'));
+  await page.type('.picker-panel input[aria-label="Search connections"]', 'Connection 09');
+  assert.deepEqual(await page.$$eval('.picker-choice-name', rows => rows.map(row => row.textContent)), ['Connection 09']);
+  await page.locator('.picker-panel input[aria-label="Search connections"]').fill('missing connection');
+  assert.equal(await page.$eval('.picker-choices [role=status]', e => e.textContent), 'No matching connections.');
+  await page.keyboard.press('Escape');
+  await exact('.main-nav button', 'Home');
   // Density and overflow are measured in both appearances, never inferred from CSS.
   for (const scheme of ['light', 'dark']) {
     await page.emulateMediaFeatures([{ name: 'prefers-color-scheme', value: scheme }]);
@@ -251,7 +261,7 @@ print(json.dumps([s._profile(p['id']) is None and get_secret(p['ref'],'vault') i
   await focusedRow('Connection 05');
   await exact('.main-nav button', 'Query editor');
   await openConnectionPicker(page);
-  assert.equal(await page.$eval('.picker-panel select', el => el.selectedOptions[0].textContent), 'No connection');
+  assert.equal(await page.$eval('.connection-pill-name', el => el.textContent), 'No connection');
   assert.equal(await page.$('.picker-password'), null);
   await exact('.picker-panel button', 'Manage connections…');
   await page.waitForFunction(() => document.activeElement?.id === 'connections-table');

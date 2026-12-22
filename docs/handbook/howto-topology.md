@@ -28,7 +28,7 @@ Use this when you already have saved connections for the servers in a cluster or
 
 ![On Home, click New topology… in the Topologies heading, type mf-ic as the Topology name, tick db-1, db-2 and db-3 in the Database connections list, click Create topology, and see mf-ic appear under Topologies with its server count, member names and Open and Edit topology… buttons.](../screenshots/howto-topology-new-group.gif)
 
-What you see: the new topology appears on **Home** (and under **Topologies** in the **Connection in use** picker). In **Grid** and **Stack**, its header or banner shows its database and SSH counts and strictest write-safety tags, along with **Use topology** (or **Open Topology place** when active) and **Cluster actions** on cluster topologies; in **List**, it shows its server count, member names and strictest write-safety tags, along with **Open** (or **Refresh** and **In use** when active) and **Edit topology…**.
+What you see: the new topology appears on **Home** (and under **Topologies** in the **Connection in use** picker, with its name and type). In **Grid** and **Stack**, its header or banner shows its database and SSH counts and strictest write-safety tags, along with **Use topology** (or **Open Topology place** when active) and **Cluster actions** on cluster topologies; in **List**, it shows its server count, member names and strictest write-safety tags, along with **Open** (or **Refresh** and **In use** when active) and **Edit topology…**.
 
 Good to know:
 

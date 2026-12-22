@@ -629,7 +629,7 @@ try {
   const setButton = ".window-toolbar .picker-password-set";
   assert.match(
     await text(".window-toolbar .picker-panel .field .hint"),
-    /Set, Enter or leaving the field applies it for this window\. It is never saved\./,
+    /For this window only\. Never saved\./,
   );
   assert.equal(await page.$eval(setButton, (e) => e.disabled), true, "Set waits for a change");
   await page.locator(".window-toolbar .picker-password").fill("session-secret");

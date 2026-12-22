@@ -464,12 +464,11 @@ try {
   // Open the Group connection for the next two views.
   await openConnectionPicker(page);
   await page.click('button[aria-label="Open topology mf-ic"]');
-  await until(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology mf-ic"));
+  await until(() => document.querySelector('.window-statusbar')?.textContent.includes("Topology mf-ic ·"));
 
-  // group-editor-sheet: Edit group… from the picker.
+  // group-editor-sheet: Edit group… from the status bar.
   await view("group-editor-sheet", async () => {
-    await openConnectionPicker(page);
-    await page.click('.picker-panel button[aria-label="Edit topology mf-ic"]');
+    await page.click('.window-statusbar .statusbar-group-edit');
     await page.waitForSelector("dialog.group-editor-sheet[open]", { visible: true });
     await until(() => document.querySelector('dialog.group-editor-sheet input[aria-label="Topology name"]')?.value === "mf-ic");
   });
@@ -576,7 +575,7 @@ try {
 
   // The cluster views run on a plain saved connection.
   await chooseConnection(page, "p-ic-1");
-  await until(() => !document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology mf-ic"));
+  await until(() => !document.querySelector('.window-statusbar')?.textContent.includes("Topology mf-ic ·"));
 
   // cluster-actions: the overview action band, a disabled action's message
   // with its reason and its GRANT to copy.

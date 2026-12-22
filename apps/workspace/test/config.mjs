@@ -1447,8 +1447,8 @@ try {
   await page.waitForSelector(`${single} .variable-statement`);
   const originalConnection = structuredClone(planned.at(-1).connection), writesBeforeSwitch = applied.length;
   await page.$eval('.window-toolbar .connection-pill', e => e.click());
-  await page.waitForSelector('.window-toolbar select[aria-label="Connection"]');
-  await page.select('.window-toolbar select[aria-label="Connection"]', readonly);
+  await page.waitForSelector('.window-toolbar .picker-choice[data-profile-id]');
+  await page.$eval(`.window-toolbar .picker-choice[data-profile-id="${readonly}"]`, e => e.click());
   await page.waitForFunction(s => /connection in use changed after this sheet opened/.test(document.querySelector(s)?.textContent || ""), {}, single);
   assert.equal(await page.$eval(singleConfirm, e => e.disabled), true);
   await page.click(singleConfirm);

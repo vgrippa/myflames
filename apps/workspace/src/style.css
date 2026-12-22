@@ -836,6 +836,12 @@ details > p {
   display: flex;
   flex-direction: column;
 }
+.dialog-heading.about-heading {
+  flex: none;
+  justify-content: flex-end;
+  margin: 0;
+  padding: var(--space-3) var(--space-3) 0;
+}
 .about-body {
   flex: 1 1 auto;
   min-height: 0;
@@ -4464,21 +4470,47 @@ kbd {
   width: 100%;
   max-width: none;
 }
-.picker-endpoint {
-  font-family: var(--font-mono);
-  font-size: var(--text-sm);
-  overflow-wrap: anywhere;
+.picker-choices {
+  max-height: min(52vh, 420px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
-/* The picker's menu items: New connection, Manage connections, Account and
-   privileges. */
+.picker-choices > section {
+  margin: 0;
+  padding: var(--space-2) 0;
+  border: 0;
+}
+.picker-panel .group-connection-row { padding: 0; border: 0; background: transparent; }
+.picker-panel .group-connection-open { flex-wrap: nowrap; align-items: center; }
+.picker-connection-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.picker-panel .picker-choice {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  padding: var(--space-2);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+}
+.picker-panel .picker-choice:hover, .picker-panel .picker-choice[aria-current="true"] {
+  background: var(--surface-muted);
+}
+.picker-choice-name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.picker-in-use { color: var(--ink-muted); font-size: var(--text-xs); white-space: nowrap; }
 .picker-actions {
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-2);
-  margin-top: var(--space-1);
-}
-.picker-account {
-  overflow-wrap: anywhere;
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--line);
 }
 /* Account and privileges: UI text size, as the popover it replaces; the
    connection's name can be a long endpoint. */

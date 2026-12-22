@@ -794,7 +794,7 @@ try {
     log(`${s.name}: ${s.version} on 127.0.0.1:${s.port}, local_infile ${s.localInfile}`);
   }
   await startWorkspace();
-  // The fields the connection form sends (Connections.tsx tidy): the picker
+  // The fields the connection form sends (ConnectionsView.tsx tidy): the picker
   // sends TLS PREFERRED, and a saved password is used only for the exact
   // endpoint and TLS settings it was saved with.
   const FORM = { host: "127.0.0.1", user: "root", database: "", ssl_mode: "PREFERRED", ssl_ca: "" };

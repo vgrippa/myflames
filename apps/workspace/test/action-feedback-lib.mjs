@@ -363,8 +363,8 @@ async function switchConnection(page) {
     return name && target ? `${name} (${target})` : name || target;
   });
   await openConnectionPicker(page);
-  const to = await page.$eval('.window-toolbar select[aria-label="Connection"]',
-    (select) => [...select.options].find((o) => o.value && o.value !== select.value)?.value || "");
+  const to = await page.$$eval('.window-toolbar .picker-choice[data-profile-id]',
+    rows => rows.find(row => row.dataset.profileId && !row.hasAttribute('aria-current'))?.dataset.profileId || "");
   assert.ok(to, "another saved connection to switch to");
   await page.keyboard.press("Escape");
   await chooseConnection(page, to);

@@ -2078,7 +2078,7 @@ GUIDES.push(
     await rec.caption("");
     await rec.hold(2600);
   }],
-  ["group-open", ["apps/workspace/src/Connections.tsx", "apps/workspace/src/group-connections.css", "apps/workspace/src/GroupServerPicker.tsx"], async (h, rec) => {
+  ["group-open", ["apps/workspace/src/Connections.tsx", "apps/workspace/src/ConnectionsView.tsx", "apps/workspace/src/group-connections.css", "apps/workspace/src/GroupServerPicker.tsx"], async (h, rec) => {
     const { page } = h;
     await page.click('.main-nav button[data-place="query"]');
     await page.waitForSelector(".window-toolbar .connection-pill", { visible: true });
@@ -2091,7 +2091,7 @@ GUIDES.push(
     await rec.hold(3000);
     await rec.caption("Open topology mf-ic");
     await page.click('button[aria-label="Open topology mf-ic"]');
-    await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology mf-ic · 3 servers"));
+    await page.waitForFunction(() => document.querySelector('.window-statusbar')?.textContent.includes("Topology mf-ic ·"));
     await rec.caption("");
     await rec.hold(3000);
     await rec.caption("Server: starts on the primary");
@@ -2107,12 +2107,11 @@ GUIDES.push(
     await page.waitForSelector(".window-toolbar .connection-pill", { visible: true });
     await openConnectionPicker(page);
     await page.click('button[aria-label="Open topology mf-ic"]');
-    await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology mf-ic · 3 servers"));
+    await page.waitForFunction(() => document.querySelector('.window-statusbar')?.textContent.includes("Topology mf-ic ·"));
     await rec.restart();
     await rec.hold(700);
     await rec.caption("Edit topology…");
-    await openConnectionPicker(page);
-    await page.click('.picker-panel button[aria-label="Edit topology mf-ic"]');
+    await page.click('.window-statusbar .statusbar-group-edit');
     await page.waitForSelector("dialog.group-editor-sheet[open]", { visible: true });
     await page.waitForFunction(() => document.querySelector('dialog.group-editor-sheet input[aria-label="Topology name"]')?.value === "mf-ic");
     await rec.caption("");
@@ -2127,7 +2126,7 @@ GUIDES.push(
     await rec.caption("Save topology");
     await page.click("dialog.group-editor-sheet .sheet-buttons button.primary");
     await page.waitForFunction(() => !document.querySelector("dialog.group-editor-sheet"));
-    await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology mf-ic-eu · 2 servers"));
+    await page.waitForFunction(() => document.querySelector('.window-statusbar')?.textContent.includes("Topology mf-ic-eu ·"));
     await rec.caption("");
     await rec.hold(3600);
   }],
@@ -2801,7 +2800,7 @@ async function g2OpenGroup(h) {
   await page.waitForSelector(".window-toolbar .connection-pill", { visible: true });
   await openConnectionPicker(page);
   await page.click('button[aria-label="Open topology mf-ic"]');
-  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology mf-ic · 3 servers"));
+  await page.waitForFunction(() => document.querySelector('.window-statusbar')?.textContent.includes("Topology mf-ic ·"));
 }
 GUIDES.push(
   ["topology-change-every-member", ["apps/workspace/src/TopologyPlace.tsx", "apps/workspace/src/RollingChangeSheet.tsx", "apps/workspace/src/topology-place.css", "apps/workspace/src/topologyApi.ts"], async (h, rec) => {
@@ -3048,7 +3047,7 @@ GUIDES.push(
     await openPlace(h, "cluster");
     await openConnectionPicker(page);
     await page.click('button[aria-label="Open topology production"]');
-    await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology production"));
+    await page.waitForFunction(() => document.querySelector('.window-statusbar')?.textContent.includes("Topology production ·"));
     // The place read the previous connection while it opened; Refresh reads
     // the group connection in use.
     await refreshForConnection(h, "cluster");
@@ -3261,7 +3260,7 @@ async function g4OpenGaleraCluster(h, rec) {
   await page.waitForSelector('.picker-panel .group-connection-row[data-group="galera"]', { visible: true });
   await rec.caption("Open topology galera");
   await page.click('button[aria-label="Open topology galera"]');
-  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology galera · 3 servers"));
+  await page.waitForFunction(() => document.querySelector('.window-statusbar')?.textContent.includes("Topology galera ·"));
   await rec.caption("");
   await rec.restart();
   await rec.hold(1200);
@@ -3587,7 +3586,7 @@ GUIDES.push(
     await page.waitForSelector('.picker-panel .group-connection-row[data-group="galera"]', { visible: true });
     await rec.caption("Open topology galera");
     await page.click('button[aria-label="Open topology galera"]');
-    await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology galera · 3 servers"));
+    await page.waitForFunction(() => document.querySelector('.window-statusbar')?.textContent.includes("Topology galera ·"));
     await rec.caption("");
     await rec.restart();
     await rec.hold(1200);
@@ -4764,7 +4763,7 @@ GUIDES.push(
     await page.waitForSelector('.picker-panel .group-connection-row[data-group="galera"]', { visible: true });
     await rec.caption("Open topology galera");
     await page.click('button[aria-label="Open topology galera"]');
-    await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Topology galera · 3 servers"));
+    await page.waitForFunction(() => document.querySelector('.window-statusbar')?.textContent.includes("Topology galera ·"));
     await rec.caption("");
     await rec.restart();
     await rec.hold(1200);

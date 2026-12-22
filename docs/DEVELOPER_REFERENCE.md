@@ -1332,7 +1332,7 @@ the window-open handler always denies a new app window. Tests:
   `client-tools.mjs` (scenario 0), and the socket-free `connection-opened-unit.mjs`
   (every variant that counts as opened). The same report is shown by `AccountPrivilegesSheet`
   (`Connections.tsx`), opened from the connection picker's **Account and
-  privileges…** item or the palette's **Account and privileges** action; its
+  privileges** action; its
   Refresh privileges calls `refresh(true)`. The top bar has no Privileges
   button and no Local badge (the privacy line is in About myflames). The Replication report is owned by the shell
   (`main.tsx`, passed to `Server` and `ReplicationPlace`), so Server's Refresh
@@ -1376,10 +1376,31 @@ the window-open handler always denies a new app window. Tests:
   is open."), with no separate information button; Home's news section keeps
   its own. Saved connections and the connection picker are in
   `Connections.tsx`; the UI says "connection", the API keeps `profile`. The
+  **Connection in use** popover contains **Topologies**, **Database connections**
+  and, only for an unsaved connection in use, **Not saved**. Each row has a name,
+  a small Production or Development chip and **In use** on the selected row.
+  A search field appears above eight total rows (topologies, saved connections
+  and the unsaved row); filtering is local, case-insensitive, by name, address
+  or topology, and never logs in. A database row preserves the previous select's
+  switch and explicit readiness check; a topology row opens or refreshes that
   topology. Footer actions are **New connection…**, **Manage connections…** and
   **Account and privileges…**.
+  Topology editing stays on Home, in Topology and in the window status bar.
+  Endpoint, TLS, password-storage details and server facts stay in Home's
   Connections and its Edit sheet; **Account and privileges** opens from the
+  picker footer or the command palette, and member selection stays in each
   place's **Server:** control.
+  The session-password field is available when no password is saved; **Use a
+  different password** appears for a refused authentication read. It never edits
+  a topology default's password while the place shows another member. Recovery
+  still supports Set, Enter, blur and **Use saved password**. Connection deletion,
+  failed opens and removed-member notices appear outside the popover.
+  The trigger shows the current place's connection name, its address only when
+  absent from that name, the topology chip and write-safety chips. Both the
+  trigger and Account and privileges use `placeRequest`, including a query tab's
+  bound member; the topology's default `labState` member does not label another
+  member's grants. Read-only follows that member while Production or Development
+  keeps the topology's strictest type. An orphaned tab shows **No connection**. The window's default
   connection in use is `query_lab.profile_id` + `query_lab.connection` in the
   session (its password stays in page memory; `connection.read_only` is the
   one safety choice of an unsaved connection). `connectionSafety` there is the
@@ -2967,7 +2988,7 @@ checks never skip missing output. The separate chart bundle
 
 The workspace build (`apps/workspace`, `npm run build`) keeps the first screen
 in the entry chunk: React, the shell (`main.tsx`), Home, the sidebar, saved
-connections, the investigation notebook, `ClientMissingNotice` (`CLIENT_HINT`),
+policy and picker, the investigation notebook, `ClientMissingNotice` (`CLIENT_HINT`),
 the shared kit, the shared database catalog cache in `schemaCatalog.ts`
 (re-exported through `PerfShared.tsx` for command-palette object search, while
 `sqlHighlight.ts` stays out of the entry chunk), and two parts that
@@ -2986,6 +3007,7 @@ restored workspaces and other members (`loopPolling.ts`), Home's News pane
 server views (`tiles.tsx`) and the privilege action labels
 (`privilegeLabels.ts`, shown by the account privileges sheet) behind lazy chunks).
 What stays eager in `main.tsx` and why:
+  through `lazyComponent`; the policy and picker stay in `Connections.tsx`.
 - Other-member skip-loop **Stop** (`stopOtherLoop` in `main.tsx`) calls
   `stopSkipLoop` and `readSkipLoops` (`opsApi.ts`) directly rather than
   importing `loopPolling.ts`, so Stop sends at once and keeps working even if
@@ -3031,8 +3053,6 @@ How the split shell modules load and handle chunk errors:
   `CommandPalette` chunk from the shell's `WorkspaceActions` and typed query
   (`main.tsx` imports only `type WorkspaceCommand`). `CommandPalette` warms on
   toolbar hover/focus (`warmCommandPalette`) and loads in `preloadWhenIdle`.
-- Home's connections view (`ConnectionsView.tsx`) preloads alongside the shell
-  through `lazyComponent`; the policy and picker stay in `Connections.tsx`.
 - `ClientToolsDialog` warms on hover/focus of **Choose client tools…**;
   `ReadinessFacts` (`readiness.tsx`) preloads beside the first screen while
   `checkReadiness`, `copyReadiness`, `readinessLine` and `readinessHint` load
@@ -4098,9 +4118,9 @@ Saved connections and their saved passwords are managed in the Connections UI
   The workspace opens a saved topology as one connection from the
   connection picker (`main.tsx` `openGroup`, `api.openConnectionGroup` with
   `probe_members: true` on an explicit open or Refresh, never on automatic
-  refresh) or from **Home** (`Connections.tsx`): the picker lists topologies beside
+  refresh) or from **Home** (`ConnectionsView.tsx`): the picker lists topologies beside
   the saved connections (`api.profileGroups`, the same computation as
-  `list_groups`) with the name, the server count and the strictest safety pill,
+  `list_groups`) with the name and the strictest type chip,
   and Home renders a **Topologies** section
   (`data-testid="home-group-connections"`) above the **Saved connections**
   heading and `#connections-table`. Each Home topology card
@@ -4115,10 +4135,11 @@ Saved connections and their saved passwords are managed in the Connections UI
   excluded). The topology carries `group_name` on every request
   (`binding.ts connectionKey` includes it, so views reload when the topology or the
   active member changes) and is judged by the reply's `effective_safety`; the
-  top bar and the status bar name it (`binding.ts groupConnectionLabel`,
-  "Topology mf-ic · 3 servers") and the status bar has **Edit topology…**.
+  top bar names the current place's member beside a topology chip; the status
+  bar names the topology (`binding.ts groupConnectionLabel`, "Topology mf-ic · 3 servers")
+  and has **Edit topology…**.
   One topology editor sheet (`GroupEditorSheet.tsx`, a lazy chunk) is shared by
-  the picker, the status bar, Home's Connections place and the **Topology**
+  the status bar, Home's Connections place and the **Topology**
   place: in edit mode (`group !== null`) it renames, adds and removes members
   (`profiles/groups/save`) and deletes the topology (`profiles/groups/delete`,
   whose confirmation says the saved connections stay); in create mode
@@ -4136,19 +4157,28 @@ Saved connections and their saved passwords are managed in the Connections UI
   a plain connection with a status note (`connectionNote`).
   Single-server places get a **Server:** picker (`GroupServerPicker.tsx`
   `GroupServerPicker` and `groupMemberLabel`: `"<profile_name> · <host>:<port>"`
-  plus `" · <ROLE>"` when `role` is present; a `Segmented` control up to 4
-  members in a wide window, a `Select` in a narrow window or above 4 members,
-  never listing unsaved topology peers). `main.tsx` keeps `memberByPlace`
-  (`"server"` and `"query"`, in-memory only; absent entries default via
-  `memberOf` to `groupActive.active_member_profile_id`, the primary or source).
-  The `"server"` choice drives `Server.tsx` (`serverRequest`, `groupServer`),
-  which provides `viewServer` (`ViewServerContext` in `kit.tsx` `ViewLayout`:
-  `GroupServerPicker`, `.view-server-name` with `groupMemberLabel`, and optional
-  `.group-server-note`) in every view header across the places `Server.tsx`
-  renders (`serverPlace`: `server` views Health, InnoDB, Error log, Locks,
-  Indexes, Tables, Parameters, Instruments, Maintenance and Users and roles;
-  `workload` views Top statements, Processlist, Memory, Waits and I/O; `tuning`
-  Tuning; and `diagram` Database diagram). The `"query"` choice drives
+  plus `" · <ROLE>"` when `role` is present, used for `Select` options and
+  `Segmented` button titles; a `Segmented` control up to 4 members in a wide
+  window that scrolls inside itself when too wide, a `Select` in a narrow
+  window or above 4 members, never listing unsaved topology peers).
+  `groupMemberDetail` builds `.view-server-name` beside the segmented control
+  from only what the pressed segment does not already show (`"<host>:<port> ·
+  <ROLE>"`, leaving out `"<host>:<port>"` when `profile_name` already contains
+  it as a complete address bounded against letters, digits, `.`, `-`, `_`, `:`
+  and `[` before and digits after, and rendering nothing when nothing is left). `main.tsx` keeps
+  `memberByPlace` (`"server"` and `"query"`, in-memory only; absent entries
+  default via `memberOf` to `groupActive.active_member_profile_id`, the primary
+  or source). The `"server"` choice drives `Server.tsx` (`serverRequest`,
+  `groupServer`), which provides `viewServer` (`ViewServerContext` in `kit.tsx`
+  `ViewLayout`, rendered outside `.view-title` in `.view-server-row` as a
+  full-width sibling row with `order: 2` directly under the title row in both
+  wide and narrow toolbars: `GroupServerPicker`, `.view-server-name` with
+  `groupMemberDetail`, and optional `.group-server-note`) in every view header
+  across the places `Server.tsx` renders (`serverPlace`: `server` views Health,
+  InnoDB, Error log, Locks, Indexes, Tables, Parameters, Instruments, Maintenance
+  and Users and roles; `workload` views Top statements, Processlist, Memory,
+  Waits and I/O; `tuning` Tuning; and `diagram` Database diagram). The `"query"`
+  choice drives
   `QueryLab.tsx` (`group`, `groupMember`), which renders `GroupServerPicker` in
   `.editor-connection`; each new tab created while in a topology
   (`addTab`, `openSql`) binds `{member: groupMember, member_name}` and shows
@@ -13934,7 +13964,7 @@ New modules: `myflames/slowlog.py` (parser, fingerprints, aggregation, `slow-log
 
 ### Saved connections and Database diagram Load
 
-`savedConnections.ts` (not `main.tsx`) owns the one list of saved connections per window. `useSavedConnections(load = true)` (React `useSyncExternalStore`) returns `{items, loaded, error, secretStore}`; `refreshSavedConnections()` reads `profiles/list` (the workspace store on this computer: no server is read, nothing is sent). The latest read wins: an older answer, success or failure, never replaces a newer one, and every caller gets the latest read's answer (write-policy checks keep that rule). An unchanged answer keeps the list's identity and publishes nothing. When it is read: once the workspace session is restored (the shell, `useSavedConnections(false)` plus its first read), after every create, edit, rename, delete, password save or forget in this window (Connections calls the shell's `refresh`, which is `refreshSavedConnections`), when the window comes back (`focus`, `visibilitychange`; at most once a second, only after a first read), and when a Compare tab opens or Refresh choices is pressed. A component shown on its own reads it once on mount. Every list reads it: the connection picker, Home's Connections, Compare's Source and Target (`ServerCompare.tsx`), Schema versions' Compare sides, Maintenance's clone donor, Cluster's member switch and the Audit log's connection names (the last four through the shell's props). A chosen side keeps its choice while it exists (choices are ids); a chosen saved connection that was deleted stays chosen and says so: "<name> (deleted)" (`deletedConnectionLabel`, from the names this window has seen, "A deleted saved connection" otherwise), the setup says "Target: the saved connection “<name>” was deleted. Choose another target." and Compare stays off; Schema versions' side reads "<name> (deleted)" or "<connection> · no saved password"; Maintenance's clone donor "Fill from saved connection" names "<name> (deleted)" and says the copied fields stay. The connection in use deleted in another window or with the CLI is kept on the next read as an unsaved connection and the picker shows "<name> (not saved)" with the note "The saved connection “<name>” was deleted. Its settings are kept as an unsaved connection." (a deletion on Home still clears it). Whole-topology edits (`POST /api/profiles/groups/save` with `{name, profile_ids, previous_name}` capped at 16 members, and `POST /api/profiles/groups/delete` with `{name}`) return the updated `groups` and secret-free `profiles` lists and take effect at once on the next login through the store-backed consent check (`replication.profile_opener` and `GroupScope.opener().check`). Tests: `apps/workspace/test/saved-connections.mjs` (`npm run test:saved-connections`), `profiles.mjs --unit`, `test/test_connection_groups.py`.
+`savedConnections.ts` (not `main.tsx`) owns the one list of saved connections per window. `useSavedConnections(load = true)` (React `useSyncExternalStore`) returns `{items, loaded, error, secretStore}`; `refreshSavedConnections()` reads `profiles/list` (the workspace store on this computer: no server is read, nothing is sent). The latest read wins: an older answer, success or failure, never replaces a newer one, and every caller gets the latest read's answer (write-policy checks keep that rule). An unchanged answer keeps the list's identity and publishes nothing. When it is read: once the workspace session is restored (the shell, `useSavedConnections(false)` plus its first read), after every create, edit, rename, delete, password save or forget in this window (Connections calls the shell's `refresh`, which is `refreshSavedConnections`), when the window comes back (`focus`, `visibilitychange`; at most once a second, only after a first read), and when a Compare tab opens or Refresh choices is pressed. A component shown on its own reads it once on mount. Every list reads it: the connection picker, Home's Connections, Compare's Source and Target (`ServerCompare.tsx`), Schema versions' Compare sides, Maintenance's clone donor, Cluster's member switch and the Audit log's connection names (the last four through the shell's props). A chosen side keeps its choice while it exists (choices are ids); a chosen saved connection that was deleted stays chosen and says so: "<name> (deleted)" (`deletedConnectionLabel`, from the names this window has seen, "A deleted saved connection" otherwise), the setup says "Target: the saved connection “<name>” was deleted. Choose another target." and Compare stays off; Schema versions' side reads "<name> (deleted)" or "<connection> · no saved password"; Maintenance's clone donor "Fill from saved connection" names "<name> (deleted)" and says the copied fields stay. The connection in use deleted in another window or with the CLI is kept on the next read as an unsaved connection and the picker puts it under **Not saved**, with a notice outside the popover "The saved connection “<name>” was deleted. Its settings are kept as an unsaved connection." (a deletion on Home still clears it). Whole-topology edits (`POST /api/profiles/groups/save` with `{name, profile_ids, previous_name}` capped at 16 members, and `POST /api/profiles/groups/delete` with `{name}`) return the updated `groups` and secret-free `profiles` lists and take effect at once on the next login through the store-backed consent check (`replication.profile_opener` and `GroupScope.opener().check`). Tests: `apps/workspace/test/saved-connections.mjs` (`npm run test:saved-connections`), `profiles.mjs --unit`, `test/test_connection_groups.py`.
 
 Database diagram (`SchemaDiagram.tsx`, `schema-diagram.css`): choosing a database never reads it (a diagram read can be large, a keyboard walk through a closed select fires one change per arrow press, and a shown diagram is never replaced without asking); opening the place still reads nothing and Server's Refresh all still reads the chosen database once. Empty state: a live database chosen shows "See how the tables of <db> connect", one sentence naming what is read and through which connection ("Nothing on the server changes."), primary **Load <db>** (`.diagram-load`, an `ActionButton`) and secondary **Import a schema**; its progress (`Reading <db>…`, seconds after 1 s, Stop once slow) and error with **Try again** show once under the button (`.diagram-load-status`, `ActionStatus keepLine`), and the status line under the toolbar takes them over only once a diagram is shown; a load started there moves focus to the canvas. A connection but no database shows "Choose a database"; no connection leaves **Import a schema** as the only, primary action. The toolbar's one Refresh (`data-action="refresh"`) reads **Load** or **Loading…** until the diagram on screen is the chosen database read from the connection in use, then **Refresh** or **Refreshing…**. Another database chosen while a diagram is shown (and only after the user chose it) shows `<db> is chosen. The diagram shows <shown>.` with **Load <db>** (`.diagram-choice`), and the "Replace this diagram?" sheet confirms with **Load <db>**. A diagram from another connection says "This diagram was read from <connection>." with **Load <db>**. **Diagram | Mermaid** shows only with a diagram (Mermaid files import through Import a schema, format Mermaid). **Reload database list** is an icon button (`.diagram-reload-list`) and "Database list updated." shows only after it was pressed. Shared kit: `ViewLayout` takes `refreshLabel` (default "Refresh") and `refreshBusyLabel` (default "Refreshing…"), used as the button's `aria-label` and in the other-connection note, and `otherAction.text` replaces the note's generated sentence. Tests: `schema-diagram.mjs`, `action-feedback-batch-b.mjs` (`diagram-load`, `diagram-rebuild`).
 
