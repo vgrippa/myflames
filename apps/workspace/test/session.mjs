@@ -236,7 +236,7 @@ try {
   await page.locator('.topbar [aria-label="Save investigation"]').click();
   await page.waitForSelector("dialog.notebook-sheet[open]");
   await page.locator(".investigation-notes textarea").fill("Draft notes, not saved as an investigation.");
-  await page.locator("dialog.notebook-sheet .sheet-actions button ::-p-text(Close)").click();
+  await page.click('dialog.notebook-sheet [aria-label="Close"]');
   await page.waitForFunction(() => !document.querySelector("dialog.notebook-sheet"));
 
   // An unsaved connection, set up on Home and put in use with its password.

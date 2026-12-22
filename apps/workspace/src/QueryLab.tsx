@@ -3699,7 +3699,7 @@ export const QueryLab = forwardRef<
         description={/^\s*(?:\(|SELECT\b|WITH\b|TABLE\b)/i.test(analysisReview.sql.replace(/^(?:\s+|\/\*[\s\S]*?\*\/|(?:--\s|#)[^\n]*(?:\n|$))*/, ""))
           ? `Run analysis runs the statement ${runtimeRef.current[analysisReview.tab.id]?.measureBefore ? 1 : repeat} time(s) in a read-only transaction, with a ${timeout} s time limit per run.`
           : "This is not a SELECT, so Run analysis does not run it. It prepares a SELECT that reads the same rows, when the statement allows one, in a new tab for you to review first. Nothing runs now."}
-        confirmLabel="Run analysis" confirmTone="primary" busy={starting}
+        confirmLabel="Run analysis" cancelButton confirmTone="primary" busy={starting}
         onCancel={() => setAnalysisReview(null)} onConfirm={() => {
           if (analysisReview.binding !== analysisBinding) return;
           const review = analysisReview;
@@ -3770,7 +3770,7 @@ export const QueryLab = forwardRef<
           }
           description={pending.confirmation.text}
           busy={pendingBusy}
-          confirmTone={pending.confirmation.tone}
+          cancelButton confirmTone={pending.confirmation.tone}
           confirmDisabled={pending.confirmation.typed_target != null && pending.typedTarget !== pending.confirmation.typed_target}
           confirmLabel={
             pending.confirmation.typed_target != null
@@ -3902,7 +3902,7 @@ export const QueryLab = forwardRef<
           }
           busy={closingBusy}
           confirmTone="primary"
-          confirmLabel="Commit and close"
+          cancelButton confirmLabel="Commit and close"
           secondary={{ label: "Roll back and close", onClick: () => void closeDiscarding() }}
           onCancel={() => setClosing(null)}
           onConfirm={commitAndClose}
@@ -3915,7 +3915,7 @@ export const QueryLab = forwardRef<
           description={`${runtime[closingFile.tabId]?.file?.name || "The file"} changed since the last save.`}
           busy={!!runtime[closingFile.tabId]?.fileBusy}
           confirmTone="primary"
-          confirmLabel="Save"
+          cancelButton confirmLabel="Save"
           secondary={{
             label: "Don't save",
             onClick: () => {

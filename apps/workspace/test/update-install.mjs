@@ -251,7 +251,7 @@ try {
   assert.equal(countPath("/api/app/update/check"), checksBeforeBadge + 1, "a check runs before the dialog opens");
   assert.match(await page.$eval("dialog.update-dialog", (e) => e.textContent), /myflames 3\.2\.0 is available\./);
   await page.screenshot({ path: path.join(shots, "update-install-dialog-available-light-1440.png") });
-  await page.locator("dialog.update-dialog button ::-p-text(Later)").click();
+  await page.click('dialog.update-dialog [aria-label="Close"]');
   await page.waitForFunction(() => !document.querySelector("dialog.update-dialog"));
 
   // B4. A result 25 hours old is a past result: no badge; Settings shows it
@@ -337,7 +337,7 @@ try {
   await page.waitForFunction(() => /Downloading: 40%/.test(
     document.querySelector("dialog.update-dialog .update-progress")?.textContent || ""), { timeout: 10000 });
   await page.screenshot({ path: path.join(shots, "update-install-dialog-downloading-light-1440.png") });
-  await page.locator("dialog.update-dialog button ::-p-text(Later)").click();
+  await page.click('dialog.update-dialog [aria-label="Close"]');
   await page.waitForFunction(() => !document.querySelector("dialog.update-dialog"));
   await hiddenSidebarAlert("downloading", "Downloading myflames 3.2.0: 40%", { restore: false });
   stagingState = staging("running", 60, 100);
@@ -378,7 +378,7 @@ try {
 
   // C3. With nothing running, Restart to update calls restart at once.
   activeOps = [];
-  await page.locator("dialog.update-dialog button ::-p-text(Later)").click();
+  await page.click('dialog.update-dialog [aria-label="Close"]');
   await page.waitForFunction(() => !document.querySelector("dialog.update-dialog"));
   await page.click(".sidebar .brand-group .update-badge");
   await page.waitForSelector("dialog.update-dialog[open]");
@@ -388,7 +388,7 @@ try {
 
   // C3b. Unsaved changes: the desktop app closes the window to restart, so
   // the same rule as the page's beforeunload guard asks first.
-  await page.locator("dialog.update-dialog button ::-p-text(Later)").click();
+  await page.click('dialog.update-dialog [aria-label="Close"]');
   await page.waitForFunction(() => !document.querySelector("dialog.update-dialog"));
   saveFails = true;
   await page.locator(".main-nav button ::-p-text(Query editor)").click();

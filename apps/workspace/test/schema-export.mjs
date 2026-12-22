@@ -144,7 +144,7 @@ try {
     /^\d+ statements for xp_src · 11 tables, 3 views, 1 procedure, 1 function, 3 triggers, 1 event · no warnings$/);
   assert.equal(await page.$eval(`${sheet} #schema-export-name`, (e) => e.value), "xp_src");
   assert.equal(await page.$(`${sheet} #schema-export-source`), null, "a saved version has no database to read");
-  assert.equal(await page.evaluate(() => document.activeElement?.textContent), "Close", "Close is focused first");
+  assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("aria-label")), "Close", "Close is focused first");
   const script = () => page.$eval(`${sheet} .schema-script`, (e) => e.textContent);
   assert.doesNotMatch(await script(), /CREATE DATABASE/);
   assert.match(await script(), /USE `xp_src`;/);

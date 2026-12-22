@@ -1457,7 +1457,7 @@ try {
     .includes("The review changed or expired. Review the change again."));
   await sheetClick("Review again");
   await page.waitForSelector(`${sheetSel} .rolling-field input`, { visible: true });
-  await sheetClick("Cancel");
+  await page.click(`${sheetSel} .dialog-heading [aria-label="Close"]`);
   await page.waitForFunction(() => !document.querySelector("dialog.rolling-change-sheet"));
   applyReply = null;
 
@@ -1505,7 +1505,7 @@ try {
   assert.match(mysqlLi, /SET PERSIST/, "the MySQL member names SET PERSIST next to its statement");
   assert.match(mysqlLi, /Persisted: NULL → 400/, "the MySQL member shows its Persisted change");
   await sheetClick("Back");
-  await sheetClick("Cancel");
+  await page.click(`${sheetSel} .dialog-heading [aria-label="Close"]`);
   await page.waitForFunction(() => !document.querySelector("dialog.rolling-change-sheet"));
   reports.parameters.members = members;
   await h.refresh();
@@ -1823,7 +1823,7 @@ try {
   assert.match(text, /A rolling change is already running in topology mf-topo: max_connections\./,
     "another group's run is named in the sheet");
   assert.doesNotMatch(text, /db-2: sending\./, "another group's run progress is never attached");
-  await sheetClick("Cancel");
+  await page.click(`${sheetSel} .dialog-heading [aria-label="Close"]`);
   await page.waitForFunction(() => !document.querySelector("dialog.rolling-change-sheet"));
   await chooseConnection(page, "p-topo-2");
   await page.waitForSelector('.topology-place [data-testid="topology-lead"]', { visible: true });

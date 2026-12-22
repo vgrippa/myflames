@@ -92,6 +92,7 @@ Related: [Edit a topology](howto-connections.md#edit-a-topology), [Topologies](s
 
 ## Edit a topology
 
+Close the topology editor without saving with **×** at the top right or `Escape`. Link and import forms use the same controls. Reviews that change a server or delete data also keep **Cancel** beside the action.
 Use this to rename a topology, add or remove saved connections, or delete the topology without deleting its saved connections.
 
 1. Open the topology editor from any of three places: click **Edit topology…** beside the topology under **Topologies** in the **Connection in use** picker, click **Edit topology…** in the window status bar while a topology is open, or open **Home** and select the topology to click **Edit topology…** in its inspector (or beside it under **Topologies** in **List** view).

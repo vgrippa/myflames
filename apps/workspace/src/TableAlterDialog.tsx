@@ -9,7 +9,7 @@ import {
 } from "./api";
 import { Icon } from "./components";
 import { ConnectionTypeBand } from "./Connections";
-import { actionOpener, Checkbox, useFocusScope } from "./kit";
+import { actionOpener, Checkbox, DialogCloseButton, useFocusScope } from "./kit";
 
 const COMMON_DATA_TYPES = [
   "VARCHAR(255)",
@@ -91,6 +91,7 @@ function AlterSheet({
       <ConnectionTypeBand connection={connection} />
       <div className="dialog-heading">
         <h2 id={titleId}>{title}</h2>
+        <DialogCloseButton onClick={onClose} />
       </div>
       <div className="sheet-body">
         <p id={leadId} className="sheet-lead">

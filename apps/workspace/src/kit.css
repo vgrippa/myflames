@@ -2010,11 +2010,14 @@ details[open]:not([class]) > summary:not([class]):not(:has(> svg))::before {
 .confirm-sheet::backdrop {
   background: var(--scrim);
 }
-.confirm-sheet .dialog-heading {
+.confirm-sheet .dialog-heading:has(> .dialog-close-button) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  row-gap: 0;
   margin-bottom: var(--space-2);
 }
 /* Title, a body that scrolls, then the actions: whatever the sheet holds,
-   Cancel and the confirm button never leave the window. */
+   the close control and action buttons never leave the window. */
 .confirm-sheet[open] {
   display: flex;
   flex-direction: column;

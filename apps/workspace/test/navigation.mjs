@@ -329,7 +329,7 @@ try {
   await page.keyboard.press("Enter");
   await page.waitForSelector("dialog.account-sheet[open]");
   assert.equal(await text("dialog.account-sheet h2"), "Account and privileges");
-  await page.waitForFunction(() => document.activeElement?.textContent === "Close" && document.activeElement.closest("dialog.account-sheet"));
+  await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Close" && document.activeElement.closest("dialog.account-sheet"));
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => !document.querySelector("dialog.account-sheet"));
   await page.keyboard.down("Meta"); await page.keyboard.press("k"); await page.keyboard.up("Meta");
@@ -455,7 +455,7 @@ try {
   // Each fact once: the subtitle names the product, the facts the databases.
   assert.equal(aboutText.split("Performance workspace").length - 1, 1, "Performance workspace appears once");
   assert.equal(aboutText.split("MySQL and MariaDB").length - 1, 1, "MySQL and MariaDB appears once");
-  assert.equal(await page.$eval(about + " .about-close", (e) => e.classList.contains("primary")), true, "Close is the default button");
+  assert.ok(await page.$(about + ' .dialog-heading [aria-label="Close"]'), "About has the shared title-row Close button");
   const version = await page.$eval('meta[name="myflames-version"]', (e) => e.content);
   assert.match(version, /^\d+\.\d+/, "the server fills in the package version");
   // About lists the version as a labelled field ("Version" row), the span holds the number.
@@ -480,18 +480,27 @@ try {
   );
   assert.match(aboutText, /LicenseApache-2\.0/); // a labelled field row since the About redesign
   assert.match(aboutText, /CDDL 1\.0 \(see NOTICE\)/);
-  // One privacy line names what the app contacts, and when.
-  assert.equal(await text(about + " .about-privacy p"),
-    "myflames contacts only your database servers, official release pages when it checks for updates (at start and once a day while that setting is on, or when you ask), and news feeds when shown and turned on.");
-  // Focus starts on Close and stays inside: Tab wraps to the first control
-  // (Check for updates in the Updates row), Shift+Tab wraps back.
-  assert.equal(await focused(), "Close");
+  assert.equal(await text(about + " .about-privacy span"), "Local-first");
+  // Focus starts on Close and stays inside: Shift+Tab wraps to Report a bug,
+  // Tab wraps back to Close and forward to Check for updates.
+  assert.equal(await focusLabel(), "Close");
   await page.keyboard.press("Tab");
   assert.equal(await focused(), "Check for updates");
   await page.keyboard.down("Shift");
   await page.keyboard.press("Tab");
   await page.keyboard.up("Shift");
-  assert.equal(await focused(), "Close");
+  assert.equal(await focusLabel(), "Close");
+  await page.keyboard.down("Shift");
+  await page.keyboard.press("Tab");
+  await page.keyboard.up("Shift");
+  assert.equal(await focused(), "Report a bug");
+  await page.keyboard.press("Tab");
+  assert.equal(await focusLabel(), "Close");
+  await page.locator(about + ' button[aria-label="About privacy"]').click();
+  assert.equal(await text(about + " .about-privacy p"),
+    "myflames contacts only your database servers, official release pages when it checks for updates (at start and once a day while that setting is on, or when you ask), and news feeds when shown and turned on.");
+  await page.locator(about + ' button[aria-label="About privacy"]').click();
+  await page.focus(about + ' button[aria-label="Close"]');
   // Escape closes it and focus returns to the item that opened it.
   await page.keyboard.press("Escape");
   await page.waitForFunction((s) => !document.querySelector(s), {}, about);
@@ -506,7 +515,7 @@ try {
     await page.waitForSelector(about + "[open]");
   };
   await openAbout();
-  await page.locator(about + " button ::-p-text(Close)").click();
+  await page.click(about + ' [aria-label="Close"]');
   await page.waitForFunction((s) => !document.querySelector(s), {}, about);
   assert.equal(await focused(), "About myflames");
   await openAbout();

@@ -20,7 +20,7 @@ import { connectionKey } from "./binding";
 import { ConnectionTypeBand, useWritePolicy } from "./Connections";
 import { Icon } from "./components";
 import { Duration } from "./PerfShared";
-import { ActionButton, ActionStatus, ConfirmSheet, NumberField, Segmented, errorText, useFocusScope, writeFailure } from "./kit";
+import { ActionButton, ActionStatus, ConfirmSheet, DialogCloseButton, NumberField, Segmented, errorText, useFocusScope, writeFailure } from "./kit";
 
 /** The Kill sessions send that is still waiting for its reply, across dialogs:
  * a sheet closed before the reply leaves it running, and a dialog opened
@@ -583,16 +583,20 @@ export function MassKillDialog({
               { value: "connection", label: "Kill connection" },
             ]}
           />
-          <button
+          <DialogCloseButton
             ref={closeButton}
-            type="button"
-            className="icon-button"
-            aria-label="Close dialog"
-            disabled={busy || !!pending}
-            onClick={close}
-          >
-            <Icon name="close" size={14} />
-          </button>
+            blockedReason={
+              phase === "preparing"
+                ? "available when preparation finishes"
+                : phase === "sending"
+                  ? "available when the kill finishes"
+                  : "close the review first"
+            }
+            aria-disabled={busy || !!pending || undefined}
+            onClick={() => {
+              if (!busy && !pending) close();
+            }}
+          />
         </div>
       </div>
 

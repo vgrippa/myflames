@@ -7,7 +7,7 @@ import { createPortal } from "react-dom";
 import { api, revokeReview, type Connection } from "./api";
 import { Commands } from "./Commands";
 import { ConnectionTypeBand, TYPE_LABEL } from "./Connections";
-import { Checkbox, Disclosure, Fields, StatusPill, useFocusScope, type Tone } from "./kit";
+import { Checkbox, DialogCloseButton, Disclosure, Fields, StatusPill, useFocusScope, type Tone } from "./kit";
 import {
   proofCheckLabel,
   remoteActionAcknowledge,
@@ -1228,6 +1228,7 @@ export function RemoteActionSheet({
           </div>
           <h2 id={titleId}>{plan.label}</h2>
         </div>
+        <DialogCloseButton blockedReason="unavailable while cancellation is pending" aria-disabled={(running && cancelling) || undefined} onClick={handleDialogClose} />
       </div>
 
       <div className="sheet-body">

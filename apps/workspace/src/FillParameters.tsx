@@ -4,7 +4,7 @@
 // for editing by hand. The sheet never runs anything.
 import { useId, useRef, useState, type KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
-import { Select, useFocusScope } from "./kit";
+import { DialogCloseButton, Select, useFocusScope } from "./kit";
 import { applyEntries, startEntries, type FillEntry, type FillField, type FillType } from "./fillValues";
 import "./editor-panels.css";
 
@@ -97,6 +97,7 @@ export function FillParametersSheet({
           <div className="eyebrow">Parameters</div>
           <h2 id={titleId}>Fill in the values of {tabName}</h2>
         </div>
+        <DialogCloseButton onClick={onClose} />
       </div>
       <div className="sheet-body">
         <p id={leadId} className="sheet-lead">

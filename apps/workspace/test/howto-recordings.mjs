@@ -4020,7 +4020,7 @@ GUIDES.push(
     await page.$eval(`${dialog} .client-tools-shells`, (e) => e.scrollIntoView({ block: "center" })).catch(() => {});
     await rec.hold(2000);
     await rec.caption("close the dialog");
-    await page.click(`${dialog} button[aria-label="Close dialog"]`);
+    await page.click(`${dialog} button[aria-label="Close"]`);
     await page.waitForFunction(() => !document.querySelector("dialog.client-tools-dialog"));
     await rec.caption("");
     await rec.hold(1200);

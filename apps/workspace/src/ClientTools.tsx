@@ -18,9 +18,8 @@ import { chooseClientTools, clientTools, shellCancel, shellInstall, shellStatus 
 import { connectionLabel } from "./binding";
 import { toolUseLine, type ToolLineServer } from "./clientToolsText";
 import { useConnectionInUse } from "./connectionInUse";
-import { ActionButton, errorText, Select, useFocusScope } from "./kit";
+import { ActionButton, DialogCloseButton, errorText, Select, useFocusScope } from "./kit";
 import { droppedFilePath } from "./filesApi";
-import { Icon } from "./components";
 import { CLIENT_HINT } from "./ClientMissing";
 import { WINDOWS } from "./platform";
 import "./client-missing.css";
@@ -670,15 +669,7 @@ export function ClientToolsDialog({
     >
       <div className="dialog-heading">
         <h2 id="client-dialog-title">Client tools</h2>
-        <button
-          ref={closeButton}
-          type="button"
-          className="icon-button"
-          aria-label="Close dialog"
-          onClick={onClose}
-        >
-          <Icon name="close" size={14} />
-        </button>
+        <DialogCloseButton ref={closeButton} onClick={onClose} />
       </div>
 
       <div className="client-dialog-body">
@@ -778,13 +769,6 @@ export function ClientToolsDialog({
         {error && (
           <p className="form-error" role="alert">{error}</p>
         )}
-      </div>
-
-      <div className="dialog-actions">
-        <div className="action-spacer" />
-        <button type="button" className="text-button" onClick={onClose}>
-          Close
-        </button>
       </div>
     </dialog>
   );

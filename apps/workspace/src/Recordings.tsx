@@ -708,7 +708,7 @@ function RecordingsFor({ connection, disabled, onBack, hostReadiness, onOpenRemo
           eyebrow="Recording on the database host"
           title={`Record: ${review.entry.title}`}
           description={`This runs bpftrace on the host for ${review.plan.duration_s} s. ${OVERHEAD_WORDS[review.plan.overhead]}. It reads kernel events for mysqld only and writes nothing on the host.`}
-          confirmLabel="Start recording"
+          cancelButton confirmLabel="Start recording"
           confirmTone="primary"
           busy={running || loading}
           busyLabel={loading ? "Checking host…" : "Starting…"}

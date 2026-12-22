@@ -8,7 +8,7 @@
 // is the galera_host_commands preference, asked once with "Don't ask again"
 // and changeable in Settings > Clusters. No request leaves this panel before
 // its entry click, and saving node access never opens a connection.
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { ApiError, type Connection, type Profile } from "./api";
 import {
   cancelClusterRecoveryCommand, collectClusterRecovery, readClusterRecoveryCommands, reviewClusterRecoveryCommand,
@@ -17,7 +17,9 @@ import {
   type RecoveryNode, type RecoveryNodeAccess, type RecoveryReview, type RecoveryRunResult,
 } from "./clusterApi";
 import { Commands } from "./Commands";
-import { Checkbox, Fields, Select, ToolbarButton } from "./kit";
+import { copyToClipboardResult } from "./clipboard";
+import { Icon } from "./components";
+import { Checkbox, DialogCloseButton, Disclosure, Fields, Popover, Select, StatusPill, ToolbarButton, closePopovers } from "./kit";
 import { currentUiPreferences, setUiPreference, useUiPreferences } from "./uiPreferences";
 import { sshConnections as listSshConnections, type SshConnection } from "./filesApi";
 
@@ -216,7 +218,10 @@ function ReviewSheet({ session, node, name, rowId, onDone, onClose }: {
     <dialog ref={dialogRef} className="cluster-recovery-review" role="dialog" aria-modal="true"
       aria-label={`Review the command for ${nodeName}`}
       onCancel={(e) => { e.preventDefault(); onClose(); }}>
-      <span className="eyebrow">Run over SSH on {nodeName}</span>
+      <div className="dialog-heading">
+        <span className="eyebrow">Run over SSH on {nodeName}</span>
+        <DialogCloseButton onClick={onClose} />
+      </div>
       {error && <p className="hint error" role="alert">{error}</p>}
       {!review && !error && <p className="cluster-recovery-status" role="status">Preparing the review…</p>}
       {review && <>
@@ -314,7 +319,10 @@ function ModeChooser({ initial, onChoose, onClose }: {
   return (
     <dialog ref={dialogRef} className="cluster-recovery-chooser" role="dialog" aria-modal="true" aria-label="Host commands"
       onCancel={(e) => { e.preventDefault(); onClose(); }}>
-      <span className="eyebrow">Host commands</span>
+      <div className="dialog-heading">
+        <span className="eyebrow">Host commands</span>
+        <DialogCloseButton onClick={onClose} />
+      </div>
       <p>How do you want to use the host commands the advisor lists?</p>
       <div className="cluster-recovery-choices" role="radiogroup" aria-label="Host commands mode">
         {([["show", "Show commands", "Each command is listed with Copy; you run it yourself and paste its output back."],
@@ -328,7 +336,6 @@ function ModeChooser({ initial, onChoose, onClose }: {
       </div>
       <Checkbox checked={remember} onChange={setRemember}>Don't ask again</Checkbox>
       <div className="sheet-buttons">
-        <button type="button" className="button" onClick={onClose}>Cancel</button>
         <button type="button" className="button primary" onClick={() => onChoose(mode, remember)}>Apply</button>
       </div>
     </dialog>
@@ -449,24 +456,332 @@ function InstallForm({ node, busy, onSend }: {
   );
 }
 
-/** The rank verdict as one short phrase. */
-const VERDICT_LABEL: Record<RecoveryNode["verdict"], string> = {
-  unknown: "Unknown",
-  primary: "In the Primary component",
-  other_history: "Another history",
-  most_advanced: "Most advanced",
-  behind: "Behind",
-};
+/** How long ago an ISO timestamp was, in one short phrase ("4 min ago"). */
+function relativeAge(iso: string | null | undefined): string | null {
+  if (!iso) return null;
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return null;
+  const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.max(1, Math.round(s / 60))} min ago`;
+  if (s < 86400) return `${Math.round(s / 3600)} h ago`;
+  return `${Math.round(s / 86400)} d ago`;
+}
 
-/** The quorum-override needs the still-off confirmation box restates with its
- * button; while the box shows, they leave the node's needs list. */
-const OVERRIDE_NEED = /pc\.ignore_(sb|quorum)/;
+/** Shorten a Galera state UUID for display; the full value stays in title and copy. */
+function shortUuid(uuid: string): string {
+  if (uuid.length <= 12) return uuid;
+  const head = uuid.split("-")[0];
+  return head && head.length >= 6 && head.length <= 12 ? `${head}…` : `${uuid.slice(0, 8)}…`;
+}
 
 /** True when both quorum overrides are known OFF (the still_off evidence, or
  * the provider read, set them explicitly False). */
 function stillOffConfirmed(node: RecoveryNode): boolean {
   const config = node.install.config || {};
   return config["pc.ignore_sb"] === false && config["pc.ignore_quorum"] === false;
+}
+
+type ChecklistItem = { key: string; label: string; help: string; details: string[]; custom?: boolean };
+
+const INSTALL_LIMIT_RE = /^Installation:\s/i;
+
+const VERDICT_WHY_RE =
+  /^(?:This node reports a Primary component\.|This node belongs to history |Highest observed sequence number:|This node has the highest sequence number |\d+ sequence numbers behind the highest observed position )/i;
+
+const REASON_CONTINUATION_RE =
+  /^(?:Reconcile possible divergent writes|Initialized can include an SST request|Read wsrep_local_state and wsrep_local_state_comment again|A grastate\.dat sequence of -1 is unknown|If running, read its database status|Do not override its safe flag|The provider would use the saved position|Read the actual normal unit and its effective startup configuration|You can paste their output instead|Add it to the group that owns the data directory)/i;
+
+/** Split a combined why/reason string into logical units while keeping
+ * follow-up sentences attached to their multi-sentence backend message. */
+function splitReasonUnits(raw: string): string[] {
+  const units: string[] = [];
+  for (const part of raw.trim().split(/(?<=[.!?])\s+/)) {
+    const s = part.trim();
+    if (!s) continue;
+    if (units.length > 0 && REASON_CONTINUATION_RE.test(s)) {
+      units[units.length - 1] = `${units[units.length - 1]} ${s}`;
+    } else {
+      units.push(s);
+    }
+  }
+  return units;
+}
+
+/** Map one backend need/limit/why sentence to a stable checklist item so
+ * repeated advice appears once per node with all distinct details on hover or click. */
+function classifyChecklistSentence(raw: string): ChecklistItem | null {
+  const text = raw.trim();
+  if (!text || INSTALL_LIMIT_RE.test(text)) return null;
+  if (/^No database connection/i.test(text)) {
+    return { key: "no_db", label: "Database connection", help: text, details: [text] };
+  }
+  if (/^No SSH connection/i.test(text)) {
+    return { key: "no_ssh", label: "SSH connection", help: text, details: [text] };
+  }
+  if (/^Link it again:|SSH connection removed|host key|Trust this host/i.test(text)) {
+    return { key: "ssh_link", label: "SSH link", help: text, details: [text] };
+  }
+  if (/permission denied/i.test(text)) {
+    return { key: "ssh_perm", label: "File permissions", help: text, details: [text] };
+  }
+  if (/did not answer its SSH file read|could not be read|not valid UTF-8/i.test(text)) {
+    return { key: "ssh_file", label: "SSH file read", help: text, details: [text] };
+  }
+  if (/unknown outcome because myflames quit/i.test(text)) {
+    return { key: "shutdown_unknown", label: "Previous SSH run", help: text, details: [text] };
+  }
+  if (/pc\.ignore_sb/.test(text)) {
+    const enabled = /is enabled/i.test(text);
+    const observedOff = !enabled && /\bis OFF\b/i.test(text) && !/verify|read the effective/i.test(text);
+    return {
+      key: "ignore_sb",
+      label: enabled ? "pc.ignore_sb is ON" : observedOff ? "pc.ignore_sb is OFF" : "pc.ignore_sb: verify OFF",
+      help: text,
+      details: [text],
+    };
+  }
+  if (/pc\.ignore_quorum/.test(text)) {
+    const enabled = /is enabled/i.test(text);
+    const observedOff = !enabled && /\bis OFF\b/i.test(text) && !/verify|read the effective/i.test(text);
+    return {
+      key: "ignore_quorum",
+      label: enabled ? "pc.ignore_quorum is ON" : observedOff ? "pc.ignore_quorum is OFF" : "pc.ignore_quorum: verify OFF",
+      help: text,
+      details: [text],
+    };
+  }
+  if (/provider state directory|wsrep_data_home_dir/i.test(text)) {
+    return { key: "state_dir", label: "State directory", help: text, details: [text] };
+  }
+  if (/Whether the server is running is unknown|Confirm whether this node is running/i.test(text)) {
+    return { key: "running", label: "Running state", help: text, details: [text] };
+  }
+  if (/^Run position recovery/i.test(text)) {
+    return { key: "position_recovery", label: "Position recovery", help: text, details: [text] };
+  }
+  if (
+    /history or sequence number is unknown|position is unknown|source of its position|current SQL position|saved or recovered position|grastate\.dat.*-1|^Read its grastate\.dat|SSH access to read this stopped node|database connection to read wsrep_last_committed/i
+      .test(text)
+  ) {
+    return { key: "position", label: "Position", help: text, details: [text] };
+  }
+  if (/current Primary status is unknown/i.test(text)) {
+    return { key: "primary_status", label: "Primary status", help: text, details: [text] };
+  }
+  if (/local state is missing or is not Synced|Initialized can include an SST request|wsrep_local_state and wsrep_local_state_comment/i.test(text)) {
+    return { key: "local_state", label: "Local state", help: text, details: [text] };
+  }
+  if (/complete grastate\.dat|original grastate\.dat|safe_to_bootstrap flag|saved sequence number conflicts|^grastate\.dat:/i.test(text)) {
+    return { key: "grastate", label: "grastate.dat", help: text, details: [text] };
+  }
+  if (/^gvwstate\.dat:/i.test(text)) {
+    return { key: "gvwstate", label: "gvwstate.dat", help: text, details: [text] };
+  }
+  if (/recovered MariaDB GTID/i.test(text)) {
+    return { key: "gtid", label: "MariaDB GTID", help: text, details: [text] };
+  }
+  const queueMatch = text.match(/still applying (\d+) queued write sets/i);
+  if (queueMatch) {
+    return { key: "recv_queue", label: `Apply queue (${queueMatch[1]})`, help: text, details: [text] };
+  }
+  if (/wsrep_new_cluster|--wsrep-new-cluster|wsrep_cluster_address|defaults_file|defaults file|bootstrap unit|persistent bootstrap option/i.test(text)) {
+    return { key: "startup_config", label: "Startup config", help: text, details: [text] };
+  }
+  return { key: `custom:${text}`, label: text, help: "", details: [], custom: true };
+}
+
+/** Build the per-node checklist from needs, limits, state issues in why and
+ * node-prefixed plan reasons (independent of verdict), deduplicating identical
+ * sentences only while preserving every distinct requirement in details. */
+function nodeChecklist(
+  node: RecoveryNode,
+  planReasons: string[] = [],
+): { items: ChecklistItem[]; represented: Set<string> } {
+  const items = new Map<string, ChecklistItem>();
+  const seen = new Set<string>();
+  const represented = new Set<string>();
+  const add = (raw: string) => {
+    const text = raw.trim();
+    if (!text) return;
+    const item = classifyChecklistSentence(text);
+    if (!item) return;
+    represented.add(text);
+    if (seen.has(text)) return;
+    seen.add(text);
+    const existing = items.get(item.key);
+    if (existing) {
+      if (!existing.custom && !existing.details.includes(text)) {
+        existing.details.push(text);
+        existing.help = existing.details.join(" ");
+      }
+      return;
+    }
+    const details = item.custom ? [] : [text];
+    items.set(item.key, { ...item, help: item.custom ? "" : text, details });
+  };
+  for (const s of node.needs) add(s);
+  for (const s of node.limits) add(s);
+  if (node.why) {
+    for (const unit of splitReasonUnits(node.why)) {
+      if (!VERDICT_WHY_RE.test(unit)) add(unit);
+    }
+  }
+  const prefix = `${node.name}: `;
+  for (const raw of planReasons) {
+    const text = raw.trim();
+    if (text.startsWith(prefix)) {
+      const body = text.slice(prefix.length);
+      for (const unit of splitReasonUnits(body)) {
+        if (!VIEW_CONFLICT_RE.test(unit) && PER_NODE_REASON_RE.test(unit)) {
+          add(unit);
+        }
+      }
+    } else if (text.startsWith(`${node.name} is still applying `) && /queued write sets/i.test(text)) {
+      add(text);
+    }
+  }
+  return { items: [...items.values()], represented };
+}
+
+/** One muted source phrase per node card, with the exact ISO timestamp in title. */
+function nodeSourceMeta(node: RecoveryNode, sshName: string | null): { text: string; title: string | undefined } {
+  const installLimit = node.limits.find((s) => INSTALL_LIMIT_RE.test(s)) || "";
+  const iso = node.evidence?.collected_at || (typeof node.install?.provenance?.at === "string" ? node.install.provenance.at : "");
+  const age = relativeAge(iso);
+  let text: string;
+  if (node.evidence?.source === "sql") {
+    text = age ? `From SQL, ${age}` : "From SQL";
+  } else if (node.evidence?.source === "grastate") {
+    const base = node.evidence.read_on || node.ssh === "linked" ? "From grastate.dat over SSH" : "From pasted grastate.dat";
+    text = age ? `${base}, ${age}` : base;
+  } else if (node.evidence?.source === "recovered") {
+    text = age ? `From recovery output, ${age}` : "From recovery output";
+  } else if (node.evidence?.source === "pasted") {
+    text = age ? `From pasted evidence, ${age}` : "From pasted evidence";
+  } else {
+    const db = !node.profile_id ? "No database connection" : node.sql === "read" ? "From SQL" : "Database not read";
+    const ssh = node.ssh === "linked" ? (sshName ? `SSH ${sshName}` : "SSH linked")
+      : node.ssh === "failed" ? "SSH failed" : "No SSH";
+    text = `${db} · ${ssh}`;
+  }
+  const titleParts = [
+    iso,
+    node.evidence?.read_on ? `Path: ${node.evidence.read_on}` : "",
+    installLimit,
+    !node.evidence?.source && node.sql !== "read" && node.sql_reason ? node.sql_reason : "",
+    !node.evidence?.source && node.ssh !== "linked" && node.ssh_reason ? node.ssh_reason : "",
+  ].filter(Boolean);
+  const uniqueTitle = [...new Set(titleParts)].join(" · ");
+  return { text, title: uniqueTitle || undefined };
+}
+
+/** Per-node verdict pill (Primary / Most advanced / Behind / Other history). */
+function nodeVerdictPill(node: RecoveryNode): { tone: "ok" | "neutral" | "danger"; label: string; title?: string } | null {
+  if (node.verdict === "primary" || node.evidence?.cluster_status === "Primary") {
+    return { tone: "ok", label: "Primary", title: node.why || "In the Primary component" };
+  }
+  if (node.verdict === "most_advanced") {
+    return { tone: "ok", label: "Most advanced", title: node.why || "Highest observed sequence number" };
+  }
+  if (node.verdict === "behind") {
+    return { tone: "neutral", label: "Behind", title: node.why || "Behind the highest observed position" };
+  }
+  if (node.verdict === "other_history") {
+    return { tone: "danger", label: "Other history", title: node.why || "Belongs to another history" };
+  }
+  return null;
+}
+
+const PER_NODE_REASON_RE =
+  /Its history or sequence number|Whether the server is running|Its current Primary status|A running server needs its current SQL position|A stopped server needs its saved or recovered position|source of its position|pc\.ignore_sb|pc\.ignore_quorum|grastate\.dat|local state is missing|Initialized can include an SST request|wsrep_local_state|Confirm whether this node is running|Use SSH access|Add SSH access|database connection to read wsrep_last_committed|recovered MariaDB GTID|Run position recovery|saved sequence number conflicts|wsrep_new_cluster|--wsrep-new-cluster|wsrep_cluster_address|defaults_file|defaults file|provider state directory|bootstrap unit|persistent bootstrap option/i;
+const VIEW_CONFLICT_RE = /gvwstate\.dat|gcomm_uuid|saved Primary view/i;
+
+/** Summarize a refused plan into 1-2 short cluster-wide lines at the top,
+ * suppressing a node-prefixed reason only when its details are shown in that
+ * node's card checklist. */
+function summarizeRefusal(
+  report: ClusterRecoveryReport,
+  hasNodeChecks: boolean,
+  representedByNodeName: Map<string, Set<string>>,
+): { lead: string[]; extra: string[] } {
+  const lead: string[] = [];
+  const primaryNames = new Set<string>();
+  for (const node of report.nodes) {
+    if (node.verdict === "primary" || node.evidence?.cluster_status === "Primary") primaryNames.add(node.name);
+  }
+  for (const raw of report.plan.reasons) {
+    const match = raw.match(/^(.+?)\s+reports Primary\./);
+    if (match) primaryNames.add(match[1]);
+  }
+  if (primaryNames.size > 0) {
+    const names = [...primaryNames];
+    lead.push(
+      names.length === 1
+        ? `${names[0]} reports a Primary component. Do not bootstrap while one exists.`
+        : `${names.join(", ")} report a Primary component. Do not bootstrap while one exists.`,
+    );
+  }
+  const nodeNames = new Set(report.nodes.map((n) => n.name));
+  const clusterReasons: string[] = [];
+  const seen = new Set<string>(lead);
+  let hasInventoryReason = false;
+  let hasPerNodeReason = false;
+  for (const raw of report.plan.reasons) {
+    const text = raw.trim();
+    if (!text) continue;
+    if (/^Confirm that the inventory includes every node of this cluster\.?$/i.test(text)
+        || /^The inventory is not confirmed complete\.?$/i.test(text)) {
+      hasInventoryReason = true;
+      continue;
+    }
+    if (/reports Primary\./i.test(text)) continue;
+    const colon = text.indexOf(": ");
+    if (colon > 0 && nodeNames.has(text.slice(0, colon))) {
+      const name = text.slice(0, colon);
+      const body = text.slice(colon + 2);
+      const represented = representedByNodeName.get(name);
+      const units = splitReasonUnits(body);
+      const uncovered = represented ? units.filter((u) => !represented.has(u)) : units;
+      if (uncovered.length === 0) {
+        hasPerNodeReason = true;
+        continue;
+      }
+      if (uncovered.length < units.length) hasPerNodeReason = true;
+      const kept = uncovered.length === units.length ? text : `${name}: ${uncovered.join(" ")}`;
+      if (!seen.has(kept)) {
+        seen.add(kept);
+        clusterReasons.push(kept);
+      }
+      continue;
+    }
+    const queueMatch = text.match(/^(.+?) is still applying \d+ queued write sets/);
+    if (queueMatch && nodeNames.has(queueMatch[1])) {
+      if (representedByNodeName.get(queueMatch[1])?.has(text)) {
+        hasPerNodeReason = true;
+        continue;
+      }
+    }
+    if (!seen.has(text)) {
+      seen.add(text);
+      clusterReasons.push(text);
+    }
+  }
+  const extra: string[] = [];
+  if (clusterReasons.length > 0) {
+    const slots = Math.max(1, 2 - lead.length);
+    lead.push(...clusterReasons.slice(0, slots));
+    extra.push(...clusterReasons.slice(slots));
+  } else if (hasInventoryReason || !report.inventory_complete || hasPerNodeReason || hasNodeChecks) {
+    if (!report.inventory_complete && (hasPerNodeReason || hasNodeChecks)) {
+      lead.push("Confirm all nodes above and finish the missing checks below before comparing positions.");
+    } else if (!report.inventory_complete) {
+      lead.push("Confirm all nodes above before comparing positions.");
+    } else {
+      lead.push("Finish the missing checks on each node before comparing positions.");
+    }
+  }
+  return { lead, extra };
 }
 
 export function ClusterRecovery({ connection, groupName, onClose }: {
@@ -501,6 +816,9 @@ export function ClusterRecovery({ connection, groupName, onClose }: {
   const [evidenceError, setEvidenceError] = useState("");
   const [accessError, setAccessError] = useState("");
   const [installNode, setInstallNode] = useState<string | null>(null);
+  const [openHelp, setOpenHelp] = useState<Record<string, string>>({});
+  const [copiedUuid, setCopiedUuid] = useState<{ node: string; uuid: string } | null>(null);
+  const copyTimer = useRef<number | null>(null);
   const report = collect.phase === "report" ? collect.report : null;
   // The stored preference (galera_host_commands) decides whether Run buttons
   // exist; the chooser's session choice only lasts until the panel closes and
@@ -509,6 +827,21 @@ export function ClusterRecovery({ connection, groupName, onClose }: {
   const preferences = useUiPreferences();
   const mode: "show" | "ssh_after_review" = sessionMode || preferences.galera_host_commands;
   const runMode = preferences.galera_host_commands === "ssh_after_review";
+
+  useEffect(() => () => {
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+  }, []);
+
+  function copyUuid(nodeKey: string, uuid: string) {
+    void copyToClipboardResult(uuid).then((res) => {
+      if (!res.ok) return;
+      setCopiedUuid({ node: nodeKey, uuid });
+      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+      copyTimer.current = window.setTimeout(() => {
+        setCopiedUuid((cur) => (cur && cur.node === nodeKey && cur.uuid === uuid ? null : cur));
+      }, 1500);
+    });
+  }
 
   useEffect(() => {
     if (!groupName) return;
@@ -611,12 +944,34 @@ export function ClusterRecovery({ connection, groupName, onClose }: {
   // any node of the session; the server re-checks that node's record.
   const firstNodeKey = report?.nodes[0]?.node || "";
 
+  const planReasons = plan?.reasons || [];
+  const nodeChecklists = new Map<string, ChecklistItem[]>();
+  const representedByNodeName = new Map<string, Set<string>>();
+  let anyNodeHasChecks = false;
+  for (const node of report?.nodes || []) {
+    const { items, represented } = nodeChecklist(node, planReasons);
+    nodeChecklists.set(node.node, items);
+    if (items.length > 0) anyNodeHasChecks = true;
+    const prev = representedByNodeName.get(node.name);
+    if (prev) {
+      for (const s of represented) prev.add(s);
+    } else {
+      representedByNodeName.set(node.name, new Set(represented));
+    }
+  }
+
   let decisionBlock: ReactNode = null;
-  if (plan?.decision === "refuse") {
+  if (plan?.decision === "refuse" && report) {
+    const { lead, extra } = summarizeRefusal(report, anyNodeHasChecks, representedByNodeName);
     decisionBlock = (
       <section className="cluster-recovery-refused" aria-label="Refused">
         <span className="cluster-row-label">Refused</span>
-        <ul>{plan.reasons.map((r, i) => <li key={i}>{r}</li>)}</ul>
+        <ul>{lead.map((r, i) => <li key={i}>{r}</li>)}</ul>
+        {extra.length > 0 && (
+          <Disclosure title="More details" count={extra.length} className="cluster-recovery-refused-extra">
+            <ul>{extra.map((r, i) => <li key={i}>{r}</li>)}</ul>
+          </Disclosure>
+        )}
       </section>
     );
   } else if (plan?.decision === "bootstrap") {
@@ -634,10 +989,21 @@ export function ClusterRecovery({ connection, groupName, onClose }: {
       </section>
     );
   } else if (plan?.decision === "restart_all") {
+    const reasons = [...new Set(plan.reasons.map((r) => r.trim()).filter(Boolean))];
+    const shortSingle = reasons.length === 1 && reasons[0].length <= 160;
     decisionBlock = (
       <section className="cluster-recovery-restart" aria-label="Restart all">
         <p className="cluster-recovery-lead">Start every node normally.</p>
-        {plan.reasons.map((r, i) => <p key={i} className="hint">{r}</p>)}
+        {shortSingle ? (
+          <p className="hint">{reasons[0]}</p>
+        ) : reasons.length > 0 ? (
+          <>
+            <p className="hint">All nodes are stopped with a complete saved Primary view.</p>
+            <Disclosure title="Details" className="cluster-recovery-refused-extra">
+              <ul>{reasons.map((r, i) => <li key={i}>{r}</li>)}</ul>
+            </Disclosure>
+          </>
+        ) : null}
       </section>
     );
   }
@@ -648,61 +1014,160 @@ export function ClusterRecovery({ connection, groupName, onClose }: {
       ? sshConnections.find((c) => c.id === access.ssh_connection_id)?.name || "Linked"
       : null;
     const showStillOff = node.running === false && !stillOffConfirmed(node);
-    const needs = showStillOff ? node.needs.filter((s) => !OVERRIDE_NEED.test(s)) : node.needs;
+    const checks = nodeChecklists.get(node.node) || [];
+    const activeHelpKey = openHelp[node.node] || "";
+    const activeHelpItem = activeHelpKey ? checks.find((c) => c.key === activeHelpKey && c.help) : null;
+    const sourceMeta = nodeSourceMeta(node, sshName);
+    const verdictPill = nodeVerdictPill(node);
+    const stateTone = node.running === true ? "ok" : node.running === false ? "off" : "unknown";
+    const stateLabel = node.running === true ? "Running" : node.running === false ? "Stopped" : "Unknown";
+    const stateTitle = node.running === false && node.running_source === "attested" ? "Confirmed stopped by you" : undefined;
+    const uuid = node.evidence?.state_uuid || null;
+    const isCopied = !!uuid && copiedUuid?.node === node.node && copiedUuid?.uuid === uuid;
+    const hasSshRead = node.ssh === "linked";
+    const moreItems: { key: string; label: string; disabled?: boolean; onSelect: () => void }[] = [];
+    if (hasSshRead) {
+      moreItems.push({
+        key: "paste", label: "Paste…", disabled: busyEvidence,
+        onSelect: () => { setPasteNode(pasteNode === node.name ? null : node.name); setPasteText(""); },
+      });
+    }
+    if (node.running !== false) {
+      moreItems.push({
+        key: "stopped", label: "Mark stopped", disabled: busyEvidence,
+        onSelect: () => { void evidence(node.node, "stopped"); },
+      });
+    }
+    if (node.profile_id) {
+      moreItems.push({
+        key: "install", label: "Installation…", disabled: busyEvidence,
+        onSelect: () => { setInstallNode(installNode === node.name ? null : node.name); },
+      });
+    }
+    moreItems.push({
+      key: "commands", label: "Show commands",
+      onSelect: () => { withMode(() => void showCommands(node)); },
+    });
     return (
       <li key={node.node} className="cluster-recovery-node" data-node={node.name}>
         <div className="cluster-recovery-node-head">
           <span className="cluster-recovery-node-name">{node.name}</span>
-          <span className="cluster-recovery-node-access">
-            {!node.profile_id ? "No database connection"
-              : node.sql === "read" ? "Database read"
-              : `Database not read${node.sql_reason ? `: ${node.sql_reason}` : ""}`}
-            {" · "}
-            {node.ssh === "linked" ? `SSH${sshName ? ` ${sshName}` : " linked"}` : node.ssh === "failed" ? `SSH failed${node.ssh_reason ? `: ${node.ssh_reason}` : ""}` : "No SSH connection"}
-          </span>
+          <StatusPill tone={stateTone} label={stateLabel} title={stateTitle} />
+          {node.evidence?.seqno && (
+            <span className="cluster-recovery-position">seqno {node.evidence.seqno}</span>
+          )}
+          {verdictPill && (
+            <span className={`pill is-${verdictPill.tone} cluster-recovery-verdict`} title={verdictPill.title}>
+              {verdictPill.label}
+            </span>
+          )}
         </div>
-        {node.limits.map((s, i) => <p key={`limit-${i}`} className="hint cluster-recovery-limit">{s}</p>)}
-        {node.running !== null && (
-          <p className="cluster-recovery-running">{node.running ? "Running" : "Stopped"}{node.running_source === "attested" ? " (you confirmed)" : ""}</p>
+        <div className="cluster-recovery-node-meta">
+          <span className="cluster-recovery-node-source" title={sourceMeta.title}>{sourceMeta.text}</span>
+          {uuid && (
+            <span className="cluster-recovery-uuid-wrap">
+              <span aria-hidden="true">·</span>
+              <code className="cluster-recovery-uuid" title={uuid}>{shortUuid(uuid)}</code>
+              <button
+                type="button"
+                className="icon-button cluster-recovery-uuid-copy"
+                aria-label={isCopied ? `Copied UUID for ${node.name}` : `Copy UUID for ${node.name}`}
+                title={isCopied ? "Copied" : `Copy ${uuid}`}
+                onClick={() => copyUuid(node.node, uuid)}
+              >
+                <Icon name={isCopied ? "check" : "copy"} size={12} />
+              </button>
+            </span>
+          )}
+        </div>
+        {checks.length > 0 && (
+          <div className="cluster-recovery-checklist" aria-label={`Missing checks for ${node.name}`}>
+            <span className="cluster-recovery-checklist-label">Missing</span>
+            <ul className="cluster-recovery-checks">
+              {checks.map((item) => {
+                const expanded = activeHelpKey === item.key && !!item.help;
+                return (
+                  <li key={item.key} className="cluster-recovery-check" data-check={item.key}>
+                    {item.help ? (
+                      <button
+                        type="button"
+                        className={`cluster-recovery-check-item${expanded ? " is-open" : ""}`}
+                        title={item.help}
+                        aria-expanded={expanded}
+                        onClick={() => setOpenHelp((prev) => ({
+                          ...prev,
+                          [node.node]: prev[node.node] === item.key ? "" : item.key,
+                        }))}
+                      >
+                        <span className="cluster-recovery-check-mark" aria-hidden="true">○</span>
+                        <span>{item.label}</span>
+                      </button>
+                    ) : (
+                      <span className="cluster-recovery-check-item is-static">
+                        <span className="cluster-recovery-check-mark" aria-hidden="true">○</span>
+                        <span>{item.label}</span>
+                      </span>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+            {activeHelpItem && (
+              <p className="hint cluster-recovery-check-help">
+                {activeHelpItem.details.length > 0
+                  ? activeHelpItem.details.map((detail, i) => (
+                    <Fragment key={i}>{i > 0 && <><br />{" "}</>}{detail}</Fragment>
+                  ))
+                  : activeHelpItem.help}
+              </p>
+            )}
+          </div>
         )}
-        {node.evidence?.seqno && (
-          <p className="cluster-recovery-position">seqno {node.evidence.seqno}{node.evidence.state_uuid ? ` · ${node.evidence.state_uuid}` : ""}</p>
-        )}
-        {(node.verdict !== "unknown" || node.why) && (
-          <p className="cluster-recovery-verdict">{VERDICT_LABEL[node.verdict]}{node.why ? ` ${node.why}` : ""}</p>
-        )}
-        {needs.map((s, i) => <p key={`need-${i}`} className="cluster-recovery-need">{s}</p>)}
         {showStillOff && (
           <div className="cluster-recovery-stilloff">
-            {node.needs.filter((s) => OVERRIDE_NEED.test(s)).map((s, i) => <p key={`stilloff-${i}`} className="hint">{s}</p>)}
             <button type="button" className="text-button" disabled={busyEvidence}
+              title={`Confirm pc.ignore_sb and pc.ignore_quorum remained OFF on ${node.name}`}
               onClick={() => void evidence(node.node, "still_off")}>
-              pc.ignore_sb and pc.ignore_quorum stayed OFF on this node
+              {`pc.ignore_sb and pc.ignore_quorum stayed OFF on ${node.name}`}
             </button>
           </div>
         )}
         <div className="cluster-recovery-node-actions">
-          {node.ssh === "linked" && (
-            <button type="button" className="text-button" disabled={busyEvidence || collect.phase === "collecting"}
+          {hasSshRead ? (
+            <button type="button" className="button small" disabled={busyEvidence || collect.phase === "collecting"}
               onClick={() => startCollect(report?.session || null)}>Read files over SSH</button>
-          )}
-          <button type="button" className="text-button" disabled={busyEvidence}
-            onClick={() => { setPasteNode(pasteNode === node.name ? null : node.name); setPasteText(""); }}>
-            Paste…
-          </button>
-          {node.running !== false && (
-            <button type="button" className="text-button" disabled={busyEvidence}
-              onClick={() => void evidence(node.node, "stopped")}>Mark stopped</button>
-          )}
-          {node.profile_id && (
-            <button type="button" className="text-button" disabled={busyEvidence}
-              onClick={() => setInstallNode(installNode === node.name ? null : node.name)}>
-              Installation…
+          ) : (
+            <button type="button" className="button small" disabled={busyEvidence}
+              onClick={() => { setPasteNode(pasteNode === node.name ? null : node.name); setPasteText(""); }}>
+              Paste…
             </button>
           )}
-          <button type="button" className="text-button" onClick={() => withMode(() => void showCommands(node))}>
-            Show commands
-          </button>
+          <Popover
+            menu
+            width={200}
+            label={`More actions for ${node.name}`}
+            buttonTitle={`More actions for ${node.name}`}
+            className="cluster-recovery-more"
+            buttonClassName="button small cluster-recovery-more-btn"
+            trigger={<>More <Icon name="chevron-down" size={12} /></>}
+          >
+            <div className="cluster-recovery-menu">
+              {moreItems.map((item) => (
+                <button
+                  key={item.key}
+                  type="button"
+                  role="menuitem"
+                  disabled={item.disabled}
+                  onClick={() => {
+                    closePopovers();
+                    item.onSelect();
+                  }}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          </Popover>
         </div>
         {pasteNode === node.name && (
           <div className="cluster-recovery-paste">
@@ -817,7 +1282,10 @@ export function ClusterRecovery({ connection, groupName, onClose }: {
   return (
     <dialog ref={dialogRef} className="cluster-recovery" role="dialog" aria-modal="true" aria-label="Recovery advisor"
       onCancel={(e) => { e.preventDefault(); onClose(); }}>
-      <span className="eyebrow">Recovery advisor</span>
+      <div className="dialog-heading">
+        <span className="eyebrow">Recovery advisor</span>
+        <DialogCloseButton onClick={onClose} />
+      </div>
       {!groupName ? (
         <p>{GROUP_SENTENCE}</p>
       ) : (
@@ -863,9 +1331,6 @@ export function ClusterRecovery({ connection, groupName, onClose }: {
           </>}
         </>
       )}
-      <div className="sheet-buttons">
-        <button type="button" className="button" onClick={onClose}>Close</button>
-      </div>
       {chooser && (
         <ModeChooser initial={mode} onClose={() => setChooser(null)}
           onChoose={(chosen, remember) => {

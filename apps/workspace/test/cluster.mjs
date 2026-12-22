@@ -2224,7 +2224,7 @@ try {
   await page.click(`${formSelector} .clusterset-choice[data-choice="keep"] .button`);
   await page.waitForFunction(() => /9\.0\.0/.test(document.querySelector("dialog.clusterset-form .why-disabled")?.textContent || ""));
   assert.equal(plans.length, plansBeforeForm, "a disabled choice plans nothing");
-  await page.$eval(formSelector, (d) => [...d.querySelectorAll(".sheet-buttons button")][0].click());
+  await page.click(`${formSelector} .dialog-heading [aria-label="Close"]`);
   await page.waitForFunction(() => !document.querySelector("dialog.clusterset-form[open]"));
 
   // Create replica cluster: the target comes from the offered catalog entries
@@ -3777,8 +3777,7 @@ try {
     await page.waitForSelector("dialog.cluster-recovery[open]");
   };
   const closeRecovery = async () => {
-    await page.evaluate(() => [...document.querySelectorAll("dialog.cluster-recovery[open] .sheet-buttons button")]
-      .find((b) => b.textContent.trim() === "Close")?.click());
+    await page.click('dialog.cluster-recovery[open] [aria-label="Close"]');
     await page.waitForFunction(() => !document.querySelector("dialog.cluster-recovery[open]"));
   };
   const recoveryCollectCalls = () => recoveryCalls.filter((c) => c.kind === "collect").length;
@@ -3786,6 +3785,90 @@ try {
   const clickRecoveryButton = async (scope, text) => {
     await page.evaluate((sel, label) => [...document.querySelectorAll(sel)]
       .find((b) => b.textContent.trim() === label)?.click(), scope, text);
+  };
+  const clickNodeAction = async (nodeName, label) => {
+    const scope = nodeName
+      ? `dialog.cluster-recovery[open] .cluster-recovery-node[data-node=${JSON.stringify(nodeName)}]`
+      : "dialog.cluster-recovery[open] .cluster-recovery-node";
+    const direct = await page.evaluate((sel, text) => {
+      const btn = [...document.querySelectorAll(`${sel} .cluster-recovery-node-actions > button`)]
+        .find((b) => b.textContent.trim() === text);
+      if (!btn) return false;
+      btn.click();
+      return true;
+    }, scope, label);
+    if (direct) return;
+    await page.evaluate((sel) => {
+      document.querySelector(`${sel} .cluster-recovery-more-btn`)?.click();
+    }, scope);
+    await page.waitForSelector(`${scope} .cluster-recovery-menu [role="menuitem"]`, { visible: true });
+    const clicked = await page.evaluate((sel, text) => {
+      const btn = [...document.querySelectorAll(`${sel} .cluster-recovery-menu [role="menuitem"]`)]
+        .find((b) => b.textContent.trim() === text);
+      if (!btn) return false;
+      btn.click();
+      return true;
+    }, scope, label);
+    assert.ok(clicked, `node action "${label}" found in More menu for ${nodeName || "first node"}`);
+  };
+  const assertNoRepeatedSentences = async (label) => {
+    const duplicates = await page.evaluate(() => {
+      const dialog = document.querySelector("dialog.cluster-recovery[open]");
+      if (!dialog) return ["<dialog missing>"];
+      const counts = new Map();
+      const note = (raw, isSourceMeta) => {
+        for (const part of raw.split(/(?<=[.!?])\s+/)) {
+          const s = part.trim().replace(/\s+/g, " ");
+          if (s.length < 24) continue;
+          const isSentence = /[.!?]$/.test(s);
+          if (!isSentence && (isSourceMeta || s.split(/\s+/).length < 5)) continue;
+          counts.set(s, (counts.get(s) || 0) + 1);
+        }
+      };
+      const isHidden = (el) => {
+        if (el.matches("select, option, [hidden], [aria-hidden='true']")) return true;
+        const style = getComputedStyle(el);
+        return style.display === "none" || style.visibility === "hidden";
+      };
+      const visibleText = (root) => {
+        let out = "";
+        for (const child of root.childNodes) {
+          if (child.nodeType === Node.TEXT_NODE) out += child.textContent || "";
+          else if (child.nodeType === Node.ELEMENT_NODE && !isHidden(child)) out += visibleText(child);
+        }
+        return out;
+      };
+      const walk = (el, inSourceMeta) => {
+        if (!(el instanceof Element) || isHidden(el)) return;
+        const sourceHere = inSourceMeta || el.classList.contains("cluster-recovery-node-source");
+        if (el.tagName === "DETAILS" && !el.hasAttribute("open")) {
+          const sum = el.querySelector(":scope > summary");
+          if (sum) walk(sum, sourceHere);
+          return;
+        }
+        if (el.tagName === "BUTTON") {
+          const txt = visibleText(el);
+          if (txt.trim()) note(txt, sourceHere);
+          return;
+        }
+        let buf = "";
+        for (const child of el.childNodes) {
+          if (child.nodeType === Node.TEXT_NODE) {
+            buf += child.textContent || "";
+          } else if (child.nodeType === Node.ELEMENT_NODE) {
+            if (buf.trim()) {
+              note(buf, sourceHere);
+              buf = "";
+            }
+            walk(child, sourceHere);
+          }
+        }
+        if (buf.trim()) note(buf, sourceHere);
+      };
+      walk(dialog, false);
+      return [...counts.entries()].filter(([, n]) => n > 1).map(([s, n]) => `${n}x: ${s}`);
+    });
+    assert.deepEqual(duplicates, [], `${label}: no sentence appears twice in the Recovery advisor sheet`);
   };
   const uiPreferenceRead = async (key) => page.evaluate(async (k) => {
     const reply = await fetch("/api/settings/ui", {
@@ -3834,44 +3917,84 @@ try {
   assert.equal(recoveryCollectCalls(), collectsBeforeClick + 1, "the button collects again");
   assert.equal(recoveryCollectCalls(), 2, "collect happens only on clicks");
 
-  // Needs evidence: the header sentence, per-node limits and actions.
+  // Needs evidence: compact header line, muted source line, shortened UUID
+  // with full title and copy action, deduplicated per-node checklist with
+  // on-demand help, and main action + More menu.
   const needsText = await recoveryPanelText();
   assert.match(needsText, /Full Galera use needs a database connection and an SSH connection for every node\./);
-  assert.match(needsText, /No database connection: myflames cannot read this node's state/);
-  assert.match(needsText, /No SSH connection: while this server is stopped/);
   assert.match(needsText, /Refused/);
   assert.match(needsText, /galera-1's position is unknown: read its files over SSH or paste them\./);
+  await assertNoRepeatedSentences("needs-evidence");
   const nodeRows = await page.$$eval("dialog.cluster-recovery[open] .cluster-recovery-node", (els) => els.map((e) => ({
     node: e.dataset.node,
-    buttons: [...e.querySelectorAll(".cluster-recovery-node-actions button")].map((b) => b.textContent.trim()),
-    needs: [...e.querySelectorAll(".cluster-recovery-need")].map((n) => n.textContent),
-    running: e.querySelector(".cluster-recovery-running")?.textContent || null,
+    directButtons: [...e.querySelectorAll(".cluster-recovery-node-actions > button")].map((b) => b.textContent.trim()),
+    hasMore: !!e.querySelector(".cluster-recovery-more-btn"),
+    checks: [...e.querySelectorAll(".cluster-recovery-check")].map((c) => ({
+      key: c.dataset.check,
+      label: c.querySelector(".cluster-recovery-check-item")?.textContent.replace(/^○\s*/, "").trim() || "",
+      title: c.querySelector(".cluster-recovery-check-item")?.getAttribute("title") || "",
+    })),
+    statePill: e.querySelector(".cluster-recovery-node-head .status-pill")?.textContent.trim() || null,
+    stateTitle: e.querySelector(".cluster-recovery-node-head .status-pill")?.getAttribute("title") || null,
     position: e.querySelector(".cluster-recovery-position")?.textContent || null,
+    source: e.querySelector(".cluster-recovery-node-source")?.textContent || null,
+    sourceTitle: e.querySelector(".cluster-recovery-node-source")?.getAttribute("title") || null,
+    uuid: e.querySelector(".cluster-recovery-uuid")?.textContent || null,
+    uuidTitle: e.querySelector(".cluster-recovery-uuid")?.getAttribute("title") || null,
+    hasUuidCopy: !!e.querySelector(".cluster-recovery-uuid-copy"),
   })));
   assert.deepEqual(nodeRows.map((r) => r.node), ["galera-1", "galera-2", "galera-3"]);
-  assert.ok(nodeRows[0].buttons.includes("Read files over SSH"), "a linked SSH node offers the file read");
-  assert.ok(!nodeRows[2].buttons.includes("Read files over SSH"), "no SSH, no file read");
-  for (const row of nodeRows) assert.ok(row.buttons.includes("Paste…") && row.buttons.includes("Show commands"), `per-node actions: ${row.buttons}`);
-  assert.ok(nodeRows[0].buttons.includes("Mark stopped"), "a node not known stopped offers Mark stopped");
-  assert.ok(!nodeRows[1].buttons.includes("Mark stopped"), "an attested stopped node does not repeat it");
-  assert.equal(nodeRows[1].running, "Stopped (you confirmed)");
-  assert.match(nodeRows[1].position, /^seqno 1230/);
-  assert.match(nodeRows[1].needs[0], /position is unknown/);
+  assert.deepEqual(nodeRows[0].directButtons, ["Read files over SSH"], "a linked SSH node shows Read files over SSH first");
+  assert.deepEqual(nodeRows[2].directButtons, ["Paste…"], "no SSH, no Read files over SSH");
+  for (const row of nodeRows) assert.ok(row.hasMore, `More menu on ${row.node}`);
+  assert.equal(nodeRows[0].statePill, "Unknown");
+  assert.equal(nodeRows[1].statePill, "Stopped");
+  assert.match(nodeRows[1].stateTitle || "", /Confirmed stopped/);
+  assert.equal(nodeRows[1].position, "seqno 1230");
+  assert.match(nodeRows[1].source || "", /^From pasted grastate\.dat/);
+  assert.match(nodeRows[1].sourceTitle || "", /2026-11-29T05:05:27\+00:00/, "exact ISO time stays in title");
+  assert.equal(nodeRows[1].uuid, "58fabe80…", "UUID shows shortened");
+  assert.equal(nodeRows[1].uuidTitle, "58fabe80-cc92-11f1-baa6-0b645d2f9239", "full UUID in title");
+  assert.ok(nodeRows[1].hasUuidCopy, "UUID has a copy action");
+  assert.deepEqual(nodeRows[0].checks.map((c) => c.label), ["Position", "Database connection"]);
+  assert.match(nodeRows[0].checks[1].title, /No database connection: myflames cannot read this node's state/);
+  assert.deepEqual(nodeRows[1].checks.map((c) => c.label), ["Position", "SSH connection"]);
+  assert.match(nodeRows[1].checks[1].title, /No SSH connection: while this server is stopped/);
+  // Clicking a checklist item toggles its one-line help; no inline help before click.
+  assert.equal(await page.$("dialog.cluster-recovery[open] .cluster-recovery-check-help"), null, "no inline help paragraph before click");
+  await page.click('dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-1] .cluster-recovery-check[data-check=no_db] button');
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-check-help", { visible: true });
+  assert.match(await h.text("dialog.cluster-recovery[open] .cluster-recovery-check-help"), /No database connection: myflames cannot read this node's state/);
+  await page.click('dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-1] .cluster-recovery-check[data-check=no_db] button');
+  await page.waitForFunction(() => !document.querySelector("dialog.cluster-recovery[open] .cluster-recovery-check-help"));
+  // Verify More menu items per node (Mark stopped omitted on already-stopped node).
+  await page.click("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-1] .cluster-recovery-more-btn");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-1] .cluster-recovery-menu", { visible: true });
+  const g1Menu = await page.$$eval('dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-1] .cluster-recovery-menu [role="menuitem"]',
+    (els) => els.map((b) => b.textContent.trim()));
+  assert.deepEqual(g1Menu, ["Paste…", "Mark stopped", "Installation…", "Show commands"]);
+  await page.keyboard.press("Escape");
+  await page.click("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-more-btn");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-menu", { visible: true });
+  const g2Menu = await page.$$eval('dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-menu [role="menuitem"]',
+    (els) => els.map((b) => b.textContent.trim()));
+  assert.deepEqual(g2Menu, ["Installation…", "Show commands"], "an attested stopped node omits Mark stopped");
+  await page.keyboard.press("Escape");
 
   // "Read files over SSH" collects again through the session; "Mark stopped"
   // attests; "Paste…" sends the pasted evidence the server parses.
   const collectsBeforeSsh = recoveryCollectCalls();
-  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-1] .cluster-recovery-node-actions button", "Read files over SSH");
+  await clickNodeAction("galera-1", "Read files over SSH");
   await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-nodes");
   await pause(200);
   assert.equal(recoveryCollectCalls(), collectsBeforeSsh + 1, "Read files over SSH collects through the session");
-  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-1] .cluster-recovery-node-actions button", "Mark stopped");
+  await clickNodeAction("galera-1", "Mark stopped");
   await pause(200);
   const stoppedCall = recoveryCalls.filter((c) => c.kind === "evidence" && c.body.kind === "stopped");
   assert.equal(stoppedCall.length, 1);
   assert.equal(stoppedCall[0].body.node, galeraIds["galera-1"], "evidence names the session node key");
   assert.ok(!("connection" in stoppedCall[0].body), "evidence is authorized by the session, not the connection");
-  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-node-actions button", "Paste…");
+  await clickNodeAction("galera-2", "Paste…");
   await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-paste textarea");
   await page.select("dialog.cluster-recovery[open] .cluster-recovery-paste select", "gvwstate_paste");
   await page.type("dialog.cluster-recovery[open] .cluster-recovery-paste textarea", "my_uuid: bbbb\nview_id: 3");
@@ -3953,14 +4076,14 @@ try {
   await page.screenshot({ path: path.join(fx5Shots, "recovery-needs-evidence-1440-light.png") });
   await page.evaluate(() => { delete document.documentElement.dataset.theme; });
 
-  // UI-R3: the Refused reasons read like the node notes (the same computed
-  // size and line height), not the dialog's default list font.
+  // UI-R3: the Refused reasons read like the node checklist text (the same
+  // computed size and line height), not the dialog's default list font.
   const refusedStyle = await page.evaluate(() => {
     const read = (el) => { const s = getComputedStyle(el); return [s.fontSize, s.lineHeight]; };
     return { li: read(document.querySelector("dialog.cluster-recovery[open] .cluster-recovery-refused li")),
-      need: read(document.querySelector("dialog.cluster-recovery[open] .cluster-recovery-need")) };
+      check: read(document.querySelector("dialog.cluster-recovery[open] .cluster-recovery-check")) };
   });
-  assert.deepEqual(refusedStyle.li, refusedStyle.need, "UI-R3: the Refused reasons read like the node notes");
+  assert.deepEqual(refusedStyle.li, refusedStyle.check, "UI-R3: the Refused reasons read like the node checklist");
   assert.equal(refusedStyle.li[0], "12px", "UI-R3: the small recovery text, not the default list font");
 
   // UI-R1: the inventory checkbox follows the server's inventory_complete.
@@ -3997,8 +4120,8 @@ try {
   await openRecoveryByText("Recovery advisor…");
   await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-nodes");
   const cardAccess = await page.$$eval("dialog.cluster-recovery[open] .cluster-recovery-node", (els) => els.map((e) => ({
-    node: e.dataset.node, access: e.querySelector(".cluster-recovery-node-access")?.textContent || "" })));
-  assert.ok(cardAccess.find((r) => r.node === "galera-2").access.startsWith("Database not read"),
+    node: e.dataset.node, access: e.querySelector(".cluster-recovery-node-source")?.textContent || "" })));
+  assert.ok(cardAccess.find((r) => r.node === "galera-3").access.startsWith("Database not read"),
     "UI-R2: a saved connection the server could not read is Database not read, on card and table alike");
   assert.ok(cardAccess.find((r) => r.node === "galera-4").access.startsWith("No database connection"),
     "UI-R2: a member without a saved connection in the group says so");
@@ -4032,7 +4155,7 @@ try {
         writes: false, privileged: true, needs: null, runnable: false,
         runnable_reason: "cat is not one of the programs myflames runs over SSH." },
     ] };
-  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-node-actions button", "Show commands");
+  await clickNodeAction("galera-2", "Show commands");
   await page.waitForSelector("dialog.cluster-recovery-chooser[open]");
   assert.match(await h.text("dialog.cluster-recovery-chooser[open]"), /Show commands/);
   assert.match(await h.text("dialog.cluster-recovery-chooser[open]"), /Run over SSH after review/);
@@ -4084,7 +4207,7 @@ try {
   await page.evaluate(() => { try { localStorage.removeItem("myflames.cluster.hostCommandsChosen"); } catch {} });
   await openRecoveryByText("Recovery advisor…");
   await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-ready");
-  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-node-actions button", "Show commands");
+  await clickNodeAction("galera-2", "Show commands");
   await page.waitForSelector("dialog.cluster-recovery-chooser[open]");
   await page.click("dialog.cluster-recovery-chooser[open] .cluster-recovery-choice:nth-child(2) input");
   await clickRecoveryButton("dialog.cluster-recovery-chooser[open] .sheet-buttons button", "Apply");
@@ -4132,7 +4255,7 @@ try {
   recoveryMock.collect = { ...readyReport, mode: "ssh_after_review", acknowledged: true };
   await openRecoveryByText("Recovery advisor…");
   await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-ready");
-  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-node-actions button", "Show commands");
+  await clickNodeAction("galera-2", "Show commands");
   await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-commands");
   assert.equal(await page.$("dialog.cluster-recovery-chooser[open]"), null, "no chooser once the mode is stored");
   recoveryMock.review = { schema: "galera-recovery-1.0", session: "rec-1", node: readyReport.nodes[1].node, row_id: "bootstrap",
@@ -4196,7 +4319,7 @@ try {
   const cancelCalls = () => recoveryCalls.filter((c) => c.kind === "cancel");
   await openRecoveryByText("Recovery advisor…");
   await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-ready");
-  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-node-actions button", "Show commands");
+  await clickNodeAction("galera-2", "Show commands");
   await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-commands");
   await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-command:nth-of-type(2) button", "Run over SSH…");
   await page.waitForSelector("dialog.cluster-recovery-review[open]");
@@ -4280,7 +4403,7 @@ try {
   const unknownCallsBefore = unknownCalls().length;
   await openRecoveryByText("Recovery advisor…");
   await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-ready");
-  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-node-actions button", "Show commands");
+  await clickNodeAction("galera-2", "Show commands");
   await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-commands");
   recoveryMock.reviewError = "This node has a pending host-command audit. Check its outcome before another run. Nothing was run.";
   await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-command:nth-of-type(2) button", "Run over SSH…");
@@ -4376,20 +4499,44 @@ try {
   await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-nodes");
   assert.equal(await page.$("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-1] .cluster-recovery-stilloff"), null,
     "N2: overrides already OFF need no still-off confirmation");
-  const stillOffText = await h.text("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-stilloff");
-  assert.ok(stillOffText.includes(stillOffNeedSb), "N2: the exact pc.ignore_sb sentence shows");
-  assert.ok(stillOffText.includes(stillOffNeedQuorum), "N2: the exact pc.ignore_quorum sentence shows");
-  // SEC-F2: each override need shows once, inside the confirmation box with
-  // its button; the node's needs list drops the duplicates while it shows.
+  await assertNoRepeatedSentences("stopped-stilloff");
+  // Each override need shows once as a compact checklist item (with one-line
+  // help in title / on click), never as inline paragraphs.
   for (const name of ["galera-2", "galera-3"]) {
+    const checks = await page.$$eval(`dialog.cluster-recovery[open] .cluster-recovery-node[data-node=${name}] .cluster-recovery-check`,
+      (els) => els.map((e) => ({
+        key: e.dataset.check,
+        label: e.querySelector(".cluster-recovery-check-item")?.textContent.replace(/^○\s*/, "").trim() || "",
+        title: e.querySelector(".cluster-recovery-check-item")?.getAttribute("title") || "",
+      })));
+    assert.deepEqual(checks.map((c) => c.label), ["pc.ignore_sb: verify OFF", "pc.ignore_quorum: verify OFF"],
+      `${name} shows each override check once as needing verification`);
+    assert.match(checks[0].title, /pc\.ignore_sb/);
+    assert.match(checks[1].title, /pc\.ignore_quorum/);
     const rowText = await h.text(`dialog.cluster-recovery[open] .cluster-recovery-node[data-node=${name}]`);
-    for (const need of [stillOffNeedSb, stillOffNeedQuorum]) {
-      assert.equal(rowText.split(need).length - 1, 1, `SEC-F2: ${name} shows the override need once`);
-    }
-    const rowNeeds = await page.$$eval(`dialog.cluster-recovery[open] .cluster-recovery-node[data-node=${name}] .cluster-recovery-need`,
-      (els) => els.map((e) => e.textContent));
-    assert.ok(!rowNeeds.some((s) => /pc\.ignore_(sb|quorum)/.test(s)), `SEC-F2: ${name}'s needs list keeps no duplicates`);
+    assert.ok(!rowText.includes(stillOffNeedSb), `${name} keeps the long pc.ignore_sb paragraph out of inline text`);
+    assert.ok(!rowText.includes(stillOffNeedQuorum), `${name} keeps the long pc.ignore_quorum paragraph out of inline text`);
   }
+  const stillOffButtonLabels = await page.$$eval("dialog.cluster-recovery[open] .cluster-recovery-stilloff button",
+    (els) => els.map((b) => b.textContent.trim()));
+  assert.deepEqual(stillOffButtonLabels, [
+    "pc.ignore_sb and pc.ignore_quorum stayed OFF on galera-2",
+    "pc.ignore_sb and pc.ignore_quorum stayed OFF on galera-3",
+  ], "each stopped node's still-off confirmation button names that node");
+  await page.evaluate(() => {
+    const d = document.querySelector("dialog.cluster-recovery[open]");
+    for (const i of [0, 1]) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.dataset.dupProbe = "1";
+      b.textContent = "Repeated visible button confirmation sentence on nodes";
+      d.appendChild(b);
+    }
+  });
+  await assert.rejects(() => assertNoRepeatedSentences("button-probe"), /2x: Repeated visible button confirmation sentence on nodes/);
+  await page.evaluate(() => {
+    for (const b of document.querySelectorAll("dialog.cluster-recovery[open] button[data-dup-probe]")) b.remove();
+  });
   await layoutMatrix(page, secShots, "recovery-stilloff", { frame: "dialog.cluster-recovery[open]" });
   await page.evaluate(() => { delete document.documentElement.dataset.theme; });
   await page.setViewport({ width: 1440, height: 1000 });
@@ -4400,7 +4547,7 @@ try {
         evidence: recoveryEvidence("1230", { source: "grastate", safe_to_bootstrap: false }) })
     : n) });
   await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-stilloff button",
-    "pc.ignore_sb and pc.ignore_quorum stayed OFF on this node");
+    "pc.ignore_sb and pc.ignore_quorum stayed OFF on galera-2");
   await pause(300);
   const stillOffCall = recoveryCalls.filter((c) => c.kind === "evidence" && c.body.kind === "still_off");
   assert.equal(stillOffCall.length, 1, "N2: the confirmation sends still_off once");
@@ -4414,7 +4561,7 @@ try {
   // wsrep_cluster_address), plus engine and product only without SQL facts.
   // SEC-F2: every field has a visible label, and labels and inputs sit in one
   // aligned two-column grid that collapses to one column at 720 px.
-  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-3] .cluster-recovery-node-actions button", "Installation…");
+  await clickNodeAction("galera-3", "Installation…");
   await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-install");
   assert.ok(await page.$eval("dialog.cluster-recovery[open] .cluster-recovery-install", (f) =>
     [...f.querySelectorAll("select")].some((s) => s.value === "mariadb|galera")),
@@ -4474,7 +4621,7 @@ try {
 
   // C2-3: stating the node starts with --wsrep-new-cluster (check, then
   // uncheck) sends wsrep_new_cluster true; an untouched address sends nothing.
-  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-3] .cluster-recovery-node-actions button", "Installation…");
+  await clickNodeAction("galera-3", "Installation…");
   await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-install");
   await page.click(newClusterBox);
   await page.click(newClusterBox);
@@ -4487,7 +4634,7 @@ try {
 
   // C2-3: an untouched form sends no startup facts at all (unknown stays
   // unknown); the server keeps what it already has.
-  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-node-actions button", "Installation…");
+  await clickNodeAction("galera-2", "Installation…");
   await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-install");
   recoveryMock.evidence = stoppedReport;
   await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-install .sheet-buttons button", "Save installation facts");
@@ -4499,7 +4646,7 @@ try {
   // SEC-F2 pre-fill: the form starts from the report node's install facts with
   // the "from the last read at <time>" provenance line, and a save sends
   // nothing the user never saw (no engine or product here).
-  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-1] .cluster-recovery-node-actions button", "Installation…");
+  await clickNodeAction("galera-1", "Installation…");
   await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-install");
   assert.ok(!(await page.$eval("dialog.cluster-recovery[open] .cluster-recovery-install", (f) =>
     [...f.querySelectorAll("select")].some((s) => s.value === "mariadb|galera"))),
@@ -4664,7 +4811,7 @@ try {
   const hostileText = await recoveryPanelText();
   assert.ok(hostileText.includes("<img src=x"), "hostile text renders as text");
   assert.equal(await page.$$eval("dialog.cluster-recovery[open] img, dialog.cluster-recovery[open] script", (els) => els.length), 0, "no element injected into the panel");
-  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-node-actions button", "Show commands");
+  await clickNodeAction(null, "Show commands");
   await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-commands");
   await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-command button", "Run over SSH…");
   await page.waitForSelector("dialog.cluster-recovery-review[open]");

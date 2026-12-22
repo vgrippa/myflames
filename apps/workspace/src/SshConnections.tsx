@@ -30,6 +30,7 @@ import {
   ActionStatus,
   ConfirmSheet,
   ContextMenu,
+  DialogCloseButton,
   // clipboard helpers imported from ./clipboard
   errorText,
   FormGrid,
@@ -466,6 +467,7 @@ export function SshConnectionSheet(props: {
                 : "New SSH connection"}
           </h2>
         </div>
+        <DialogCloseButton blockedReason={hostKeyTarget ? "available when trust is saved" : del.pending ? "available when deletion finishes" : "available when saving finishes"} aria-disabled={(hostKeyTarget ? hostKey.trust.pending : (save.pending || del.pending)) || undefined} onClick={dismiss} />
       </div>
       {hostKeyTarget ? (
         <>
@@ -706,7 +708,6 @@ export function SshConnectionSheet(props: {
             >
               Test connection
             </ActionButton>
-            <button type="button" className="button" disabled={save.pending || del.pending} onClick={dismiss}>Cancel</button>
             <ActionButton
               primary
               className="ssh-save-button"
@@ -913,6 +914,7 @@ export function HostKeySheet(props: { target: SshTarget; onTrusted: () => void; 
         <div>
           <h2 id={titleId}>{hostKey.scan ? `Trust ${hostKey.scan.host}?` : "Trust this server?"}</h2>
         </div>
+        <DialogCloseButton blockedReason="available when trust is saved" aria-disabled={hostKey.trust.pending || undefined} onClick={dismiss} />
       </div>
       <div className="sheet-body">
         <HostKeyReview
@@ -926,7 +928,6 @@ export function HostKeySheet(props: { target: SshTarget; onTrusted: () => void; 
         />
       </div>
       <div className="dialog-actions sheet-actions">
-        <button type="button" className="button" disabled={hostKey.trust.pending} onClick={dismiss}>Cancel</button>
         <ActionButton
           primary
           className="hostkey-trust-button"

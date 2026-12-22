@@ -1189,7 +1189,7 @@ export function MaintenanceView({ connection, disabled, onBack, selection, secti
     {sheet && !startLeft && <ConfirmSheet className="ops-confirm"
       // Dump keeps the risky policy, review and audit gates, with a primary
       // confirmation because its destination must be absent or empty.
-      confirmTone={sheet.report.operation === "dump" ? "primary" : "danger"}
+      cancelButton confirmTone={sheet.report.operation === "dump" ? "primary" : "danger"}
       band={<ConnectionTypeBand connection={pConnection(sheet)} label={sheet.label} />}
       eyebrow={sheet.report.operation.toUpperCase()}
       title={sheet.report.operation === "dump" ? `Dump into the folder ${folderName(sheet.report.target)}?` : sheet.report.operation === "restore" ? `Restore into ${sheet.report.target}?` : `Clone into ${sheet.report.target}?`}

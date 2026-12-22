@@ -574,7 +574,7 @@ function ReviewSheet({ p, run, busy, typed, onTyped, confirmDisabled, blocked, o
       band={<ConnectionTypeBand connection={p.connection} label={p.label} type={type} readOnly={readOnly} />}
       eyebrow={plan.eyebrow} title={title}
       description={run ? undefined : plan.description}
-      busy={busy} confirmTone={plan.policy?.tone || "danger"} confirmDisabled={confirmDisabled}
+      busy={busy} cancelButton confirmTone={plan.policy?.tone || "danger"} confirmDisabled={confirmDisabled}
       busyLabel="Sending…" progress="Waiting for the server to run the statements" onLeave={onLeave}
       leaveText="Close keeps the request running. Its outcome appears in the view; nothing is sent again."
       confirmLabel={plan.confirm_label} onCancel={onCancel} onConfirm={onConfirm}

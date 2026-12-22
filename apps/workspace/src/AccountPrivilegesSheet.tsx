@@ -1,6 +1,6 @@
 import { useId, useRef } from "react";
 import { createPortal } from "react-dom";
-import { useFocusScope } from "./kit";
+import { DialogCloseButton, useFocusScope } from "./kit";
 import { privilegeResult, usePrivileges } from "./privileges";
 import { actionLabel } from "./privilegeLabels";
 
@@ -31,7 +31,10 @@ export function AccountPrivilegesSheet({ name, hasConnection, onClose }: {
     <dialog ref={dialog} className="confirm-sheet account-sheet" role="dialog" tabIndex={-1}
       aria-labelledby={titleId} aria-describedby={leadId}
       onCancel={(e) => { e.preventDefault(); onClose(); }}>
-      <div className="dialog-heading"><div><h2 id={titleId}>Account and privileges</h2></div></div>
+      <div className="dialog-heading">
+        <div><h2 id={titleId}>Account and privileges</h2></div>
+        <DialogCloseButton ref={close} onClick={onClose} />
+      </div>
       <div className="sheet-body">
         <p id={leadId} className="sheet-lead">{hasConnection ? name : "No connection in use. Choose one in the connection picker or in Connections on Home."}</p>
         {hasConnection && (report ? <>
@@ -48,13 +51,14 @@ export function AccountPrivilegesSheet({ name, hasConnection, onClose }: {
         </> : <p className="hint">{privileges?.loading ? "Reading privileges…" : "Unverified. Privileges have not been read for this connection."}</p>)}
         {hasConnection && privileges?.error && <p role="alert" className="error">{privileges.error}</p>}
       </div>
-      <div className="dialog-actions sheet-actions">
-        {hasConnection && privileges && <button type="button" className={`button${privileges.loading ? " is-busy" : ""}`} aria-disabled={privileges.loading || undefined}
-          onClick={() => { if (!privileges.loading) void privileges.refresh(true); }}>
-          {privileges.loading ? "Reading privileges…" : "Refresh privileges"}
-        </button>}
-        <button ref={close} type="button" className="button primary" onClick={onClose}>Close</button>
-      </div>
+      {hasConnection && privileges && (
+        <div className="dialog-actions sheet-actions">
+          <button type="button" className={`button${privileges.loading ? " is-busy" : ""}`} aria-disabled={privileges.loading || undefined}
+            onClick={() => { if (!privileges.loading) void privileges.refresh(true); }}>
+            {privileges.loading ? "Reading privileges…" : "Refresh privileges"}
+          </button>
+        </div>
+      )}
     </dialog>,
     document.body,
   );

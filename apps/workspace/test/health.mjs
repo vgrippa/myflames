@@ -820,10 +820,10 @@ try {
   assert.deepEqual(await page.$$eval(`${view} .view-refresh-menu [role=menuitem]`, (els) => els.map((e) => [e.dataset.action, e.disabled])),
     [["refresh-all", false], ["save-baseline", false], ["compare-baseline", false]]);
   assert.match(await text(`${view} [data-action=save-baseline]`), /^Save baseline…Keep this reading on this computer$/);
-  // Save: the name starts filled in, Cancel has focus, and the reading on screen is sent.
+  // Save: the name starts filled in, the name has focus, and the reading on screen is sent.
   await page.click(`${view} [data-action=save-baseline]`);
   await page.waitForSelector(sheet);
-  assert.equal(await page.evaluate(() => document.activeElement?.textContent), "Cancel", "Cancel is focused first");
+  assert.equal(await page.$eval(`${sheet} input`, e => e === document.activeElement), true, "the name is focused first");
   assert.match(await page.$eval(`${sheet} input`, (e) => e.value), /^Baseline, \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
   assert.match(await text(sheet), /Saving reads only the server's identity/);
   await setName("Older");
