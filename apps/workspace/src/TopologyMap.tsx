@@ -1,7 +1,8 @@
 // A deterministic, read-only projection of topology-group-1.0. Cluster
 // membership and link verification come exclusively from the report.
-import { useId, useMemo } from "react";
-import type { Selection } from "./kit";
+import { useId, useMemo, useState } from "react";
+import { ContextMenu, type Selection, type TableContextAction } from "./kit";
+import { copyToClipboardResult } from "./clipboard";
 import { Icon } from "./components";
 import { ServerGlyph } from "./TopologyPresentation";
 import { namedProductLabel } from "./serverIdentity";
@@ -365,7 +366,13 @@ function placeLabel(points: Point[], labelAt: Point, text: string, grid: ReturnT
   return null;
 }
 
-export function TopologyMap({ map, selection, onOpenNode, openPlaceName }: { map: MapReport; selection: Selection; onOpenNode?: (node: MapNode) => void; /** The place a member card opens ("Readyset"), so the card's name and title state the navigation. */ openPlaceName?: (node: MapNode) => string | null }) {
+export function TopologyMap({ map, selection, onOpenNode, openPlaceName, nodeActions }: { map: MapReport; selection: Selection; nodeActions?: (node: MapNode) => TableContextAction[]; onOpenNode?: (node: MapNode) => void; /** The place a member card opens ("Readyset"), so the card's name and title state the navigation. */ openPlaceName?: (node: MapNode) => string | null }) {
+  const [menu, setMenu] = useState<{ node: MapNode; x: number; y: number; opener: HTMLElement } | null>(null);
+  const openMenu = (event: React.MouseEvent<HTMLElement> | React.KeyboardEvent<HTMLElement>, node: MapNode) => {
+    event.preventDefault(); event.stopPropagation();
+    const rect = event.currentTarget.getBoundingClientRect();
+    setMenu({ node, opener: event.currentTarget, x: "clientX" in event ? event.clientX : rect.left, y: "clientY" in event ? event.clientY : rect.bottom });
+  };
   const diagram = useMemo(() => layout(map), [map]);
   const labels = mapNodeLabels(map);
   // Index once per render: node labels, each node's owning block, and the
@@ -412,9 +419,15 @@ export function TopologyMap({ map, selection, onOpenNode, openPlaceName }: { map
   const arrow = `topology-arrow-${useId().replace(/:/g, "")}`;
   if (!map.nodes.length && !map.clusters.length) return <p className="hint">No servers were reported.</p>;
   return <section className="topology-map-diagram" aria-label="Topology diagram">
+    {menu && <ContextMenu {...menu} label={`${menu.node.label} actions`} className="has-facts"
+      header={<><strong>{menu.node.label}</strong><div>{mapAddress(menu.node)}</div></>}
+      actions={[...(nodeActions?.(menu.node) || []),
+        { label: "Inspect details", onClick: () => selection.select(menu.node.kind === "peer" ? menu.node.id : menu.node.profile_id, true) },
+        { divider: true }, { label: "Copy host:port", onClick: () => { void copyToClipboardResult(mapAddress(menu.node)); } }]}
+      onClose={() => setMenu(null)} />}
     <div className="topology-map-legend">
-      <span>Source → replica</span><span>Solid: verified</span><span>Dashed: not verified (address or server ID match)</span>
-      <span>Dotted: same server (alias)</span>
+      <span>Source → replica</span><span>Solid: verified</span><span title="Not verified: address or server ID match">Dashed: unverified</span>
+      <span title="Same server through another saved connection">Dotted: alias</span>
     </div>
     {edges.length < map.edges.length && (
       <p className="hint topology-map-edge-cap" role="note">
@@ -451,6 +464,8 @@ export function TopologyMap({ map, selection, onOpenNode, openPlaceName }: { map
               data-node={node.id} data-row-key={key} data-outcome={peer ? undefined : node.outcome}
               aria-pressed={navigates ? undefined : selection.key === key} aria-label={placeName ? `Open ${nodeLabel} in ${placeName}: ${facts}` : [nodeLabel, facts].filter(Boolean).join(", ")}
               title={`${nodeLabel}\n${mapAddress(node)}\n${engine}${aliasOf ? `\nAlias of ${aliasOf}` : ""}\n${status}${placeName ? `\nOpens the ${placeName} place on this member` : ""}`}
+              onContextMenu={(event) => openMenu(event, node)}
+              onKeyDown={(event) => { if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) openMenu(event, node); }}
               onClick={() => {
                 // A peer's click keeps opening its inspector with the "Not in
                 // this group" fix; a member's click opens that member's place

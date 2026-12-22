@@ -29,8 +29,8 @@ import { TopologyMap, mapAddress, mapEdgeLabel, mapEdgeText, mapEdgeVerification
 import { RollingChangeSheet } from "./RollingChangeSheet";
 import { runBinding, runMemberSpot, runTerminal, useRollingRun } from "./rollingRuns";
 import {
-  DataTable, EmptyState, Fields, InspectorContext, InspectorSection, Pill, Segmented, SummaryLine, ToolbarButton,
-  ViewLayout, ViewStatus, type BadgeTone, type Column, type InspectorContent, type InspectorShared, type Selection,
+  DataTable, Disclosure, EmptyState, Fields, InspectorContext, InspectorSection, Pill, Segmented, SummaryLine, ToolbarButton,
+  ViewLayout, ViewStatus, type BadgeTone, type Column, type InspectorContent, type InspectorShared, type Selection, type TableContextAction,
 } from "./kit";
 import { plural } from "./OpsShared";
 import { namedProductLabel } from "./serverIdentity";
@@ -556,6 +556,18 @@ export function TopologyPlace({ connection, group = null, profiles, disabled = f
     onCardFocused?.();
   }, [focusCard, onScreen, report, tab, onCardFocused]);
 
+  const memberMenu = (member: OpenMemberInfo): TableContextAction[] => {
+    const place = memberPlace(member);
+    return [
+      { label: "Open in Server", onClick: () => onUseInServer(member.profile_id) },
+      ...(place !== "server" ? [{ label: `Open in ${MEMBER_PLACE_LABEL[place]}`, onClick: () => {
+        if (onOpenMember) onOpenMember(member, place);
+        else if (place === "cluster") onOpenCluster();
+        else if (place === "replication") onOpenReplication();
+      } }] : []),
+    ];
+  };
+
   const membersContent: InspectorContent | null = useMemo(() => {
     if ((tab !== "members" && tab !== "map") || !report || !selection.key) return null;
     const member = report.members.find((m) => m.profile_id === selection.key);
@@ -911,15 +923,15 @@ export function TopologyPlace({ connection, group = null, profiles, disabled = f
             />
           ) : report ? (
             tab === "members" ? (
-              <MembersTab report={report} summary={summary} selection={selection} />
+              <MembersTab report={report} summary={summary} selection={selection} memberMenu={memberMenu} />
             ) : tab === "map" ? (
-              <MapTab report={report} memberName={memberName} selection={selection} onOpenMember={onOpenMember} />
+              <MapTab report={report} memberName={memberName} selection={selection} onOpenMember={onOpenMember} memberMenu={memberMenu} />
             ) : drift ? (
               <>
                 {tab === "parameters" && (changeDone || !!(ownPlaceRun && runTerminal(ownPlaceRun))) && (
                   <p className="hint topology-change-done">A rolling change finished. Refresh reads the topology again; nothing was re-read on its own.</p>
                 )}
-                <DriftTab tab={tab} drift={drift} report={report} memberName={memberName} selection={selection} />
+                <DriftTab tab={tab} drift={drift} report={report} memberName={memberName} selection={selection} connection={connection} onChange={setChangeRow} onOpenAccounts={onOpenAccounts} />
               </>
             ) : null
           ) : busyHere ? null : (
@@ -1020,7 +1032,7 @@ function NonGroupState({ connection, profiles, savedGroup, onOpenGroup, onNewGro
   return (
     <>
       <p className="topology-member-note">
-        The Topology place reads a whole topology of servers. This connection is not in a topology.
+        Not in a topology.
       </p>
       <div className="topology-group-actions">
         <ToolbarButton primary onClick={() => onNewGroup(connection.profile_id ? [connection.profile_id] : [])}>New topology…</ToolbarButton>
@@ -1030,7 +1042,7 @@ function NonGroupState({ connection, profiles, savedGroup, onOpenGroup, onNewGro
   );
 }
 
-function MembersTab({ report, summary, selection }: { report: TopologyGroupReport; summary: string; selection: Selection }) {
+function MembersTab({ report, summary, selection, memberMenu }: { memberMenu: (member: OpenMemberInfo) => TableContextAction[]; report: TopologyGroupReport; summary: string; selection: Selection }) {
   const columns: Column<TopologyMember>[] = [
     {
       key: "server", label: "Server", primary: true, flex: true, width: 160, minWidth: 140,
@@ -1079,12 +1091,16 @@ function MembersTab({ report, summary, selection }: { report: TopologyGroupRepor
   return (
     <>
       <SummaryLine notesTitle="What the summary counts">{summary}</SummaryLine>
-      <DataTable id="topology.members" label="Topology members" columns={columns} rows={report.members} rowKey={(m) => m.profile_id} selection={selection} />
+      <DataTable id="topology.members" label="Topology members" columns={columns} rows={report.members} rowKey={(m) => m.profile_id} selection={selection}
+        rowContextMenu={(m, { copy }) => [...memberMenu(m),
+          { label: "Inspect details", onClick: () => selection.select(m.profile_id, true) },
+          { divider: true }, { label: "Copy host:port", onClick: () => { void copy(`${m.host}:${m.port}`); } }]} />
     </>
   );
 }
 
-function DriftTab({ tab, drift, report, memberName, selection }: {
+function DriftTab({ tab, drift, report, memberName, selection, connection, onChange, onOpenAccounts }: {
+  connection: Connection; onChange: (row: ParameterRow) => void; onOpenAccounts: (id: string) => void;
   tab: TopologySection;
   drift: NonNullable<TopologyGroupReport["parameters"] | TopologyGroupReport["accounts"] | TopologyGroupReport["plugins"]>;
   report: TopologyGroupReport;
@@ -1104,6 +1120,12 @@ function DriftTab({ tab, drift, report, memberName, selection }: {
     return (
       <GroupDriftTable<ParameterRow>
         id="topology.parameters" label="Parameters" itemLabel="Parameter"
+        rowContextMenu={(row) => {
+          const blocked = rollingChangeBlock(row, report, connection);
+          return [{ label: "Change on every member…", disabled: !!blocked, hint: blocked || undefined,
+            onClick: () => { if (!blocked) onChange(row); } },
+            { label: "Inspect details", onClick: () => selection.select(row.name, true) }];
+        }}
         rows={section.rows} rowKey={(row) => row.name} itemName={(row) => row.name}
         cell={(row, id) => {
           const value = row.values[id];
@@ -1119,6 +1141,10 @@ function DriftTab({ tab, drift, report, memberName, selection }: {
     return (
       <GroupDriftTable<AccountRow>
         id="topology.accounts" label="Accounts" itemLabel="Account"
+        rowContextMenu={(row) => [
+          { label: "Inspect details", onClick: () => selection.select(row.account, true) },
+          ...section.compared.map((id) => ({ label: `Open in Users and roles on ${memberName(id)}`, onClick: () => onOpenAccounts(id) })),
+        ]}
         rows={section.rows} rowKey={(row) => row.account} itemName={(row) => row.account}
         cell={(row, id) => row.present_on.includes(id)
           ? "Present"
@@ -1131,6 +1157,7 @@ function DriftTab({ tab, drift, report, memberName, selection }: {
   return (
     <GroupDriftTable<PluginRow>
       id="topology.plugins" label="Plugins" itemLabel="Plugin"
+      rowContextMenu={(row) => [{ label: "Inspect details", onClick: () => selection.select(`${row.kind}:${row.name}`, true) }]}
       rows={section.rows} rowKey={(row) => `${row.kind}:${row.name}`} itemName={(row) => row.name}
       cell={(row, id) => {
         const value = row.values[id];
@@ -1145,7 +1172,7 @@ function DriftTab({ tab, drift, report, memberName, selection }: {
 }
 
 /** The diagram and its accessible text alternative share the same report. */
-function MapTab({ report, memberName, selection, onOpenMember }: { report: TopologyGroupReport; memberName: (profileId: string) => string; selection: Selection; onOpenMember?: (member: OpenMemberInfo, place: MemberPlace) => void }) {
+function MapTab({ report, memberName, selection, onOpenMember, memberMenu }: { memberMenu: (member: OpenMemberInfo) => TableContextAction[]; report: TopologyGroupReport; memberName: (profileId: string) => string; selection: Selection; onOpenMember?: (member: OpenMemberInfo, place: MemberPlace) => void }) {
   const map = report.map;
   const indexed = useMemo(() => map ? {
     labels: mapNodeLabels(map),
@@ -1182,12 +1209,13 @@ function MapTab({ report, memberName, selection, onOpenMember }: { report: Topol
           ))}
         </div>
       )}
-      <TopologyMap map={map} selection={selection} onOpenNode={onOpenMember ? (node) => {
+      <TopologyMap map={map} selection={selection} nodeActions={(node) => node.kind === "member" ? memberMenu({ profile_id: node.profile_id, profile_name: node.label, role: node.role, product: node.product }) : []} onOpenNode={onOpenMember ? (node) => {
         if (node.kind !== "member") return;
         const member = { profile_id: node.profile_id, profile_name: node.label, role: node.role, product: node.product };
         onOpenMember(member, memberPlace(member));
       } : undefined} openPlaceName={onOpenMember ? (node) =>
         node.kind === "member" ? MEMBER_PLACE_LABEL[memberPlace({ role: node.role, product: node.product })] : null : undefined} />
+      <Disclosure title="Text list">
       <section className="topology-map-section" aria-label="Servers">
         <h3>Servers</h3>
         <ul className="topology-map-list">
@@ -1254,6 +1282,7 @@ function MapTab({ report, memberName, selection, onOpenMember }: { report: Topol
           </ul>
         </section>
       )}
+      </Disclosure>
       {otherNotes.length > 0 && (
         <section className="topology-map-section topology-map-notes" aria-label="Notes">
           <h3>Notes</h3>

@@ -404,6 +404,7 @@ For connection setup details, see [Connection policies & write safety](safety.md
 See the [Replication, clusters and proxies how-to guides](howto-topology.md) for walkthroughs.
 
 ## Cluster
+Right-click a member card or row for its saved connection, Cluster actions and copy options; router menus copy addresses and ports. In Topology, map and drift menus reuse the visible actions, and **Text list** expands the map's text alternative.
 
 **Cluster** lives in the **Topology** place (as the **Cluster** tab on an open topology, or as the whole **Topology** place on a single server) and inspects high-availability clusters on the connection in use: **MySQL InnoDB Cluster** (and **InnoDB ClusterSet**), **MySQL Group Replication**, **MariaDB Galera Cluster**, **Galera Cluster for MySQL**, and **Percona XtraDB Cluster (PXC)**. Opening it only reads; switching to another **Topology** tab and back keeps the last read without reading again until you click **Refresh**.
 
