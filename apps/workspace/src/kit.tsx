@@ -34,7 +34,17 @@ import { Icon, isIconName, type IconName } from "./components";
 import { createPortal } from "react-dom";
 import { shortcut } from "./platform";
 import { ClientMissingNotice } from "./ClientMissing";
+import { connectionLabel, connectionKey } from "./binding";
 import "./kit.css";
+
+// Kept in the shared UI kit so ViewLayout can read the current connection
+// without making the lower platform layer depend on connectionInUse.
+import type { Connection } from "./api";
+const ConnectionInUseContext = createContext<Connection | null>(null);
+export function ConnectionInUseProvider({ connection, connected = true, children }: { connection: Connection; connected?: boolean; children: ReactNode }) {
+  return <ConnectionInUseContext.Provider value={connected ? connection : null}>{children}</ConnectionInUseContext.Provider>;
+}
+export function useConnectionInUse(): Connection | null { return useContext(ConnectionInUseContext); }
 
 // Only the innermost open surface owns keyboard navigation. A drawer may
 // contain Settings, and a popover may be opened from a confirmation sheet.
@@ -3399,25 +3409,29 @@ function Inspector({
   empty,
   onClose,
   detailBackLabel,
+  hidden = false,
+  hostRef,
 }: {
   content: InspectorContent | null;
   empty: ReactNode;
   onClose: () => void;
   detailBackLabel?: string;
+  hidden?: boolean;
+  hostRef: RefObject<HTMLElement>;
 }) {
   const shared = useInspector();
   const titleId = useId();
   const body = useRef<HTMLDivElement>(null);
-  const root = useRef<HTMLElement>(null);
+  const root = hostRef;
   const sheet = !detailBackLabel && !!shared?.sheet;
   const width = shared?.width ?? INSPECTOR_DEFAULT;
   useEffect(() => {
     body.current?.scrollTo?.({ top: 0 });
-    if(detailBackLabel)focusWithoutScroll(root.current?.querySelector<HTMLButtonElement>(".detail-back"));
-  }, [content?.key]);
+    if (detailBackLabel && !hidden) focusWithoutScroll(root.current?.querySelector<HTMLButtonElement>(".detail-back"));
+  }, [content?.key, hidden]);
   // Shared scopes let nested row menus and confirmation dialogs own focus
   // without the sheet trapping their keys or closing underneath them.
-  useFocusScope(root, { open: sheet, onClose });
+  useFocusScope(root, { open: sheet && !hidden, onClose });
   const drag = useRef<{ x: number; width: number } | null>(null);
   // Key repeats can arrive before the next render: resize from the latest width.
   const latest = useRef(width);
@@ -3430,9 +3444,10 @@ function Inspector({
   }
   return (
     <>
-      {sheet && <div className="sheet-scrim" aria-hidden="true" onClick={onClose} />}
+      {sheet && !hidden && <div className="sheet-scrim" aria-hidden="true" onClick={onClose} />}
       <aside
         ref={root}
+        hidden={hidden}
         className={`view-inspector${detailBackLabel ? " is-detail" : sheet ? " is-sheet" : ""}`}
         aria-labelledby={titleId}
         role={detailBackLabel ? "region" : sheet ? "dialog" : "complementary"}
@@ -3504,8 +3519,9 @@ export const RefreshAllContext = createContext<{
 } | null>(null);
 
 /** With a Group connection, the server this place works on: the Server:
- * picker and the member's name, address and role, drawn in every view's
- * header (ViewLayout). Null without a Group connection. */
+ * picker and the member's address and role, drawn in its own row under the
+ * title row in every view's header (ViewLayout). Null without a Group
+ * connection. */
 export const ViewServerContext = createContext<ReactNode>(null);
 
 /** The anatomy every data view shares: a toolbar (title, ⓘ, controls,
@@ -3567,7 +3583,9 @@ export function ViewLayout({
    * scorecard runs the full analysis). Named in the note and its optional button. */
   otherAction?: { label: string; onClick?: () => void; disabled?: boolean;
     /** The note's sentence, when "From X. <label> to load this server." does not fit. */
-    text?: string };
+    text?: string;
+    /** False when the toolbar already holds this button and the revealed note should not repeat it. */
+    noteButton?: boolean };
 }) {
   const refreshAll = useContext(RefreshAllContext);
   const reportActivity = useContext(ViewActivityContext);
@@ -3576,7 +3594,7 @@ export function ViewLayout({
   // the narrow layout, where Back returns to the list, or for a hidden title).
   const offered = useContext(ViewSwitcherContext);
   const switcher = offered && !onBack && !hideTitle ? offered : null;
-  // A Group connection names the member this view reads, next to its title.
+  // A Group connection names the member this view reads, under the title row.
   const viewServer = useContext(ViewServerContext);
   useEffect(() => {
     reportActivity?.(id, !!loading);
@@ -3584,8 +3602,50 @@ export function ViewLayout({
   }, [reportActivity, id, loading]);
   const shared = useInspector();
   const main = useRef<HTMLDivElement>(null);
+  const inspectorHost = useRef<HTMLElement>(null);
+  const otherLoadReasonId = useId();
+  // A report read on another connection is not shown: the view says it was
+  // not read here yet, and "Show the report from <other>" reveals it greyed.
+  // The reveal belongs to one other connection on one connection in use and
+  // ends when the view reads again.
+  const inUse = useConnectionInUse();
+  const inUseLabel = inUse ? connectionLabel(inUse) : "this connection";
+  const revealToken = otherConnection ? `${otherConnection}\n${inUse ? connectionKey(inUse) : ""}` : null;
+  const [revealedToken, setRevealedToken] = useState<string | null>(null);
+  useEffect(() => { if (loading) setRevealedToken(null); }, [loading]);
+  useEffect(() => { setRevealedToken(null); }, [revealToken]);
+  const otherHidden = !!otherConnection && revealedToken !== revealToken;
   const open = !!shared?.open && ((!shared.sheet && !detailBackLabel) || !!inspector);
   const detailOpen = !!detailBackLabel && open;
+  const showInspector = open && !otherHidden;
+  const wasOtherHidden = useRef(otherHidden);
+  useLayoutEffect(() => {
+    const becameHidden = otherHidden && !wasOtherHidden.current;
+    wasOtherHidden.current = otherHidden;
+    if (!becameHidden) return;
+    const active = document.activeElement as HTMLElement | null;
+    const host = inspectorHost.current;
+    const inHidden = !active || active === document.body || !active.isConnected ||
+      (!!host && host.contains(active)) ||
+      (!!main.current && main.current.contains(active) && !active.closest(".other-connection-empty, [data-current-connection]"));
+    if (!inHidden) return;
+    const first = main.current?.querySelector<HTMLElement>(
+      '.other-connection-empty button:not(:disabled), .other-connection-empty [href], .other-connection-empty [tabindex]:not([tabindex="-1"])',
+    );
+    if (first && first.getClientRects().length > 0 && !first.closest("[hidden], [inert]")) {
+      focusWithoutScroll(first);
+    }
+  }, [otherHidden]);
+  const otherLoadHandler = otherAction?.onClick || onRefresh;
+  const otherLoadDisabled = !!loading || (otherAction
+    ? !!otherAction.disabled || !otherLoadHandler
+    : !onRefresh || !!refreshDisabled);
+  const otherNoLoadReason = !otherLoadHandler
+    ? (otherAction
+      ? `Use ${otherAction.label} in the toolbar to load ${inUseLabel}.`
+      : `No direct load action is available here; use the toolbar controls to load ${inUseLabel}.`)
+    : "";
+  const showBannerButton = !!otherAction?.onClick && otherAction.noteButton !== false;
   function close() {
     shared?.setOpen(false);
     // Return focus to the selected row once the inspector is gone, unless it
@@ -3602,14 +3662,15 @@ export function ViewLayout({
   return (
     <ViewSwitcherContext.Provider value={null}>
     <section
-      className={`server-view ${className}${otherConnection ? " is-other-connection" : ""}`}
+      className={`server-view ${className}${otherConnection ? " is-other-connection" : ""}${otherHidden ? " is-other-hidden" : ""}`}
       aria-labelledby={switcher ? `${id}-title-name` : `${id}-title`}
       data-view={id}
       data-other-connection={otherConnection ? "true" : undefined}
+      data-other-hidden={otherHidden ? "true" : undefined}
       onKeyDown={(e) => {
         // A modal dialog (the Kill sheet) handles its own Escape.
         if ((e.target as HTMLElement).closest?.("dialog")) return;
-        if (e.key === "Escape" && open && !e.defaultPrevented) {
+        if (e.key === "Escape" && showInspector && !e.defaultPrevented) {
           e.preventDefault();
           close();
         }
@@ -3631,9 +3692,9 @@ export function ViewLayout({
             </h2>
           )}
           {info && <InfoPopover label={`About ${title}`}>{info}</InfoPopover>}
-          {viewServer}
         </div>
-        <div className="toolbar-controls" hidden={detailOpen}>{controls}</div>
+        {viewServer && <div className="view-server-row">{viewServer}</div>}
+        <div className="toolbar-controls" hidden={detailOpen && !otherHidden}>{controls}</div>
         <div className="toolbar-end">
           {onRefresh && (
             // While it reads: a spinner and "Refreshing…", aria-busy, clicks
@@ -3700,20 +3761,40 @@ export function ViewLayout({
         </div>
       </header>
       {status}
-      {detailOpen&&otherConnection&&(otherAction
+      {detailOpen&&otherConnection&&!otherHidden&&(otherAction
         ? <div className="gate other-connection" role="note"><Icon name="connection" size={18}/><p>{otherAction.text || `From ${otherConnection}. ${otherAction.label} to load this server.`}</p>
-            {otherAction.onClick && <span className="gate-action"><button type="button" className="button" disabled={otherAction.disabled || loading} onClick={otherAction.onClick}>{otherAction.label}</button></span>}</div>
+            {showBannerButton && <span className="gate-action"><button type="button" className="button" disabled={otherAction.disabled || loading} onClick={otherAction.onClick}>{otherAction.label}</button></span>}</div>
         : <div className="gate other-connection" role="note"><Icon name="connection" size={18}/><p>From {otherConnection}, refresh to load this server.</p></div>)}
       <div
-        className={`view-split${open && !shared?.sheet && !detailOpen ? " has-inspector" : ""}`}
-        style={open && !shared?.sheet && !detailOpen ? ({ "--inspector-w": `${shared?.width ?? INSPECTOR_DEFAULT}px` } as CSSProperties) : undefined}
+        className={`view-split${showInspector && !shared?.sheet && !detailOpen ? " has-inspector" : ""}`}
+        style={showInspector && !shared?.sheet && !detailOpen ? ({ "--inspector-w": `${shared?.width ?? INSPECTOR_DEFAULT}px` } as CSSProperties) : undefined}
       >
-        <div className="view-main" ref={main} hidden={detailOpen}>
-          {otherConnection && otherAction ? (
+        <div className="view-main" ref={main} hidden={detailOpen && !otherHidden}>
+          {otherHidden ? (
+            <div className="view-empty other-connection-empty" role="note">
+              <Icon name="connection" size={22} />
+              <h3>Not read on {inUseLabel} yet</h3>
+              <button
+                type="button"
+                className="button primary"
+                data-action="other-connection-load"
+                disabled={otherLoadDisabled}
+                aria-describedby={otherNoLoadReason ? otherLoadReasonId : undefined}
+                onClick={otherLoadHandler}
+              >
+                {otherAction?.label || refreshLabel}
+              </button>
+              {otherNoLoadReason && <p id={otherLoadReasonId} className="hint other-connection-reason">{otherNoLoadReason}</p>}
+              <button type="button" className="text-button" data-action="other-connection-show"
+                onClick={() => setRevealedToken(revealToken)}>
+                Show the report from {otherConnection}
+              </button>
+            </div>
+          ) : otherConnection && otherAction ? (
             <div className="gate other-connection" role="note">
               <Icon name="connection" size={18} />
               <p>{otherAction.text || `From ${otherConnection}. ${otherAction.label} to load this server.`}</p>
-              {otherAction.onClick && (
+              {showBannerButton && (
                 <span className="gate-action">
                   <button type="button" className="button" disabled={otherAction.disabled || loading} onClick={otherAction.onClick}>
                     {otherAction.label}
@@ -3730,12 +3811,15 @@ export function ViewLayout({
           {children}
         </div>
         {open && (
-          <Inspector
-            content={inspector || null}
-            empty={inspectorEmpty || <p>Select a row to see its details here.</p>}
-            onClose={close}
-            detailBackLabel={detailBackLabel}
-          />
+          // Keep the inspector mounted while its report is hidden.
+            <Inspector
+              hostRef={inspectorHost}
+              content={inspector || null}
+              empty={inspectorEmpty || <p>Select a row to see its details here.</p>}
+              onClose={close}
+              detailBackLabel={detailBackLabel}
+              hidden={otherHidden}
+            />
         )}
       </div>
     </section>

@@ -315,6 +315,9 @@ assert 'IDENTIFIED' not in f['export']['text']
       await page.click(change("parameters"));
       await click("Switch connection", 'nav[aria-label="Test controls"] ');
       await page.waitForSelector(`${panel("parameters")}[data-other-connection="true"]`);
+      // The old result is hidden until asked: the view says it was not read here yet.
+      assert.match(await page.$eval(`${panel("parameters")} .other-connection-empty`, e => e.textContent), /Not read on .* yet/);
+      await page.click(`${panel("parameters")} [data-action=other-connection-show]`);
       assert.match(await page.$eval(panel("parameters"), e => e.textContent), /From .*db1/);
       // The old result is greyed; the bar that compares again is not.
       const look = sel => page.$eval(sel, e => ({ opacity: Number(getComputedStyle(e).opacity), filter: getComputedStyle(e).filter }));

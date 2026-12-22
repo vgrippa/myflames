@@ -944,7 +944,9 @@ try {
   await page.waitForSelector(`${view} [data-service-state="no_link"]`, { visible: true });
   await page.locator(`${view} .group-server-segmented button ::-p-text(db2-prod)`).click();
   await page.waitForSelector(`${view} .group-server[data-member="p-db2"]`);
-  await page.waitForSelector(`${view}[data-other-connection="true"] .gate.other-connection`, { visible: true });
+  await page.waitForSelector(`${view}[data-other-connection="true"]`, { visible: true });
+  await page.click(`${view} [data-action=other-connection-show]`);
+  await page.waitForSelector(`${view} .gate.other-connection`, { visible: true });
   const setupOtherState = await page.$eval(`${view} button[data-action="open-remote-setup"]`, (b) => ({
     text: (b.textContent || "").trim(),
     disabled: b.disabled,
@@ -977,7 +979,9 @@ try {
   await page.waitForSelector(`${view} .service-no-unit button[data-action="open-remote-setup"]`, { visible: true });
   await page.locator(`${view} .group-server-segmented button ::-p-text(db1-prod)`).click();
   await page.waitForSelector(`${view} .group-server[data-member="p-db1"]`);
-  await page.waitForSelector(`${view}[data-other-connection="true"] .gate.other-connection`, { visible: true });
+  await page.waitForSelector(`${view}[data-other-connection="true"]`, { visible: true });
+  await page.click(`${view} [data-action=other-connection-show]`);
+  await page.waitForSelector(`${view} .gate.other-connection`, { visible: true });
   const chooseUnitOtherState = await page.$eval(`${view} button[data-action="open-remote-setup"]`, (b) => ({
     text: (b.textContent || "").trim(),
     disabled: b.disabled,
@@ -1010,7 +1014,9 @@ try {
   await page.waitForSelector(`${view} [data-service-state="ssh_error"]`, { visible: true });
   await page.locator(`${view} .group-server-segmented button ::-p-text(db2-prod)`).click();
   await page.waitForSelector(`${view} .group-server[data-member="p-db2"]`);
-  await page.waitForSelector(`${view}[data-other-connection="true"] .gate.other-connection`, { visible: true });
+  await page.waitForSelector(`${view}[data-other-connection="true"]`, { visible: true });
+  await page.click(`${view} [data-action=other-connection-show]`);
+  await page.waitForSelector(`${view} .gate.other-connection`, { visible: true });
   const filesOtherState = await page.$eval(`${view} button[data-action="open-file-transfer"]`, (b) => ({
     text: (b.textContent || "").trim(),
     disabled: b.disabled,

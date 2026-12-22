@@ -12,12 +12,48 @@ import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 
 const entry = fileURLToPath(new URL("../src/connectionInUse.ts", import.meta.url));
-const out = await build({ entryPoints: [entry], bundle: true, format: "esm", write: false, platform: "neutral", external: ["react"], logLevel: "silent" });
-// react is only needed for the context provider, which these tests never render.
-const react = "const createContext=()=>({Provider:{}}),createElement=()=>null,useContext=()=>null;\n";
-const code = react + out.outputFiles[0].text.replace(/import\s*{[^}]*}\s*from\s*"react";?/g, "");
+const reactStub = {
+  name: "react-stub",
+  setup(b) {
+    b.onResolve({ filter: /^react(-dom)?(\/.*)?$/ }, (args) => ({ path: args.path, namespace: "react-stub" }));
+    b.onLoad({ filter: /.*/, namespace: "react-stub" }, () => ({
+      contents: [
+        "const noop = () => null;",
+        "export const createContext = () => ({ Provider: noop });",
+        "export const createElement = noop;",
+        "export const useContext = noop;",
+        "export const useState = (v) => [typeof v === 'function' ? v() : v, noop];",
+        "export const useEffect = noop;",
+        "export const useLayoutEffect = noop;",
+        "export const useRef = (v) => ({ current: v });",
+        "export const useId = () => 'id';",
+        "export const useCallback = (fn) => fn;",
+        "export const useMemo = (fn) => fn();",
+        "export const useReducer = (_r, i) => [i, noop];",
+        "export const forwardRef = (fn) => fn;",
+        "export const memo = (c) => c;",
+        "export const Fragment = 'fragment';",
+        "export const Suspense = 'suspense';",
+        "export const Children = { toArray: () => [] };",
+        "export const cloneElement = noop;",
+        "export const isValidElement = () => false;",
+        "export const lazy = () => noop;",
+        "export const jsx = noop;",
+        "export const jsxs = noop;",
+        "export const jsxDEV = noop;",
+        "export const createPortal = noop;",
+        "export default { createContext, createElement, useContext, useState, useEffect, useLayoutEffect, useRef, useId, useCallback, useMemo, useReducer, forwardRef, memo, Fragment, Suspense, Children, cloneElement, isValidElement, lazy, jsx, jsxs, jsxDEV, createPortal };",
+      ].join("\n"),
+      loader: "js",
+    }));
+  },
+};
+const out = await build({
+  entryPoints: [entry], bundle: true, format: "esm", write: false, platform: "neutral",
+  loader: { ".css": "empty" }, plugins: [reactStub], logLevel: "silent",
+});
 const { isUntouchedDefaultConnection, isOpenedConnection, openedEndpoint, testOpens } =
-  await import("data:text/javascript;base64," + Buffer.from(code).toString("base64"));
+  await import("data:text/javascript;base64," + Buffer.from(out.outputFiles[0].text).toString("base64"));
 
 // As the workspace sends the default form (requestConnection adds password and type).
 const DEFAULT = { name: "Local MySQL", host: "127.0.0.1", port: 3306, user: "", database: "", ssl_mode: "PREFERRED", ssl_ca: "", read_only: false, password: "", type: "production" };

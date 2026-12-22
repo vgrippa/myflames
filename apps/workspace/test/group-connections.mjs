@@ -13,6 +13,8 @@
 // node test/group-connections.mjs
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
+import vm from "node:vm";
+import ts from "typescript";
 import { load, open, pause } from "./perf-harness.mjs";
 import { chooseConnection, closeAccountSheet, layoutMatrix, openAccountSheet, openConnectionPicker } from "./chrome-helpers.mjs";
 import { connectionAction } from "./connection-helpers.mjs";
@@ -544,9 +546,11 @@ try {
   // the primary (the backend's active member).
   await h.server();
   await page.waitForSelector('.server-view[data-view="health"] .group-server-picker', { visible: true });
-  const headerName = () => page.$eval('.server-view[data-view="health"] .view-server-name', (e) => e.textContent.trim());
-  await page.waitForFunction(() => document.querySelector('.server-view[data-view="health"] .view-server-name')?.textContent.includes("cluster-ic-2"));
-  assert.equal(await headerName(), "cluster-ic-2 · 10.0.0.12:3306 · PRIMARY", "the view header names its server");
+  const pressedSegment = () => page.$eval('.server-view[data-view="health"] .group-server-segmented button[aria-pressed="true"]', (e) => e.textContent.trim());
+  const headerDetail = () => page.$eval('.server-view[data-view="health"] .view-server-name', (e) => e.textContent.trim());
+  await page.waitForFunction(() => document.querySelector('.server-view[data-view="health"] .group-server-segmented button[aria-pressed="true"]')?.textContent.includes("cluster-ic-2"));
+  assert.equal(await pressedSegment(), "cluster-ic-2", "the pressed segment names its server");
+  assert.equal(await headerDetail(), "10.0.0.12:3306 · PRIMARY", "the view header shows address and role");
   // Three members at 1440 px: segmented buttons, the primary pressed.
   await page.waitForSelector('.server-view[data-view="health"] .group-server-segmented', { visible: true });
   assert.deepEqual(
@@ -580,8 +584,9 @@ try {
   // --- Switching the picker: an explicit login to that member; automatic
   // refresh (While visible, the default) only ever logs in to the shown member.
   await page.click('.server-view[data-view="health"] .group-server-segmented button[data-value="p-ic-1"]');
-  await page.waitForFunction(() => document.querySelector('.server-view[data-view="health"] .view-server-name')?.textContent.includes("cluster-ic-1"));
-  assert.equal(await headerName(), "cluster-ic-1 · 10.0.0.11:3306 · SECONDARY", "the header follows the chosen member");
+  await page.waitForFunction(() => document.querySelector('.server-view[data-view="health"] .group-server-segmented button[aria-pressed="true"]')?.textContent.includes("cluster-ic-1"));
+  assert.equal(await pressedSegment(), "cluster-ic-1", "the pressed segment follows the chosen member");
+  assert.equal(await headerDetail(), "10.0.0.11:3306 · SECONDARY", "the header detail follows the chosen member");
   await openConnectionPicker(page);
   assert.match(await page.$eval(".picker-panel .picker-note", (e) => e.textContent), /Account and privileges shown for cluster-ic-1\./,
     "the picker names the member whose grants it shows, rather than the window's active member");
@@ -607,7 +612,7 @@ try {
   // Back to the primary for the removed-member checks below.
   await h.view("health");
   await page.click('.server-view[data-view="health"] .group-server-segmented button[data-value="p-ic-2"]');
-  await page.waitForFunction(() => document.querySelector('.server-view[data-view="health"] .view-server-name')?.textContent.includes("cluster-ic-2"));
+  await page.waitForFunction(() => document.querySelector('.server-view[data-view="health"] .group-server-segmented button[aria-pressed="true"]')?.textContent.includes("cluster-ic-2"));
 
   // --- Query editor tabs bind the Server: control's member. ----------------
   await page.click('.main-nav button[data-place="query"]');
@@ -689,8 +694,9 @@ try {
   // so; its tabs say "not in this group any more" and refuse to run until the
   // user picks a member.
   await h.server();
-  await page.waitForFunction(() => document.querySelector('.server-view[data-view="health"] .view-server-name')?.textContent.includes("cluster-ic-1"));
-  assert.equal(await headerName(), "cluster-ic-1 · 10.0.0.11:3306 · SECONDARY", "views on the removed member moved to the primary");
+  await page.waitForFunction(() => document.querySelector('.server-view[data-view="health"] .group-server-segmented button[aria-pressed="true"]')?.textContent.includes("cluster-ic-1"));
+  assert.equal(await pressedSegment(), "cluster-ic-1", "views on the removed member moved to the primary");
+  assert.equal(await headerDetail(), "10.0.0.11:3306 · SECONDARY", "the moved member shows its address and role");
   assert.match(
     await page.$eval('.server-view[data-view="health"] .group-server-note', (e) => e.textContent),
     /cluster-ic-2 is not in this topology any more; its views moved to cluster-ic-1\./,

@@ -641,6 +641,7 @@ try {
     {},
     view,
   );
+  await page.click(`${view} [data-action=other-connection-show]`);
   const staleTopoText = await h.text(topoSel);
   assert.doesNotMatch(staleTopoText, /This connection/, "a stale report claims no This connection");
   assert.doesNotMatch(staleTopoText, /mysql\.test:3306/, "a stale report never borrows the connection in use's address");
@@ -1806,6 +1807,7 @@ try {
     {},
     view,
   );
+  await page.click(`${view} [data-action=other-connection-show]`);
   await selectRow("cache:c_recent_shallow");
   assert.equal(await page.$eval(".view-inspector .review-actions button", (b) => b.getAttribute("aria-disabled")), "true");
   assert.match(await page.$eval(".view-inspector .review-actions", (e) => e.textContent), /read on Readyset lab/);

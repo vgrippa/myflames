@@ -533,7 +533,11 @@ async function openClusterTab() {
   await page.waitForSelector(view, { visible: true });
 }
 async function backToList() {
-  const back = await page.$(".view-inspector.is-detail .detail-back");
+  const backs = await page.$$(".view-inspector.is-detail .detail-back");
+  let back;
+  for (const button of backs) {
+    if (await button.evaluate(e => e.getClientRects().length > 0)) { back = button; break; }
+  }
   if (back) { await back.click(); await page.waitForFunction(() => !document.querySelector(".view-inspector.is-detail")); }
 }
 
@@ -1266,18 +1270,33 @@ try {
   const csShot = (file) => page.screenshot({ path: path.join(csShots, file), fullPage: false });
   const csCards = () => page.$$eval(`${view} .clusterset-map .clusterset-cluster`, (els) => els.map((e) => ({
     name: e.dataset.cluster, local: e.classList.contains("is-local"), text: (e.innerText || e.textContent).replace(/\s+/g, " ") })));
+  // Zooming out may retain the source map from another connection. Reveal
+  // that report explicitly; the current zoom controls need no reveal.
+  const revealRetainedReport = async () => {
+    if (!await page.$(`${view}[data-other-hidden=true]`)) return;
+    await page.waitForSelector(`${view} .other-connection-empty`, { visible: true });
+    assert.equal(await page.$$eval(`${view} .clusterset-map`,
+      (els) => els.filter((e) => e.getClientRects().length).length), 0,
+    "the retained ClusterSet report stays hidden until revealed");
+    await page.click(`${view} [data-action=other-connection-show]`);
+    await page.waitForSelector(`${view}[data-other-hidden=true]`, { hidden: true });
+  };
   const openCluster = async (name, how) => {
     const sel = `${view} .clusterset-cluster[data-cluster="${name}"]`;
     if (how === "button") await page.click(`${sel} .clusterset-open`);
     else if (how === "double") await page.evaluate((s) => document.querySelector(s)
       .dispatchEvent(new MouseEvent("dblclick", { bubbles: true })), sel);
     else { await page.focus(sel); await page.keyboard.press("Enter"); }
+    await page.waitForSelector(`${view} .clusterset-breadcrumb`);
+    await pause(250);
     await page.waitForSelector(`${view} .clusterset-breadcrumb`, { visible: true });
     await pause(250);
   };
   const zoomOut = async (how) => {
     if (how === "button") await page.click(`${view} .clusterset-zoom-out`);
     else { await page.keyboard.down(MOD); await page.keyboard.press("ArrowUp"); await page.keyboard.up(MOD); await pause(100); }
+    await pause(250);
+    await revealRetainedReport();
     await page.waitForSelector(`${view} .clusterset-map`, { visible: true });
     await pause(250);
   };
@@ -1551,6 +1570,8 @@ try {
   const finishFirstZoom = holdZoomRead(routedDr);
   await openCluster("drcluster", "button");
   assert.deepEqual(await page.evaluate(() => window.__zooms), [], "no myflames:cluster-zoom event: the zoom uses the member routing");
+  await page.waitForSelector(`${view}.is-other-hidden .clusterset-pending`, { visible: true });
+  await page.waitForSelector(`${view}.is-other-hidden .clusterset-zoom-out`, { visible: true });
   assert.match(await h.text(`${view} .clusterset-pending`), /Reading drcluster through DR member/);
   assert.equal(await page.$(`${view} .summary-line`), null, "a pending route shows no old cluster summary");
   assert.equal(await page.$(`${view} .cluster-actions`), null, "a pending route shows no old cluster actions");
@@ -1622,6 +1643,9 @@ try {
   await openCluster("drcluster", "button");
   await page.waitForFunction((sel) => document.querySelector(`${sel} .clusterset-pending`)?.textContent.includes("was not read"), {}, view);
   assert.match(await h.text(`${view} .clusterset-crumb`), /› drcluster/);
+  await page.waitForSelector(`${view} .clusterset-pending`, { visible: true });
+  await page.waitForSelector(`${view} .clusterset-zoom-out`, { visible: true });
+  await page.waitForSelector(`${view} .view-status-error`, { visible: true });
   assert.equal(await page.$(`${view} .cluster-topology`), null, "an unreadable route never wipes the map with an unrelated report");
   await zoomOut("button");
   assert.equal((await csCards()).length, 2);
@@ -2463,8 +2487,17 @@ try {
   const donor = await page.$$eval(`${view} .cluster-card.is-local`, (els) => els.map((e) => ({ state: e.querySelector(".cluster-mark").textContent,
     watch: e.classList.contains("tone-watch"), flow: e.querySelector(".cluster-flow").textContent })));
   assert.deepEqual(donor, [{ state: "Donor/Desynced", watch: true, flow: "Receive queue 0 · send 0 · flow control paused 0%" }]);
+  // Selecting the node above opened the inspector, which hides the report pane.
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".cluster-view .view-main")?.hidden);
   // The finding names the measured cause.
-  await page.click(`${view} .cluster-findings li .cluster-finding-toggle`);
+  const findingToggles = await page.$$(`${view} .cluster-findings li .cluster-finding-toggle`);
+  let visibleFinding;
+  for (const button of findingToggles) {
+    if (await button.evaluate(e => e.getClientRects().length > 0)) { visibleFinding = button; break; }
+  }
+  assert.ok(visibleFinding, "the current report has a visible finding toggle");
+  await visibleFinding.click();
   assert.match(await h.text(`${view} .cluster-findings li .cluster-finding-text`), /^wsrep_desync is ON/);
   await refreshTo(R["galera-11.8-two-of-three"]);
   assert.match(await h.text(`${view} .cluster-bus-label`), /Primary component · 2 of 3 nodes/);
@@ -2589,6 +2622,10 @@ try {
   const nodeA = await connectionOption(page, "Node A");
   await chooseConnection(page, nodeA);
   await page.waitForFunction((sel) => [...document.querySelectorAll(sel)].some((e) => e.offsetParent && e.hasAttribute("data-other-connection")), {}, view);
+  await page.waitForSelector(`${view} .other-connection-empty`, { visible: true });
+  assert.equal(await page.$eval(view, (e) => e.dataset.otherHidden), "true", "the retained report starts hidden");
+  await page.click(`${view} [data-action="other-connection-show"]`);
+  await page.waitForSelector(`${view} .other-connection`, { visible: true });
   assert.match(await h.text(`${view} .other-connection`), /From .*refresh to load this server/);
   // Another connection's report never marks a member "This connection".
   const stale = await page.evaluate((sel) => ({

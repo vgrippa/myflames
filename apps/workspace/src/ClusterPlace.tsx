@@ -647,7 +647,7 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
   const zoomMismatch = zoomPending && !waitingForConnection && !reads.loading && incomingBound?.key === reads.key
     && incomingBound !== navigationHere?.source ? `The saved connection did not report ${zoom?.name}. Refresh to try again.` : "";
   const pendingStatus = zoom && (
-    <p className="clusterset-pending" role="status">
+    <p className="clusterset-pending" role="status" data-current-connection>
       {current || reads.error || zoomMismatch ? `${zoom.name} was not read. Refresh to try again.`
         : `Reading ${zoom.name} through ${zoomCluster?.route?.profile_name || "the saved connection"}…`}
     </p>
@@ -1207,6 +1207,14 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
         {actions.sheet}
       </>}>
       {frame?.lead}
+      {/* Saved topology controls belong to the connection in use. Never pass
+          the retained report's suggestions or read outcomes into this bar. */}
+      {other && (connection.profile_id || !frame?.lead) && (
+        <div data-current-connection>
+          <ConnectionGroupBar key={reads.key} connection={connection} profiles={profiles}
+            disabled={disabled} onReload={() => load(true)} />
+        </div>
+      )}
       {frame?.tabs && sections && <div className="cluster-framed-sections">{sections}</div>}
       {report ? <>
         {failedOver && (
@@ -1234,7 +1242,7 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
           </>
         ) : report.kind === "none" ? (
           <>
-            {report.connection_group && (
+            {!other && report.connection_group && (
               <ConnectionGroupBar
                 group={report.connection_group}
                 connection={connection}
@@ -1268,7 +1276,7 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
         ) : <>
           {/* Zoomed into a ClusterSet cluster: the way back to the set map. */}
           {cs && zoom && (
-            <div className="clusterset-breadcrumb">
+            <div className="clusterset-breadcrumb" data-current-connection>
               <span className="clusterset-crumb">ClusterSet {cs.name || "(unnamed)"} › {zoom.name}</span>
               <button type="button" className="text-button clusterset-zoom-out" onClick={zoomOut}
                 title={`Back to the ClusterSet map (${shortcut("↑")})`}>
@@ -1284,13 +1292,13 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
           {shownTab === "topology" ? (
             cs && !zoom ? (
               <div className="clusterset-zoom" key="set-map">
-                <ConnectionGroupBar
+                {!other && <ConnectionGroupBar
                   group={report.connection_group}
                   connection={connection}
                   profiles={profiles}
                   disabled={disabled || stale}
                   onReload={() => load(true)}
-                />
+                />}
                 {setDisplay.length > 0 && (
                   <section className="cluster-actions" aria-label="ClusterSet changes">
                     <span className="cluster-row-label">Changes · the ClusterSet</span>
@@ -1309,17 +1317,17 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
                 <ClusterSetMap cs={cs} onOpen={openCluster} current={!stale} />
               </div>
             ) : cs && zoom ? (
-              <div className="clusterset-zoom" key={`zoom-${zoom.name}`}>
+              <div className="clusterset-zoom" key={`zoom-${zoom.name}`} data-current-connection={zoomPending || undefined}>
                 {zoomPending ? pendingStatus : metadataView || (
                   <>
-                    <ConnectionGroupBar
+                    {!other && <ConnectionGroupBar
                       group={report.connection_group}
                       connection={connection}
                       profiles={profiles}
                       disabled={disabled || stale}
                       onReload={() => load(true)}
-                    />
-                    <ClusterTopology report={report} selection={selection} marker={marker}
+                    />}
+                    <ClusterTopology report={report} selection={selection} marker={marker} onClusterActions={openClusterActions}
                       profiles={!stale ? profiles : undefined} onSwitchConnection={!stale ? onSwitchConnection : undefined}
                       onOpenReadyset={!stale ? onOpenReadyset : undefined} onOpenProxySql={!stale ? onOpenProxySql : undefined}
                       groupName={!stale ? connection.group_name : undefined} />
@@ -1328,14 +1336,14 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
               </div>
             ) : (
               <>
-                <ConnectionGroupBar
+                {!other && <ConnectionGroupBar
                   group={report.connection_group}
                   connection={connection}
                   profiles={profiles}
                   disabled={disabled || stale}
                   onReload={() => load(true)}
-                />
-                <ClusterTopology report={report} selection={selection} marker={marker}
+                />}
+                <ClusterTopology report={report} selection={selection} marker={marker} onClusterActions={openClusterActions}
                   profiles={!stale ? profiles : undefined} onSwitchConnection={!stale ? onSwitchConnection : undefined}
                   onOpenReadyset={!stale ? onOpenReadyset : undefined} onOpenProxySql={!stale ? onOpenProxySql : undefined}
                   groupName={!stale ? connection.group_name : undefined} peers={peersByMember} />

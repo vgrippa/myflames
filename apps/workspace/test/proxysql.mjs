@@ -505,8 +505,8 @@ try {
   assert.ok(declined.slice(declinedAtPolicy).some((d) => d.reason === "policy_changed" || d.reason === undefined),
     `the stopped review is recorded: ${JSON.stringify(declined.slice(declinedAtPolicy))}`);
   // Either the sheet's own check refused it, or the app saw the new policy
-  // first and greyed the report (another connection key).
-  assert.match(await page.$eval(view, (e) => e.textContent), /Nothing was sent|refresh to load this server/);
+  // first and hid the report (another connection key).
+  assert.match(await page.$eval(view, (e) => e.textContent), /Nothing was sent|Not read on .* yet|refresh to load this server/);
   await api("/api/profiles/save", { id: lab.id, value: { ...lab, type: "development" } });
   await page.reload({ waitUntil: "networkidle0" });
   await page.click(nav);
@@ -832,6 +832,7 @@ try {
   await refreshTo(R.lab);
   await chooseConnection(page, await connectionOption(page, "Plain MySQL"));
   await page.waitForFunction((sel) => [...document.querySelectorAll(sel)].some((e) => e.offsetParent && e.hasAttribute("data-other-connection")), {}, view);
+  await page.click(`${view} [data-action=other-connection-show]`);
   await selectRow("rt|32|mf-ic-2|3306");
   assert.equal(await page.$eval(".view-inspector .review-actions button", (b) => b.getAttribute("aria-disabled")), "true");
   assert.match(await page.$eval(".view-inspector .review-actions", (e) => e.textContent), /read on ProxySQL lab/);

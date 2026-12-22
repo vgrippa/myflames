@@ -891,8 +891,16 @@ try {
 
   // The Full analysis from the other connection: greyed, server actions off, export still offered.
   await h.fullAnalysis();
+  const revealOther = async () => {
+    const show = await page.$(`${view} [data-action=other-connection-show]`);
+    if (show) await show.click();
+  };
+  assert.match(await text(`${view} .other-connection-empty`), /Not read on .* yet/, "the old report is replaced by an empty state");
+  assert.equal(await page.$$eval(`${view} .report-first li`, (els) => els.some((e) => e.offsetParent !== null)), false, "the report of the other connection is not shown");
+  await revealOther();
   assert.match(await text(`${view} .other-connection`), /From Local MySQL \(127\.0\.0\.1:3306\)\. Run full analysis to load this server\./);
   await page.click("#tuning-tab-scorecard");
+  await revealOther();
   await page.waitForSelector("#tuning-panel-scorecard .tuning-score");
   // The scorecard has no Refresh: its note names the toolbar read that loads
   // this server (Run full analysis), without a third duplicate button, and its
@@ -906,6 +914,7 @@ try {
   await page.waitForFunction((v) => [...document.querySelectorAll(`${v} .other-connection`)].some((b) => b.offsetParent && /Run full analysis to load this server/.test(b.textContent || "")), {}, view);
   await page.click(`${view} .detail-back`);
   await h.fullAnalysis();
+  await revealOther();
   await h.select(`${view} .report-first li`);
   await inspectorTitle("Joins without an index");
   assert.equal(await page.$eval('.view-inspector [aria-label="Explain statement 1 with joins without an index"]', (e) => e.disabled), true);

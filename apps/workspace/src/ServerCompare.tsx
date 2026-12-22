@@ -366,7 +366,7 @@ function ServerCompare({ kind, connection, disabled, controls, onBack, snapshots
     info={<p>{kind === "parameters"
       ? "Compare the global parameters of two servers, or of a server and a parameter snapshot saved on this computer. The source is the side to match; the target is the other side."
       : "Compare the users and roles of two servers: their grants, roles, default roles and account settings. Passwords are never read or shown."} Compare only reads; nothing is sent to a server to change it.</p>}>
-    <div className="server-compare-content">
+    <div className="server-compare-content" data-current-connection>
       <ComparisonSetup className="server-compare-bar" runClassName="server-compare-run" hasResult={!!report}
         expanded={setupOpen} onExpanded={setSetupOpen}
         source={result && report ? result.sides[0] : optionLabel(source)}

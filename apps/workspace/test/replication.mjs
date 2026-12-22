@@ -563,7 +563,8 @@ try {
   const archiveSwitchOpt = await connectionOption(page, "Archive");
   await chooseConnection(page, archiveSwitchOpt);
   await page.waitForFunction(() => /archive\.test/.test(document.querySelector(".window-toolbar .picker-target")?.textContent || ""));
-  await page.waitForSelector(`${view} .ops-note`, { visible: true });
+  await page.waitForSelector(`${view}[data-other-connection=true]`);
+  await page.waitForSelector(`${view}.is-other-hidden .ops-note`, { visible: true });
   const unsavedNote = (await text(`${view} .ops-note`)).trim();
   assert.match(unsavedNote, /which is not in a topology\. Switch back to .* to check or stop it\./,
     "unsaved out-of-scope loop shows 'not in a topology' note");
@@ -605,6 +606,7 @@ try {
   await h.refresh();
   await channelsTab();
   await waitRow("");
+  await page.focus(`${view} .ops-loop[data-loop=running] button`);
   await api("/api/profiles/save", {
     id: replica.id,
     value: { name: "Replica", host: "replica.test", port: 3306, user: "dba", database: "", ssl_mode: "PREFERRED", ssl_ca: "", type: "production" },
@@ -613,7 +615,9 @@ try {
   await page.waitForSelector('.window-statusbar [data-status="safety"].is-production');
   // The report is from the earlier key: greyed until refreshed; the loop is read again and stays stoppable.
   await page.waitForFunction((v) => [...document.querySelectorAll(v)].some((e) => e.offsetParent && e.hasAttribute("data-other-connection")), {}, view);
-  await page.waitForSelector(`${view} .ops-loop[data-loop=running] button`);
+  await page.waitForSelector(`${view}.is-other-hidden .ops-loop[data-loop=running] button`, { visible: true });
+  assert.equal(await page.evaluate(() => !!document.activeElement?.closest(".ops-loop")), true,
+    "hiding the old report preserves focus on the live loop control");
   const stops = calls(STOP).length;
   await page.$$eval(`${view} .ops-loop button`, (bs) => bs.find((b) => b.offsetParent && b.textContent === "Stop").click());
   await settle(STOP, stops + 1);
@@ -629,6 +633,8 @@ try {
   await chooseConnection(page, archiveOption);
   await page.waitForFunction((v) => [...document.querySelectorAll(v)].some((e) => e.offsetParent && e.hasAttribute("data-other-connection")), {}, view);
   assert.equal(await page.$(`${view} .ops-loop`), null, "the Replica loops are not shown for Archive");
+  assert.match(await text(`${view} .other-connection-empty`), /Not read on .* yet/);
+  await page.click(`${view} [data-action=other-connection-show]`);
   assert.match(await text(`${view} .other-connection`), /From .*refresh to load this server/);
   await h.select(row(""));
   assert.equal(await actionDisabled("Skip this transaction"), true);

@@ -13,9 +13,10 @@
 // inspector; arrow keys move between cards. An InnoDB ClusterSet has its own
 // zoomable level (ClusterSetMap); this map draws the one cluster the report
 // belongs to.
-import { type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import type { Profile } from "./api";
-import { moveRowFocus, type Selection, type Tone } from "./kit";
+import { ContextMenu, moveRowFocus, type TableContextAction, type Selection, type Tone } from "./kit";
+import { copyToClipboardResult } from "./clipboard";
 import { engineName } from "./OpsShared";
 import {
   flowPercent, isGalera, isReadReplica, kindLabel, memberDetached, memberNoun, peerReadOnNode, stateWord,
@@ -83,6 +84,33 @@ export function matchingProfile(m: ClusterMember, profiles?: Profile[], groupNam
   const port = m.port || 3306;
   const candidates = groupName ? profiles.filter((p) => (p.group || "").trim() === groupName) : profiles;
   return candidates.find((p) => p.host.trim().toLowerCase() === host && p.port === port);
+}
+
+/** Menus and tables share the same topology-scoped navigation gate. */
+export function clusterMemberMenu(m: ClusterMember, profiles: Profile[] | undefined, groupName: string | undefined,
+  current: boolean, onSwitchConnection?: (id: string) => void, onClusterActions?: () => void,
+  copy: (text: string) => unknown = copyToClipboardResult): TableContextAction[] {
+  const match = current && groupName ? matchingProfile(m, profiles, groupName) : undefined;
+  const reason = !current ? "Refresh the connection in use first." : m.local ? "This connection is already in use."
+    : !groupName ? "This connection is not in a topology." : !match ? "No saved connection matches in this topology." : !onSwitchConnection ? "Connection switching is unavailable." : "";
+  return [
+    { label: "Use saved connection", disabled: !!reason, hint: reason || undefined,
+      onClick: () => { if (!reason && match) onSwitchConnection?.(match.id); } },
+    { label: "Cluster actions…", disabled: !current || !onClusterActions,
+      hint: !current ? "Refresh the connection in use first." : !onClusterActions ? "Cluster actions require a topology." : undefined,
+      onClick: () => { if (current) onClusterActions?.(); } },
+    { divider: true },
+    { label: "Copy address", onClick: () => { void copy(memberAddress(m)); } },
+    { label: "Copy UUID", disabled: !m.uuid, hint: !m.uuid ? "UUID not reported." : undefined, onClick: () => { if (m.uuid) void copy(m.uuid); } },
+  ];
+}
+
+export function clusterRouterMenu(r: ClusterRouter, copy: (text: string) => unknown = copyToClipboardResult): TableContextAction[] {
+  return [
+    { label: "Copy address", disabled: !r.address, hint: !r.address ? "Address not reported." : undefined, onClick: () => { if (r.address) void copy(r.address); } },
+    { label: "Copy ports", disabled: !Object.keys(r.ports).length, hint: !Object.keys(r.ports).length ? "Ports not reported." : undefined,
+      onClick: () => { void copy(Object.entries(r.ports).map(([key, value]) => `${key}: ${value}`).join("\n")); } },
+  ];
 }
 
 /** On a Group connection, an action's reason names the saved login to use.
@@ -297,8 +325,8 @@ function MemberCard({ report, m, selection, marker, hasUse = false, peers }: {
   );
 }
 
-export function ClusterTopology({ report, selection, marker = { word: "This connection" }, profiles, onSwitchConnection, onOpenReadyset, onOpenProxySql, groupName, peers }: {
-  report: ClusterReport; selection?: Selection; marker?: LocalMarker;
+export function ClusterTopology({ report, selection, marker = { word: "This connection" }, profiles, onSwitchConnection, onOpenReadyset, onOpenProxySql, groupName, peers, onClusterActions }: {
+  report: ClusterReport; selection?: Selection; marker?: LocalMarker; onClusterActions?: () => void;
   profiles?: Profile[]; onSwitchConnection?: (id: string) => void;
   onOpenReadyset?: () => void; onOpenProxySql?: () => void;
   /** A Group connection: a card's Use suggestion names only the group's members. */
@@ -307,6 +335,14 @@ export function ClusterTopology({ report, selection, marker = { word: "This conn
    * a read node shows its own state instead of "not read here". */
   peers?: Map<string, ClusterPeer>;
 }) {
+  const [menu, setMenu] = useState<{ key: string; x: number; y: number; opener: HTMLElement } | null>(null);
+  const openMenu = (event: React.MouseEvent<HTMLElement> | React.KeyboardEvent<HTMLElement>) => {
+    const card = (event.target as HTMLElement).closest<HTMLElement>(".cluster-card[data-row-key]");
+    if (!card) return;
+    event.preventDefault(); event.stopPropagation();
+    const rect = card.getBoundingClientRect();
+    setMenu({ key: card.dataset.rowKey!, opener: card, x: "clientX" in event ? event.clientX : rect.left, y: "clientY" in event ? event.clientY : rect.bottom });
+  };
   const line = groupLine(report);
   const routers = report.kind === "innodb_cluster" ? report.routers : [];
   const group = report.members.filter((m) => !isReadReplica(m));
@@ -314,8 +350,18 @@ export function ClusterTopology({ report, selection, marker = { word: "This conn
   const missing = isGalera(report) ? report.galera?.missing || [] : [];
   const noun = memberNoun(report);
   const current = marker.word === "This connection";
+  const menuMember = menu && report.members.find((m) => m.key === menu.key);
+  const menuRouter = menu && routers.find((r, i) => routerKey(r, i) === menu.key);
+  const menuActions = menuMember ? clusterMemberMenu(menuMember, profiles, groupName, current, onSwitchConnection, onClusterActions)
+    : menuRouter ? clusterRouterMenu(menuRouter) : [];
+
   return (
-    <figure data-motion={current ? "on" : "off"} className="cluster-topology" aria-label={`${kindLabel(report)} topology`}>
+    <figure onContextMenu={openMenu} onKeyDown={(event) => {
+      if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) openMenu(event);
+    }} data-motion={current ? "on" : "off"} className="cluster-topology" aria-label={`${kindLabel(report)} topology`}>
+      {menu && menuActions.length > 0 && <ContextMenu {...menu} label="Cluster item actions" actions={menuActions}
+        header={<strong>{menuMember ? menuMember.name : menuRouter?.name || menuRouter?.address}</strong>} className="has-facts"
+        onClose={() => setMenu(null)} />}
       <UpstreamTopologyTiers
         tiers={report.topology_tiers}
         onSwitchConnection={current ? onSwitchConnection : undefined}
