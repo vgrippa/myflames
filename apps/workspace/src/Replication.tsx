@@ -242,7 +242,7 @@ export function ReplicationView({ connection, disabled, selection, report: bound
   const [busy, setBusy] = useState(false);
   const [checking, setChecking] = useState<Confirmation["kind"] | null>(null);
   const checkingRef = useRef(false);
-  const reviewOpener = useRef<HTMLButtonElement | null>(null);
+  const reviewOpener = useRef<HTMLElement | null>(null);
   const inspectorState = useInspector();
   const [left, setLeft] = useState(false);
   const since = useSince(busy);
@@ -361,8 +361,8 @@ export function ReplicationView({ connection, disabled, selection, report: bound
       void load();
     }
   }, [reads.key, report, bound?.key, reads.loading, disabled, onScreen]);
-  async function open(kind: Confirmation["kind"], channel: ReplicationChannel, opener: HTMLButtonElement) {
-    if (disabled || other || sending.current || checkingRef.current || loops.some((l) => l.channel === channel.name && loopActive(l)) || policy?.blocked || connection.read_only || loopFailure === key || loopChecked !== key || actionBlock(kind, channel.skip_plan)) return;
+  async function open(kind: Confirmation["kind"], channel: ReplicationChannel, opener: HTMLElement) {
+    if (channel.kind === "group_replication" || disabled || other || sending.current || checkingRef.current || loops.some((l) => l.channel === channel.name && loopActive(l)) || policy?.blocked || connection.read_only || loopFailure === key || loopChecked !== key || actionBlock(kind, channel.skip_plan)) return;
     checkingRef.current = true;
     reviewOpener.current = opener;
     setChecking(kind);
@@ -493,13 +493,19 @@ export function ReplicationView({ connection, disabled, selection, report: bound
   const blocked = policy?.blocked || (connection.read_only ? "Read-only: myflames refuses every change on this connection." : "");
   const loopGate = loopFailure === key ? "Skip loop status could not be read. Use Retry status." : loopChecked !== key ? "Reading skip loop status…" : "";
   const channelBusy = !!chosen && loops.some((l) => l.channel === chosen.name && loopActive(l));
-  const unavailable = chosen?.kind === "group_replication" ? "Group Replication channels are not judged and cannot be skipped here." : chosen?.skip_plan?.message || (chosen?.sql.error.errno ? "No safe skip plan for this failure." : "Nothing to skip: the applier reports no error.");
+  const unavailableFor = (channel: ReplicationChannel) => channel.kind === "group_replication" ? "Group Replication channels are not judged and cannot be skipped here." : channel.skip_plan?.message || (channel.sql.error.errno ? "No safe skip plan for this failure." : "Nothing to skip: the applier reports no error.");
+  const word = engine === "mariadb" ? "connection" : "channel";
+  const skipReason = (kind: Confirmation["kind"], channel: ReplicationChannel) =>
+    (other ? "Refresh to use the connection in use." : "") ||
+    (disabled ? "Replication is unavailable." : "") ||
+    (channel.kind === "group_replication" ? unavailableFor(channel) : "") ||
+    blocked || loopGate || actionBlock(kind, channel.skip_plan) ||
+    (checking ? "Checking the failed transaction…" : "") ||
+    (busy ? "A replication action is in progress." : "") ||
+    (loops.some((l) => l.channel === channel.name && loopActive(l)) ? `A skip loop is running for this ${word}.` : "") ||
+    (channel.kind === "group_replication" || !channel.skip_plan?.available ? unavailableFor(channel) : "");
+  const unavailable = chosen ? unavailableFor(chosen) : "";
   const chosenGate = skipGate(chosen?.skip_plan);
-  const recoveryPrivileges: MissingPrivileges = {
-    ...missingPrivileges,
-    replication_skip: actionBlock("one", chosen?.skip_plan),
-    replication_skip_loop: actionBlock("loop", chosen?.skip_plan),
-  };
 
   const channelFailure = chosen?.failure ?? null;
   const hasError = !!chosen && (!!channelFailure || !!chosen.sql.error.errno || !!chosen.io.error.errno);
@@ -517,17 +523,15 @@ export function ReplicationView({ connection, disabled, selection, report: bound
     actions: recoverable ? <>
       <VisiblePrivilegeGate action={chosen.skip_plan?.method === "empty_gtid_transaction" ? "skip_gtid" : "skip_counter"} gate={chosenGate}
         className={checking ? "replication-checking" : undefined}
-        blocked={blocked || loopGate || recoveryPrivileges.replication_skip || (checking ? "Checking the failed transaction…" : "")}
+        blocked={skipReason("one", chosen)}
         aria-busy={checking === "one" || undefined}
-        disabled={disabled || !!other || busy || channelBusy || !chosen.skip_plan?.available}
         onClick={(e) => { void open("one", chosen, e.currentTarget); }}><span className="action-button-label" data-reserve={checking === "one" ? "Skip this transaction…" : "Checking…"}>
           <span>{checking === "one" ? <><span className="spinner" aria-hidden="true" />Checking…</> : "Skip this transaction…"}</span>
         </span></VisiblePrivilegeGate>
       <VisiblePrivilegeGate action={chosen.skip_plan?.method === "empty_gtid_transaction" ? "skip_gtid" : "skip_counter"} gate={chosenGate}
         className={checking ? "replication-checking" : undefined}
-        blocked={blocked || loopGate || recoveryPrivileges.replication_skip_loop || (checking ? "Checking the failed transaction…" : "")}
+        blocked={skipReason("loop", chosen)}
         aria-busy={checking === "loop" || undefined}
-        disabled={disabled || !!other || busy || channelBusy || !chosen.skip_plan?.available}
         onClick={(e) => { void open("loop", chosen, e.currentTarget); }}><span className="action-button-label" data-reserve={checking === "loop" ? "Skip until stopped…" : "Checking…"}>
           <span>{checking === "loop" ? <><span className="spinner" aria-hidden="true" />Checking…</> : "Skip until stopped…"}</span>
         </span></VisiblePrivilegeGate>
@@ -652,8 +656,7 @@ export function ReplicationView({ connection, disabled, selection, report: bound
     { key: "actions", label: "Action", render: (r) => r.skip_plan?.available ? (
         <span onClick={(e) => e.stopPropagation()}>
           <VisiblePrivilegeGate action={r.skip_plan.method === "empty_gtid_transaction" ? "skip_gtid" : "skip_counter"} gate={skipGate(r.skip_plan)}
-            blocked={blocked || loopGate || actionBlock("one", r.skip_plan)}
-            disabled={disabled || !!other || busy || loops.some((l) => l.channel === r.name && loopActive(l))}
+            blocked={skipReason("one", r)}
             onClick={(e) => { void open("one", r, e.currentTarget); }}>Skip…</VisiblePrivilegeGate>
         </span>
       ) : "—"
@@ -670,7 +673,6 @@ export function ReplicationView({ connection, disabled, selection, report: bound
   const c = confirmation;
   const errorCodes = c ? [...new Set([...COMMON_ERRORS.map(([code]) => code), c.plan.error.errno])] : [];
   const validLoop = !!c && c.options.codes.length > 0 && Number.isInteger(c.options.max_skips) && c.options.max_skips >= 1 && c.options.max_skips <= 1000 && Number.isInteger(c.options.max_minutes) && c.options.max_minutes >= 1 && c.options.max_minutes <= 1440;
-  const word = engine === "mariadb" ? "connection" : "channel";
   const judged = report ? report.channels.filter((r) => r.judged) : [];
   // Loops are read for the connection in use (by endpoint), apart from the report.
   const loopsShown = loops;
@@ -831,7 +833,31 @@ export function ReplicationView({ connection, disabled, selection, report: bound
             onOpenProxySql={!other ? onOpenProxySql : undefined}
           />
         ) : (
-          <DataTable id="replication.channels" label={engine === "mariadb" ? "Replication connections" : "Replication channels"} columns={columns} rows={report.channels} rowKey={channelKey} selection={selection} />
+          <DataTable id="replication.channels" label={engine === "mariadb" ? "Replication connections" : "Replication channels"} columns={columns} rows={report.channels} rowKey={channelKey} selection={selection}
+            rowContextMenu={(r, { copy, close }) => {
+              const oneReason = skipReason("one", r);
+              const loopReason = skipReason("loop", r);
+              const error = r.failure ? `${r.failure.errno}: ${r.failure.reason || r.failure.message || ""}` :
+                r.sql.error.errno ? `${r.sql.error.errno}: ${r.sql.error.message || ""}` :
+                r.io.error.errno ? `${r.io.error.errno}: ${r.io.error.message || ""}` : "";
+              const position = logPosition(r.position, ["exec_file", "Relay_Master_Log_File", "Relay_Source_Log_File"], ["exec_pos", "Exec_Master_Log_Pos", "Exec_Source_Log_Pos"]);
+              const hasPosition = !!r.failing_gtid || position !== "Unknown";
+              const openFromRow = (kind: Confirmation["kind"]) => {
+                const opener = viewRef.current?.closest(".server-view")?.querySelector<HTMLElement>(`tr[data-row-key="${CSS.escape(channelKey(r))}"]`);
+                close();
+                if (opener) void open(kind, r, opener);
+                else setFailure({ key, text: `The ${word} is no longer in the table. Select it again.` });
+              };
+              return [
+                { label: "Skip this transaction…", danger: true, disabled: !!oneReason, hint: oneReason || undefined, onClick: () => openFromRow("one") },
+                { label: "Skip until stopped…", danger: true, disabled: !!loopReason, hint: loopReason || undefined, onClick: () => openFromRow("loop") },
+                { divider: true },
+                { label: "Copy GTID or position", icon: "copy", disabled: !hasPosition, hint: hasPosition ? undefined : "No GTID or position reported.", onClick: () => { void copy(r.failing_gtid || position); close(); } },
+                { label: "Copy last error", icon: "copy", disabled: !error, hint: error ? undefined : `No error reported for this ${word}.`, onClick: () => { void copy(error); close(); } },
+                { label: `Copy ${word} name`, icon: "copy", onClick: () => { void copy(channelCell(r.name)); close(); } },
+              ];
+            }}
+            rowContextMenuHeader={(r) => <><span>{engine === "mariadb" ? "Connection" : "Channel"} <strong>{channelCell(r.name)}</strong></span><span>State <strong>I/O {r.io.running || "Unknown"} · SQL {r.sql.running || "Unknown"}</strong></span><span>Lag <strong>{lag(r.lag_s)}</strong></span></>} />
         )}
 
       </> : <EmptyState icon="replication" title="Read replication status" action={<ToolbarButton primary disabled={disabled || !!reads.loading} onClick={() => { void load(); }}>Load</ToolbarButton>}>Channels, thread states, the last error and lag signals of the connection in use. It only reads.</EmptyState>}

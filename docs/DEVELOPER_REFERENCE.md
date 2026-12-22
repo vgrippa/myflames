@@ -9666,6 +9666,7 @@ Backend `myflames/lifecycle.py` (contract and evidence: the server-lifecycle ski
 - MariaDB physical backups (`mariadb-backup`) are a host-operator task: Tools reports whether `mariadb-backup` is installed, and `clone` on MariaDB prints the `mariadb-backup` steps instead of running them. (3.7.0 removed the unwired `physical_backup_job` chain.)
 
 ### Replication: status, skip, skip-loop
+Channel rows open a context menu with Skip this transaction and Skip until stopped, which share the inspector's availability and reasons, fresh failure read and confirmation sheet. Group Replication channels cannot be skipped. The menu copies an available GTID or position, last error and the displayed channel or connection name, including `(default)`. Missing values are disabled with a reason; a row that disappears before opening a review reports that it must be selected again.
 
 `POST /api/live/replication` reads status and receiver coverage without issuing
 review tokens. Confirm first re-reads the displayed failure, then requests one
