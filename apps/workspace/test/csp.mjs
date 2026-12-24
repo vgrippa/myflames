@@ -11,6 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import puppeteer from "puppeteer";
+import { readyFrame } from "./chrome-helpers.mjs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const directory = await fs.mkdtemp(path.join(os.tmpdir(), "myflames-csp-"));
@@ -183,8 +184,7 @@ try {
   await page.waitForSelector(".lesson-frame");
   const frameSrc = await page.$eval(".lesson-frame", (el) => el.getAttribute("src") || "");
   assert.match(frameSrc, /^\/preview\/[A-Za-z0-9_-]{32,64}$/, "lesson iframe loads from /preview/<token>");
-  const lessonFrame = await (await page.$(".lesson-frame")).contentFrame();
-  await lessonFrame.waitForSelector("#btn-play");
+  const lessonFrame = await readyFrame(page, ".lesson-frame", "#btn-play");
   await lessonFrame.waitForFunction(() => typeof teachFocus !== "undefined");
   const lessonState = await lessonFrame.evaluate(() => {
     let parentReadable = false;

@@ -138,13 +138,10 @@ class RedactionRR5UnitTests(unittest.TestCase):
                 gc.collect()
                 tracemalloc.start()
                 try:
-                    t0 = time.perf_counter()
                     events = ebpf_output.read_events(inp, '0.26.0', hide=secrets)
-                    dt = time.perf_counter() - t0
                     peak = tracemalloc.get_traced_memory()[1]
                 finally:
                     tracemalloc.stop()
-                timings[mib] = dt
                 peaks[mib] = peak
                 self.assertTrue(events)
                 self.assertLess(
@@ -152,12 +149,25 @@ class RedactionRR5UnitTests(unittest.TestCase):
                     'peak memory too high for %d MiB (%s): %d bytes (%.2fx)'
                     % (mib, secret_label, peak, peak / float(len(inp))),
                 )
+
+                # Trace memory separately: tracing adds allocation-dependent overhead.
+                # The best of three untraced runs reduces shared-runner scheduling noise.
+                samples = []
+                for _ in range(3):
+                    gc.collect()
+                    t0 = time.perf_counter()
+                    events = ebpf_output.read_events(inp, '0.26.0', hide=secrets)
+                    samples.append(time.perf_counter() - t0)
+                    self.assertTrue(events)
+                timings[mib] = min(samples)
             self.assertLess(
                 timings[4], 3.0,
                 '4 MiB parse took %.3fs (%s)' % (timings[4], secret_label),
             )
+            # Linear parsing doubles the time (ratio 2.0, about 2.2 measured with allocation),
+            # a quadratic regression quadruples it (4.0); 3.0 separates them with room for shared-runner noise.
             self.assertLess(
-                timings[8], 2.5 * timings[4],
+                timings[8], 3.0 * timings[4],
                 '8 MiB parse scaled poorly (%s): 4 MiB=%.3fs, 8 MiB=%.3fs'
                 % (secret_label, timings[4], timings[8]),
             )

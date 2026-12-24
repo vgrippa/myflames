@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import puppeteer from 'puppeteer';
+import { readyFrame } from './chrome-helpers.mjs';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'myflames-exploration-'));
@@ -27,8 +28,7 @@ try {
     const html = await fs.readFile(path.join(directory, view + '.html'), 'utf8');
     await page.setContent('<script>window.selection=[];window.addEventListener("message",e=>window.selection.push(e.data))</script><iframe sandbox="allow-scripts" style="width:1200px;height:1500px"></iframe>');
     await page.$eval('iframe', (element, html) => element.srcdoc = html, html);
-    const frame = await (await page.$('iframe')).contentFrame();
-    await frame.waitForSelector('.metric-row[aria-pressed]');
+    const frame = await readyFrame(page, 'iframe', '.metric-row[aria-pressed]');
     const ids = await frame.$$eval('.metric-row', nodes => nodes.map(node => node.dataset.nodeId));
     assert.equal(ids.length, 8);
     await frame.click('.metric-row:last-child');
