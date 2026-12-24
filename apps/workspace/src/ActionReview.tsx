@@ -202,6 +202,9 @@ export function useReviewedActions({ connection, operation, send, onSent, onNext
   const [planning, setPlanning] = useState("");
   const [error, setError] = useState<{ key: string; text: string } | null>(null);
   const [result, setResult] = useState<ShownResult | null>(null);
+  // An unsent review can be refused after its place moved to another member.
+  // Name the old target separately from the new member's results and errors.
+  const [scopeRefusal, setScopeRefusal] = useState("");
   const sending = useRef(false);
   const pendingRef = useRef(pending);
   pendingRef.current = pending;
@@ -260,6 +263,7 @@ export function useReviewedActions({ connection, operation, send, onSent, onNext
     const live = captureScope();
     const gen = genRef.current;
     setError(null);
+    setScopeRefusal("");
     setPlanning(what);
     try {
       const plan = await planned(c);
@@ -283,6 +287,7 @@ export function useReviewedActions({ connection, operation, send, onSent, onNext
     if (!p || sending.current || runRef.current || p.key !== key) return;
     if (p.plan.typed_guard && typed !== p.plan.typed_guard) return;
     const live = captureScope();
+    const gen = genRef.current;
     sending.current = true;
     leftRef.current = false; setLeft(false);
     setResult(null);
@@ -300,6 +305,13 @@ export function useReviewedActions({ connection, operation, send, onSent, onNext
       const wasLeft = leftRef.current;
       setRun((r) => (r && r.id === id ? (live() && !wasLeft ? { ...r, result: value } : null) : r));
       if (live() && (keepResult || wasLeft)) setResult({ key: p.key, label: p.label, title: p.plan.title, value });
+    };
+    const refuseStaleScope = () => {
+      if (live() && gen === genRef.current) return false;
+      refuseLocally(p, "policy_changed");
+      setScopeRefusal(`Nothing was sent to ${p.label}: the connection or reviewed state changed before sending. Review the change again.`);
+      setRun((r) => r?.id === id ? null : r);
+      return true;
     };
     async function poll() {
       while (!stopped) {
@@ -330,9 +342,14 @@ export function useReviewedActions({ connection, operation, send, onSent, onNext
       try {
         checked = policy ? await policy.check(p.connection) : p.connection;
       } catch (e) {
+        if (refuseStaleScope()) return;
         refuseLocally(p, "policy_unknown");
         throw new Error(`The saved connections could not be read (${(e as Error).message}). Nothing was sent.`);
       }
+      // Policy refresh can wait while Close lets the user change members.
+      // Refuse before dispatch, including A → B → A, reset and unmount.
+      // Once dispatched, the request stays with its reviewed connection.
+      if (refuseStaleScope()) return;
       if (connectionKey(checked) !== p.key) {
         refuseLocally(p, "policy_changed");
         throw new Error("The connection or its write policy changed. Nothing was sent. Review the change again.");
@@ -373,6 +390,8 @@ export function useReviewedActions({ connection, operation, send, onSent, onNext
   const shown = run ? run.p : pending;
   const closeRun = () => setRun(null);
   const sheet: ReactNode = <>
+    {scopeRefusal && <ActionStatus className="reviewed-action-refusal" state={{ phase: "failed", message: scopeRefusal, startedAt: null }}
+      onDismiss={() => setScopeRefusal("")} />}
     {ask && <ValueSheet connection={connection} ask={ask} onCancel={() => setAsk(null)} onReview={(v) => { const go = ask.run; setAsk(null); go(v); }} />}
     {left && run && !run.result && <ActionStatus className="reviewed-action-status" state={{ phase: "pending",
       message: `Waiting for the reviewed change on ${run.p.label}. Its outcome is not known yet; nothing will be sent again.`, startedAt: run.startedAt }} />}
@@ -576,7 +595,7 @@ function ReviewSheet({ p, run, busy, typed, onTyped, confirmDisabled, blocked, o
       description={run ? undefined : plan.description}
       busy={busy} cancelButton confirmTone={plan.policy?.tone || "danger"} confirmDisabled={confirmDisabled}
       busyLabel="Sending…" progress="Waiting for the server to run the statements" onLeave={onLeave}
-      leaveText="Close keeps the request running. Its outcome appears in the view; nothing is sent again."
+      leaveText="Close keeps waiting for the outcome. Switching connections stops a change only if it has not been sent."
       confirmLabel={plan.confirm_label} onCancel={onCancel} onConfirm={onConfirm}
       doneLabel={r ? "Close" : undefined}
       secondary={r && onNext && r.next ? { label: r.next.label, onClick: onNext } : undefined}>
@@ -596,7 +615,7 @@ function ReviewSheet({ p, run, busy, typed, onTyped, confirmDisabled, blocked, o
         {applying && run.progress?.output && run.progress.output.length > 0 && (
           <LiveShellOutput chunks={run.progress.output} />
         )}
-        {applying && <p className="hint">Sent once, never again. If the reply takes longer, Close lets you follow the outcome in the view.</p>}
+        {applying && <p className="hint">Close lets you follow the outcome in the view. A change that has been sent is never sent again.</p>}
         {r?.effect && r.effect.length > 0 && <EffectTable rows={r.effect} />}
         {r?.verification && <VerificationSection verification={r.verification} />}
         {r && <ShellActionOutput result={r} />}

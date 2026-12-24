@@ -17,6 +17,8 @@
 //    with a Details button that keeps the inspector, a per-place member note,
 //    focus that follows the navigation, and a Back to Topology chip that
 //    keeps the map's selection and returns focus to the card.
+// 5. A confirmed shared action still waiting for its policy refresh is
+//    refused and revoked after Close and a switch to another topology member.
 import assert from "node:assert/strict";
 import path from "node:path";
 import { chooseConnection, connectionOption, layoutMatrix, openConnectionPicker } from "./chrome-helpers.mjs";
@@ -27,6 +29,9 @@ const clusterBase = await load("cluster-ic-8.4-healthy.json");
 const replicationBase = await load("replication-mysql-8.4-healthy.json");
 const replicationError = await load("replication-mysql-8.4-gtid-error.json");
 const proxysqlBase = await load("proxysql-lab.json");
+const proxysqlPlan = await load("proxysql-plan-offline-soft.json");
+const proxysqlResult = await load("proxysql-result-done.json");
+const proxysqlProgress = await load("proxysql-progress-checking.json");
 const readysetBase = await load("readyset-lab.json");
 const healthBase = await load("health-mysql-8.4.json");
 const lifecycleTools = await load("lifecycle-tools-mysql.json");
@@ -120,6 +125,10 @@ let lifecycleListReply = null;
 let nextLifecycleStart = null;
 let navGroupMemberIds = null;
 let profilesListCalls = 0;
+let holdProfileReplies = false;
+const heldProfileReplies = [];
+const reviewedActionPlans = [], reviewedActionSends = [], reviewedActionDeclines = [];
+const scopeReviewToken = "fa2-proxy-member-a-review";
 let onGroupSuccess = null;
 let replicationReport = structuredClone(replicationBase);
 let replicationReportFor = null;
@@ -222,12 +231,12 @@ const navMapReport = {
 };
 
 const h = await open("/api/live/cluster", "topology-groups", {
-  "/api/profiles/list": () => {
+  "/api/profiles/list": (_body, request) => {
     profilesListCalls += 1;
     if (profilesFail) {
       return { status: 500, body: { error: "The workspace store is busy." } };
     }
-    return {
+    const reply = {
       status: 200,
       body: {
         items: profiles,
@@ -238,6 +247,26 @@ const h = await open("/api/live/cluster", "topology-groups", {
         },
       },
     };
+    if (holdProfileReplies) {
+      heldProfileReplies.push({ request, reply });
+      return null;
+    }
+    return reply;
+  },
+  "/api/live/proxysql/plan": body => {
+    reviewedActionPlans.push(body);
+    return { status: 200, body: { ...proxysqlPlan, review_token: scopeReviewToken,
+      policy: { ...proxysqlPlan.policy, connection_type: body.connection.type, read_only: body.connection.read_only,
+        text: `Review this change on ${body.connection.name}.` } } };
+  },
+  "/api/live/proxysql/action": body => {
+    reviewedActionSends.push(body);
+    return { status: 200, body: proxysqlResult };
+  },
+  "/api/live/action/progress": { status: 200, body: proxysqlProgress },
+  "/api/audit/declined": body => {
+    reviewedActionDeclines.push(body);
+    return { status: 200, body: { audit_id: "fa2-refused", status: body.reason ? "refused" : "declined" } };
   },
   "/api/profiles/save": (body) => {
     saveCalls.push(body);
@@ -2963,6 +2992,75 @@ try {
   await page.click('.replication-place .ops-loop[data-loop="running"] button');
   await page.waitForFunction(() => !document.querySelector('.replication-place .ops-loop[data-loop="running"]'));
   loopRegistry.clear();
+
+  // FA2: Confirm A, hold its policy refresh, Close, then open B in the same
+  // topology. The policy check still resolves to A, so a key comparison of
+  // the checked connection alone would send A's token after the switch.
+  const scopeProxyB = { ...profiles.find(p => p.id === "p-nav-proxy"),
+    id: "p-fa2-proxy-b", name: "scope-proxy-b", host: "10.0.1.16" };
+  profiles.push(scopeProxyB);
+  navMembers.push(navMember({ profile_id: scopeProxyB.id, profile_name: scopeProxyB.name,
+    host: scopeProxyB.host, port: 6032, engine: null, product: "ProxySQL Admin", role: "proxy" }));
+  navMapReport.map.nodes.push(navMapNode({ id: scopeProxyB.id, profile_id: scopeProxyB.id,
+    label: scopeProxyB.name, host: scopeProxyB.host, port: 6032, engine: null, product: "ProxySQL Admin", role: "proxy" }));
+  proxysqlReport = structuredClone(proxysqlBase);
+  await focusProfilesRefresh();
+  await openOrRefreshNavGroup();
+  await page.click('.main-nav button[data-place="topology"]');
+  await page.click('[aria-label="Topology sections"] button[data-value="map"]');
+  await page.click('.topology-place button[data-action="refresh"]');
+  await page.waitForSelector(`.topology-map-node[data-node="${scopeProxyB.id}"]`, { visible: true });
+  await page.click('.topology-map-node[data-node="p-nav-proxy"]');
+  const scopeProxyView = '.server-view[data-view="proxysql"]';
+  await page.waitForSelector(scopeProxyView, { visible: true });
+  await h.refresh();
+  await page.waitForFunction(view => {
+    const root = document.querySelector(view);
+    return root && !root.getAttribute("data-other-connection") && !root.querySelector(".view-status .spinner")
+      && root.querySelector(".summary-line");
+  }, {}, scopeProxyView);
+  await page.click(`${scopeProxyView} [aria-label="ProxySQL sections"] button[data-value="servers"]`);
+  await page.click(`${scopeProxyView} tbody tr[data-row-key="rt|32|mf-ic-2|3306"]`);
+  await page.waitForSelector(`${scopeProxyView} .view-inspector .review-actions button`, { visible: true });
+  await page.evaluate(view => [...document.querySelectorAll(`${view} .view-inspector .review-actions button`)]
+    .find(b => b.textContent.trim() === "Set OFFLINE_SOFT…").click(), scopeProxyView);
+  const scopeSheet = 'dialog.action-review[open]';
+  await page.waitForSelector(scopeSheet, { visible: true });
+  assert.equal(reviewedActionPlans.at(-1).connection.profile_id, "p-nav-proxy");
+  assert.match(await page.$eval(scopeSheet, e => e.textContent), /nav-proxy/);
+  holdProfileReplies = true;
+  await page.click(`${scopeSheet} .sheet-actions .danger-solid`);
+  for (let i = 0; i < 120 && !heldProfileReplies.length; i++) await pause(25);
+  assert.ok(heldProfileReplies.length, "Confirm is waiting for its policy refresh");
+  assert.equal(reviewedActionSends.length, 0, "no action is dispatched during the policy refresh");
+  await page.waitForFunction(sheet => [...document.querySelectorAll(`${sheet} .sheet-actions button`)]
+    .some(b => b.textContent.trim() === "Close" && !b.disabled), {}, scopeSheet);
+  await page.evaluate(sheet => [...document.querySelectorAll(`${sheet} .sheet-actions button`)]
+    .find(b => b.textContent.trim() === "Close").click(), scopeSheet);
+  await page.waitForFunction(sheet => !document.querySelector(sheet), {}, scopeSheet);
+  await page.click('.main-nav button[data-place="topology"]');
+  await page.click(`.topology-map-node[data-node="${scopeProxyB.id}"]`);
+  await page.waitForSelector(`${scopeProxyView} .summary-line`, { visible: true });
+  await page.waitForFunction(() => /scope-proxy-b/.test(document.querySelector('.nav-member-note')?.textContent || ""));
+  for (let i = 0; i < 120 && proxysqlReads.at(-1)?.connection.profile_id !== scopeProxyB.id; i++) await pause(25);
+  assert.equal(proxysqlReads.at(-1).connection.profile_id, scopeProxyB.id, "B is the ProxySQL member in use before policy resolves");
+  const scopeReadsBeforeReply = proxysqlReads.length;
+  holdProfileReplies = false;
+  await Promise.all(heldProfileReplies.splice(0).map(({ request, reply }) => request.respond({
+    status: reply.status, contentType: "application/json", body: JSON.stringify(reply.body),
+  })));
+  for (let i = 0; i < 120 && !reviewedActionSends.length && !(await page.$(`${scopeProxyView} .reviewed-action-refusal`)); i++) await pause(25);
+  assert.equal(reviewedActionSends.length, 0, "switching members before dispatch must never send A's reviewed action or token");
+  const scopeNotice = await page.$eval(`${scopeProxyView} .reviewed-action-refusal`, e => e.textContent);
+  assert.match(scopeNotice, /Nothing was sent to .*nav-proxy:.*changed before sending/);
+  for (let i = 0; i < 120 && !reviewedActionDeclines.some(b => b.review_token === scopeReviewToken); i++) await pause(25);
+  const scopeDeclines = reviewedActionDeclines.filter(b => b.review_token === scopeReviewToken);
+  assert.equal(scopeDeclines.length, 1, "the unsent review is returned for revocation once");
+  assert.equal(scopeDeclines[0].reason, "policy_changed");
+  assert.equal(scopeDeclines[0].connection.profile_id, "p-nav-proxy", "refusal remains bound to A");
+  assert.equal(proxysqlReads.length, scopeReadsBeforeReply, "A's refusal does not refresh B's report");
+  assert.equal(await page.$(`${scopeProxyView} .action-result`), null, "A's result is never applied to B's view");
+  console.log("topology-groups: pending policy refresh, Close and member switch refuse the unsent review");
 
   assert.deepEqual(h.errors, [], "Group actions and replication branch changes produce no runtime exceptions");
 

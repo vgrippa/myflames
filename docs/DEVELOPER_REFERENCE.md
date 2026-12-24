@@ -3783,6 +3783,19 @@ are bound too, with read-only permitted for the donor read.
 Accounts and the Query editor retain their own bounded review
 registries and confirmation contracts.
 
+The shared action review (`ActionReview.tsx`, Cluster, ProxySQL and Readyset)
+rechecks its captured `useOpsScope` revision and `resetKey` after the awaited
+write-policy refresh, immediately before dispatch. A member or connection
+switch (including A → B → A), unmount, or review reset refuses an unsent
+action and returns its token through `/api/audit/declined` with
+`reason: "policy_changed"` for revocation. A dismissible notice names the
+original connection; no action result or refresh is applied to the new member.
+Close keeps waiting, but does not preserve an unsent review across a scope
+change. Once dispatched, a request keeps its captured connection and is never
+retried. Regressions: `apps/workspace/test/topology-groups.mjs` (pending policy
+refresh, Close, member switch) and `reviewed-actions-unit.mjs` (including
+switch away and back and review resets).
+
 Kill, Variables, replication skip, ProxySQL and Readyset connections are opened through
 `ui._group_guarded_connection`. Its `conn._login_guard` re-reads the active
 member's saved endpoint, current membership, topology generation and, for a
