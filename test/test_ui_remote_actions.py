@@ -109,6 +109,11 @@ class RouteTableTests(unittest.TestCase):
         for name in ('plan', 'result', 'step', 'plan_command', 'refusal', 'unknown_outcome', 'cancel', 'acknowledge'):
             self.assertIs(SCHEMA['$defs'][name]['additionalProperties'], False, name)
 
+    def test_member_route_refusal_omits_internal_profile_id(self):
+        text = ui._member_route_issue_text(('duplicate route', 'Use the saved member connection.', 'private-profile-id'))
+        self.assertEqual(text, 'duplicate route Use the saved member connection.')
+        self.assertNotIn('private-profile-id', text)
+
 
 class RouteBoundaryTests(RouteHarness):
     def test_auth_origin_content_type_and_size_are_refused_before_any_handler(self):

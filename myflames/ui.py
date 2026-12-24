@@ -129,6 +129,11 @@ def _asset_candidate(name):
     return resolved
 
 
+def _member_route_issue_text(issue):
+    """Return only the user-facing text from a member route issue tuple."""
+    return " ".join(part for part in issue[:2] if isinstance(part, str))
+
+
 def _operators(root):
     """UI projection of canonical parsed nodes; sidecar schema stays unchanged."""
     result = []
@@ -3358,7 +3363,8 @@ def _action_response(path, payload, workspace):
             report = {"kind": identity_kind}
             checks = group_checks()
             if len(module._member_profiles(report, member, checks)) > 1:
-                raise reviewed_writes.Refusal(" ".join(module._member_route_issue(report, member, checks)), "changed")
+                route_issue = module._member_route_issue(report, member, checks)
+                raise reviewed_writes.Refusal(_member_route_issue_text(route_issue), "changed")
             now = dbops.connection_safety(current, route, store=workspace.store)
             if dbops.connection_identity(plain, now) != identity:
                 raise reviewed_writes.Refusal("The connection's write policy changed after the review, so nothing was "

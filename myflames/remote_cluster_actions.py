@@ -2341,8 +2341,11 @@ def _preflight_rolling_node(workspace, connection, ctx, member, tracked_links, t
 
 def _saved_galera_evidence(store, member):
     """Saved local evidence that a member is a Galera node (a restriction, never a permission)."""
+    state, _record = store.galera_node_effective_state(member['id'])
+    if state == remote_actions.GALERA_NODE_DAMAGED or remote_actions._saved_identity_damaged(member):
+        raise remote_actions._galera_record_unreadable(member.get('name') or member['id'])
     identity = member.get('topology_identity') if isinstance(member.get('topology_identity'), dict) else {}
-    return (isinstance(store.galera_node_effective(member['id']), dict)
+    return (state == remote_actions.GALERA_NODE_VALID
             or identity.get('cluster_kind') in ('galera', 'pxc')
             or bool(galera_recovery._uuid(identity.get('wsrep_cluster_uuid')))
             or bool(galera_recovery._uuid(identity.get('wsrep_node_uuid'))))
@@ -2598,6 +2601,10 @@ def _preflight_galera_rolling_restart(workspace, connection, profile_id, opts, c
     # replica, ProxySQL or Readyset member is not restarted and needs no link.
     deferred_link_errors = {}
     member_ssh_ids = {}
+    for member in ordered_members:
+        state, _record = store.galera_node_effective_state(member['id'])
+        if state == remote_actions.GALERA_NODE_DAMAGED or remote_actions._saved_identity_damaged(member):
+            raise remote_actions._galera_record_unreadable(member.get('name') or member['id'])
     for member in ordered_members:
         pid = member['id']
         try:

@@ -1422,8 +1422,10 @@ def _galera_state_text(galera_status):
 
 
 def _refuse_saved_galera_peer(store, member):
-    if (isinstance(store.galera_node_effective(member['id']), dict)
-            or _identity_is_galera(_saved_identity(member))):
+    state, _record = store.galera_node_effective_state(member['id'])
+    if state == GALERA_NODE_DAMAGED or _saved_identity_damaged(member):
+        raise _galera_record_unreadable(member.get('name') or member['id'])
+    if (state == GALERA_NODE_VALID or _identity_is_galera(_saved_identity(member))):
         raise RemoteActionRefusal(
             'Topology member %s is saved as a Galera node but does not report wsrep_on=ON, so its Galera state '
             'cannot be confirmed. Nothing was run.' % (member.get('name') or member['id']),
@@ -1451,6 +1453,12 @@ def _read_galera_topology_peers(workspace, ctx, target_profile_id, consent_guard
         return peers, unverified, passwords
     target_uuid = galera_recovery._uuid(cluster_state_uuid)
     other_members = [m for m in ctx['members'] if m['id'] != target_profile_id]
+    # Inspect every saved record before opening any peer connection. A damaged
+    # record cannot be treated as absent, even if that member has no password.
+    for member in other_members:
+        state, _record = workspace.store.galera_node_effective_state(member['id'])
+        if state == GALERA_NODE_DAMAGED or _saved_identity_damaged(member):
+            raise _galera_record_unreadable(member.get('name') or member['id'])
     for member in other_members:
         consent_guard()
         if not member.get('remember_password'):
@@ -1519,6 +1527,9 @@ def _check_galera_quorum(action, verb, workspace, ctx, target_profile_id, galera
     """
     warnings = []
     extra_passwords = []
+    saved_state, _saved_node = workspace.store.galera_node_effective_state(target_profile_id)
+    if saved_state == GALERA_NODE_DAMAGED or _saved_identity_damaged(ctx.get('profile')):
+        raise _galera_record_unreadable()
     read_failed = tuple(read_failed or ())
     wsrep_on = _bool_var(galera_vars.get('wsrep_on'))
     raw_cluster_status = galera_status.get('wsrep_cluster_status')
@@ -1683,18 +1694,9 @@ def _check_galera_quorum(action, verb, workspace, ctx, target_profile_id, galera
             peer_weight_sum += pw
             peer_snapshot.append([peer['profile_id'], p_gcomm, pw])
 
-    for member in unverified_members:
-        # Saved evidence is a restriction only: it can make a member count as a
-        # peer that must be verified, never exempt one.
-        known_galera = (isinstance(workspace.store.galera_node_effective(member['id']), dict)
-                        or _identity_is_galera(_saved_identity(member)))
-        if known_galera or distinct_peers < cluster_size - 1:
-            raise RemoteActionRefusal(
-                'Cannot verify Galera peer %s because its database password is not saved.'
-                % (member.get('name') or member['id']),
-                code='galera_peer_unverified',
-                fix='Save passwords for all topology members so peer Synced state can be verified.',
-            )
+    # Saved evidence is a restriction only: it can make a member count as a
+    # peer that must be verified, never exempt one.
+    _check_unverified_galera_members(workspace.store, unverified_members, distinct_peers, cluster_size)
 
     if distinct_peers > cluster_size - 1:
         raise RemoteActionRefusal(
@@ -2100,6 +2102,21 @@ def _galera_record_unreadable(member_name=None):
     )
 
 
+def _check_unverified_galera_members(store, members, distinct_peers, cluster_size):
+    for member in members:
+        state, _record = store.galera_node_effective_state(member['id'])
+        if state == GALERA_NODE_DAMAGED or _saved_identity_damaged(member):
+            raise _galera_record_unreadable(member.get('name') or member['id'])
+        known_galera = state == GALERA_NODE_VALID or _identity_is_galera(_saved_identity(member))
+        if known_galera or distinct_peers < cluster_size - 1:
+            raise RemoteActionRefusal(
+                'Cannot verify Galera peer %s because its database password is not saved.'
+                % (member.get('name') or member['id']),
+                code='galera_peer_unverified',
+                fix='Save passwords for all topology members so peer Synced state can be verified.',
+            )
+
+
 def _saved_identity_damaged(profile):
     if not isinstance(profile, dict) or 'topology_identity' not in profile:
         return False
@@ -2241,6 +2258,16 @@ def _preflight(workspace, connection, profile_id, action, cancel_event=None, che
 
     ctx = _resolve_target(store, connection, profile_id)
     decision, typed_guard = _policy_decision(ctx)
+
+    saved_state, _saved_node = store.galera_node_effective_state(profile_id)
+    if saved_state == GALERA_NODE_DAMAGED or _saved_identity_damaged(ctx.get('profile')):
+        raise _galera_record_unreadable()
+    for member in ctx.get('members') or ():
+        if member.get('id') == profile_id:
+            continue
+        member_state, _member_node = store.galera_node_effective_state(member['id'])
+        if member_state == GALERA_NODE_DAMAGED or _saved_identity_damaged(member):
+            raise _galera_record_unreadable(member.get('name') or member['id'])
 
     raw_link = store.remote_access_get(profile_id)
     if raw_link is None or not raw_link.get('ssh_connection_id'):

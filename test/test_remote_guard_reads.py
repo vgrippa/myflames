@@ -22,6 +22,9 @@
   failed Galera reads now refuse there too instead of skipping the member.
 """
 import os
+import contextlib
+import json
+import sqlite3
 import sys
 import unittest
 from unittest import mock
@@ -32,6 +35,7 @@ if _TEST_DIR not in sys.path:
 
 from myflames import connector, remote_actions, remote_cluster_actions
 from myflames.connector import ConnectorError
+from myflames.workspace_store import _galera_key
 
 import test_remote_cluster_actions as cact
 import test_remote_cluster_bootstrap as boot
@@ -491,6 +495,75 @@ class ServiceStartMembershipTests(RemoteActionsHarness):
         result = remote_actions.run(self._run_payload(planned, typed='db1-prod'), self.workspace)
         self.assertEqual(result['steps'][0]['verification']['state'], 'verified')
         self.assertIn('Group Replication', result['steps'][0]['verification']['detail'])
+
+
+
+class DamagedGaleraEvidenceTests(BootstrapRejoinHarness):
+    """Damaged saved Galera records fail closed while absent records keep current behavior."""
+
+    def _damage_node_record(self, profile_id):
+        self.store.galera_node_save(profile_id, {
+            'ssh_connection_id': self.nodes[profile_id]['ssh']['id'], 'sudo': True,
+        })
+        with contextlib.closing(sqlite3.connect(str(self.store.path))) as conn, conn:
+            conn.execute('UPDATE records SET payload=? WHERE id=?', ('{damaged', _galera_key(profile_id)))
+
+    def _assert_unreadable(self, call, member_name=None):
+        with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx:
+            call()
+        self.assertEqual(ctx.exception.code, 'cluster_state_unreadable')
+        self.assertIn('The saved cluster state for', str(ctx.exception))
+        self.assertIn('cannot be read', str(ctx.exception))
+        self.assertIn('Read members', str(ctx.exception))
+        if member_name:
+            self.assertIn(member_name, str(ctx.exception))
+
+    def test_preflight_target_damaged_refuses_before_transport(self):
+        self._damage_node_record('n1')
+        self._assert_unreadable(lambda: remote_actions.plan(
+            self._plan_payload('service_restart', pid='n1'), self.workspace))
+        self.assertEqual(self.ro_cmds, [])
+        self.assertEqual(self.write_cmds, [])
+
+    def test_preflight_peer_damaged_refuses_before_target_sql_or_ssh(self):
+        self._damage_node_record('n2')
+        with mock.patch.object(connector, 'MySQLConnection', side_effect=AssertionError('SQL connection opened')):
+            self._assert_unreadable(lambda: remote_actions.plan(
+                self._plan_payload('service_restart', pid='n1'), self.workspace), 'galera-2')
+        self.assertEqual(self.ro_cmds, [])
+        self.assertEqual(self.write_cmds, [])
+
+    def test_quorum_target_damaged_refuses_and_absent_is_unchanged(self):
+        self.store.galera_node_delete('n1')
+        self.assertEqual(remote_actions._check_galera_quorum(
+            'service_restart', 'restart', self.workspace, {'profile': self.store.get('profile', 'n1')}, 'n1',
+            {}, {}, None, lambda: None), (None, [], []))
+        self._damage_node_record('n1')
+        self._assert_unreadable(lambda: remote_actions._check_galera_quorum(
+            'service_restart', 'restart', self.workspace, {'profile': self.store.get('profile', 'n1')}, 'n1',
+            {}, {}, None, lambda: None))
+
+    def test_saved_peer_guard_damaged_refuses_and_absent_is_unchanged(self):
+        member = self.store.get('profile', 'n2')
+        self.store.galera_node_delete('n2')
+        self.assertIsNone(remote_actions._refuse_saved_galera_peer(self.store, member))
+        self._damage_node_record('n2')
+        self._assert_unreadable(lambda: remote_actions._refuse_saved_galera_peer(self.store, member), 'galera-2')
+
+    def test_unverified_peer_guard_damaged_refuses_and_absent_is_unchanged(self):
+        member = self.store.get('profile', 'n2')
+        self.store.galera_node_delete('n2')
+        remote_actions._check_unverified_galera_members(self.store, [member], 1, 2)
+        self._damage_node_record('n2')
+        self._assert_unreadable(
+            lambda: remote_actions._check_unverified_galera_members(self.store, [member], 1, 2), 'galera-2')
+
+    def test_rolling_saved_evidence_guard_damaged_refuses_and_absent_is_unchanged(self):
+        member = self.store.get('profile', 'n2')
+        self.store.galera_node_delete('n2')
+        self.assertFalse(remote_cluster_actions._saved_galera_evidence(self.store, member))
+        self._damage_node_record('n2')
+        self._assert_unreadable(lambda: remote_cluster_actions._saved_galera_evidence(self.store, member), 'galera-2')
 
 
 if __name__ == '__main__':
