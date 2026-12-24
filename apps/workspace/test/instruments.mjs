@@ -225,6 +225,13 @@ try {
   assert.equal(state.seen.length, beforeApply + 1);
   assert.match(await text(`${view} .instr-batch`), /0 selected/);
   assert.ok(calls.some(([kind]) => kind === "close"));
+  await page.click(`${view} tr[data-row="instrument:${memory}"]`, { button: "right" });
+  await page.waitForSelector(".context-menu[role=menu]");
+  const instrMenuLabels = await page.$$eval(".context-menu[role=menu] [role=menuitem]", els => els.map(e => e.textContent.trim()));
+  assert.ok(instrMenuLabels.includes("Filter by group (\u2068Memory\u2069)"), "instrument menu isolates group label");
+  assert.ok(instrMenuLabels.includes(`Copy instrument name (\u2068${memory}\u2069)`), "instrument menu isolates instrument name");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".context-menu[role=menu]"));
 
   await tab("consumers");
   const history = `${view} tr[data-row="consumer:events_statements_history"]`;
@@ -237,6 +244,12 @@ try {
   await page.focus(history); await page.keyboard.press("Enter");
   assert.match(await h.inspector(), /Records only while these are on/);
   await back();
+  await page.click(history, { button: "right" });
+  await page.waitForSelector(".context-menu[role=menu]");
+  const consumerMenuLabels = await page.$$eval(".context-menu[role=menu] [role=menuitem]", els => els.map(e => e.textContent.trim()));
+  assert.ok(consumerMenuLabels.includes("Copy consumer name (\u2068events_statements_history\u2069)"), "consumer menu isolates consumer name");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".context-menu[role=menu]"));
   // Select all shown is bounded even when the table windows a larger report.
   const large = { ...selected, instruments: Array.from({ length: 2001 }, (_, i) => ({
     ...selected.instruments.find(row => row.name === timed[1]), name: `statement/sql/test${String(i).padStart(4, "0")}`,

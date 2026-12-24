@@ -31,7 +31,7 @@ import { RollingChangeSheet } from "./RollingChangeSheet";
 import { runBinding, runMemberSpot, runTerminal, useRollingRun } from "./rollingRuns";
 import {
   DataTable, Disclosure, EmptyState, Fields, InspectorContext, InspectorSection, Pill, Segmented, SummaryLine, ToolbarButton,
-  ViewLayout, ViewStatus, type BadgeTone, type Column, type InspectorContent, type InspectorShared, type Selection, type TableContextAction,
+  ViewLayout, ViewStatus, isolateBidi, type BadgeTone, type Column, type InspectorContent, type InspectorShared, type Selection, type TableContextAction,
 } from "./kit";
 import { plural } from "./OpsShared";
 import { namedProductLabel } from "./serverIdentity";
@@ -1156,7 +1156,7 @@ function DriftTab({ tab, drift, report, memberName, selection, connection, onCha
         id="topology.accounts" label="Accounts" itemLabel="Account"
         rowContextMenu={(row) => [
           { label: "Inspect details", onClick: () => selection.select(row.account, true) },
-          ...section.compared.map((id) => ({ label: `Open in Users and roles on ${memberName(id)}`, onClick: () => onOpenAccounts(id) })),
+          ...section.compared.map((id) => ({ label: `Open in Users and roles on ${isolateBidi(memberName(id))}`, onClick: () => onOpenAccounts(id) })),
         ]}
         rows={section.rows} rowKey={(row) => row.account} itemName={(row) => row.account}
         cell={(row, id) => row.present_on.includes(id)

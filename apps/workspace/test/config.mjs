@@ -1770,6 +1770,7 @@ try {
   const longValueReport = structuredClone(mysql);
   const longBase = longValueReport.parameters.items.find(p => p.name === "max_connections");
   longValueReport.parameters.items.push({ ...longBase, name: "long_preview_param", type: "string", value: longValue, checks: [] });
+  longValueReport.parameters.items.push({ ...longBase, name: "bidi\u2069\u202Eparam", type: "string", value: "val\u2069\u202Eend", checks: [] });
   await refresh(longValueReport);
   await search("long_preview_param", 1);
   await page.setViewport({ width: 720, height: 600 });
@@ -1777,20 +1778,32 @@ try {
   await page.waitForSelector(".context-menu[role=menu]");
   const menuBox = await page.$eval(".context-menu[role=menu]", menu => {
     const items = [...menu.querySelectorAll("[role=menuitem]")];
+    const copyName = items.find(e => e.textContent.startsWith("Copy variable name"));
     const copyVal = items.find(e => e.textContent.startsWith("Copy current value"));
     const rect = menu.getBoundingClientRect();
     return {
       overflowX: menu.scrollWidth > menu.clientWidth,
       right: rect.right,
       viewportWidth: window.innerWidth,
+      nameLabel: copyName ? copyName.textContent.trim() : "",
       label: copyVal ? copyVal.textContent.trim() : "",
       title: copyVal ? copyVal.getAttribute("title") || "" : "",
     };
   });
   assert.equal(menuBox.overflowX, false, "long parameter value never overflows context menu horizontally");
   assert.ok(menuBox.right <= menuBox.viewportWidth, "context menu stays inside 720 px viewport");
-  assert.match(menuBox.label, /^Copy current value \(index_merge=on,.+…\)$/);
+  assert.equal(menuBox.nameLabel, "Copy variable name (\u2068long_preview_param\u2069)");
+  assert.match(menuBox.label, /^Copy current value \(\u2068index_merge=on,.+…\u2069\)$/);
   assert.equal(menuBox.title, longValue, "full value stays in the Copy current value title");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".context-menu[role=menu]"));
+  // The stored name keeps its control characters, so search for its plain prefix.
+  await search("bidi", 1);
+  await page.click(`${row("bidi\u2069\u202Eparam")} td`, { button: "right" });
+  await page.waitForSelector(".context-menu[role=menu]");
+  const bidiLabels = await page.$$eval(".context-menu[role=menu] [role=menuitem]", items => items.map(e => e.textContent.trim()));
+  assert.ok(bidiLabels.includes("Copy variable name (\u2068bidiparam\u2069)"), "variable name menu label isolates and strips bidi controls");
+  assert.ok(bidiLabels.includes("Copy current value (\u2068valend\u2069)"), "current value menu label isolates and strips bidi controls");
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => !document.querySelector(".context-menu[role=menu]"));
   await page.setViewport({ width: 1440, height: 1000 });

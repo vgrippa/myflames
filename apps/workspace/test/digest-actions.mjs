@@ -420,6 +420,13 @@ try {
   // Top statements reads when it opens on screen (no Load button).
   await page.waitForSelector(".server-view tbody tr");
   assert.equal((await page.$$(".server-view tbody tr")).length, 6);
+  await page.click('.server-view[data-view=top] tbody tr[data-rank="1"]', { button: "right" });
+  await page.waitForSelector(".context-menu[role=menu]");
+  const topMenuLabels = await page.$$eval(".context-menu[role=menu] [role=menuitem]", els => els.map(e => e.textContent.trim()));
+  assert.ok(topMenuLabels.includes('Filter by schema "\u2068shop\u2069"'), "Top statements schema filter isolates schema name");
+  assert.ok(topMenuLabels.includes(`Copy digest hash (\u2068${A.slice(0, 12)}\u2069…)`), "Top statements digest copy isolates digest hash");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".context-menu[role=menu]"));
 
   // 1. A non-SELECT row: Run analysis is disabled with a reason; Explain stays
   // on (EXPLAIN never runs the statement).

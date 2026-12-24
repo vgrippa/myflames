@@ -1926,6 +1926,13 @@ export async function copyToClipboard(text: string): Promise<boolean> {
   return hideEpoch === currentParameterHideEpoch() && ok;
 }
 
+/** Strip embedded bidi controls and wrap server or user text in FSI/PDI
+ * isolation so directional overrides inside interpolated menu labels cannot
+ * reorder surrounding UI text. */
+export function isolateBidi(text: string): string {
+  return `\u2068${text.replace(/[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]/g, "")}\u2069`;
+}
+
 export type TableContextAction =
   | {
       label: string;

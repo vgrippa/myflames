@@ -505,7 +505,7 @@ try {
   // Copies built from these names are refused: the backslash in the table
   // name fails the paste-safety allowlist, so each copy stays visible but
   // aria-disabled with the reason, and clicking writes nothing.
-  for (const label of [`Copy table name (${qTable})`, "Copy SELECT query", "Copy SELECT COUNT(*)"]) {
+  for (const label of [`Copy table name (\u2068${qTable}\u2069)`, "Copy SELECT query", "Copy SELECT COUNT(*)"]) {
     if (await page.$(".detail-back")) await page.click(".detail-back");
     await page.click(oddRow, { button: "right" });
     await page.waitForSelector(".context-menu [role=menuitem]");

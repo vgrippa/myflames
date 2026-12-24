@@ -37,6 +37,7 @@ import {
   ViewLayout,
   ViewStatus,
   loadClip,
+  isolateBidi,
   useInspector,
   useSince,
   writeFailure,
@@ -1759,7 +1760,7 @@ function ConfigListView({ connection, disabled, onBack, selection, report: bound
           }] : []),
           { divider: true as const },
           {
-            label: `Copy variable name (${menuCopyPreview(p.name)})`,
+            label: `Copy variable name (${isolateBidi(menuCopyPreview(p.name))})`,
             title: copyMenuTitle(p.name),
             icon: "copy",
             onClick: () => void copy(p.name, "Copied variable name"),
@@ -1795,5 +1796,5 @@ function copyMenuTitle(value: string): string | undefined {
 function copyValueItem(sensitive: boolean, value: string, onClick: () => void) {
   return sensitive
     ? { label: "Copy current value", icon: "copy", onClick }
-    : { label: `Copy current value (${menuCopyPreview(value)})`, title: copyMenuTitle(value), icon: "copy", onClick };
+    : { label: `Copy current value (${isolateBidi(menuCopyPreview(value))})`, title: copyMenuTitle(value), icon: "copy", onClick };
 }

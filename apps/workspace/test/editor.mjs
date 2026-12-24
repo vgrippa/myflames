@@ -1322,7 +1322,7 @@ try {
   await page.click(cell(0, 2), { button: "right" });
   await page.waitForSelector('.context-menu[aria-label="Result actions"]');
   assert.deepEqual((await texts('.context-menu[aria-label="Result actions"] [role=menuitem]')).map((t) => t.replace(/(⌘C|Ctrl\+C|Return|Enter)$/, "")),
-    ["Show row", "Select column (doc)", "Show only this value", "Hide this value", "Copy selection (15 cells)", "Copy value (doc)", "Copy row", "Copy column (doc)", "Copy all rows with header"],
+    ["Show row", "Select column (\u2068doc\u2069)", "Show only this value", "Hide this value", "Copy selection (15 cells)", "Copy value (\u2068doc\u2069)", "Copy row", "Copy column (\u2068doc\u2069)", "Copy all rows with header"],
     "a right click inside the selection keeps it");
   await page.keyboard.press("Escape");
   await page.waitForSelector('.context-menu[aria-label="Result actions"]', { hidden: true });

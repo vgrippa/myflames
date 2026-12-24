@@ -667,6 +667,14 @@ try {
     { timeout: 5000 });
   topologyDelay = 0;
   await waitFor(() => sections().includes("accounts"), "the Accounts tab read when shown");
+  await page.waitForSelector(".topology-place .drift-table tbody tr", { visible: true });
+  await page.click(".topology-place .drift-table tbody tr", { button: "right" });
+  await page.waitForSelector('.context-menu[role="menu"]', { visible: true });
+  const accountMenuLabels = await page.$$eval('.context-menu[role="menu"] [role="menuitem"]', (els) => els.map((e) => e.textContent.trim()));
+  assert.ok(accountMenuLabels.includes("Open in Users and roles on \u2068db-1\u2069"));
+  assert.ok(accountMenuLabels.includes("Open in Users and roles on \u2068db-2\u2069"));
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector('.context-menu[role="menu"]'));
   await h.select(".topology-place .drift-table tbody tr");
   const accountInspector = await h.inspector();
   assert.match(accountInspector, /Grants differ: UPDATE on shop\.\* is missing\./, "the inspector shows the differences");

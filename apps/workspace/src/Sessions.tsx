@@ -23,6 +23,7 @@ import {
   ActionStatus,
   AutoRefresh,
   closePopovers,
+  isolateBidi,
   NumberField,
   Popover,
   Disclosure,
@@ -1111,10 +1112,10 @@ export function SessionsView({
                     ...(isLocked(v) || v.trx
                       ? [{ label: "Open in Locks", icon: "lock", onClick: () => { close(); onOpenView("locks"); } }]
                       : []),
-                    ...(v.user ? [{ label: `Filter by user ${v.user}`, icon: "users", onClick: () => { close(); setSearch(v.user || ""); } }] : []),
-                    ...(v.db ? [{ label: `Filter by database ${v.db}`, icon: "database", onClick: () => { close(); setSearch(v.db || ""); } }] : []),
-                    ...(v.client_host ? [{ label: `Filter by host ${v.client_host}`, icon: "globe", onClick: () => { close(); setSearch(v.client_host || ""); } }] : []),
-                    ...(v.command ? [{ label: `Filter by command ${v.command}`, icon: "run", onClick: () => { close(); setSearch(v.command || ""); } }] : []),
+                    ...(v.user ? [{ label: `Filter by user ${isolateBidi(v.user)}`, icon: "users", onClick: () => { close(); setSearch(v.user || ""); } }] : []),
+                    ...(v.db ? [{ label: `Filter by database ${isolateBidi(v.db)}`, icon: "database", onClick: () => { close(); setSearch(v.db || ""); } }] : []),
+                    ...(v.client_host ? [{ label: `Filter by host ${isolateBidi(v.client_host)}`, icon: "globe", onClick: () => { close(); setSearch(v.client_host || ""); } }] : []),
+                    ...(v.command ? [{ label: `Filter by command ${isolateBidi(v.command)}`, icon: "run", onClick: () => { close(); setSearch(v.command || ""); } }] : []),
                     { divider: true as const },
                     ...(statement
                       ? [{ label: "Copy query", icon: "copy", onClick: () => void copy(statement, "Query copied") }]
