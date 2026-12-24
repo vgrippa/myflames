@@ -17,10 +17,10 @@ The shell remembers theme, sidebar width, Server navigation and Health auto-refr
 The workspace ships as the macOS desktop app: an Apple Silicon
 `.app` that bundles Python and opens directly from Finder, signed with a
 Developer ID, notarized by Apple and attached to the GitHub release as
-`myflames-3.8.0-macos-arm64.dmg`. Windows x64 ships in the
+`myflames-3.8.1-macos-arm64.dmg`. Windows x64 ships in the
 [Microsoft Store](https://apps.microsoft.com/detail/9NS0NZGL63LF) (Store ID
 `9NS0NZGL63LF`, signed by Microsoft and updated by the Store), and an unsigned
-Windows x64 installer (`myflames-3.8.0-windows-x64-setup.exe`) ships beside
+Windows x64 installer (`myflames-3.8.1-windows-x64-setup.exe`) ships beside
 it on GitHub for PCs without the Store. Linux x86_64 packages (`.deb`, `.rpm`,
 and `AppImage`, glibc 2.34 or newer, with in-place updates for `AppImage` and
 release-page update notices for `.deb` and `.rpm`) ship from 3.8.0, GPG-signed.
