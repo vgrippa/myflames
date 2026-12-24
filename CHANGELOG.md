@@ -34,6 +34,7 @@ This file lists the changes merged since the last release. Add an entry under [U
 - Fixed an issue where the **Connection in use** picker showed the topology or another member instead of the server the current place reads, repeated its address when already in the name, or offered the session password field for another member.
 - Fixed an issue where **Compare servers** and **Parameters** hid `wsrep_start_position` and other replication positions (UUID and sequence number, GTID sets) as if they were passwords.
 - Fixed an issue where **Workload > Recordings** said "Read host to open its SSH session." for a connection whose SSH connection was already linked.
+- Fixed an issue where the **ClusterSet** sheets for removing a cluster, creating a replica cluster and changing routing named the MySQL Shell call in JavaScript spelling instead of the Python spelling the reviewed statements use.
 
 ### Security fixes
 

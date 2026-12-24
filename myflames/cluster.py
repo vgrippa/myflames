@@ -6704,7 +6704,7 @@ def _plan_clusterset(report, selected, checks, parameters, target_binding=None):
                                 "No explicit or inherited target was found in the configuration read here"])
         if routers:
             plan["warnings"].append("Change these routing targets before removal: %s." % ", ".join(routers))
-        plan.update(eyebrow="ClusterSet.removeCluster", title="Remove %s%s?" % (name, " and keep it running" if keep else " and dissolve it"),
+        plan.update(eyebrow="ClusterSet.remove_cluster", title="Remove %s%s?" % (name, " and keep it running" if keep else " and dissolve it"),
                     confirm_label="Remove, keep running" if keep else "Remove and dissolve", typed_guard=name,
                     description=("MySQL Shell removes %s from this set and keeps it running as a standalone InnoDB Cluster. "
                                  "This introduces divergent transactions, so it cannot simply be re-added to this set." % name
@@ -6725,7 +6725,7 @@ def _plan_clusterset(report, selected, checks, parameters, target_binding=None):
                 (report.get("metadata") or {}).get("schema_version")) < (2, 3, 0):
             raise ValueError("Routing guidelines need ClusterSet metadata 2.3.0 or later.")
         call = _shell_set_routing_option(suffix, option, value, version)
-        plan.update(eyebrow="ClusterSet.setRoutingOption", title="Change routing for %s?" % (suffix or cs["name"]),
+        plan.update(eyebrow="ClusterSet.set_routing_option", title="Change routing for %s?" % (suffix or cs["name"]),
                     confirm_label="Store routing option", target_text=suffix or "ClusterSet routing defaults",
                     description="This changes stored configuration; Routers apply it on their next refresh. "
                                 "A successful metadata write does not prove that traffic follows the new setting.",
@@ -6765,7 +6765,7 @@ def _plan_clusterset(report, selected, checks, parameters, target_binding=None):
                                 "another connection for clone; a changed address can still reach another server. "
                                 "Use a direct server address, without a router or load balancer.")
         call = _shell_create_replica_cluster(candidate["address"], name, options, version)
-        plan.update(eyebrow="ClusterSet.createReplicaCluster", title="Create replica cluster %s?" % name,
+        plan.update(eyebrow="ClusterSet.create_replica_cluster", title="Create replica cluster %s?" % name,
                     confirm_label="Create replica cluster", target_text=candidate["address"], typed_guard=name,
                     description="MySQL Shell creates %s on %s using %s recovery, creates its accounts and replication "
                                 "channel, and makes it read-only. Recovery progress is streamed while Shell runs." %
