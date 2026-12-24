@@ -21,12 +21,12 @@ Task guides for the Topology, Replication, ProxySQL and Readyset places. Cluster
 Use this when you already have saved connections for the servers in a cluster or replication topology and want to group them together on **Home**.
 
 1. Open **Home** in the sidebar.
-2. Click **Add** > **Topology…** in the filter bar (**Grid** or **Stack**), or **New topology…** in the **Topologies** heading in **List**. Alternatively, in **List**, tick the connections you want in the **Database connections** table and click **Topology (N)…** next to its heading.
+2. Click **Add** > **Topology…** next to **Search connections** (in **Grid**, **Stack** or **List**). Once a topology exists, **List** also offers **New topology…** in its **Topologies** list. Alternatively, in **List**, tick the connections you want in the **Database connections** table and click **Topology (N)…** next to its heading.
 3. In **New topology**, enter a **Topology name** (up to 80 characters, distinct from any existing topology).
 4. Check or uncheck connections in the **Database connections** list (1 to 16 connections; a connection already in another topology notes `Moves it from topology <other>`).
-5. Click **Create topology**.
+5. Click **Create topology**. In **List**, the new topology is under **Topologies**.
 
-![On Home, click New topology… in the Topologies heading, type mf-ic as the Topology name, tick db-1, db-2 and db-3 in the Database connections list, click Create topology, and see mf-ic appear under Topologies with its server count, member names and Open and Edit topology… buttons.](../screenshots/howto-topology-new-group.gif)
+![On Home, click Add > Topology…, type mf-ic as the Topology name, tick db-1, db-2 and db-3 in the Database connections list, click Create topology, open Topologies, and see mf-ic with its server count, member names and Open and Edit topology… buttons.](../screenshots/howto-topology-new-group.gif)
 
 What you see: the new topology appears on **Home** (and under **Topologies** in the **Connection in use** picker, with its name and type). In **Grid** and **Stack**, its header or banner shows its database and SSH counts and strictest write-safety tags, along with **Use topology** (or **Open Topology place** when active) and **Cluster actions** on cluster topologies; in **List**, it shows its server count, member names and strictest write-safety tags, along with **Open** (or **Refresh** and **In use** when active) and **Edit topology…**.
 
