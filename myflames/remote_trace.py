@@ -681,19 +681,23 @@ def _cached_readiness(workspace, target, remote, conn, extra_secrets=()):
     # pid file; a refresh never reads that server-chosen path again (see
     # _refresh_pid), and the /proc start time below still pins the process.
     pid = _refresh_pid(conn, cached['proof'])
+    _current(workspace, target)
     if pid is None or pid != cached['proof']['pid']:
         _refuse('Read host to check this host again.', 'needs_check')
     try:
         start_time = _start_time(remote, pid)
     except remote_actions.RemoteActionRefusal as exc:
         if exc.code == 'pid_unreadable':
+            _current(workspace, target)
             _refuse('Read host to check this host again.', 'needs_check')
         raise
     if start_time != cached['proof']['start_time']:
+        _current(workspace, target)
         _refuse('Read host to check this host again.', 'needs_check')
     raw_ready = _readiness_dict(target, cached['proof'], cached['ebpf'], cached['checked_at'])
     ready = _redact_value(raw_ready, extra_secrets)
     _restore_readiness_facts(ready, raw_ready, extra_secrets)
+    _current(workspace, target)
     return ready
 
 

@@ -688,6 +688,143 @@ class TraceTests(TraceHarness):
         self.assertTrue(sessions[ssh_b['id']].alive())
         opener.assert_not_called()
 
+    def _reset_passive_target(self, ssh_b):
+        self.profile = self.store.save('profile', {
+            'name': 'db1-prod', 'host': 'db1.example', 'port': 3306, 'user': 'ops',
+            'type': 'production', 'read_only': False,
+        }, 'p1', password='db-secret-value-42', remember=True)
+        current_link = self.store.remote_access_get('p1')
+        rev = current_link['revision'] if current_link else None
+        self.link = self.store.remote_access_save('p1', {
+            'ssh_connection_id': self.ssh['id'], 'unit': 'mysql.service',
+        }, rev)
+        sessions = {}
+        with sftp_api._CACHE_LOCK:
+            sftp_api._SESSIONS.clear()
+            for record, label in ((self.ssh, 'HOST-A'), (ssh_b, 'HOST-B')):
+                checked = ssh_connections.get(self.store, record['id'])
+                alias = remote_service._host_key_alias(checked)
+                key = sftp_api.SessionCacheKey(sftp_api._cache_key(checked), True, alias)
+                session = _PassiveHostSession(label)
+                sessions[checked['id']] = session
+                sftp_api._SESSIONS[key] = {
+                    'session': session, 'idle': 1e18, 'timer': None, 'lock': threading.Lock(),
+                }
+        self._seed_passive_host_proof()
+        return sessions
+
+    def test_passive_readiness_refuses_link_and_consent_drift_during_refresh_pid(self):
+        ssh_b, _sessions = self._seed_passive_host_sessions()
+        self._seed_passive_host_proof()
+
+        @contextlib.contextmanager
+        def sql(*_args, **_kwargs):
+            yield mock.Mock()
+
+        def apply_drift(mode):
+            if mode == 'relink':
+                link = self.store.remote_access_get('p1')
+                self.store.remote_access_save('p1', {'ssh_connection_id': ssh_b['id'],
+                                                      'unit': 'mysql.service'}, link['revision'])
+                return 'link_changed'
+            if mode == 'withdraw_link':
+                link = self.store.remote_access_get('p1')
+                self.store.remote_access_delete('p1', link['revision'])
+                return 'link_changed'
+            self.store.save('profile', dict(self.profile, read_only=True), 'p1')
+            return 'policy_changed'
+
+        for mode, expected_code in (('relink', 'link_changed'),
+                                    ('withdraw_link', 'link_changed'),
+                                    ('withdraw_consent', 'policy_changed')):
+            for caller in ('readiness', 'host'):
+                with self.subTest(mode=mode, caller=caller):
+                    sessions = self._reset_passive_target(ssh_b)
+                    started, sampled = [], []
+
+                    def refresh_pid(_conn, _proof, m=mode):
+                        apply_drift(m)
+                        return 104
+
+                    def start_time(remote, _pid):
+                        started.append(remote.label)
+                        return '333'
+
+                    def take_sample(remote, _pid, paths=None):
+                        sampled.append(remote.label)
+                        return {'t': 10}
+
+                    with mock.patch.object(self.metrics, 'session_for', real_host_metrics.session_for), \
+                            mock.patch.object(remote_trace, '_sql', side_effect=sql), \
+                            mock.patch.object(remote_trace, '_refresh_pid', side_effect=refresh_pid), \
+                            mock.patch.object(remote_trace, '_start_time', side_effect=start_time), \
+                            mock.patch.object(remote_trace, '_paths', return_value={}), \
+                            mock.patch.object(remote_trace, '_sql_variables', return_value={}), \
+                            mock.patch.object(remote_trace, '_thread_snapshot',
+                                              return_value={'threads': [], 'note': None}), \
+                            mock.patch.object(self.metrics, 'take_sample', side_effect=take_sample), \
+                            mock.patch.object(ssh_connections, 'open_session',
+                                              side_effect=AssertionError('opened')) as opener, \
+                            mock.patch('myflames.health.take_sample',
+                                       side_effect=[{'t': 10, 'status': {}}, {'t': 11, 'status': {}}]):
+                        if caller == 'readiness':
+                            result = remote_trace.readiness({'connection': self._conn_dict(), 'open': False},
+                                                            self.workspace)
+                            self.assertEqual(result['state'], expected_code, result)
+                            self.assertTrue(sessions[self.ssh['id']].alive())
+                        else:
+                            with self.assertRaises(remote_actions.RemoteActionRefusal) as raised:
+                                remote_trace.host({'connection': self._conn_dict(), 'interval': 1, 'open': False},
+                                                  self.workspace)
+                            self.assertEqual(raised.exception.code, expected_code)
+                    self.assertEqual(started, [], '_start_time must not run after drift during _refresh_pid')
+                    self.assertEqual(sampled, [])
+                    self.assertTrue(sessions[ssh_b['id']].alive())
+                    opener.assert_not_called()
+
+    def test_passive_readiness_refuses_drift_during_start_time_and_keeps_unchanged_ready(self):
+        ssh_b, _sessions = self._seed_passive_host_sessions()
+        sessions = self._reset_passive_target(ssh_b)
+
+        @contextlib.contextmanager
+        def sql(*_args, **_kwargs):
+            yield mock.Mock()
+
+        started = []
+
+        def start_time_swapping(remote, _pid):
+            started.append(remote.label)
+            link = self.store.remote_access_get('p1')
+            self.store.remote_access_save('p1', {'ssh_connection_id': ssh_b['id'],
+                                                  'unit': 'mysql.service'}, link['revision'])
+            return '333'
+
+        with mock.patch.object(self.metrics, 'session_for', real_host_metrics.session_for), \
+                mock.patch.object(remote_trace, '_sql', side_effect=sql), \
+                mock.patch.object(remote_trace, '_refresh_pid', return_value=104), \
+                mock.patch.object(remote_trace, '_start_time', side_effect=start_time_swapping), \
+                mock.patch.object(ssh_connections, 'open_session', side_effect=AssertionError('opened')) as opener:
+            drifted = remote_trace.readiness({'connection': self._conn_dict(), 'open': False}, self.workspace)
+        self.assertEqual(drifted['state'], 'link_changed', drifted)
+        self.assertEqual(started, ['HOST-A'])
+        self.assertTrue(sessions[self.ssh['id']].alive())
+        opener.assert_not_called()
+
+        sessions = self._reset_passive_target(ssh_b)
+        started.clear()
+        with mock.patch.object(self.metrics, 'session_for', real_host_metrics.session_for), \
+                mock.patch.object(remote_trace, '_sql', side_effect=sql), \
+                mock.patch.object(remote_trace, '_refresh_pid', return_value=104), \
+                mock.patch.object(remote_trace, '_start_time',
+                                  side_effect=lambda remote, _pid: (started.append(remote.label), '333')[1]), \
+                mock.patch.object(ssh_connections, 'open_session', side_effect=AssertionError('opened')) as opener:
+            ready = remote_trace.readiness({'connection': self._conn_dict(), 'open': False}, self.workspace)
+        self.assertEqual(ready['state'], 'ready', ready)
+        self.assertEqual(ready['ssh']['connection_id'], self.ssh['id'])
+        self.assertEqual(started, ['HOST-A'])
+        self.assertTrue(sessions[self.ssh['id']].alive())
+        opener.assert_not_called()
+
     def test_readiness_explicit_open_refuses_link_and_key_changes_before_session(self):
         target = remote_trace._target(self.workspace, self._conn_dict())
         self.kh_path.write_text(_fake_ssh_pubkey_line('db1.example', b'changed')[0])

@@ -3805,18 +3805,21 @@ def _host_attach(conn, connection, workspace):
                 or cached['proof'].get('start_time') is None):
             return None
         pid = remote_trace._refresh_pid(conn, cached['proof'])
+        remote_trace._current(workspace, target)
         if pid is None or pid != cached['proof']['pid']:
             raise ValueError('The proved process changed. Read host again.')
         try:
-            remote_trace._current(workspace, target)
             start_time = remote_trace._start_time(remote, pid)
         except remote_actions.RemoteActionRefusal as exc:
             if exc.code == 'pid_unreadable':
+                remote_trace._current(workspace, target)
                 raise ValueError('The proved process changed. Read host again.') from None
             raise
+        remote_trace._current(workspace, target)
         if start_time != cached['proof']['start_time']:
             raise ValueError('The proved process changed. Read host again.')
         paths = remote_trace._paths(conn)
+        remote_trace._current(workspace, target)
         return target, pid, paths, start_time
 
 
@@ -3833,7 +3836,12 @@ def _host_second_sample(conn, workspace, attached, profile_id):
             cached = copy.deepcopy(remote_trace._registry(workspace)['proofs'].get(profile_id))
         proof = cached.get('proof') if isinstance(cached, dict) else None
         current_pid = remote_trace._refresh_pid(conn, proof)
-        if current_pid != pid or remote_trace._start_time(remote, pid) != start_time:
+        remote_trace._current(workspace, target)
+        if current_pid != pid:
+            raise ValueError('The database process changed between host samples.')
+        actual_start = remote_trace._start_time(remote, pid)
+        remote_trace._current(workspace, target)
+        if actual_start != start_time:
             raise ValueError('The database process changed between host samples.')
 
     with remote_trace._look_session(workspace, target) as remote:

@@ -9,7 +9,7 @@ import unittest
 from email.message import Message
 from unittest import mock
 
-from myflames import galera_host, health, remote_service, remote_trace, secret_store, sftp_api, ssh_connections, ui
+from myflames import galera_host, health, remote_actions, remote_service, remote_trace, secret_store, sftp_api, ssh_connections, ui
 from test_remote_trace import TraceHarness, real_host_metrics
 
 
@@ -312,10 +312,19 @@ class HostApiTests(TraceHarness):
         for changed in ('link', 'pid', 'start_time'):
             with self.subTest(changed=changed):
                 self.metrics.take_sample.reset_mock(side_effect=True)
-                self.metrics.take_sample.return_value = {'t': 15}
-                with mock.patch.object(remote_trace, '_current',
-                                       side_effect=[None, None, None, None, ValueError('Link changed')]
-                                       if changed == 'link' else None), \
+                sampled = False
+
+                def take_sample(*_args, **_kwargs):
+                    nonlocal sampled
+                    sampled = True
+                    return {'t': 15}
+
+                def current(*_args, **_kwargs):
+                    if changed == 'link' and sampled:
+                        raise ValueError('Link changed')
+
+                self.metrics.take_sample.side_effect = take_sample
+                with mock.patch.object(remote_trace, '_current', side_effect=current), \
                         mock.patch.object(remote_trace, '_refresh_pid',
                                           side_effect=[attached[1], 999] if changed == 'pid' else None,
                                           return_value=attached[1]), \
@@ -461,6 +470,172 @@ class HostApiTests(TraceHarness):
         self.assertEqual(sampled, ['HOST-A', 'HOST-A'])
         self.assertTrue(sessions[self.ssh['id']].alive())
         self.assertTrue(sessions[ssh_b['id']].alive())
+        opener.assert_not_called()
+
+    def _reset_passive_target(self, ssh_b):
+        from test_remote_trace import _PassiveHostSession
+        import threading
+        self.profile = self.store.save('profile', {
+            'name': 'db1-prod', 'host': 'db1.example', 'port': 3306, 'user': 'ops',
+            'type': 'production', 'read_only': False,
+        }, 'p1', password='db-secret-value-42', remember=True)
+        current_link = self.store.remote_access_get('p1')
+        rev = current_link['revision'] if current_link else None
+        self.link = self.store.remote_access_save('p1', {
+            'ssh_connection_id': self.ssh['id'], 'unit': 'mysql.service',
+        }, rev)
+        with sftp_api._CACHE_LOCK:
+            sftp_api._SESSIONS.clear()
+            for record, label in ((self.ssh, 'HOST-A'), (ssh_b, 'HOST-B')):
+                checked = ssh_connections.get(self.store, record['id'])
+                alias = remote_service._host_key_alias(checked)
+                key = sftp_api.SessionCacheKey(sftp_api._cache_key(checked), True, alias)
+                sftp_api._SESSIONS[key] = {
+                    'session': _PassiveHostSession(label), 'idle': 1e18, 'timer': None, 'lock': threading.Lock(),
+                }
+        self._seed_passive_host_proof()
+
+    def test_host_attach_refuses_drift_during_refresh_pid_start_time_and_paths(self):
+        ssh_b, _sessions = self._seed_passive_host_sessions()
+        self._seed_passive_host_proof()
+        conn = self._report_conn()
+
+        def relink():
+            link = self.store.remote_access_get('p1')
+            self.store.remote_access_save('p1', {'ssh_connection_id': ssh_b['id'],
+                                                  'unit': 'mysql.service'}, link['revision'])
+
+        def withdraw_consent():
+            self.store.save('profile', dict(self.profile, read_only=True), 'p1')
+
+        cases = (
+            ('relink_in_refresh_pid', 'link_changed', lambda _c, _p: (relink(), 104)[1], None, None, [], 0),
+            ('relink_none_pid_in_refresh_pid', 'link_changed', lambda _c, _p: (relink(), None)[1], None, None, [], 0),
+            ('consent_in_refresh_pid', 'policy_changed', lambda _c, _p: (withdraw_consent(), 104)[1], None, None, [], 0),
+            ('relink_in_start_time', 'link_changed', lambda _c, _p: 104,
+             lambda r, _p: (relink(), '333')[1], None, ['HOST-A'], 0),
+            ('relink_in_paths', 'link_changed', lambda _c, _p: 104, None,
+             lambda _c: (relink(), {'datadir': '/var/lib/mysql'})[1], ['HOST-A'], 1),
+        )
+        for name, expected_code, pid_fn, st_fn, paths_fn, exp_started, exp_paths in cases:
+            with self.subTest(case=name):
+                self._reset_passive_target(ssh_b)
+                started, paths_calls = [], []
+
+                def start_time(remote, pid):
+                    started.append(remote.label)
+                    return st_fn(remote, pid) if st_fn else '333'
+
+                def read_paths(c):
+                    paths_calls.append(True)
+                    return paths_fn(c) if paths_fn else {'datadir': '/var/lib/mysql'}
+
+                with mock.patch.object(self.metrics, 'session_for', real_host_metrics.session_for), \
+                        mock.patch.object(remote_trace, '_refresh_pid', side_effect=pid_fn), \
+                        mock.patch.object(remote_trace, '_start_time', side_effect=start_time), \
+                        mock.patch.object(remote_trace, '_paths', side_effect=read_paths), \
+                        mock.patch.object(ssh_connections, 'open_session',
+                                          side_effect=AssertionError('opened')) as opener:
+                    with self.assertRaises(remote_actions.RemoteActionRefusal) as raised:
+                        ui._host_attach(conn, self._conn_dict(), self.workspace)
+                self.assertEqual(raised.exception.code, expected_code)
+                self.assertEqual(started, exp_started)
+                self.assertEqual(len(paths_calls), exp_paths)
+                opener.assert_not_called()
+
+        self._reset_passive_target(ssh_b)
+        started = []
+        with mock.patch.object(self.metrics, 'session_for', real_host_metrics.session_for), \
+                mock.patch.object(remote_trace, '_refresh_pid', return_value=104), \
+                mock.patch.object(remote_trace, '_start_time',
+                                  side_effect=lambda remote, _pid: (started.append(remote.label), '333')[1]), \
+                mock.patch.object(remote_trace, '_paths', return_value={'datadir': '/var/lib/mysql'}), \
+                mock.patch.object(ssh_connections, 'open_session', side_effect=AssertionError('opened')) as opener:
+            attached = ui._host_attach(conn, self._conn_dict(), self.workspace)
+        self.assertIsNotNone(attached)
+        self.assertEqual(attached[1:], (104, {'datadir': '/var/lib/mysql'}, '333'))
+        self.assertEqual(started, ['HOST-A'])
+        opener.assert_not_called()
+
+    def test_host_second_sample_refuses_drift_during_refresh_pid_without_reading_proc(self):
+        ssh_b, _sessions = self._seed_passive_host_sessions()
+        self._seed_passive_host_proof()
+        conn = self._report_conn()
+
+        def relink():
+            link = self.store.remote_access_get('p1')
+            self.store.remote_access_save('p1', {'ssh_connection_id': ssh_b['id'],
+                                                  'unit': 'mysql.service'}, link['revision'])
+
+        def withdraw_consent():
+            self.store.save('profile', dict(self.profile, read_only=True), 'p1')
+
+        def attach():
+            self._reset_passive_target(ssh_b)
+            with mock.patch.object(self.metrics, 'session_for', real_host_metrics.session_for), \
+                    mock.patch.object(remote_trace, '_refresh_pid', return_value=104), \
+                    mock.patch.object(remote_trace, '_start_time', return_value='333'), \
+                    mock.patch.object(remote_trace, '_paths', return_value={'datadir': '/var/lib/mysql'}):
+                return ui._host_attach(conn, self._conn_dict(), self.workspace)
+
+        cases = (
+            ('pre_sample_relink', 'link_changed', 'pre', relink, False, [], []),
+            ('pre_sample_consent', 'policy_changed', 'pre', withdraw_consent, False, [], []),
+            ('post_sample_relink', 'link_changed', 'post', relink, False, ['HOST-A'], ['HOST-A']),
+            ('post_sample_consent', 'policy_changed', 'post', withdraw_consent, False, ['HOST-A'], ['HOST-A']),
+            ('post_sample_start_time_relink', 'link_changed', 'post_start_time', relink,
+             False, ['HOST-A', 'HOST-A'], ['HOST-A']),
+        )
+        for name, expected_code, stage, mutator, _ok, exp_started, exp_sampled in cases:
+            with self.subTest(case=name):
+                attached = attach()
+                started, sampled = [], []
+                pid_calls = [0]
+                st_calls = [0]
+
+                def refresh_pid(_conn, _proof):
+                    pid_calls[0] += 1
+                    if (stage == 'pre' and pid_calls[0] == 1) or (stage == 'post' and pid_calls[0] == 2):
+                        mutator()
+                    return 104
+
+                def start_time(remote, _pid):
+                    st_calls[0] += 1
+                    started.append(remote.label)
+                    if stage == 'post_start_time' and st_calls[0] == 2:
+                        mutator()
+                    return '333'
+
+                def take_sample(remote, _pid, paths=None):
+                    sampled.append(remote.label)
+                    return {'t': 10}
+
+                with mock.patch.object(self.metrics, 'session_for', real_host_metrics.session_for), \
+                        mock.patch.object(remote_trace, '_refresh_pid', side_effect=refresh_pid), \
+                        mock.patch.object(remote_trace, '_start_time', side_effect=start_time), \
+                        mock.patch.object(self.metrics, 'take_sample', side_effect=take_sample), \
+                        mock.patch.object(ssh_connections, 'open_session',
+                                          side_effect=AssertionError('opened')) as opener:
+                    with self.assertRaises(remote_actions.RemoteActionRefusal) as raised:
+                        ui._host_second_sample(conn, self.workspace, attached, 'p1')
+                self.assertEqual(raised.exception.code, expected_code)
+                self.assertEqual(started, exp_started)
+                self.assertEqual(sampled, exp_sampled)
+                opener.assert_not_called()
+
+        attached = attach()
+        started, sampled = [], []
+        with mock.patch.object(self.metrics, 'session_for', real_host_metrics.session_for), \
+                mock.patch.object(remote_trace, '_refresh_pid', return_value=104), \
+                mock.patch.object(remote_trace, '_start_time',
+                                  side_effect=lambda remote, _pid: (started.append(remote.label), '333')[1]), \
+                mock.patch.object(self.metrics, 'take_sample',
+                                  side_effect=lambda remote, _pid, paths=None: (sampled.append(remote.label), {'t': 10})[1]), \
+                mock.patch.object(ssh_connections, 'open_session', side_effect=AssertionError('opened')) as opener:
+            sample = ui._host_second_sample(conn, self.workspace, attached, 'p1')
+        self.assertEqual(sample, {'t': 10})
+        self.assertEqual(started, ['HOST-A', 'HOST-A'])
+        self.assertEqual(sampled, ['HOST-A'])
         opener.assert_not_called()
 
     def test_report_host_spans_the_report_and_passes_sql_rates(self):
