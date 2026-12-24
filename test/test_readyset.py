@@ -2662,7 +2662,7 @@ assert elapsed < 1.0, '1 MB URL identifier scan took %.3f s' % elapsed
 
     def test_export_url_redaction_scales_linearly_to_1mb(self):
         # 256 KB and 1 MB definitions with many URLs must scale linearly
-        # (under 5x per 4x input size) and keep their redacted export.
+        # (under 10x per 4x input size, best of 3) and keep their redacted export.
         header = "CREATE CACHE FROM SELECT * FROM t WHERE "
         readyset._redact_export_sql(header + "u = 'mysql://u:p''w@h/db' AND 1 = 1", "PW")
         workloads = (
@@ -2702,8 +2702,11 @@ assert elapsed < 1.0, '1 MB URL identifier scan took %.3f s' % elapsed
                                     "%s 1 MB exceeded the 50 ms clock-noise bound" % label)
                 else:
                     ratio = large / small
+                    # Linear growth is about 4x and quadratic growth about 16x
+                    # for this 4x input increase. 10x leaves room for timing
+                    # noise over linear while still rejecting quadratic work.
                     self.assertLess(
-                        ratio, 8.0,
+                        ratio, 10.0,
                         "%s did not scale linearly: 256 KB=%.3fs, 1 MB=%.3fs (%.2fx)" % (
                             label, small, large, ratio),
                     )

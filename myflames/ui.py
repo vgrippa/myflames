@@ -3781,6 +3781,11 @@ def _host_attach(conn, connection, workspace):
     profile_id = connection.get('profile_id')
     if workspace is None or not profile_id:
         return None
+    try:
+        if not workspace.store.remote_access_effective(profile_id):
+            return None
+    except ValueError:
+        return None
     target = remote_trace._target(workspace, connection)
     profile_id = target['profile_id']
     with remote_trace._look_session(workspace, target) as remote:

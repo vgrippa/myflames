@@ -26,7 +26,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from myflames import health, ui
+from myflames import health, remote_trace, ui
 from myflames.connector import ConnectorError
 
 FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'fixtures', 'health')
@@ -1578,6 +1578,33 @@ class TestHealthAPI(HealthCase):
                 mock.patch.object(health, 'time', FakeTime()):
             ui.api_response('/api/live/health', {'connection': {'host': '127.0.0.1', 'profile_id': 'p1'},
                                                  'interval': 1}, workspace=Workspace())
+        self.assertEqual(factory.options['password'], 'from-keychain')
+
+    def test_saved_connection_without_remote_link_keeps_plain_health_reason(self):
+        class Store(object):
+            def remote_access_effective(self, profile_id):
+                return None
+
+            def connection_with_saved_password(self, connection):
+                return dict(connection, password='from-keychain')
+
+        class Workspace(object):
+            store = Store()
+
+        conn = conn_for('mysql-8.4')
+        factory = FakeFactory(conn)
+        with mock.patch('myflames.connector.MySQLConnection', factory), \
+                mock.patch.object(health, 'time', FakeTime()), \
+                mock.patch.object(remote_trace, '_target',
+                                  side_effect=AssertionError('_target must not run')):
+            result = ui.api_response('/api/live/health',
+                                     {'connection': {'host': '127.0.0.1', 'profile_id': 'p1'},
+                                      'interval': 1}, workspace=Workspace())
+        self.assertEqual(result['host'], {
+            'state': 'no_session',
+            'reason': 'Read host to open its SSH session.',
+            'link': 'remote-management',
+        })
         self.assertEqual(factory.options['password'], 'from-keychain')
 
     def test_route_is_allowlisted_and_takes_saved_profiles(self):
