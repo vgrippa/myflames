@@ -22,7 +22,7 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { openAuditLog } from "./ActionReview";
 import { api, ApiError, recordDeclined, type CatalogColumn, type CatalogTable, type CatalogTables, type Connection } from "./api";
-import { connectionKey, connectionLabel } from "./binding";
+import { connectionKey, connectionLabel, scopeChangedText, useKeyScope } from "./binding";
 import { ConnectionTypeBand, TYPE_LABEL, useWritePolicy } from "./Connections";
 import {
   ACTION_SLOW_AFTER_MS, ActionButton, ActionStatus, Checkbox, DialogCloseButton, Disclosure, Fields, IDLE_ACTION, NotesButton, NumberField, Segmented, Select,
@@ -117,6 +117,9 @@ export function ImportCsv({ session, currentKey, show, onRunning, onEnd }: {
   const label = connectionLabel(conn);
   const mismatch = currentKey !== key;
   const policy = useWritePolicy();
+  // Import waits for the policy check before sending; the connection in use
+  // changing (A → B → A included) or the dialog closing meanwhile refuses it.
+  const captureScope = useKeyScope(currentKey);
   const [open, setOpen] = useState(true);
   const [step, setStep] = useState<Step>(1);
   const dialog = useRef<HTMLDialogElement>(null);
@@ -464,7 +467,8 @@ export function ImportCsv({ session, currentKey, show, onRunning, onEnd }: {
   const declined = useRef(new Set<string>());
   function declineReview() {
     const p = plan?.value;
-    if (!p || !p.token || declined.current.has(p.token) || run) return;
+    // While Import waits for the policy check, that flow records the outcome.
+    if (!p || !p.token || declined.current.has(p.token) || run || refusingRef.current) return;
     declined.current.add(p.token);
     void recordDeclined(OPERATION, [p.statements.create, p.statements.data_summary].filter(Boolean) as string[], conn, {
       target: targetText, file: file?.name, rows: p.rows?.total, method: p.method?.chosen, transaction: p.transaction, on_error: p.on_error ?? onError,
@@ -482,7 +486,9 @@ export function ImportCsv({ session, currentKey, show, onRunning, onEnd }: {
   const [run, setRun] = useState<Run | null>(null);
   const runRef = useRef(run);
   runRef.current = run;
-  const [refusing, setRefusing] = useState(false);
+  const [refusing, setRefusingState] = useState(false);
+  const refusingRef = useRef(false);
+  function setRefusing(value: boolean) { refusingRef.current = value; setRefusingState(value); }
   const running = !!run && !run.outcome;
   useEffect(() => { onRunning(running); }, [running]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -490,6 +496,7 @@ export function ImportCsv({ session, currentKey, show, onRunning, onEnd }: {
     const p = plan?.value;
     if (!p || !p.token || !planReady || mismatch || runRef.current || refusing) return;
     setRefusing(true);
+    const live = captureScope();
     let checked: Connection = conn;
     // Stopped here before sending: recorded as refused, and the result names
     // the Audit log only when the record was written.
@@ -504,7 +511,12 @@ export function ImportCsv({ session, currentKey, show, onRunning, onEnd }: {
     try {
       if (policy) checked = await policy.check(conn);
     } catch (e) {
+      if (!live()) { await refuse("policy_changed", scopeChangedText(label)); return; }
       await refuse("policy_unknown", `The saved connections could not be read (${errorText(e)}). Nothing was sent.`);
+      return;
+    }
+    if (!live()) {
+      await refuse("policy_changed", scopeChangedText(label));
       return;
     }
     if (connectionKey(checked) !== key) {
@@ -576,6 +588,9 @@ export function ImportCsv({ session, currentKey, show, onRunning, onEnd }: {
     onEnd();
   }
   function cancel() {
+    // Like the other review sheets, Cancel and Escape wait while Import
+    // checks the write policy; that check then sends or refuses.
+    if (refusingRef.current) return;
     if (step === 5) {
       if (running) { if (canLeave) setOpen(false); return; }
       setOpen(false);
@@ -679,7 +694,7 @@ export function ImportCsv({ session, currentKey, show, onRunning, onEnd }: {
               <button ref={doneButton} type="button" className="button primary" onClick={cancel}>Close</button>
             </>
           ) : <>
-            <button ref={cancelButton} type="button" className="button" onClick={cancel}>Cancel</button>
+            <button ref={cancelButton} type="button" className="button" disabled={refusing} onClick={cancel}>Cancel</button>
             {step > 1 && <button type="button" className="button" disabled={refusing} onClick={() => go((step - 1) as Step)}>Back</button>}
             {step < 4 ? (
               <button type="button" className="button primary" aria-disabled={nextDisabled || undefined}

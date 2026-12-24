@@ -289,6 +289,27 @@ export function sharedRead<R>(
 
 export type ConnectionReads = ReturnType<typeof useConnectionReads>;
 
+/** A scope for an unsent write: capture it before an await, and the returned
+ * check is false once the key changed (including A → B → A, which comparing
+ * keys alone would miss) or the component unmounted. useOpsScope is this
+ * for a connection; a sheet bound to its reviewed connection passes the key
+ * of the connection in use. */
+export function useKeyScope(key: string) {
+  const scope = useRef({ key, revision: 0, mounted: true });
+  if (scope.current.key !== key) scope.current = { key, revision: scope.current.revision + 1, mounted: true };
+  useEffect(() => {
+    scope.current.mounted = true;
+    return () => { scope.current.mounted = false; scope.current.revision += 1; };
+  }, []);
+  return () => {
+    const revision = scope.current.revision;
+    return () => scope.current.mounted && scope.current.revision === revision && scope.current.key === key;
+  };
+}
+/** The refusal an unsent write shows when its scope changed while it waited. */
+export const scopeChangedText = (label: string) =>
+  `Nothing was sent to ${label}: the connection or reviewed state changed before sending. Review the change again.`;
+
 /**
  * Reads of one view, bound to the connection in use.
  *

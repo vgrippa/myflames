@@ -10,7 +10,7 @@ import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { useOpenRead } from "./viewOnScreen";
 import { api, number, sessionHistory, type SessionHistory, type Connection, type Session, type SessionBreakdown, type SessionFlag, type SessionsReport } from "./api";
 import type { ServerKind } from "./session";
-import { connectionKey, useConnectionReads, type Bound } from "./binding";
+import { connectionKey, useConnectionReads, useKeyScope, type Bound } from "./binding";
 import { PriorityTable, Duration, engineLabel, ms } from "./PerfShared";
 import { isRedactedSql, REDACTED_SQL_NOTICE } from "./placeholders";
 import type { SqlOpenOptions } from "./statementThread";
@@ -321,6 +321,8 @@ export function SessionsView({
   }
   const reads = useConnectionReads(connection);
   const policy = useWritePolicy();
+  // A Kill whose policy check waits is refused if the member changes meanwhile.
+  const captureScope = useKeyScope(reads.key);
   const report = bound?.report ?? null;
   // A report read from another connection stays on screen, greyed, and none
   // of its actions run until it is refreshed on the connection in use.
@@ -402,7 +404,8 @@ export function SessionsView({
     const waiting = target.waiting ?? [];
     setKilling(true);
     killSentAt.current = Date.now();
-    const sent = await sendKill(connection, target, mode, policy, reviewToken);
+    const live = captureScope();
+    const sent = await sendKill(connection, target, mode, policy, reviewToken, live);
     if (!killMounted.current) return;
     setTarget(null);
     setKillLeft(null);

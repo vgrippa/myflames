@@ -1,8 +1,7 @@
 // Wire types for replication.py and lifecycle.py. Keep opaque, engine-specific
 // facts as JSON; statements, bindings and identities are round-tripped intact.
-import { useEffect, useRef } from "react";
 import { api, type ClientToolsOrigin, type ClientToolsReason, type ClientToolsUsed, type Connection, type ConnectionGroup, type ConnectionType } from "./api";
-import { connectionKey } from "./binding";
+import { connectionKey, useKeyScope } from "./binding";
 import type { DatabaseTopologyTiers } from "./readysetApi";
 
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
@@ -302,17 +301,7 @@ export const listLifecycleJobs = (connection: Connection, signal?: AbortSignal) 
  * obsolete replies instead. The revision also rejects switch A → B → A and
  * unmounts, which a comparison of connection keys alone would miss. */
 export function useOpsScope(connection: Connection) {
-  const key = connectionKey(connection);
-  const scope = useRef({ key, revision: 0, mounted: true });
-  if (scope.current.key !== key) scope.current = { key, revision: scope.current.revision + 1, mounted: true };
-  useEffect(() => {
-    scope.current.mounted = true;
-    return () => { scope.current.mounted = false; scope.current.revision += 1; };
-  }, []);
-  return () => {
-    const revision = scope.current.revision;
-    return () => scope.current.mounted && scope.current.revision === revision && scope.current.key === key;
-  };
+  return useKeyScope(connectionKey(connection));
 }
 /** Engine-specific data stays readable without guessing its semantics. */
 export function factText(value: Json | undefined): string {

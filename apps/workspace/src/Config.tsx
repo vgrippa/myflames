@@ -7,7 +7,7 @@ import { useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode 
 import { api, formatNumber, revokeReview, type ConfigCheck, type ConfigReport, type ConfigParameter, type Connection } from "./api";
 import { sqlLiteral } from "./sqlIdent";
 import { uptime } from "./Health";
-import { abortViewReads, connectionKey, connectionLabel, hasRevealedConfigSecrets, redactConfigReport, useConnectionReads, type Bound } from "./binding";
+import { abortViewReads, connectionKey, connectionLabel, hasRevealedConfigSecrets, redactConfigReport, scopeChangedText, useConnectionReads, useKeyScope, type Bound } from "./binding";
 import { useOpenRead } from "./viewOnScreen";
 import { PrivilegeConfirmLabel, privilegeResult, targetPrivilege, usePrivilege } from "./privileges";
 import { ConnectionTypeBand, useWritePolicy } from "./Connections";
@@ -484,6 +484,9 @@ function VariableSheet({
   onOpenSql?: (sql: string) => void;
 }) {
   const policy = useWritePolicy();
+  // Close hides the sheet while the policy check waits; a member switch then
+  // must not let the old review send (including A → B → A and unmount).
+  const captureScope = useKeyScope(activeKey);
   const [info, setInfo] = useState<VariableInfo | null>(null);
   const [readError, setReadError] = useState("");
   const [mode, setMode] = useState<VariableMode | null>(null);
@@ -655,6 +658,7 @@ function VariableSheet({
       return;
     }
     if (!ready || noChange || !plan || !mode || stale || refused || sending.current || blocked || gate.disabledReason) return;
+    const live = captureScope();
     sending.current = true;
     setBusy(true);
     const base = { name, mode, type: info?.type ?? null, result: null };
@@ -662,6 +666,14 @@ function VariableSheet({
       // The type and read-only flag as they are now: the sheet was opened under the old ones.
       try {
         const active = await policy.check(via.connection);
+        if (!live()) {
+          // The connection in use changed (or the sheet closed) while the
+          // check waited: nothing was sent, and the held token goes back.
+          sending.current = false;
+          releaseTokens();
+          onDone({ ...base, status: "refused", message: scopeChangedText(via.label) });
+          return;
+        }
         if (connectionKey(active) !== via.key) {
           // Nothing was sent: the held token goes back as the sheet closes.
           sending.current = false;
@@ -672,7 +684,9 @@ function VariableSheet({
       } catch (e) {
         sending.current = false;
         releaseTokens();
-        onDone({ ...base, status: "error", message: `Could not read the connection's settings, so nothing was sent: ${(e as Error).message}` });
+        onDone(live()
+          ? { ...base, status: "error", message: `Could not read the connection's settings, so nothing was sent: ${(e as Error).message}` }
+          : { ...base, status: "refused", message: scopeChangedText(via.label) });
         return;
       }
     }

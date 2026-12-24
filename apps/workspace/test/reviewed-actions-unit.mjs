@@ -4,12 +4,13 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import vm from "node:vm";
 import { webcrypto } from "node:crypto";
+import { pathToFileURL } from "node:url";
 import { transformWithEsbuild } from "vite";
 
 export async function reviewedActionsUnit() {
   const source = await fs.readFile(new URL("../src/ActionReview.tsx", import.meta.url), "utf8");
-  const ops = await fs.readFile(new URL("../src/opsApi.ts", import.meta.url), "utf8");
-  const scope = ops.slice(ops.indexOf("export function useOpsScope("), ops.indexOf("/** Engine-specific data"));
+  const ops = await fs.readFile(new URL("../src/opsApi.ts", import.meta.url), "utf8"), keyScope = await sourceSlice("binding.ts", "export function useKeyScope(", "/** The refusal an unsent write shows");
+  const scope = keyScope + ops.slice(ops.indexOf("export function useOpsScope("), ops.indexOf("/** Engine-specific data"));
   const { code } = await transformWithEsbuild(scope + source.replace(/^import[\s\S]*?;\n/gm, ""), "ActionReview.tsx", {
     loader: "tsx", format: "cjs", target: "es2020", jsx: "transform", jsxFactory: "jsx", jsxFragment: "Fragment",
     tsconfigRaw: { compilerOptions: { jsx: "react" } },
@@ -131,4 +132,310 @@ export async function reviewedActionsUnit() {
     }
   }
   console.log(`reviewed action hook: ${cases} outcome/scope/Close/pending-policy cases passed`);
+}
+
+// ---- Sibling review flows: a scope change while the policy check waits ----
+// Config's VariableSheet, the Kill send of Locks and Sessions (sendKill),
+// MassKillDialog and Import CSV each wait for policy.check before sending.
+// A member switch (A -> B, A -> B -> A) or an unmount meanwhile must send
+// nothing and give the unused review back once; an unchanged scope sends once.
+const ESBUILD = { loader: "tsx", format: "cjs", target: "es2020", jsx: "transform", jsxFactory: "jsx", jsxFragment: "Fragment",
+  tsconfigRaw: { compilerOptions: { jsx: "react" } } };
+export async function sourceSlice(file, from, to) {
+  const text = await fs.readFile(new URL(`../src/${file}`, import.meta.url), "utf8");
+  const start = text.indexOf(from), end = to ? text.indexOf(to, start + from.length) : text.length;
+  assert.ok(start >= 0 && end > start, `${file}: ${from} not found`);
+  return text.slice(start, end);
+}
+/** Hook storage in render order; effects run after render, cleanups on unmount. */
+function hookRuntime() {
+  const slots = [], effects = [];
+  let cursor = 0;
+  const changed = (i, deps) => !deps || !slots[i] || deps.some((v, n) => !Object.is(v, slots[i].deps?.[n]));
+  return {
+    useState(initial) {
+      const i = cursor++;
+      if (!(i in slots)) slots[i] = { value: typeof initial === "function" ? initial() : initial };
+      return [slots[i].value, (v) => { slots[i].value = typeof v === "function" ? v(slots[i].value) : v; }];
+    },
+    useRef(initial) { const i = cursor++; return (slots[i] ||= { ref: { current: initial } }).ref; },
+    useMemo(fn, deps) { const i = cursor++; if (changed(i, deps)) slots[i] = { deps, value: fn() }; return slots[i].value; },
+    useCallback(fn, deps) { const i = cursor++; if (changed(i, deps)) slots[i] = { deps, value: fn }; return slots[i].value; },
+    useEffect(effect, deps) {
+      const i = cursor++;
+      if (changed(i, deps)) {
+        const cleanup = slots[i]?.cleanup;
+        slots[i] = { deps };
+        effects.push(() => { cleanup?.(); slots[i].cleanup = effect(); });
+      }
+    },
+    render(fn) { cursor = 0; const value = fn(); while (effects.length) effects.shift()(); return value; },
+    unmount() { for (const s of slots) s?.cleanup?.(); },
+  };
+}
+async function loadSource(text, filename, context) {
+  const { code } = await transformWithEsbuild(text, filename, ESBUILD);
+  const sandbox = { module: { exports: {} }, exports: {}, Date, Set, Map, Promise, AbortController, console, ...context };
+  sandbox.useLayoutEffect ||= sandbox.useEffect;
+  vm.runInNewContext(code, sandbox);
+  return sandbox.module.exports;
+}
+const keyScopeSource = () => sourceSlice("binding.ts", "export function useKeyScope(", "/**\n * Reads of one view");
+const SCOPE_CHANGES = [null, "B", "ABA", "unmount"];
+/** Change the scope the way the finding names, while the check is pending. */
+function changeScope(change, rerender, unmount) {
+  if (change === "B" || change === "ABA") rerender("B");
+  if (change === "ABA") rerender("A");
+  if (change === "unmount") unmount();
+}
+const deferred = () => { let resolve, reject; const promise = new Promise((y, n) => { resolve = y; reject = n; }); return { promise, resolve, reject }; };
+const settle = () => new Promise(setImmediate);
+
+export async function sendKillScopeUnit() {
+  const source = (await keyScopeSource()) + await sourceSlice("Locks.tsx", "export async function sendKill(", "export type TransactionEvidence");
+  let cases = 0;
+  for (const change of SCOPE_CHANGES) for (const policyFails of [false, true]) {
+    cases++;
+    const rt = hookRuntime(), sent = [], revoked = [];
+    const mod = await loadSource(source, "Locks.tsx", { ...rt,
+      connectionKey: (c) => c.host, connectionLabel: (c) => c.host,
+      revokeReview: (token) => { if (token) revoked.push(token); },
+      killLockSession: async (connection, id, mode, expect, token) => { sent.push({ host: connection.host, id, token }); return { status: "killed", message: "Done." }; },
+      writeFailure: (e) => ({ phase: "failed", message: e.message }),
+    });
+    let key = "A";
+    const scope = () => rt.render(() => mod.useKeyScope(key));
+    const capture = scope();
+    const check = deferred();
+    const target = { connection_id: 7, user: "app", host: "h", via: { key: "A", label: "A", connection: { host: "A" } },
+      server_identity: { server_uuid: "uuid-a" } };
+    const answer = mod.sendKill({ host: "A" }, target, "query", { check: () => check.promise }, "kill-review-A", capture());
+    assert.equal(sent.length, 0, "the policy check comes before the KILL");
+    changeScope(change, (next) => { key = next; scope(); }, () => rt.unmount());
+    if (policyFails) check.reject(new Error("store busy")); else check.resolve({ host: "A" });
+    const note = await answer;
+    await settle();
+    if (change) {
+      assert.equal(sent.length, 0, `${change}: a stale Kill is never sent`);
+      assert.deepEqual(revoked, ["kill-review-A"], `${change}: the unused review goes back once`);
+      assert.equal(note.status, "refused");
+      assert.match(note.message, /^Nothing was sent to A:.*changed before sending/);
+    } else if (policyFails) {
+      assert.equal(sent.length, 0);
+      assert.deepEqual(revoked, ["kill-review-A"], "a settings read failure gives the review back");
+    } else {
+      assert.deepEqual(sent, [{ host: "A", id: 7, token: "kill-review-A" }], "an unchanged scope sends once");
+      assert.deepEqual(revoked, [], "a sent review is consumed, not revoked");
+    }
+  }
+  console.log(`sendKill: ${cases} scope/pending-policy cases passed`);
+}
+
+/** A whole component file without its imports: every imported name is a stub
+ * unless *context* supplies it; JSX stays inspectable nodes. */
+async function loadComponent(file, context, locals = []) {
+  const text = await fs.readFile(new URL(`../src/${file}`, import.meta.url), "utf8");
+  const stubs = {};
+  for (const m of text.matchAll(/^import\s+(?:type\s+)?([\s\S]*?)\s+from\s+["'][^"']+["'];$/gm)) {
+    const names = m[1].replace(/[{}]/g, "").split(",").map((n) => n.trim()).filter((n) => n && !n.startsWith("type "));
+    for (const n of names) stubs[n.split(/\s+as\s+/).pop()] = () => undefined;
+  }
+  // Module-private components the test drives are exposed after the file.
+  const body = (await keyScopeSource()) + text.replace(/^import[\s\S]*?;$/gm, "") + `\nObject.assign(module.exports, { ${locals.join(", ")} });`;
+  return loadSource(body, file, { ...stubs, jsx: (type, props, ...children) => ({ type, props: { ...props, children } }), Fragment: "fragment",
+    window: { setTimeout: () => 0, clearTimeout: () => undefined, cancelAnimationFrame: () => undefined, requestAnimationFrame: () => 0 }, document: { querySelector: () => null }, ...context });
+}
+/** The first JSX node with a function prop whose source names *name*. */
+function findHandler(node, prop, name) {
+  if (!node || typeof node !== "object") return null;
+  if (Array.isArray(node)) { for (const n of node) { const hit = findHandler(n, prop, name); if (hit) return hit; } return null; }
+  if (typeof node.props?.[prop] === "function" && String(node.props[prop]).includes(name)) return node.props[prop];
+  return findHandler(node.props?.children, prop, name);
+}
+
+export async function massKillScopeUnit() {
+  let cases = 0;
+  for (const change of SCOPE_CHANGES) for (const policyFails of [false, true]) {
+    cases++;
+    const rt = hookRuntime(), sent = [], revoked = [], declined = [], delivered = [];
+    let check = deferred();
+    const mod = await loadComponent("MassKillDialog.tsx", { ...rt,
+      useWritePolicy: () => ({ check: () => check.promise }),
+      connectionKey: (c) => c.host, killVia: (c) => ({ connection: c, key: c.host, label: c.host }),
+      prepareBulkKill: async (connection, targets) => ({ mode: "query", statements: targets.map((t) => `KILL QUERY ${t.connection_id}`), review_token: "bulk-review-A" }),
+      killBulkSessions: async (connection, targets, token) => { sent.push({ host: connection.host, token }); return { killed: targets.length, errors: 0, denied: 0, message: "Done." }; },
+      revokeReview: (token) => { if (token) revoked.push(token); },
+      recordDeclined: async (...a) => { declined.push(a); },
+      writeFailure: (e) => ({ phase: "failed", message: e.message }), errorText: (e) => e.message,
+    });
+    let connection = { host: "A" };
+    const sessions = [{ id: 11, user: "app", host: "h", db: "d", command: "Query", time_s: 120, thread_kind: "client", flags: [], state: "executing", info: "SELECT SLEEP(500)" }];
+    const render = () => rt.render(() => mod.MassKillDialog({ sessions, connection, serverIdentity: { server_uuid: "uuid-a" },
+      onClose: () => undefined, onSuccess: (note) => { delivered.push(note); } }));
+    render();
+    let tree = render();
+    const prepare = findHandler(tree, "onClick", "handleConfirm");
+    assert.ok(prepare, "MassKillDialog: the review button");
+    await prepare();
+    await settle();
+    tree = render();
+    const confirm = findHandler(tree, "onConfirm", "sendBulk");
+    assert.ok(confirm, "MassKillDialog: the reviewed statements sheet");
+    confirm();
+    await settle();
+    assert.equal(sent.length, 0, "the policy check comes before the KILLs");
+    changeScope(change, (host) => { connection = { host }; render(); }, () => rt.unmount());
+    if (policyFails) check.reject(new Error("store busy")); else check.resolve({ host: "A" });
+    await settle(); await settle();
+    if (change) {
+      assert.equal(sent.length, 0, `${change}: a stale bulk Kill is never sent`);
+      assert.deepEqual(revoked, ["bulk-review-A"], `${change}: the unused review goes back once`);
+      assert.equal(declined.length, 0, "a refusal is not a user decline");
+      const note = delivered.at(-1);
+      assert.equal(note?.status, "refused");
+      assert.match(note.message, /^Nothing was sent to A:.*changed before sending/);
+    } else if (policyFails) {
+      assert.equal(sent.length, 0);
+      assert.deepEqual(revoked, ["bulk-review-A"], "a policy read failure gives the review back");
+    } else {
+      assert.deepEqual(sent, [{ host: "A", token: "bulk-review-A" }], "an unchanged scope sends once");
+      assert.deepEqual(revoked, [], "a sent review is consumed, not revoked");
+    }
+  }
+  console.log(`MassKillDialog: ${cases} scope/pending-policy cases passed`);
+}
+
+export async function variableSheetScopeUnit() {
+  let cases = 0;
+  for (const change of SCOPE_CHANGES) for (const policyFails of [false, true]) {
+    cases++;
+    const rt = hookRuntime(), sent = [], revoked = [], done = [];
+    const check = deferred();
+    const info = { name: "max_connections", type: "integer", exists: true, sensitive: false, nullable: false,
+      modes: { global: { available: true, recommended: true } }, global_value: "151", session_value: null, min: 1, max: 100000, persisted: { supported: false } };
+    const mod = await loadComponent("Config.tsx", { ...rt,
+      window: { setTimeout: (fn) => { fn(); return 0; }, clearTimeout: () => undefined },
+      useWritePolicy: () => ({ check: () => check.promise }),
+      usePrivilege: () => ({}), privilegeResult: () => ({ disabledReason: "" }), connectionKey: (c) => c.host,
+      revokeReview: (token) => { if (token) revoked.push(token); },
+      writeFailure: (e) => ({ phase: "failed", message: e.message }),
+      api: async (path, body) => {
+        if (path === "live/variable") return info;
+        if (path === "live/variable/plan") return { mode: body.mode, requested: body.value, value: body.value, display: body.value, status: "ready",
+          statement: `SET GLOBAL max_connections = ${body.value}`, expect: { review_token: "var-review-A" }, variable: info,
+          before: { global: "151", session: null, persisted: null } };
+        if (path === "live/variable/apply") { sent.push({ host: body.connection.host, confirmed: body.confirmed, declined: body.declined }); return { status: "changed", message: "Changed." }; }
+        throw new Error(`unexpected ${path}`);
+      },
+    }, ["VariableSheet"]);
+    const request = { name: "max_connections", mode: "global", draft: "200", via: { connection: { host: "A" }, key: "A", label: "A" } };
+    let activeKey = "A";
+    const render = () => rt.render(() => mod.VariableSheet({ request, activeKey, left: false, onLeave: () => undefined,
+      onClose: () => undefined, onDone: (note) => { done.push(note); }, onOpenSql: undefined }));
+    render(); await settle();
+    render(); await settle();
+    render(); await settle();
+    const sheet = render();
+    assert.equal(sheet.props.confirmDisabled, false, "VariableSheet: the reviewed change can be sent");
+    sheet.props.onConfirm();
+    await settle();
+    assert.equal(sent.length, 0, "the policy check comes before the change");
+    changeScope(change, (key) => { activeKey = key; render(); }, () => rt.unmount());
+    if (policyFails) check.reject(new Error("store busy")); else check.resolve({ host: "A" });
+    await settle(); await settle();
+    if (change) {
+      assert.equal(sent.length, 0, `${change}: a stale change is never sent`);
+      assert.deepEqual(revoked, ["var-review-A"], `${change}: the unused review goes back once`);
+      assert.equal(done.at(-1)?.status, "refused");
+      assert.match(done.at(-1).message, /^Nothing was sent to A:.*changed before sending/);
+    } else if (policyFails) {
+      assert.equal(sent.length, 0);
+      assert.deepEqual(revoked, ["var-review-A"], "a settings read failure gives the review back");
+    } else {
+      assert.deepEqual(sent, [{ host: "A", confirmed: true, declined: undefined }], "an unchanged scope sends once");
+      assert.deepEqual(revoked, [], "a sent review is consumed, not revoked");
+    }
+  }
+  console.log(`VariableSheet: ${cases} scope/pending-policy cases passed`);
+}
+
+export async function importCsvScopeUnit() {
+  let cases = 0;
+  for (const change of SCOPE_CHANGES) for (const cancelWhilePending of [false, true]) {
+    cases++;
+    const rt = hookRuntime(), sent = [], refused = [], declined = [];
+    const check = deferred();
+    const mod = await loadComponent("ImportCsv.tsx", { ...rt,
+      // Debounces (250 ms) run at once; progress polling stays parked.
+      window: { setTimeout: (fn, ms) => { if (ms === 250) fn(); return 0; }, clearTimeout: () => undefined },
+      createPortal: (node) => node, useId: () => "csv", connectionKey: (c) => c.host, connectionLabel: (c) => c.host,
+      useWritePolicy: () => ({ check: () => check.promise }),
+      IDLE_ACTION: { phase: "idle", message: "", startedAt: null, endedAt: null }, ENCODINGS: [], QUOTES: [], TYPE_CHOICES: [],
+      SEPARATORS: [{ value: ",", label: "Comma" }], useSchemaCatalog: () => ({ catalog: { schemas: [{ name: "app" }] } }),
+      useElapsed: () => 0, progressId: () => "csv-progress", errorText: (e) => e.message, writeFailure: (e) => ({ phase: "failed", message: e.message }),
+      tableNameFromFile: () => "people", nameProblem: () => "", typeProblem: () => "", columnNames: (names) => names,
+      chooseCsvFile: async () => ({ file_id: "file-1", name: "people.csv", size: 12 }),
+      inspectCsv: async () => ({ format: { separator: ",", quote: "\"", header: true, encoding: "utf-8" },
+        columns: [{ header: "name", name: "name", inferred: { sql_type: "TEXT", nullable: true } }], rows: [["Ana"]] }),
+      planCsvImport: async () => ({ token: "csv-review-A", ready: true, blockers: [], privileges: [], problems: [], warnings: [], policy: null, rows: { valid: 1, invalid: 0, total: 1 },
+        statements: { create: "CREATE TABLE `app`.`people` (`name` TEXT)", data_summary: "INSERT INTO `app`.`people` ... 1 row" },
+        method: { chosen: "insert", load_data_available: true }, transaction: { mode: "all", commits: 1, every: 0 }, batches: 1, target: { rows_estimate: 0 } }),
+      applyCsvImport: async (connection, token) => { sent.push({ host: connection.host, token }); return { status: "done" }; },
+      csvImportProgress: () => new Promise(() => undefined), stopCsvImport: async () => ({}),
+      api: async (path, body) => {
+        if (path === "audit/declined") { refused.push({ reason: body.reason, host: body.connection.host }); return { audit_id: "a1" }; }
+        if (path === "live/catalog") return { tables: [] };
+        throw new Error(`unexpected ${path}`);
+      },
+      recordDeclined: async (...a) => { declined.push(a); },
+    });
+    const session = { id: 1, connection: { host: "A" }, target: { mode: "new", schema: "app", table: "" } };
+    let currentKey = "A";
+    const render = () => rt.render(() => mod.ImportCsv({ session, currentKey, show: 0, onRunning: () => undefined, onEnd: () => undefined }));
+    const step = async (name) => {
+      render(); await settle(); render(); await settle();
+      const handler = findHandler(render(), "onClick", name);
+      assert.ok(handler, `ImportCsv: ${name}`);
+      await handler(); await settle();
+    };
+    await step("chooseFile");
+    await step("go(step + 1)");
+    await step("go(step + 1)");
+    await step("go(step + 1)");
+    render(); await settle();
+    const start = findHandler(render(), "onClick", "startImport");
+    assert.ok(start, "ImportCsv: Import");
+    start();
+    await settle();
+    const tree = render();
+    assert.equal(sent.length, 0, "the policy check comes before the import");
+    const cancelButton = (function find(n) {
+      if (!n || typeof n !== "object") return null;
+      if (Array.isArray(n)) { for (const x of n) { const hit = find(x); if (hit) return hit; } return null; }
+      if (n.type === "button" && n.props?.children?.includes?.("Cancel") && n.props.onClick) return n;
+      return find(n.props?.children);
+    })(tree);
+    assert.equal(cancelButton?.props.disabled, true, "Cancel waits while Import checks the write policy");
+    if (cancelWhilePending) { cancelButton.props.onClick(); render(); }
+    changeScope(change, (key) => { currentKey = key; render(); }, () => rt.unmount());
+    check.resolve({ host: "A" });
+    await settle(); await settle();
+    assert.equal(declined.length, 0, "a pending Import is not recorded as a user decline");
+    if (change) {
+      assert.equal(sent.length, 0, `${change}: a stale import is never sent`);
+      assert.deepEqual(refused, [{ reason: "policy_changed", host: "A" }], `${change}: the refusal is recorded once`);
+    } else {
+      assert.deepEqual(sent, [{ host: "A", token: "csv-review-A" }], "an unchanged scope sends once");
+      assert.deepEqual(refused, []);
+    }
+  }
+  console.log(`ImportCsv: ${cases} scope/pending-policy/Cancel cases passed`);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  await reviewedActionsUnit();
+  await sendKillScopeUnit();
+  await massKillScopeUnit();
+  await variableSheetScopeUnit();
+  await importCsvScopeUnit();
 }

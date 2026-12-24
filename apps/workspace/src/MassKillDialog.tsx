@@ -16,7 +16,7 @@ import {
   type Session,
 } from "./api";
 import { killStatusWord, killVia, Sql, type KillNote } from "./Locks";
-import { connectionKey } from "./binding";
+import { connectionKey, scopeChangedText, useKeyScope } from "./binding";
 import { ConnectionTypeBand, useWritePolicy } from "./Connections";
 import { Icon } from "./components";
 import { Duration } from "./PerfShared";
@@ -98,6 +98,9 @@ export function MassKillDialog({
   const dialog = useRef<HTMLDialogElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
   const policy = useWritePolicy();
+  // Sessions closes this dialog when the connection in use changes; a send
+  // whose policy check is still waiting must not reach the old one then.
+  const captureScope = useKeyScope(connectionKey(connection));
 
   // Filters inspired by pt-kill
   const [mode, setMode] = useState<"connection" | "query">("query");
@@ -496,9 +499,20 @@ export function MassKillDialog({
     };
     setBulkInFlight({ label: p.label, count: p.review.statements.length });
     let attempted = false;
+    const live = captureScope();
+    /** The connection in use changed or the dialog closed while the check
+     * waited: nothing was sent, and the review's token goes back once. */
+    const refuseStale = () => {
+      if (live()) return false;
+      setPending(null);
+      revokeReview(p.review.review_token);
+      deliver({ status: "refused", message: scopeChangedText(p.label), outcome: [], on, sent: false });
+      return true;
+    };
     try {
       // Re-read the type and read-only flag: they may have changed since the review.
       const active = policy ? await policy.check(connection) : connection;
+      if (refuseStale()) return;
       if (connectionKey(active) !== connectionKey(connection)) {
         setPending(null);
         // Nothing was sent, so the review's token goes back.
@@ -517,6 +531,7 @@ export function MassKillDialog({
       const status = res.killed > 0 ? "killed" : res.errors > 0 ? "error" : res.denied > 0 ? "denied" : "refused";
       deliver({ status, message: res.message, outcome: [], on });
     } catch (e) {
+      if (!attempted && refuseStale()) return;
       setPending(null);
       if (!attempted) {
         // Nothing was sent, so the review's token goes back.

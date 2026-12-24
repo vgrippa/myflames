@@ -36,7 +36,7 @@ import { Icon } from "./components";
 import { PrivilegeGate, PrivilegeConfirmLabel, targetPrivilege, useLoginUser, usePrivilege, usePrivileges } from "./privileges";
 import { InstrumentsLink } from "./Instruments";
 import { PriorityTable, CompactNumber, Duration, engineLabel } from "./PerfShared";
-import { connectionKey, connectionLabel, useConnectionReads, type Bound } from "./binding";
+import { connectionKey, connectionLabel, scopeChangedText, useConnectionReads, useKeyScope, type Bound } from "./binding";
 import { ConnectionTypeBand, useWritePolicy, type WritePolicy } from "./Connections";
 import { copyFeedback, copyToClipboardResult } from "./clipboard";
 import { clientCommandNote } from "./sqlPasteSafety";
@@ -693,26 +693,33 @@ function BlockingList({ report, id }: { report: LocksReport; id: number }) {
 
 /** Send one confirmed KILL with the session's fingerprint (locks.kill_session),
  * to the connection the dialog was confirmed for. Nothing is sent when the
- * connection in use (*active*) is no longer that one. */
-export async function sendKill(active: Connection, target: KillTarget, mode: "connection" | "query", policy?: WritePolicy | null, reviewToken = ""): Promise<Omit<KillNote, "outcome">> {
+ * connection in use (*active*) is no longer that one, or when *live* (the
+ * caller's scope, captured at confirm) says it changed while the policy
+ * check waited; a refusal here gives the unused review token back. */
+export async function sendKill(active: Connection, target: KillTarget, mode: "connection" | "query", policy?: WritePolicy | null, reviewToken = "", live: () => boolean = () => true): Promise<Omit<KillNote, "outcome">> {
   // Every answer names the connection the dialog was confirmed for, so a note
   // shown after a switch says which server it is about (KillResultNote).
   const on = target.via ? { key: target.via.key, label: target.via.label } : undefined;
+  const refuse = (note: Omit<KillNote, "outcome">) => { revokeReview(reviewToken); return note; };
+  const stale = () => refuse({ status: "refused", refresh: true, on, message: scopeChangedText(target.via?.label || connectionLabel(active)) });
   if (policy) {
     // The type and read-only flag as they are now (another tab or the CLI
     // may have changed them): the dialog was confirmed under the old ones.
     try {
       active = await policy.check(active);
     } catch (e) {
-      return {
+      if (!live()) return stale();
+      return refuse({
         status: "error",
         message: `Could not read the connection's settings, so nothing was sent: ${(e as Error).message}`,
         on,
-      };
+      });
     }
   }
+  // Close lets the member change while the check waits: refuse before sending.
+  if (!live()) return stale();
   if (!target.via || connectionKey(active) !== target.via.key)
-    return {
+    return refuse({
       status: "refused",
       refresh: true,
       on,
@@ -720,12 +727,12 @@ export async function sendKill(active: Connection, target: KillTarget, mode: "co
         target.via && connectionKey({ ...active, type: undefined, read_only: undefined }) === connectionKey({ ...target.via.connection, type: undefined, read_only: undefined })
           ? "The connection's type or read-only setting changed after this dialog opened, so nothing was sent. Check it and try again."
           : "The connection in use changed after this dialog opened, so nothing was sent. Refresh to load this server.",
-    };
+    });
   try {
     if (!target.server_identity || !("server_uuid" in target.server_identity
       ? target.server_identity.server_uuid
       : target.server_identity.server_id && target.server_identity.hostname && target.server_identity.version))
-      return { status: "refused", message: "The report has no server identity, so nothing was sent. Refresh to load this server.", refresh: true, on };
+      return refuse({ status: "refused", message: "The report has no server identity, so nothing was sent. Refresh to load this server.", refresh: true, on });
     const result = await killLockSession(target.via.connection, target.connection_id, mode, {
       user: target.user,
       host: target.host,
@@ -1333,6 +1340,8 @@ export function LocksView({
 }) {
   const reads = useConnectionReads(connection);
   const policy = useWritePolicy();
+  // A Kill whose policy check waits is refused if the member changes meanwhile.
+  const captureScope = useKeyScope(reads.key);
   const report = bound?.report ?? null;
   // A report read from another connection stays on screen, greyed, and none
   // of its actions run until it is refreshed on the connection in use.
@@ -1478,7 +1487,8 @@ export function LocksView({
     const kinds = new Map((report.ddl_waits || []).map((d) => [d.connection_id, d.kind] as const));
     setKilling(true);
     killSentAt.current = Date.now();
-    const sent = await sendKill(connection, target, mode, policy, reviewToken);
+    const live = captureScope();
+    const sent = await sendKill(connection, target, mode, policy, reviewToken, live);
     if (!killMounted.current) return;
     // Re-read and infer the outcome only while the connection in use is still
     // the one the Kill was confirmed for (checked now, after the await); a

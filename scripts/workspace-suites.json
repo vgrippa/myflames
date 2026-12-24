@@ -1097,8 +1097,8 @@
       "kind": "suite",
       "script": "test:reviewed-actions-unit",
       "timeout": 180,
-      "safety": "A reviewed action never retries (line 99) and a stale completed send never acts on the replacement connection (line 88).",
-      "reason": "Reviewed-action hook executed without a DOM or a listening socket; children remain inspectable JSX."
+      "safety": "A reviewed action never retries (\"no retry\"), a stale completed send never acts on the replacement connection, and a scope change while the policy check waits sends nothing and revokes the review once in the action hook, VariableSheet, sendKill and MassKillDialog (\"a stale ... is never sent\").",
+      "reason": "Reviewed-action hook and the sibling Config, Locks, Sessions and Processlist bulk Kill sends executed from source without a DOM or a listening socket; children remain inspectable JSX."
     },
     "reviewed-sql-actions.mjs": {
       "kind": "suite",
