@@ -978,6 +978,173 @@ class GroupActionTests(unittest.TestCase):
         self.assertIn('Could not read MySQL Router evidence', str(result))
         self.assert_no_writes()
 
+    def _flip_probe_on_db_vars(self, host, override, call_numbers=None):
+        from myflames.topology_links import _DB_VARS_SQL
+        client = self.clients[host]
+        original_run = client.run
+        variables = client.conn.scenario['variables']
+        seen = [0]
+
+        def wrapped_run(sql, extra_flags=None, timeout=None, **kwargs):
+            if _DB_VARS_SQL in sql:
+                seen[0] += 1
+                if call_numbers is None or seen[0] in call_numbers:
+                    saved = dict(variables)
+                    variables.update(override)
+                    try:
+                        return original_run(sql, extra_flags=extra_flags, timeout=timeout, **kwargs)
+                    finally:
+                        variables.clear()
+                        variables.update(saved)
+            return original_run(sql, extra_flags=extra_flags, timeout=timeout, **kwargs)
+
+        return mock.patch.object(client, 'run', side_effect=wrapped_run)
+
+    def test_single_connection_plan_refuses_when_routing_probe_sees_different_or_missing_identity(self):
+        self.routing_for_host('db-1', {'routers': 1})
+        payload = self.single_payload()
+        with self._flip_probe_on_db_vars('db-1', {'server_uuid': F.SERVER_UUIDS[1], 'performance_schema': 'OFF'}):
+            with self.assertRaisesRegex(ValueError, "The target server's identity changed"):
+                self.api('/api/live/cluster/plan', payload)
+        self.assertEqual(len(ui._review_tokens(self.workspace).entries), 0)
+        self.assert_no_writes()
+
+        with mock.patch.object(ui, '_cluster_routing_probe', return_value=({'routed': None}, {}, {})):
+            with self.assertRaisesRegex(ValueError, "The target server's identity changed"):
+                self.api('/api/live/cluster/plan', payload)
+        self.assertEqual(len(ui._review_tokens(self.workspace).entries), 0)
+        self.assert_no_writes()
+
+    def test_single_connection_apply_refuses_when_check_cluster_routing_sees_different_or_missing_identity(self):
+        cases = (
+            ('entry_probe', {1}),
+            ('before_send_probe', {2}),
+        )
+        for label, calls in cases:
+            with self.subTest(case=label):
+                self.routing_for_host('db-1', {'routers': 0})
+                payload = self.single_payload()
+                plan = self.api('/api/live/cluster/plan', payload)
+                token = plan.pop('review_token')
+                before_records = len(self.records())
+                with self._flip_probe_on_db_vars(
+                        'db-1', {'server_uuid': F.SERVER_UUIDS[1], 'performance_schema': 'OFF'},
+                        call_numbers=calls):
+                    result = self.api('/api/live/cluster/action', dict(
+                        payload, plan=plan, review_token=token, confirmed=True, typed=plan.get('typed_guard')))
+                self.assertEqual((result['status'], result.get('outcome'), result['sent']),
+                                 ('refused', 'changed', []))
+                self.assertIn("The target server's identity changed", result['message'])
+                self.assert_no_writes()
+                records = self.records()
+                self.assertEqual(len(records), before_records + 1)
+                self.assertEqual((records[0]['status'], records[0]['outcome']), ('refused', 'changed'))
+
+        with self.subTest(case='empty_probe'):
+            self.routing_for_host('db-1', {'routers': 0})
+            payload = self.single_payload()
+            plan = self.api('/api/live/cluster/plan', payload)
+            token = plan.pop('review_token')
+            before_records = len(self.records())
+            with mock.patch.object(ui, '_cluster_routing_probe', return_value=({'routed': None}, {}, {})):
+                result = self.api('/api/live/cluster/action', dict(
+                    payload, plan=plan, review_token=token, confirmed=True, typed=plan.get('typed_guard')))
+            self.assertEqual((result['status'], result.get('outcome'), result['sent']),
+                             ('refused', 'changed', []))
+            self.assert_no_writes()
+            records = self.records()
+            self.assertEqual(len(records), before_records + 1)
+            self.assertEqual((records[0]['status'], records[0]['outcome']), ('refused', 'changed'))
+
+    def test_single_connection_same_node_issues_token_and_sends_write(self):
+        for case, probe_uuid in (('exact', F.SERVER_UUIDS[0]), ('uppercase_probe', F.SERVER_UUIDS[0].upper())):
+            with self.subTest(case=case):
+                self.clients['db-1'] = mysql_client(0)
+                self.routing_for_host('db-1', {'routers': 0})
+                payload = self.single_payload()
+                if case == 'exact':
+                    plan = self.api('/api/live/cluster/plan', payload)
+                    self.assertTrue(plan['review_token'])
+                    self.assertTrue(plan['expect'].get('router_attributes_readable'))
+                    token = plan.pop('review_token')
+                    result = self.api('/api/live/cluster/action', dict(
+                        payload, plan=plan, review_token=token, confirmed=True, typed=plan.get('typed_guard')))
+                else:
+                    real_probe = ui._cluster_routing_probe
+
+                    def upper_probe(conn, module, *, bind_node=False):
+                        probe, values, bound = real_probe(conn, module, bind_node=bind_node)
+                        values = dict(values, server_uuid=probe_uuid)
+                        return probe, values, bound
+
+                    with mock.patch.object(ui, '_cluster_routing_probe', side_effect=upper_probe):
+                        plan = self.api('/api/live/cluster/plan', payload)
+                        self.assertTrue(plan['review_token'])
+                        self.assertTrue(plan['expect'].get('router_attributes_readable'))
+                        token = plan.pop('review_token')
+                        result = self.api('/api/live/cluster/action', dict(
+                            payload, plan=plan, review_token=token, confirmed=True, typed=plan.get('typed_guard')))
+                self.assertEqual((result['status'], result['sent']), ('done', plan['statements']))
+                self.assertEqual(len(self.clients['db-1'].writes), 1)
+
+    def test_single_connection_mariadb_no_server_uuid_path_succeeds_and_fails_closed_on_change(self):
+        from myflames.topology_links import _DB_VARS_SQL
+
+        def galera_single_payload():
+            profile = self.store.save('profile', dict(name='galera-single', host='db-1', port=3306,
+                                      user='dba-1', type='development'), 'galera-single',
+                                      password='secret', remember=True)
+            connection = dict({k: profile.get(k) for k in ENDPOINT_FIELDS},
+                              profile_id=profile['id'], password='secret')
+            report = cluster.read_status(self.clients['db-1'])
+            local = next(m for m in report['members'] if m['local'])
+            return dict(connection=connection, action='desync_node', member_key=local['key'])
+
+        self.clients['db-1'] = MemberClient(F.conn('galera-11.8-healthy'))
+        payload = galera_single_payload()
+        plan = self.api('/api/live/cluster/plan', payload)
+        self.assertIsNone(plan['expect']['server']['server_uuid'])
+        self.assertTrue(plan['review_token'])
+        token = plan.pop('review_token')
+        result = self.api('/api/live/cluster/action', dict(
+            payload, plan=plan, review_token=token, confirmed=True, typed=plan.get('typed_guard')))
+        self.assertEqual((result['status'], result['sent']), ('done', plan['statements']))
+        self.assertEqual(len(self.clients['db-1'].writes), 1)
+
+        # Changing any MariaDB shared field on the probe refuses plan and apply.
+        for field, bad_value in (('hostname', 'other-galera'), ('version', '11.8.10-MariaDB'),
+                                 ('port', '3307'), ('server_id', '99'),
+                                 ('wsrep_node_name', 'galera-9'), ('report_host', 'other-host')):
+            with self.subTest(field=field):
+                probe_override = [False]
+
+                def edit_vars(sql, text, count, field=field, bad_value=bad_value, flag=probe_override):
+                    if flag[0] and sql == cluster.CLUSTER_TAG + _DB_VARS_SQL:
+                        return F.set_pairs(text, {field: bad_value})
+                    return text
+
+                self.clients['db-1'] = MemberClient(F.recorded('galera-11.8-healthy', edit=edit_vars)[0])
+                probe_override[0] = True
+                with self.assertRaisesRegex(ValueError, "The target server's identity changed"):
+                    self.api('/api/live/cluster/plan', payload)
+                self.assert_no_writes()
+
+                probe_override[0] = False
+                clean_plan = self.api('/api/live/cluster/plan', payload)
+                clean_token = clean_plan.pop('review_token')
+                probe_override[0] = True
+                apply_result = self.api('/api/live/cluster/action', dict(
+                    payload, plan=clean_plan, review_token=clean_token, confirmed=True,
+                    typed=clean_plan.get('typed_guard')))
+                self.assertEqual((apply_result['status'], apply_result.get('outcome'), apply_result['sent']),
+                                 ('refused', 'changed', []))
+                self.assert_no_writes()
+
+        with mock.patch.object(ui, '_cluster_routing_probe', return_value=({'routed': None}, {}, {})):
+            with self.assertRaisesRegex(ValueError, "The target server's identity changed"):
+                self.api('/api/live/cluster/plan', payload)
+            self.assert_no_writes()
+
     def upper_target_uuid(self):
         upper = F.SERVER_UUIDS[1].upper()
         scenario = self.clients['db-2'].conn.scenario

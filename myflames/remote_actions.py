@@ -2094,7 +2094,7 @@ def _galera_record_unreadable(member_name=None):
         unknown_clause = 'it belongs to a Galera cluster'
     return RemoteActionRefusal(
         'The saved cluster state for %s cannot be read, so it is not known whether %s. '
-        'Refusing to start it; run Read members in Topology > Cluster actions (or re-save Node access '
+        'Refusing this action; run Read members in Topology > Cluster actions (or re-save Node access '
         'in Recovery advisor) to clear it. Nothing was run.' % (subject, unknown_clause),
         code='cluster_state_unreadable',
         fix='Run Read members in Topology > Cluster actions (or re-save Node access in Recovery advisor) '

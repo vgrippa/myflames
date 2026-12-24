@@ -3110,6 +3110,47 @@ def _action_plan(kind, module, conn, payload, target=None, group_checks=None):
     return module.plan_action(report, payload.get("action"), payload.get("target"), payload.get("value"))
 
 
+def _cluster_probe_text(value):
+    return value if value not in (None, "") else None
+
+
+def _cluster_probe_matches_server(module, values, server):
+    """Compare _DB_VARS_SQL probe values against the reviewed expect['server']."""
+    from . import reviewed_writes
+    from .perf_common import _number
+    if not isinstance(server, dict) or not isinstance(values, dict) or not values:
+        return False
+    reviewed_uuid = server.get("server_uuid")
+    if reviewed_uuid not in (None, ""):
+        if not isinstance(reviewed_uuid, str):
+            return False
+        expected_uuid = module.normalize_target_uuid(reviewed_uuid)
+        if not expected_uuid:
+            return False
+        observed_uuid = module.normalize_target_uuid(values.get("server_uuid"))
+        return isinstance(observed_uuid, str) and bool(observed_uuid) and observed_uuid == expected_uuid
+    observed_uuid = module.normalize_target_uuid(values.get("server_uuid"))
+    if isinstance(observed_uuid, str) and observed_uuid:
+        return False
+    has_identity = False
+    for key, coerce in (
+            ("version", _cluster_probe_text),
+            ("hostname", _cluster_probe_text),
+            ("port", _number),
+            ("report_host", _cluster_probe_text),
+            ("server_id", _number),
+            ("wsrep_node_name", _cluster_probe_text),
+    ):
+        if key not in server:
+            continue
+        expected_value = server.get(key)
+        if expected_value is not None:
+            has_identity = True
+        if not reviewed_writes.same_reviewed_value(coerce(values.get(key)), expected_value):
+            return False
+    return has_identity
+
+
 def _cluster_routing_probe(conn, module, *, bind_node=False):
     """Bind both Router reads to one node, including single connections."""
     from . import dbops
@@ -3422,9 +3463,13 @@ def _action_response(path, payload, workspace):
                             if any(observed.get(key) != value for key, value in live_identity.items()):
                                 raise ValueError("The target server's identity changed. Nothing was sent. "
                                                  "Try reviewing the action again.")
-                        elif target_probe.get("routed") is True:
-                            raise ValueError("This connection goes through MySQL Router. Nothing was sent. "
-                                             "Review node actions on a saved connection to the node itself.")
+                        else:
+                            if not _cluster_probe_matches_server(module, values, (plan.get("expect") or {}).get("server")):
+                                raise ValueError("The target server's identity changed. Nothing was sent. "
+                                                 "Try reviewing the action again.")
+                            if target_probe.get("routed") is True:
+                                raise ValueError("This connection goes through MySQL Router. Nothing was sent. "
+                                                 "Review node actions on a saved connection to the node itself.")
                 action_connection = None
                 candidate_expected = (plan.get("expect") or {}).get("replica_candidate")
                 if routed:
@@ -3505,7 +3550,7 @@ def _action_response(path, payload, workspace):
             if kind != "cluster":
                 return
             try:
-                probe, _, _ = _cluster_routing_probe(conn, module, bind_node=routed)
+                probe, values, _ = _cluster_routing_probe(conn, module, bind_node=routed)
             except ProfileReadError:
                 raise
             except (ValueError, ConnectorError) as exc:
@@ -3517,6 +3562,10 @@ def _action_response(path, payload, workspace):
                     raise cause from None
                 raise reviewed_writes.Refusal("Could not read MySQL Router evidence. Nothing was sent. "
                                               "Review the action again.", "changed") from None
+            if ((not routed or isinstance(expect.get("server"), dict)) and
+                    not _cluster_probe_matches_server(module, values, expect.get("server"))):
+                raise reviewed_writes.Refusal("The target server's identity changed. Nothing was sent. "
+                                              "Try reviewing the action again.", "changed")
             if probe.get("routed") is True:
                 raise reviewed_writes.Refusal("This connection goes through MySQL Router. Nothing was sent. "
                                               "Review node actions on a saved connection to the node itself.",

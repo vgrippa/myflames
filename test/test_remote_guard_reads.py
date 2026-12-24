@@ -514,9 +514,26 @@ class DamagedGaleraEvidenceTests(BootstrapRejoinHarness):
         self.assertEqual(ctx.exception.code, 'cluster_state_unreadable')
         self.assertIn('The saved cluster state for', str(ctx.exception))
         self.assertIn('cannot be read', str(ctx.exception))
+        self.assertIn('Refusing this action', str(ctx.exception))
+        self.assertNotIn('Refusing to start it', str(ctx.exception))
         self.assertIn('Read members', str(ctx.exception))
         if member_name:
             self.assertIn(member_name, str(ctx.exception))
+
+    def test_unreadable_record_refusal_is_action_neutral_across_actions(self):
+        self._damage_node_record('n2')
+        for action in ('service_start', 'service_restart', 'service_stop'):
+            with self.subTest(action=action):
+                self._assert_unreadable(
+                    lambda a=action: remote_actions.plan(self._plan_payload(a, pid='n1'), self.workspace),
+                    'galera-2')
+        with self.subTest(action='galera_rolling_restart'):
+            self._assert_unreadable(
+                lambda: remote_cluster_actions.plan(
+                    self._plan_payload('galera_rolling_restart', pid='n1'), self.workspace),
+                'galera-2')
+        self.assertEqual(self.ro_cmds, [])
+        self.assertEqual(self.write_cmds, [])
 
     def test_preflight_target_damaged_refuses_before_transport(self):
         self._damage_node_record('n1')
