@@ -359,6 +359,152 @@ export async function variableSheetScopeUnit() {
   console.log(`VariableSheet: ${cases} scope/pending-policy cases passed`);
 }
 
+/** ImportCsv with its server calls recorded: plans come back at once ("auto") with
+ * tokens csv-review-1, csv-review-2, ..., or wait in *pending* until the test answers. */
+async function csvWizard({ auto = true } = {}) {
+  const rt = hookRuntime(), sent = [], refused = [], declined = [], discarded = [], pending = [];
+  let policyChecks = 0, planCalls = 0, check = deferred();
+  const planOf = (token) => ({ token, ready: true, blockers: [], privileges: [], problems: [], warnings: [], policy: null, rows: { valid: 1, invalid: 0, total: 1 },
+    statements: { create: "CREATE TABLE `app`.`people` (`name` TEXT)", data_summary: "INSERT INTO `app`.`people` ... 1 row" },
+    method: { chosen: "insert", load_data_available: true }, transaction: { mode: "all", commits: 1, every: 0 }, batches: 1, target: { rows_estimate: 0 } });
+  const mod = await loadComponent("ImportCsv.tsx", { ...rt,
+    window: { setTimeout: (fn, ms) => { if (ms === 250) fn(); return 0; }, clearTimeout: () => undefined },
+    createPortal: (node) => node, useId: () => "csv", connectionKey: (c) => c.host, connectionLabel: (c) => c.host,
+    useWritePolicy: () => ({ check: () => { policyChecks++; return check.promise; } }),
+    IDLE_ACTION: { phase: "idle", message: "", startedAt: null, endedAt: null }, ENCODINGS: [], QUOTES: [], TYPE_CHOICES: [],
+    SEPARATORS: [{ value: ",", label: "Comma" }], useSchemaCatalog: () => ({ catalog: { schemas: [{ name: "app" }] } }),
+    useElapsed: () => 0, progressId: () => "csv-progress", errorText: (e) => e.message, writeFailure: (e) => ({ phase: "failed", message: e.message }),
+    tableNameFromFile: () => "people", nameProblem: () => "", typeProblem: () => "", columnNames: (names) => names,
+    chooseCsvFile: async () => ({ file_id: "file-1", name: "people.csv", size: 12 }),
+    inspectCsv: async () => ({ format: { separator: ",", quote: "\"", header: true, encoding: "utf-8" },
+      columns: [{ header: "name", name: "name", inferred: { sql_type: "TEXT", nullable: true } }], rows: [["Ana"]] }),
+    planCsvImport: () => {
+      const n = ++planCalls;
+      if (auto) return Promise.resolve(planOf(`csv-review-${n}`));
+      const d = deferred(); pending.push(d); return d.promise;
+    },
+    applyCsvImport: async (connection, token) => { sent.push({ host: connection.host, token }); return { status: "done" }; },
+    csvImportProgress: () => new Promise(() => undefined), stopCsvImport: async () => ({}),
+    declineCsvImport: async (token) => { discarded.push(token); return { discarded: true }; },
+    api: async (path, body) => {
+      if (path === "audit/declined") { refused.push({ reason: body.reason, host: body.connection.host }); return { audit_id: "a1" }; }
+      if (path === "live/catalog") return { tables: [] };
+      throw new Error(`unexpected ${path}`);
+    },
+    recordDeclined: async (...a) => { declined.push(a); },
+  });
+  const session = { id: 1, connection: { host: "A" }, target: { mode: "new", schema: "app", table: "" } };
+  const currentKey = "A";
+  const ended = [];
+  const render = () => rt.render(() => mod.ImportCsv({ session, currentKey, show: 0, onRunning: () => undefined, onEnd: () => { ended.push(true); } }));
+  const button = (label) => (function find(n) {
+    if (!n || typeof n !== "object") return null;
+    if (Array.isArray(n)) { for (const x of n) { const hit = find(x); if (hit) return hit; } return null; }
+    if (n.type === "button" && n.props?.children?.includes?.(label) && n.props.onClick) return n;
+    return find(n.props?.children);
+  })(render());
+  const step = async (name) => {
+    render(); await settle(); render(); await settle();
+    const handler = findHandler(render(), "onClick", name);
+    assert.ok(handler, `ImportCsv: ${name}`);
+    await handler(); await settle();
+  };
+  const refresh = async () => { render(); await settle(); render(); await settle(); };
+  return { rt, sent, refused, declined, discarded, pending, ended, check: () => check, policyChecks: () => policyChecks, planCalls: () => planCalls,
+    planOf, render, button, step, refresh };
+}
+
+/** Reviews abandoned outside step 4 and a second entry into Import. */
+async function importCsvAbandonedUnit() {
+  // Back from step 4, then Cancel: the review is discarded once, with no Audit row.
+  {
+    const w = await csvWizard();
+    await w.step("chooseFile"); await w.step("go(step + 1)"); await w.step("go(step + 1)"); await w.step("go(step + 1)");
+    w.render(); await settle();
+    assert.equal(w.planCalls(), 1);
+    const back = w.button("Back");
+    assert.ok(back, "ImportCsv: Back on step 4");
+    back.props.onClick(); await w.refresh();
+    assert.deepEqual(w.discarded, [], "going back does not discard the review");
+    w.button("Cancel").props.onClick(); await settle();
+    assert.deepEqual(w.discarded, ["csv-review-1"], "Back then Cancel declines the token once");
+    assert.deepEqual(w.declined, [], "a review left outside step 4 writes no Audit row");
+    assert.equal(w.ended.length, 1);
+    w.rt.unmount(); await settle();
+    assert.deepEqual(w.discarded, ["csv-review-1"], "unmounting afterwards does not decline it again");
+    assert.equal(w.sent.length, 0);
+  }
+  // Cancel on step 3 after a plan was issued, and unmount on step 3.
+  for (const how of ["cancel", "unmount"]) {
+    const w = await csvWizard();
+    await w.step("chooseFile"); await w.step("go(step + 1)"); await w.step("go(step + 1)");
+    await w.refresh();
+    assert.equal(w.planCalls(), 1);
+    assert.deepEqual(w.discarded, []);
+    if (how === "cancel") w.button("Cancel").props.onClick(); else w.rt.unmount();
+    await settle();
+    assert.deepEqual(w.discarded, ["csv-review-1"], `${how} on step 3 declines the issued token once`);
+    assert.deepEqual(w.declined, []);
+    w.rt.unmount(); await settle();
+    assert.deepEqual(w.discarded, ["csv-review-1"]);
+  }
+  // A second plan replaces the first: the first is declined, the second stays live.
+  {
+    const w = await csvWizard();
+    await w.step("chooseFile"); await w.step("go(step + 1)"); await w.step("go(step + 1)");
+    await w.refresh();
+    assert.equal(w.planCalls(), 1);
+    const change = findHandler(w.render(), "onChange", "setOnError");
+    assert.ok(change, "ImportCsv: Bad rows");
+    change("skip"); await w.refresh();
+    assert.equal(w.planCalls(), 2, "a changed choice checks again");
+    assert.deepEqual(w.discarded, ["csv-review-1"], "the replaced review is declined once");
+    assert.deepEqual(w.declined, []);
+    w.rt.unmount(); await settle();
+    assert.deepEqual(w.discarded, ["csv-review-1", "csv-review-2"], "the live review goes when the wizard ends");
+  }
+  // A plan reply dropped as stale is declined; the newer one is kept.
+  {
+    const w = await csvWizard({ auto: false });
+    await w.step("chooseFile"); await w.step("go(step + 1)"); await w.step("go(step + 1)");
+    w.render(); await settle();
+    assert.equal(w.pending.length, 1, "the first check is in flight");
+    const change = findHandler(w.render(), "onChange", "setOnError");
+    change("skip"); await w.refresh();
+    assert.equal(w.pending.length, 2, "the changed choice starts a second check");
+    w.pending[1].resolve(w.planOf("csv-review-new")); await settle();
+    w.pending[0].resolve(w.planOf("csv-review-old")); await settle();
+    assert.deepEqual(w.discarded, ["csv-review-old"], "the stale reply's token is declined once");
+    w.rt.unmount(); await settle();
+    assert.deepEqual(w.discarded, ["csv-review-old", "csv-review-new"]);
+    assert.deepEqual(w.declined, []);
+  }
+  // Import entered twice before the policy check answers: one check, one apply.
+  for (const change of [null, "B"]) {
+    const w = await csvWizard();
+    await w.step("chooseFile"); await w.step("go(step + 1)"); await w.step("go(step + 1)"); await w.step("go(step + 1)");
+    w.render(); await settle();
+    const start = findHandler(w.render(), "onClick", "startImport");
+    assert.ok(start, "ImportCsv: Import");
+    const first = start(), second = start();
+    await settle();
+    assert.equal(w.policyChecks(), 1, "a second click on Import does not start a second policy check");
+    if (change) w.rt.unmount();
+    w.check().resolve({ host: "A" });
+    await first; await second; await settle(); await settle();
+    if (change) {
+      assert.equal(w.sent.length, 0);
+      assert.equal(w.refused.length, 1, "one refusal is recorded");
+      assert.deepEqual(w.discarded, ["csv-review-1"], "the refused review is declined once");
+    } else {
+      assert.deepEqual(w.sent, [{ host: "A", token: "csv-review-1" }], "one apply");
+      assert.equal(w.refused.length, 0);
+      assert.deepEqual(w.discarded, [], "a sent review is not declined");
+    }
+    assert.equal(w.policyChecks(), 1);
+  }
+}
+
 export async function importCsvScopeUnit() {
   let cases = 0;
   for (const change of SCOPE_CHANGES) for (const cancelWhilePending of [false, true]) {
@@ -432,7 +578,8 @@ export async function importCsvScopeUnit() {
       assert.deepEqual(discarded, [], "a sent review is not discarded");
     }
   }
-  console.log(`ImportCsv: ${cases} scope/pending-policy/Cancel cases passed`);
+  await importCsvAbandonedUnit();
+  console.log(`ImportCsv: ${cases} scope/pending-policy/Cancel cases and the abandoned-review cases passed`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

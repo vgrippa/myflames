@@ -81,6 +81,7 @@ FILE_TTL = 3600
 FILE_LIMIT = 32
 PLAN_TTL = 600
 PLAN_LIMIT = 8
+PLANS_FULL = "Too many imports are being reviewed or applied. Finish or cancel one, then check again."
 RUNNING_LIMIT = 2
 PROGRESS_LIMIT = 64
 PROGRESS_TTL = 3600
@@ -227,11 +228,27 @@ class CsvImports(object):
         return entry
 
     # plans
+    def _evictable(self):
+        """The oldest review that no apply has claimed; None when every slot is claimed."""
+        return next((key for key, held in self.plans.items()
+                     if not held.internal.get("claimed") and not held.internal.get("in_use")), None)
+
+    def ensure_room(self):
+        """Refuse early (before a token is issued) when every plan slot is claimed."""
+        with self.lock:
+            self._prune()
+            if len(self.plans) >= PLAN_LIMIT and self._evictable() is None:
+                raise ValueError(PLANS_FULL)
+
     def add_plan(self, record):
         with self.lock:
             self._prune()
             while len(self.plans) >= PLAN_LIMIT:
-                _discard(self.plans.popitem(last=False)[1])
+                # A claimed or running review keeps its slot and its folder.
+                oldest = self._evictable()
+                if oldest is None:
+                    raise ValueError(PLANS_FULL)
+                _discard(self.plans.pop(oldest))
             self.plans[record.token] = record
 
     def plan(self, token):
@@ -260,7 +277,10 @@ class CsvImports(object):
                 return False
             # Serialize revocation and removal with claim, so a decline cannot
             # revoke an apply that already owns the plan's checked-copy files.
-            discarded = self.tokens.revoke(token) if declined else False
+            # An apply that ends without consuming the token (a refusal before
+            # sending) leaves no live authority behind either.
+            revoked = self.tokens.revoke(token)
+            discarded = revoked if declined else False
             record = self.plans.pop(token, None)
         if record is not None:
             _discard(record)
@@ -1264,6 +1284,12 @@ def _plan(payload, workspace, fill_password, imports, options, identity, safety,
                "rows": check["rows"], "engine": engine, "server_version": version,
                "client_binary": full["binary"], "client_limits_files": limits_files,
                "exact_names": _exact_names(variables)}
+    try:
+        imports.ensure_room()
+    except ValueError:
+        if chunk_dir:
+            shutil.rmtree(chunk_dir, ignore_errors=True)
+        raise
     token = imports.tokens.issue(OPERATION, identity, details)
     internal = {"entry": dict(entry), "fmt": fmt, "target": target, "mapped": mapped, "width": width,
                 "method": method, "transaction": transaction, "on_error": on_error, "backslash": backslash,
@@ -1277,7 +1303,13 @@ def _plan(payload, workspace, fill_password, imports, options, identity, safety,
                                   "sha256": check["file"]["sha256"], "rows": check["rows"]["valid"], "method": method,
                                   "transaction": transaction, "mode": target["mode"],
                                   "session_setup": [ci.TAG + s for s in SETUP]}}
-    imports.add_plan(PlanRecord(token, identity, details, internal, public))
+    try:
+        imports.add_plan(PlanRecord(token, identity, details, internal, public))
+    except ValueError:
+        imports.tokens.revoke(token)
+        if chunk_dir:
+            shutil.rmtree(chunk_dir, ignore_errors=True)
+        raise
     public["token"] = token
     return public
 
@@ -1493,6 +1525,8 @@ def apply(payload, workspace, fill_password):
         # One apply per plan (claim): its checked-copy folder goes with it.
         internal["in_use"] = False
         imports.drop_plan(record.token)
+        # A plan evicted while this apply ran kept its folder (in use); it goes now.
+        _discard(record)
         progress.set(phase="finished")
 
 

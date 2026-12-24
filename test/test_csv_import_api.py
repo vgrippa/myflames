@@ -589,6 +589,85 @@ class DeclineTest(Base):
         self.assertEqual(self.server.sent, [])
 
 
+class PlanSlotTest(Base):
+    def plans_for(self, opened, count, **values):
+        return [self.plan(opened, **values) for _ in range(count)]
+
+    def test_eviction_skips_a_claimed_plan(self):
+        imports = api.registry(self.ws)
+        opened = self.open()
+        plans = self.plans_for(opened, api.PLAN_LIMIT, method='load_data')
+        first = imports.plan(plans[0]['token'])
+        folder = first.internal['chunk_dir']
+        self.assertTrue(imports.claim(first))
+        newest = self.plan(opened, method='load_data')
+        self.assertIs(imports.plans[plans[0]['token']], first)
+        self.assertTrue(os.path.isdir(folder))
+        self.assertNotIn(plans[1]['token'], imports.plans)
+        self.assertIn(newest['token'], imports.plans)
+        self.assertEqual(len(imports.plans), api.PLAN_LIMIT)
+
+    def test_all_claimed_refuses_the_new_plan(self):
+        imports = api.registry(self.ws)
+        opened = self.open()
+        plans = self.plans_for(opened, api.PLAN_LIMIT, method='load_data')
+        records = [imports.plan(plan['token']) for plan in plans]
+        for record in records:
+            self.assertTrue(imports.claim(record))
+        before = set(os.listdir(self.home.name))
+        with self.assertRaisesRegex(ValueError, 'Too many imports are being reviewed or applied. '
+                                                'Finish or cancel one, then check again.'):
+            self.plan(opened, method='load_data')
+        self.assertEqual(list(imports.plans), [plan['token'] for plan in plans])
+        for record in records:
+            self.assertTrue(os.path.isdir(record.internal['chunk_dir']))
+            imports.tokens.check(record.token, api.OPERATION, record.identity, record.details)
+        self.assertEqual(set(os.listdir(self.home.name)), before, 'no checked copy is left behind')
+
+    def test_preflight_refusal_leaves_the_token_revoked(self):
+        imports = api.registry(self.ws)
+        plan = self.plan()
+        record = imports.plan(plan['token'])
+        self.csv('id,name,bits\n1,Ann,1\n')
+        self.server.sent.clear()
+        with self.assertRaisesRegex(ValueError, 'changed after the review'):
+            self.apply(plan)
+        self.assertNotIn(plan['token'], imports.plans)
+        with self.assertRaises(ValueError):
+            imports.tokens.check(plan['token'], api.OPERATION, record.identity, record.details)
+
+    def test_evicted_claimed_plan_folder_goes_when_its_apply_ends(self):
+        imports = api.registry(self.ws)
+        plan = self.plan(method='load_data')
+        record = imports.plan(plan['token'])
+        folder = record.internal['chunk_dir']
+        seen = []
+
+        def hook(sql, server, progress):
+            if not seen:
+                # The plan leaves the registry (its time ran out) while the apply runs.
+                record.created -= api.PLAN_TTL + 1
+                with imports.lock:
+                    imports._prune()
+                seen.append(plan['token'] in imports.plans)
+                seen.append(os.path.isdir(folder))
+                # The apply then refuses before it consumes the token (a privilege is
+                # gone), so only the registry's cleanup can remove the folder.
+                denied = {'state': 'denied', 'allowed': False, 'missing': ['INSERT'],
+                          'reason': 'Needs INSERT; app@% does not have it.'}
+                patcher = mock.patch.object(api.privileges, 'can', return_value=denied)
+                patcher.start()
+                self.addCleanup(patcher.stop)
+            return None
+
+        self.server.hook = hook
+        with self.assertRaisesRegex(ValueError, 'Nothing was sent'):
+            self.apply(plan)
+        self.assertEqual(seen, [False, True])
+        self.assertEqual(self.server.writes(), [])
+        self.assertFalse(os.path.exists(folder))
+
+
 class ApplyTest(Base):
     def test_insert_all_or_nothing(self):
         plan = self.plan()

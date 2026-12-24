@@ -16475,7 +16475,7 @@ when the estimate plus the committed rows is at most 1,000,000), `drop_hint`
 and the audit id. `/api/import/csv/progress {progress_id}` answers
 `csv-import-progress-1.0` (an unknown id gets a synthetic `phase: "unknown"`);
 `/api/import/csv/stop {progress_id}` answers `{stop_requested, message}`.
-Declining a review or refusing before sending calls `/api/import/csv/decline {token}` to discard the plan and revoke its token, answering `{discarded: true}` for a live unclaimed review and `{discarded: false}` for an unknown, expired or malformed token or a plan already claimed by an apply, which is left alone.
+Declining a review or refusing before sending calls `/api/import/csv/decline {token}` to discard the plan and revoke its token, answering `{discarded: true}` for a live unclaimed review and `{discarded: false}` for an unknown, expired or malformed token or a plan already claimed by an apply, which is left alone. A review abandoned from any step (Back then Cancel, closing or Start fresh, a re-check that replaces the plan, a plan reply dropped as stale) is discarded the same way, once per token and without an Audit log row; only step 4 records a decline. A plan whose apply has claimed it keeps its slot: when every plan slot is claimed or running, a new check is refused ("Too many imports are being reviewed or applied. Finish or cancel one, then check again."); an apply that ends before it consumed its token revokes the token and removes the checked copies of a plan that left the registry meanwhile.
 Plan and apply carry the connection so the write gate and the saved password
 apply.
 

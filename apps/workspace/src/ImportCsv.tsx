@@ -390,6 +390,17 @@ export function ImportCsv({ session, currentKey, show, onRunning, onEnd }: {
   const [checking, setChecking] = useState<ActionState>(IDLE_ACTION);
   const [checkProgress, setCheckProgress] = useState<CsvProgress | null>(null);
   const planSeq = useRef(0);
+  // Tokens already declined or sent to apply: each is declined on the server at most once.
+  const declined = useRef(new Set<string>());
+  /** The latest issued plan token that no apply has taken: a review abandoned
+   * anywhere (replaced, dropped as stale, wizard ended) is discarded on the
+   * server without an Audit log row (only step 4 records a decline). */
+  const issuedToken = useRef<string | null>(null);
+  function discardToken(token: string | null | undefined) {
+    if (!token || declined.current.has(token)) return;
+    declined.current.add(token);
+    void declineCsvImport(token).catch(() => {});
+  }
   /** The check in flight: the server reads the whole file for it, so a check
    * that is superseded, stopped or left (Back and a change, Cancel, Escape,
    * closing the owner) is stopped on the server too, not only its fetch. */
@@ -426,7 +437,9 @@ export function ImportCsv({ session, currentKey, show, onRunning, onEnd }: {
     })();
     try {
       const value = await planCsvImport({ ...request, connection: conn, progress_id: id }, controller.signal);
-      if (!alive.current || seq !== planSeq.current) return;
+      if (!alive.current || seq !== planSeq.current) { discardToken(value.token); return; }
+      if (issuedToken.current && issuedToken.current !== value.token) discardToken(issuedToken.current);
+      issuedToken.current = value.token || null;
       setPlan({ key: asked, value });
       if (value.method && !value.method.load_data_available && method === "load_data") setMethod("insert");
       setChecking(IDLE_ACTION);
@@ -464,7 +477,6 @@ export function ImportCsv({ session, currentKey, show, onRunning, onEnd }: {
     !blockers.length && shownPlan.policy?.action !== "refuse" && !deniedPrivileges.length && (shownPlan.rows?.valid ?? 0) > 0;
 
   // ---- Step 4: review (declined unless Import) -----------------------------------
-  const declined = useRef(new Set<string>());
   function declineReview() {
     const p = plan?.value;
     // While Import waits for the policy check, that flow records the outcome.
@@ -482,6 +494,9 @@ export function ImportCsv({ session, currentKey, show, onRunning, onEnd }: {
   const declineRef = useRef(declineReview);
   declineRef.current = declineReview;
   useEffect(() => () => { if (stepRef.current === 4) declineRef.current(); }, []);
+  // Unmounting from any other step discards the latest unapplied review silently
+  // (while Import waits for the policy check, that flow decides).
+  useEffect(() => () => { if (!refusingRef.current) discardToken(issuedToken.current); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ---- Step 5: import -----------------------------------------------------------
   const [run, setRun] = useState<Run | null>(null);
@@ -495,13 +510,15 @@ export function ImportCsv({ session, currentKey, show, onRunning, onEnd }: {
 
   async function startImport() {
     const p = plan?.value;
-    if (!p || !p.token || !planReady || mismatch || runRef.current || refusing) return;
+    if (!p || !p.token || !planReady || mismatch || runRef.current || refusingRef.current || declined.current.has(p.token)) return;
     setRefusing(true);
     const live = captureScope();
     let checked: Connection = conn;
     // Stopped here before sending: recorded as refused, and the result names
     // the Audit log only when the record was written.
     const refuse = async (reason: "policy_unknown" | "policy_changed", message: string) => {
+      // Already declined or sent elsewhere: that flow recorded it.
+      if (declined.current.has(p.token!)) { setRefusing(false); return; }
       declined.current.add(p.token!);
       void declineCsvImport(p.token!).catch(() => {});
       const record = await api<{ audit_id?: string }>("audit/declined", { operation: OPERATION,
@@ -587,6 +604,7 @@ export function ImportCsv({ session, currentKey, show, onRunning, onEnd }: {
   function end() {
     inspectCtl.current?.abort();
     cancelPlan();
+    if (!refusingRef.current) discardToken(issuedToken.current);
     onEnd();
   }
   function cancel() {

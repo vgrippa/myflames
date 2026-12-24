@@ -29,6 +29,7 @@ This file lists the changes merged since the last release. Add an entry under [U
 
 ### Bug fixes
 
+- Fixed an issue where **Import CSV** could stop an import that had already started when several other imports were being checked at the same time, or check the write policy twice when you clicked **Import** twice.
 - Fixed an issue where **Topology > Cluster** still listed a stopped Galera or PXC node as read after an earlier successful discovery. The topology bar now shows **not reached** when the current cluster membership proves the node is outside the component.
 - Fixed an issue where the header of **Server > Health** for a group connection drew **Auto-refresh** over the member's name and cut off **Refresh**. The member picker now has its own row, and its label no longer repeats the address.
 - Fixed an issue where the **Connection in use** picker showed the topology or another member instead of the server the current place reads, repeated its address when already in the name, or offered the session password field for another member.
@@ -40,5 +41,5 @@ This file lists the changes merged since the last release. Add an entry under [U
 ### Security fixes
 
 - Cluster action reviews refuse MySQL Router targets, check again in the session that sends the change, and direct you to an existing saved connection when it already identifies the server.
-- A change you confirm (a parameter change, **Kill**, **Kill sessions**, a CSV import or a reviewed server action) is sent only to the connection you reviewed it on: if you switch members while myflames checks the connection's write policy, nothing is sent and you review the change again.
+- A change you confirm (a parameter change, **Kill**, **Kill sessions**, a CSV import or a reviewed server action) is sent only to the connection you reviewed it on: if you switch members while myflames checks the connection's write policy, nothing is sent and you review the change again. An **Import CSV** review that you cancel, leave or check again can no longer be applied.
 - Remote management sign-ins that you start (**Read host**, **Check this host**, **Record**) are tied to the SSH connection and host keys that were checked: if the link, the SSH connection or its trusted host keys change in between, nothing signs in. Saved node state is kept only from reads of that connection itself, and revealed secret parameter values come only from live reads.
