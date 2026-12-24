@@ -17,6 +17,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import puppeteer from 'puppeteer';
+import { readyFrame } from './chrome-helpers.mjs';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const bundle = await fs.readFile(path.join(root, 'myflames/assets/myflames-charts.js'), 'utf8');
@@ -522,8 +523,7 @@ try {
     `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; form-action 'none'; base-uri 'none'">`);
   await page.setContent('<script>window.messages=[];window.addEventListener("message",e=>window.messages.push(e.data))</script><iframe sandbox="allow-scripts" style="width:1250px;height:1400px"></iframe>');
   await page.$eval('iframe', (element, source) => { element.srcdoc = source; }, html);
-  const frame = await (await page.$('iframe')).contentFrame();
-  await frame.waitForSelector('svg.wb-plan[data-wired="true"]');
+  const frame = await readyFrame(page, 'iframe', 'svg.wb-plan[data-wired="true"]');
   const violations = await frame.evaluate(() => new Promise((resolve) => {
     const seen = [];
     document.addEventListener('securitypolicyviolation', (event) => seen.push(event.violatedDirective));

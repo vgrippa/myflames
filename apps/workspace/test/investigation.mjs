@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { listView } from "./connection-helpers.mjs";
+import { readyFrame } from "./chrome-helpers.mjs";
 import puppeteer from "puppeteer";
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const directory = await fs.mkdtemp(
@@ -260,9 +261,7 @@ async function lazyPlanRegressions(browser, launchUrl) {
     stripChartData: true,
     renderHtml: "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Fallback chart</title></head><body><pre id=\"probe\">SELECT 1 /* *\u0001/ ; \u202eDROP */\r\nend</pre><input id=\"search\" type=\"search\" value=\"q\u001bx\"><input id=\"pw\" type=\"password\" value=\"s\u001be\"></body></html>",
   }, async ({ page }) => {
-    const iframe = await page.waitForSelector("iframe.chart-frame");
-    const chartFrame = await iframe.contentFrame();
-    await chartFrame.waitForSelector("#probe");
+    const chartFrame = await readyFrame(page, "iframe.chart-frame", "#probe");
     const clip = await chartFrame.evaluate(() => {
       const violations = [];
       document.addEventListener("securitypolicyviolation", (ev) => violations.push(ev.violatedDirective));
@@ -1118,8 +1117,7 @@ try {
   page.on("request", restoreRequest);
   await page.reload({ waitUntil: "networkidle0" });
   await page.waitForSelector('.lesson-frame[title^="Lesson: B"]');
-  const restoredLesson = await (await page.$(".lesson-frame")).contentFrame();
-  await restoredLesson.waitForSelector("#btn-play");
+  const restoredLesson = await readyFrame(page, ".lesson-frame", "#btn-play");
   assert.ok(await restoredLesson.$("svg"), "restored lesson uses the SVG player");
   assert.equal(await page.$('.segmented[aria-label="Lesson view"]'), null);
   assert.ok(lessonRequests.every((body) => !Object.hasOwn(body, "view")),
