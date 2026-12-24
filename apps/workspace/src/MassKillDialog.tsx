@@ -502,8 +502,8 @@ export function MassKillDialog({
     const live = captureScope();
     /** The connection in use changed or the dialog closed while the check
      * waited: nothing was sent, and the review's token goes back once. */
-    const refuseStale = () => {
-      if (live()) return false;
+    const refuseStale = (stale: boolean) => {
+      if (!stale) return false;
       setPending(null);
       revokeReview(p.review.review_token);
       deliver({ status: "refused", message: scopeChangedText(p.label), outcome: [], on, sent: false });
@@ -512,7 +512,7 @@ export function MassKillDialog({
     try {
       // Re-read the type and read-only flag: they may have changed since the review.
       const active = policy ? await policy.check(connection) : connection;
-      if (refuseStale()) return;
+      if (refuseStale(live.moved())) return;
       if (connectionKey(active) !== connectionKey(connection)) {
         setPending(null);
         // Nothing was sent, so the review's token goes back.
@@ -522,6 +522,7 @@ export function MassKillDialog({
         else setError(message);
         return;
       }
+      if (refuseStale(!live() || left.current)) return;
       // Only failures after this boundary can describe an uncertain write.
       attempted = true;
       const res = await killBulkSessions(connection, p.targets, p.review.review_token);
@@ -531,7 +532,7 @@ export function MassKillDialog({
       const status = res.killed > 0 ? "killed" : res.errors > 0 ? "error" : res.denied > 0 ? "denied" : "refused";
       deliver({ status, message: res.message, outcome: [], on });
     } catch (e) {
-      if (!attempted && refuseStale()) return;
+      if (!attempted && refuseStale(live.moved())) return;
       setPending(null);
       if (!attempted) {
         // Nothing was sent, so the review's token goes back.

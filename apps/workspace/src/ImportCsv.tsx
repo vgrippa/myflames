@@ -530,16 +530,20 @@ export function ImportCsv({ session, currentKey, show, onRunning, onEnd }: {
     try {
       if (policy) checked = await policy.check(conn);
     } catch (e) {
-      if (!live()) { await refuse("policy_changed", scopeChangedText(label)); return; }
+      if (live.moved()) { await refuse("policy_changed", scopeChangedText(label)); return; }
       await refuse("policy_unknown", `The saved connections could not be read (${errorText(e)}). Nothing was sent.`);
       return;
     }
-    if (!live()) {
+    if (live.moved()) {
       await refuse("policy_changed", scopeChangedText(label));
       return;
     }
     if (connectionKey(checked) !== key) {
       await refuse("policy_changed", "The connection or its write policy changed. Nothing was sent. Check the import again.");
+      return;
+    }
+    if (!live()) {
+      await refuse("policy_changed", scopeChangedText(label));
       return;
     }
     setRefusing(false);

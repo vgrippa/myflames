@@ -304,6 +304,8 @@ function confirmationHarness(view, initialReport, postRead = initialReport, answ
     killTarget: target, target, report: initialReport, killing: false, connection: {}, policy: {},
     blockingOf: () => ({ ids: [42] }), outcomeOf: locks.outcomeOf,
     setKilling: () => {}, killSentAt: { current: 0 },
+    // This reconciliation harness stays mounted on the reviewed connection.
+    captureScope: () => Object.assign(() => true, { moved: () => false }),
     // A kill-1.0 answer: sendKill sets refresh only for a refusal, never for a
     // kill that was sent (the fixture note's own Refresh flag is not an answer field).
     sendKill: async () => ({ ...(answer || rolling), refresh: false, on: { key: "server", label: "Server" } }),

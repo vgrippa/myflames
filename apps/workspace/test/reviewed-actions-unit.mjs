@@ -9,7 +9,7 @@ import { transformWithEsbuild } from "vite";
 
 export async function reviewedActionsUnit() {
   const source = await fs.readFile(new URL("../src/ActionReview.tsx", import.meta.url), "utf8");
-  const ops = await fs.readFile(new URL("../src/opsApi.ts", import.meta.url), "utf8"), keyScope = await sourceSlice("binding.ts", "export function useKeyScope(", "/** The refusal an unsent write shows");
+  const ops = await fs.readFile(new URL("../src/opsApi.ts", import.meta.url), "utf8"), keyScope = await sourceSlice("binding.ts", "export function connectionIdentityKey(", "/** The refusal an unsent write shows");
   const scope = keyScope + ops.slice(ops.indexOf("export function useOpsScope("), ops.indexOf("/** Engine-specific data"));
   const { code } = await transformWithEsbuild(scope + source.replace(/^import[\s\S]*?;\n/gm, ""), "ActionReview.tsx", {
     loader: "tsx", format: "cjs", target: "es2020", jsx: "transform", jsxFactory: "jsx", jsxFragment: "Fragment",
@@ -180,42 +180,65 @@ async function loadSource(text, filename, context) {
   vm.runInNewContext(code, sandbox);
   return sandbox.module.exports;
 }
-const keyScopeSource = () => sourceSlice("binding.ts", "export function useKeyScope(", "/**\n * Reads of one view");
-const SCOPE_CHANGES = [null, "B", "ABA", "unmount"];
+const keyScopeSource = () => sourceSlice("binding.ts", "export function connectionIdentityKey(", "/**\n * Reads of one view");
+const SCOPE_CHANGES = [null, "B", "ABA", "unmount", "type", "read_only", "type-unmount", "read_only-unmount"];
+const SHEET_SCOPE_CHANGES = [...SCOPE_CHANGES, "close", "type-close", "read_only-close"];
+// Use the product's policy-sensitive keys, including its optional policy pair.
+const { connectionKey: policyConnectionKey } = await loadSource(
+  await sourceSlice("binding.ts", "const BLANK =", "/** The endpoint part"), "binding.ts", {});
+const policyChange = (change) => change?.startsWith("type") || change?.startsWith("read_only");
+const movedScope = (change) => change === "B" || change === "ABA";
+const closedScope = (change) => change?.endsWith("close") || change?.endsWith("unmount");
+const checkedConnection = (change) => ({ host: "A", ...(change?.startsWith("type") ? { type: "development" }
+  : change?.startsWith("read_only") ? { read_only: true } : {}) });
 /** Change the scope the way the finding names, while the check is pending. */
-function changeScope(change, rerender, unmount) {
-  if (change === "B" || change === "ABA") rerender("B");
-  if (change === "ABA") rerender("A");
-  if (change === "unmount") unmount();
+function changeScope(change, rerender, unmount, close) {
+  if (movedScope(change)) rerender({ host: "B" });
+  if (change === "ABA") rerender({ host: "A" });
+  if (policyChange(change)) rerender(checkedConnection(change));
+  if (change?.endsWith("unmount")) unmount();
+  if (change?.endsWith("close")) close();
 }
 const deferred = () => { let resolve, reject; const promise = new Promise((y, n) => { resolve = y; reject = n; }); return { promise, resolve, reject }; };
 const settle = () => new Promise(setImmediate);
 
 export async function sendKillScopeUnit() {
   const source = (await keyScopeSource()) + await sourceSlice("Locks.tsx", "export async function sendKill(", "export type TransactionEvidence");
+  const identity = (await loadSource(await keyScopeSource(), "binding.ts", {})).connectionIdentityKey;
+  for (const extra of [{}, { ssh_host: "bastion", ssh_user: "ssh", ssh_port: 22 }, { group_name: "cluster" },
+    { group_name: "cluster", ssh_host: "bastion" }]) {
+    const original = { host: "A", port: 3306, user: "app", profile_id: "saved-A", ...extra };
+    const key = identity(policyConnectionKey(original));
+    for (const type of [undefined, "production", "development"]) for (const read_only of [false, true])
+      assert.equal(identity(policyConnectionKey({ ...original, type, read_only })), key, "policy is excluded even with SSH and groups");
+    for (const changed of [{ host: "B" }, { profile_id: "saved-B" }, { group_name: "other" }, { ssh_host: "other" },
+      { port: 3307 }, { user: "other" }, { ssl_mode: "VERIFY_IDENTITY" }, { ssl_ca: "/other/ca.pem" }])
+      assert.notEqual(identity(policyConnectionKey({ ...original, ...changed })), key, "connection identity remains bound");
+  }
   let cases = 0;
-  for (const change of SCOPE_CHANGES) for (const policyFails of [false, true]) {
+  for (const change of SHEET_SCOPE_CHANGES) for (const policyFails of [false, true]) {
     cases++;
     const rt = hookRuntime(), sent = [], revoked = [];
     const mod = await loadSource(source, "Locks.tsx", { ...rt,
-      connectionKey: (c) => c.host, connectionLabel: (c) => c.host,
+      connectionKey: policyConnectionKey, connectionLabel: (c) => c.host,
       revokeReview: (token) => { if (token) revoked.push(token); },
       killLockSession: async (connection, id, mode, expect, token) => { sent.push({ host: connection.host, id, token }); return { status: "killed", message: "Done." }; },
       writeFailure: (e) => ({ phase: "failed", message: e.message }),
     });
-    let key = "A";
-    const scope = () => rt.render(() => mod.useKeyScope(key));
+    let key = policyConnectionKey({ host: "A" });
+    let closed = false;
+    const scope = () => rt.render(() => mod.useKeyScope(key, closed));
     const capture = scope();
     const check = deferred();
-    const target = { connection_id: 7, user: "app", host: "h", via: { key: "A", label: "A", connection: { host: "A" } },
+    const target = { connection_id: 7, user: "app", host: "h", via: { key, label: "A", connection: { host: "A" } },
       server_identity: { server_uuid: "uuid-a" } };
     const answer = mod.sendKill({ host: "A" }, target, "query", { check: () => check.promise }, "kill-review-A", capture());
     assert.equal(sent.length, 0, "the policy check comes before the KILL");
-    changeScope(change, (next) => { key = next; scope(); }, () => rt.unmount());
-    if (policyFails) check.reject(new Error("store busy")); else check.resolve({ host: "A" });
+    changeScope(change, (next) => { key = policyConnectionKey(next); scope(); }, () => rt.unmount(), () => { closed = true; scope(); });
+    if (policyFails) check.reject(new Error("store busy")); else check.resolve(checkedConnection(change));
     const note = await answer;
     await settle();
-    if (change) {
+    if (movedScope(change) || (closedScope(change) && !policyChange(change) && !policyFails)) {
       assert.equal(sent.length, 0, `${change}: a stale Kill is never sent`);
       assert.deepEqual(revoked, ["kill-review-A"], `${change}: the unused review goes back once`);
       assert.equal(note.status, "refused");
@@ -223,10 +246,18 @@ export async function sendKillScopeUnit() {
     } else if (policyFails) {
       assert.equal(sent.length, 0);
       assert.deepEqual(revoked, ["kill-review-A"], "a settings read failure gives the review back");
+      assert.equal(note.status, "error");
+      assert.match(note.message, /Could not read.*nothing was sent: store busy/);
+    } else if (policyChange(change)) {
+      assert.equal(sent.length, 0);
+      assert.deepEqual(revoked, ["kill-review-A"]);
+      assert.equal(note.status, "refused");
+      assert.match(note.message, /type or read-only setting changed after this dialog opened/);
     } else {
       assert.deepEqual(sent, [{ host: "A", id: 7, token: "kill-review-A" }], "an unchanged scope sends once");
       assert.deepEqual(revoked, [], "a sent review is consumed, not revoked");
     }
+    if (!sent.length) assert.equal(note.sent, false, "an unsent Kill is labelled Reviewed on");
   }
   console.log(`sendKill: ${cases} scope/pending-policy cases passed`);
 }
@@ -252,16 +283,21 @@ function findHandler(node, prop, name) {
   if (typeof node.props?.[prop] === "function" && String(node.props[prop]).includes(name)) return node.props[prop];
   return findHandler(node.props?.children, prop, name);
 }
+function jsxText(node) {
+  if (node == null || typeof node === "boolean") return "";
+  if (Array.isArray(node)) return node.map(jsxText).join("");
+  return typeof node === "object" ? jsxText(node.props?.children) : String(node);
+}
 
 export async function massKillScopeUnit() {
   let cases = 0;
-  for (const change of SCOPE_CHANGES) for (const policyFails of [false, true]) {
+  for (const change of SHEET_SCOPE_CHANGES) for (const policyFails of [false, true]) {
     cases++;
     const rt = hookRuntime(), sent = [], revoked = [], declined = [], delivered = [];
     let check = deferred();
     const mod = await loadComponent("MassKillDialog.tsx", { ...rt,
       useWritePolicy: () => ({ check: () => check.promise }),
-      connectionKey: (c) => c.host, killVia: (c) => ({ connection: c, key: c.host, label: c.host }),
+      connectionKey: policyConnectionKey, killVia: (c) => ({ connection: c, key: policyConnectionKey(c), label: c.host }),
       prepareBulkKill: async (connection, targets) => ({ mode: "query", statements: targets.map((t) => `KILL QUERY ${t.connection_id}`), review_token: "bulk-review-A" }),
       killBulkSessions: async (connection, targets, token) => { sent.push({ host: connection.host, token }); return { killed: targets.length, errors: 0, denied: 0, message: "Done." }; },
       revokeReview: (token) => { if (token) revoked.push(token); },
@@ -284,19 +320,37 @@ export async function massKillScopeUnit() {
     confirm();
     await settle();
     assert.equal(sent.length, 0, "the policy check comes before the KILLs");
-    changeScope(change, (host) => { connection = { host }; render(); }, () => rt.unmount());
-    if (policyFails) check.reject(new Error("store busy")); else check.resolve({ host: "A" });
+    changeScope(change, (next) => { connection = next; render(); }, () => rt.unmount(), () => {
+      const leave = findHandler(tree, "onLeave", "leave");
+      assert.ok(leave, "MassKillDialog: Close while checking policy");
+      leave();
+    });
+    if (policyFails) check.reject(new Error("store busy")); else check.resolve(checkedConnection(change));
     await settle(); await settle();
-    if (change) {
+    if (movedScope(change) || (closedScope(change) && !policyChange(change) && !policyFails)) {
       assert.equal(sent.length, 0, `${change}: a stale bulk Kill is never sent`);
       assert.deepEqual(revoked, ["bulk-review-A"], `${change}: the unused review goes back once`);
       assert.equal(declined.length, 0, "a refusal is not a user decline");
       const note = delivered.at(-1);
       assert.equal(note?.status, "refused");
       assert.match(note.message, /^Nothing was sent to A:.*changed before sending/);
+      assert.equal(note.sent, false);
     } else if (policyFails) {
       assert.equal(sent.length, 0);
       assert.deepEqual(revoked, ["bulk-review-A"], "a policy read failure gives the review back");
+      if (closedScope(change)) {
+        assert.equal(delivered.at(-1)?.status, "error");
+        assert.match(delivered.at(-1).message, /Could not check.*store busy Nothing was sent\./);
+        assert.equal(delivered.at(-1).sent, false);
+      } else assert.match(jsxText(render()), /Could not check.*store busy Nothing was sent\./);
+    } else if (policyChange(change)) {
+      assert.equal(sent.length, 0);
+      assert.deepEqual(revoked, ["bulk-review-A"]);
+      if (closedScope(change)) {
+        assert.equal(delivered.at(-1)?.status, "refused");
+        assert.match(delivered.at(-1).message, /type or read-only setting changed after this review/);
+        assert.equal(delivered.at(-1).sent, false);
+      } else assert.match(jsxText(render()), /type or read-only setting changed after this review/);
     } else {
       assert.deepEqual(sent, [{ host: "A", token: "bulk-review-A" }], "an unchanged scope sends once");
       assert.deepEqual(revoked, [], "a sent review is consumed, not revoked");
@@ -307,7 +361,7 @@ export async function massKillScopeUnit() {
 
 export async function variableSheetScopeUnit() {
   let cases = 0;
-  for (const change of SCOPE_CHANGES) for (const policyFails of [false, true]) {
+  for (const change of SHEET_SCOPE_CHANGES) for (const policyFails of [false, true]) {
     cases++;
     const rt = hookRuntime(), sent = [], revoked = [], done = [];
     const check = deferred();
@@ -316,7 +370,7 @@ export async function variableSheetScopeUnit() {
     const mod = await loadComponent("Config.tsx", { ...rt,
       window: { setTimeout: (fn) => { fn(); return 0; }, clearTimeout: () => undefined },
       useWritePolicy: () => ({ check: () => check.promise }),
-      usePrivilege: () => ({}), privilegeResult: () => ({ disabledReason: "" }), connectionKey: (c) => c.host,
+      usePrivilege: () => ({}), privilegeResult: () => ({ disabledReason: "" }), connectionKey: policyConnectionKey,
       revokeReview: (token) => { if (token) revoked.push(token); },
       writeFailure: (e) => ({ phase: "failed", message: e.message }),
       api: async (path, body) => {
@@ -328,9 +382,10 @@ export async function variableSheetScopeUnit() {
         throw new Error(`unexpected ${path}`);
       },
     }, ["VariableSheet"]);
-    const request = { name: "max_connections", mode: "global", draft: "200", via: { connection: { host: "A" }, key: "A", label: "A" } };
-    let activeKey = "A";
-    const render = () => rt.render(() => mod.VariableSheet({ request, activeKey, left: false, onLeave: () => undefined,
+    const request = { name: "max_connections", mode: "global", draft: "200", via: { connection: { host: "A" }, key: policyConnectionKey({ host: "A" }), label: "A" } };
+    let activeKey = request.via.key;
+    let left = false;
+    const render = () => rt.render(() => mod.VariableSheet({ request, activeKey, left, onLeave: () => { left = true; },
       onClose: () => undefined, onDone: (note) => { done.push(note); }, onOpenSql: undefined }));
     render(); await settle();
     render(); await settle();
@@ -340,10 +395,10 @@ export async function variableSheetScopeUnit() {
     sheet.props.onConfirm();
     await settle();
     assert.equal(sent.length, 0, "the policy check comes before the change");
-    changeScope(change, (key) => { activeKey = key; render(); }, () => rt.unmount());
-    if (policyFails) check.reject(new Error("store busy")); else check.resolve({ host: "A" });
+    changeScope(change, (next) => { activeKey = policyConnectionKey(next); render(); }, () => rt.unmount(), () => { sheet.props.onLeave(); render(); });
+    if (policyFails) check.reject(new Error("store busy")); else check.resolve(checkedConnection(change));
     await settle(); await settle();
-    if (change) {
+    if (movedScope(change) || (closedScope(change) && !policyChange(change) && !policyFails)) {
       assert.equal(sent.length, 0, `${change}: a stale change is never sent`);
       assert.deepEqual(revoked, ["var-review-A"], `${change}: the unused review goes back once`);
       assert.equal(done.at(-1)?.status, "refused");
@@ -351,10 +406,18 @@ export async function variableSheetScopeUnit() {
     } else if (policyFails) {
       assert.equal(sent.length, 0);
       assert.deepEqual(revoked, ["var-review-A"], "a settings read failure gives the review back");
+      assert.equal(done.at(-1)?.status, "error");
+      assert.match(done.at(-1).message, /Could not read.*nothing was sent: store busy/);
+    } else if (policyChange(change)) {
+      assert.equal(sent.length, 0);
+      assert.deepEqual(revoked, ["var-review-A"]);
+      assert.equal(done.at(-1)?.status, "refused");
+      assert.match(done.at(-1).message, /settings changed after this sheet opened, so nothing was sent/);
     } else {
       assert.deepEqual(sent, [{ host: "A", confirmed: true, declined: undefined }], "an unchanged scope sends once");
       assert.deepEqual(revoked, [], "a sent review is consumed, not revoked");
     }
+    if (!sent.length) assert.equal(done.at(-1).sent, false, "an unsent parameter change is labelled Reviewed on");
   }
   console.log(`VariableSheet: ${cases} scope/pending-policy cases passed`);
 }
@@ -507,14 +570,14 @@ async function importCsvAbandonedUnit() {
 
 export async function importCsvScopeUnit() {
   let cases = 0;
-  for (const change of SCOPE_CHANGES) for (const cancelWhilePending of [false, true]) {
+  for (const change of SCOPE_CHANGES) for (const policyFails of [false, true]) for (const cancelWhilePending of [false, true]) {
     cases++;
     const rt = hookRuntime(), sent = [], refused = [], declined = [], discarded = [];
     const check = deferred();
     const mod = await loadComponent("ImportCsv.tsx", { ...rt,
       // Debounces (250 ms) run at once; progress polling stays parked.
       window: { setTimeout: (fn, ms) => { if (ms === 250) fn(); return 0; }, clearTimeout: () => undefined },
-      createPortal: (node) => node, useId: () => "csv", connectionKey: (c) => c.host, connectionLabel: (c) => c.host,
+      createPortal: (node) => node, useId: () => "csv", connectionKey: policyConnectionKey, connectionLabel: (c) => c.host,
       useWritePolicy: () => ({ check: () => check.promise }),
       IDLE_ACTION: { phase: "idle", message: "", startedAt: null, endedAt: null }, ENCODINGS: [], QUOTES: [], TYPE_CHOICES: [],
       SEPARATORS: [{ value: ",", label: "Comma" }], useSchemaCatalog: () => ({ catalog: { schemas: [{ name: "app" }] } }),
@@ -537,7 +600,7 @@ export async function importCsvScopeUnit() {
       recordDeclined: async (...a) => { declined.push(a); },
     });
     const session = { id: 1, connection: { host: "A" }, target: { mode: "new", schema: "app", table: "" } };
-    let currentKey = "A";
+    let currentKey = policyConnectionKey(session.connection);
     const render = () => rt.render(() => mod.ImportCsv({ session, currentKey, show: 0, onRunning: () => undefined, onEnd: () => undefined }));
     const step = async (name) => {
       render(); await settle(); render(); await settle();
@@ -564,14 +627,19 @@ export async function importCsvScopeUnit() {
     })(tree);
     assert.equal(cancelButton?.props.disabled, true, "Cancel waits while Import checks the write policy");
     if (cancelWhilePending) { cancelButton.props.onClick(); render(); }
-    changeScope(change, (key) => { currentKey = key; render(); }, () => rt.unmount());
-    check.resolve({ host: "A" });
+    changeScope(change, (next) => { currentKey = policyConnectionKey(next); render(); }, () => rt.unmount());
+    if (policyFails) check.reject(new Error("store busy")); else check.resolve(checkedConnection(change));
     await settle(); await settle();
     assert.equal(declined.length, 0, "a pending Import is not recorded as a user decline");
-    if (change) {
+    if (change || policyFails) {
       assert.equal(sent.length, 0, `${change}: a stale import is never sent`);
-      assert.deepEqual(refused, [{ reason: "policy_changed", host: "A" }], `${change}: the refusal is recorded once`);
+      assert.deepEqual(refused, [{ reason: !movedScope(change) && policyFails ? "policy_unknown" : "policy_changed", host: "A" }], `${change}: the refusal is recorded once`);
       assert.deepEqual(discarded, ["csv-review-A"], `${change}: the refused review is discarded on the server once`);
+      const message = jsxText(render());
+      if (movedScope(change) || (change === "unmount" && !policyFails))
+        assert.match(message, /Nothing was sent to A:.*changed before sending/);
+      else if (policyFails) assert.match(message, /saved connections could not be read \(store busy\)\. Nothing was sent\./);
+      else assert.match(message, /connection or its write policy changed\. Nothing was sent\./);
     } else {
       assert.deepEqual(sent, [{ host: "A", token: "csv-review-A" }], "an unchanged scope sends once");
       assert.deepEqual(refused, []);

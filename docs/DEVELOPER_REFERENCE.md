@@ -17568,6 +17568,15 @@ Rules:
   that delivery path after Close or unmount. They say nothing was sent and
   never call `writeFailure` or claim an execution audit record. Their notes
   carry `sent: false` so the connection label reads "Reviewed on".
+  While a reviewed write checks policy, movement to another connection
+  (ignoring type and read-only flags, including A → B → A) takes precedence
+  and delivers the generic scope-changed refusal; otherwise a policy-read
+  error takes precedence over a policy-change refusal, and both retain their
+  specific message after Close or unmount. With unchanged identity and policy,
+  Close or unmount still refuses before sending; every refusal returns the
+  unused review token once, and only a live, unchanged review sends once with
+  its reviewed token. Result labels compare that same connection identity,
+  so a policy-only edit never says "not the connection in use".
 - A successful Kill note (`KillResultNote`, shared by Locks and Processlist)
   starts with "Done." before the server's message, using `killStatusWord` as
   Kill sessions does. A Kill note names the connection the KILL was sent on

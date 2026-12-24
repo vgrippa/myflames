@@ -7,7 +7,7 @@ import { useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode 
 import { api, formatNumber, revokeReview, type ConfigCheck, type ConfigReport, type ConfigParameter, type Connection } from "./api";
 import { sqlLiteral } from "./sqlIdent";
 import { uptime } from "./Health";
-import { abortViewReads, connectionKey, connectionLabel, hasRevealedConfigSecrets, redactConfigReport, scopeChangedText, useConnectionReads, useKeyScope, type Bound } from "./binding";
+import { abortViewReads, connectionIdentityKey, connectionKey, connectionLabel, hasRevealedConfigSecrets, redactConfigReport, scopeChangedText, useConnectionReads, useKeyScope, type Bound } from "./binding";
 import { useOpenRead } from "./viewOnScreen";
 import { PrivilegeConfirmLabel, privilegeResult, targetPrivilege, usePrivilege } from "./privileges";
 import { ConnectionTypeBand, useWritePolicy } from "./Connections";
@@ -259,7 +259,7 @@ export function openSessionSql(plan: VariablePlan, onOpenSql?: (sql: string) => 
 /** The connection a Change sheet was opened for (Locks' killVia pattern). */
 type Via = { connection: Connection; key: string; label: string };
 type ChangeRequest = { name: string; mode: VariableMode | null; via: Via; draft?: string | null; exactMode?: boolean; sensitive?: boolean };
-type ChangeNote = { name: string; mode: VariableMode; status: string; message: string; type: VariableInfo["type"]; result: VariableChange | null; via?: Via };
+type ChangeNote = { name: string; mode: VariableMode; status: string; message: string; type: VariableInfo["type"]; result: VariableChange | null; via?: Via; sent?: boolean };
 
 const BYTE_NAMES = /(_size|_capacity|_ram|_packet|_buffer|_limit|_threshold|_max_table_size)$/i;
 function isByteParam(type: VariableInfo["type"], name?: string) {
@@ -487,7 +487,7 @@ function VariableSheet({
   const policy = useWritePolicy();
   // Close hides the sheet while the policy check waits; a member switch then
   // must not let the old review send (including A → B → A and unmount).
-  const captureScope = useKeyScope(activeKey);
+  const captureScope = useKeyScope(activeKey, left);
   const [info, setInfo] = useState<VariableInfo | null>(null);
   const [readError, setReadError] = useState("");
   const [mode, setMode] = useState<VariableMode | null>(null);
@@ -663,33 +663,33 @@ function VariableSheet({
     sending.current = true;
     setBusy(true);
     const base = { name, mode, type: info?.type ?? null, result: null };
+    const refuse = (message: string, status = "refused") => {
+      sending.current = false;
+      releaseTokens();
+      onDone({ ...base, status, message, sent: false });
+    };
     if (policy) {
       // The type and read-only flag as they are now: the sheet was opened under the old ones.
       try {
         const active = await policy.check(via.connection);
-        if (!live()) {
-          // The connection in use changed (or the sheet closed) while the
-          // check waited: nothing was sent, and the held token goes back.
-          sending.current = false;
-          releaseTokens();
-          onDone({ ...base, status: "refused", message: scopeChangedText(via.label) });
+        if (live.moved()) {
+          refuse(scopeChangedText(via.label));
           return;
         }
         if (connectionKey(active) !== via.key) {
           // Nothing was sent: the held token goes back as the sheet closes.
-          sending.current = false;
-          releaseTokens();
-          onDone({ ...base, status: "refused", message: "The connection's settings changed after this sheet opened, so nothing was sent. Check them and try again." });
+          refuse("The connection's settings changed after this sheet opened, so nothing was sent. Check them and try again.");
           return;
         }
       } catch (e) {
-        sending.current = false;
-        releaseTokens();
-        onDone(live()
-          ? { ...base, status: "error", message: `Could not read the connection's settings, so nothing was sent: ${(e as Error).message}` }
-          : { ...base, status: "refused", message: scopeChangedText(via.label) });
+        if (live.moved()) refuse(scopeChangedText(via.label));
+        else refuse(`Could not read the connection's settings, so nothing was sent: ${(e as Error).message}`, "error");
         return;
       }
+    }
+    if (!live()) {
+      refuse(scopeChangedText(via.label));
+      return;
     }
     try {
       const isSensitive = !!(request.sensitive || info?.sensitive || plan.sensitive || plan.variable?.sensitive);
@@ -982,7 +982,7 @@ function ChangeResultNote({ note, currentKey, onDismiss, noteRef }: { note: Chan
       <p>
         <strong>{alreadySet ? "Already set." : HEADLINE[note.status] || "Nothing was sent."}</strong> {plain ? `${note.name}, ${MODES[note.mode].label.toLowerCase()}.` : note.message}
       </p>
-      {note.via && note.via.key !== currentKey && <p className="hint">Sent on {note.via.label}, not the connection in use.</p>}
+      {note.via && connectionIdentityKey(note.via.key) !== connectionIdentityKey(currentKey) && <p className="hint">{note.sent === false ? "Reviewed on" : "Sent on"} {note.via.label}, not the connection in use.</p>}
       {rows.length > 0 && (
         <dl className="variable-facts">
           {rows.map(([label, before, after]) => (
@@ -1698,7 +1698,7 @@ function ConfigListView({ connection, disabled, onBack, selection, report: bound
         message: `Waiting for the replies to the parameter changes${batch.via.key !== reads.key ? ` on ${batch.via.label}` : ""}. Their outcomes show here.` }} /></div>}
       {note && <ChangeResultNote note={note} currentKey={reads.key} noteRef={noteRef} onDismiss={() => setNote(null)} />}
       {batchResults.length > 0 && <div ref={resultsRef} tabIndex={-1} className="parameter-results variable-result" role="status">
-        {batchResultVia && batchResultVia.key !== reads.key && <p className="hint">Sent on {batchResultVia.label}, not the connection in use.</p>}
+        {batchResultVia && connectionIdentityKey(batchResultVia.key) !== connectionIdentityKey(reads.key) && <p className="hint">{batchResults.every(r => r.status === "not_sent") ? "Reviewed on" : "Sent on"} {batchResultVia.label}, not the connection in use.</p>}
         <strong>Parameter changes</strong><ul>{batchResults.map(r => <li key={r.name} data-result={r.name} data-status={r.status}><code>{r.name}</code>: {r.status === "changed" ? "Changed" : r.status === "not_sent" ? "Not sent" : r.status === "applied_unverified" ? "Applied; verification incomplete" : r.status === "unknown" ? "Outcome unknown" : "Not changed"}. {r.message}
           {r.result?.before && r.result.after && <span className="hint parameter-result-values">Global: {valueText(r.type ?? null, r.result.before.global)} → {valueText(r.type ?? null, r.result.after.global)}
             {r.result.mode !== "global" && <> · mysqld-auto.cnf: {persistedText(r.type ?? null, r.result.before.persisted_state, r.result.before.persisted)} → {persistedText(r.type ?? null, r.result.after.persisted_state, r.result.after.persisted)}</>}

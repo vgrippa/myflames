@@ -323,7 +323,7 @@ export function SessionsView({
   const reads = useConnectionReads(connection);
   const policy = useWritePolicy();
   // A Kill whose policy check waits is refused if the member changes meanwhile.
-  const captureScope = useKeyScope(reads.key);
+  const captureScope = useKeyScope(reads.key, killLeft !== null);
   const report = bound?.report ?? null;
   // A report read from another connection stays on screen, greyed, and none
   // of its actions run until it is refreshed on the connection in use.
