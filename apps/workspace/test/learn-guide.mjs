@@ -14,6 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import puppeteer from "puppeteer";
+import { readyFrame } from "./chrome-helpers.mjs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const directory = await fs.mkdtemp(path.join(os.tmpdir(), "myflames-learn-guide-"));
@@ -52,8 +53,7 @@ try {
   async function openLesson(key) {
     await page.waitForSelector(`.lesson-card[data-lesson="${key}"]`);
     await page.click(`.lesson-card[data-lesson="${key}"]`);
-    const handle = await page.waitForSelector(".lesson-frame");
-    const frame = await handle.contentFrame();
+    const frame = await readyFrame(page, ".lesson-frame", ".guide-bar");
     await frame.waitForFunction((k) => document.body && document.body.dataset.lesson === k &&
       typeof teachGuide !== "undefined" && teachGuide && document.querySelector(".guide-bar"), {}, key);
     // Faster steps keep the suite short; the step logic is the same.

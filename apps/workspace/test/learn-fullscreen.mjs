@@ -13,6 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import puppeteer from "puppeteer";
+import { readyFrame } from "./chrome-helpers.mjs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const directory = await fs.mkdtemp(path.join(os.tmpdir(), "myflames-learn-fullscreen-"));
@@ -50,8 +51,7 @@ try {
   await page.waitForSelector('.lesson-card[data-lesson="full_scan"]');
   await page.locator("button ::-p-text(Start learning)").click();
   await page.waitForSelector(".lesson-frame");
-  const frame = await (await page.$(".lesson-frame")).contentFrame();
-  await frame.waitForSelector("#btn-play");
+  const frame = await readyFrame(page, ".lesson-frame", "#btn-play");
   await frame.waitForFunction(() => typeof teachFocus !== "undefined");
 
   // The button: icon and label, its accessible name, and fullscreen stays
@@ -308,7 +308,7 @@ try {
   await page.waitForFunction(() => !document.querySelector(".lesson-host"));
   await page.locator(".main-nav button ::-p-text(Learn)").click();
   await page.waitForSelector(".lesson-frame");
-  const back = await (await page.$(".lesson-frame")).contentFrame();
+  const back = await readyFrame(page, ".lesson-frame", "#btn-play");
   await back.waitForFunction(() => typeof teachFocus !== "undefined");
   await wait(150);
   assert.equal(await page.$(".lesson-host.is-focus"), null);

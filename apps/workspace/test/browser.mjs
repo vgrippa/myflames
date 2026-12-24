@@ -8,6 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import puppeteer from "puppeteer";
 import ts from "typescript";
+import { readyFrame } from "./chrome-helpers.mjs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 // These controller checks run without Chrome. Keep a focused entry point for
@@ -192,6 +193,22 @@ try {
     });
   });
   browser = await puppeteer.launch({ headless: "shell" });
+  const frameRetryPage = await browser.newPage();
+  await frameRetryPage.setContent('<iframe id="changing-frame" srcdoc="<p>first document</p>"></iframe>');
+  await frameRetryPage.evaluate(() => {
+    setTimeout(() => {
+      document.querySelector("#changing-frame").srcdoc = "<p id='second-document'>second document</p>";
+    }, 700);
+  });
+  const retriedFrame = await readyFrame(frameRetryPage, "#changing-frame", "#second-document", 5000);
+  assert.equal(await retriedFrame.$eval("#second-document", (element) => element.textContent), "second document");
+  await frameRetryPage.setContent('<iframe id="empty-frame" srcdoc="<p>no target</p>"></iframe>');
+  await assert.rejects(
+    readyFrame(frameRetryPage, "#empty-frame", "#never-appears", 1500),
+    (error) => error.message.includes("#empty-frame") && error.message.includes("#never-appears"),
+  );
+  await frameRetryPage.close();
+  console.log("readyFrame retry checks passed (iframe navigation and final timeout naming).");
   const page = await browser.newPage();
   const errors = [];
   page.on("pageerror", (error) => errors.push(String(error)));
@@ -1021,8 +1038,7 @@ print(json.dumps(build_sidecar(root, analyze_plan(root), source_type="file", eng
   });
   await button("Start learning");
   await page.waitForSelector(".lesson-frame");
-  let lessonFrame = await (await page.$(".lesson-frame")).contentFrame();
-  await lessonFrame.waitForSelector("#btn-play");
+  const lessonFrame = await readyFrame(page, ".lesson-frame", "#btn-play");
   await lessonFrame.waitForFunction(() => typeof teachRuntime !== "undefined");
   const beforeRows = await lessonFrame.$eval(
     "#out-read",
@@ -1053,8 +1069,7 @@ print(json.dumps(build_sidecar(root, analyze_plan(root), source_type="file", eng
   await page.waitForSelector('iframe[title^="Lesson: B"]');
   const lessonView = '.segmented[aria-label="Lesson view"]';
   assert.equal(await page.$(lessonView), null, "lessons have one view");
-  const btreeFrame = await (await page.$('iframe[title^="Lesson: B"]')).contentFrame();
-  await btreeFrame.waitForSelector("#btn-play");
+  const btreeFrame = await readyFrame(page, 'iframe[title^="Lesson: B"]', "#btn-play");
   await button("Download lesson");
   assert.match(await downloaded("btree.html"), /teachRuntime/);
   await button("Previous lesson");

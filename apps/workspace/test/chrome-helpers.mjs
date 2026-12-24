@@ -1,6 +1,39 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 
+/** Return the iframe's current frame only after its real document is ready. */
+export async function readyFrame(page, iframeSelector, documentSelector, timeout = 15000) {
+  const deadline = Date.now() + timeout;
+  let lastError;
+  while (Date.now() < deadline) {
+    const remaining = deadline - Date.now();
+    let element;
+    try {
+      element = await page.waitForSelector(iframeSelector, { timeout: Math.min(1000, remaining) });
+      const frame = await element.contentFrame();
+      if (!frame) continue;
+      await frame.waitForSelector(documentSelector, { timeout: Math.min(1000, Math.max(1, deadline - Date.now())) });
+      return frame;
+    } catch (error) {
+      lastError = error;
+      let retryable = error?.name === 'TimeoutError';
+      let cause = error;
+      for (let level = 0; cause && level < 3; level += 1) {
+        const message = String(cause?.message || cause);
+        if (/execution context was destroyed|cannot find context with specified id|detached/i.test(message)) {
+          retryable = true;
+          break;
+        }
+        cause = cause.cause;
+      }
+      if (!retryable) throw error;
+    } finally {
+      await element?.dispose().catch(() => {});
+    }
+  }
+  throw new Error(`Timed out waiting for iframe ${iframeSelector} document selector ${documentSelector}`, { cause: lastError });
+}
+
 // Interact with the visible connection popover, never a hidden place's picker.
 export async function openConnectionPicker(page) {
   const trigger = '.window-toolbar .connection-pill';

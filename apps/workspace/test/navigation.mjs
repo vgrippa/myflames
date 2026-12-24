@@ -1,5 +1,5 @@
 import { connectionAction, connectionRow, listView } from "./connection-helpers.mjs";
-import { chooseView, openConnectionPicker, openAccountSheet, openViewList } from "./chrome-helpers.mjs";
+import { chooseView, openConnectionPicker, openAccountSheet, openViewList, readyFrame } from "./chrome-helpers.mjs";
 // Workspace navigation: places and their active state, the open-plans list,
 // the single status indicator and the Settings page with the Audit log
 // (a screen with no active place) and About myflames
@@ -890,8 +890,7 @@ try {
   await page.waitForSelector('iframe[title="Baseline comparison"]');
   assert.equal(await page.$eval('iframe[title="Baseline comparison"]', (e) => e.getAttribute("sandbox")), "allow-scripts");
   {
-    const compFrame = await (await page.$('iframe[title="Baseline comparison"]')).contentFrame();
-    await compFrame.waitForSelector("h1");
+    const compFrame = await readyFrame(page, 'iframe[title="Baseline comparison"]', "h1");
     const clipResult = await compFrame.evaluate(() => {
       const violations = [];
       document.addEventListener("securitypolicyviolation", (ev) => violations.push(ev.violatedDirective));
