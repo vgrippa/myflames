@@ -26,12 +26,24 @@ def _CREDENTIAL_URL(value):
 
 _CREDENTIAL_PAIR = re.compile(r'[^\s:/\\;=@]+:[^\s:/\\;]+')
 _UUID = r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}'
-# Galera's initial position is UUID:-1. MySQL GTID intervals and sets may
-# contain colons and commas; recognize the entire value, never a prefix.
-_REPLICATION_POSITION = re.compile(
-    r'(?:' + _UUID + r'(?::-?\d+)?|'
-    + _UUID + r'(?::\d+(?:-\d+)?)+(?:\s*,\s*'
-    + _UUID + r'(?::\d+(?:-\d+)?)+)*)')
+_MARIADB_GTID = r'[0-9]+-[0-9]+-[0-9]+'
+_MYSQL_GTID = _UUID + r'(?::(?:[A-Za-z_][A-Za-z0-9_]{0,31}:)?[0-9]+(?:-[0-9]+)?)+'
+_MYSQL_GTID_SET = re.compile(_MYSQL_GTID + r'(?:\s*,\s*' + _MYSQL_GTID + r')*')
+_MARIADB_GTID_SET = re.compile(_MARIADB_GTID + r'(?:\s*,\s*' + _MARIADB_GTID + r')*')
+# Names and engines are recorded in sysvar_docs / sysvar_history_*.
+# Galera uses UUID:seqno (including -1), optionally followed by a MariaDB
+# domain-server-sequence. MySQL GTID sets use UUID[:tag]:intervals instead.
+# Only these variables can exempt a matching whole value from pair redaction.
+_REPLICATION_POSITIONS = {
+    'wsrep_start_position': re.compile(_UUID + r':(?:-1|[0-9]+)(?:,' + _MARIADB_GTID + r')?'),
+    'gtid_executed': _MYSQL_GTID_SET,
+    'gtid_purged': _MYSQL_GTID_SET,
+    'gtid_binlog_pos': _MARIADB_GTID_SET,
+    'gtid_slave_pos': _MARIADB_GTID_SET,
+    'gtid_current_pos': _MARIADB_GTID_SET,
+    'gtid_binlog_state': _MARIADB_GTID_SET,
+}
+_UUID_COLON = re.compile(_UUID + ':')
 
 # Earlier snapshots inherited these config-review explanations. Remove the
 # known boilerplate on import as well as fixing capture's note provenance.
@@ -39,14 +51,20 @@ _CONFIG_NOTE_PREFIXES = ('Counters run from server start.', 'Statuses are rules 
                          'The server started ', 'innodb_log_file_size is set explicitly;')
 
 
-def _redact_parameter_value(value):
+def _redact_parameter_value(value, name=''):
     if not isinstance(value, str):
         return value
-    if _REPLICATION_POSITION.fullmatch(value.strip()):
+    text = value.strip()
+    position = _REPLICATION_POSITIONS.get(name.lower())
+    if position is not None and position.fullmatch(text):
         return value
+    # A UUID can also be a username. Without a matching variable and format,
+    # hide even numeric passwords and multi-interval / multi-line GTID shapes.
+    if _UUID_COLON.match(text):
+        return dbops.REDACTED
     # Bare host:port and Windows paths are not evidence of credentials. Secret
     # variables still redact numeric passwords through the explicit inventory.
-    pair = _CREDENTIAL_PAIR.fullmatch(value.strip())
+    pair = _CREDENTIAL_PAIR.fullmatch(text)
     if next(_CREDENTIAL_URL(value), None) is not None or pair and not pair.group().split(':', 1)[1].isdigit():
         return dbops.REDACTED
     return dbops.redact(dbops.strip_credentials(value))
@@ -136,11 +154,11 @@ def validate_snapshot(value):
             if item_sensitive:
                 row[key], row['redacted'] = '[redacted]', True
             elif isinstance(row.get(key), str):
-                row[key] = _redact_parameter_value(row[key])
+                row[key] = _redact_parameter_value(row[key], name)
                 if row[key] != item.get(key):
                     row['redacted'] = True
         if row.get('values') is not None:
-            if any(_redact_parameter_value(v) != v for v in row['values']):
+            if any(_redact_parameter_value(v, name) != v for v in row['values']):
                 row['values'], row['redacted'] = None, True
         clean['items'].append(row)
     # Reject excessive or non-JSON data before persistence or comparison.

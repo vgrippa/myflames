@@ -915,6 +915,73 @@ class ScreenRedactionTest(unittest.TestCase):
         self.addCleanup(patch.stop)
         self.store = WorkspaceStore()
 
+    def parameter_boundaries(self, raw):
+        """Exercise persistence, untrusted reload, export and both comparison paths."""
+        from contextlib import closing
+        import sqlite3
+        import zlib
+        from myflames import compare_api
+
+        saved = self.store.parameter_snapshot_save(raw)
+        # Inspect the compressed payload, not just the getter's second scrub.
+        with closing(sqlite3.connect(str(self.store.path))) as conn, conn:
+            payload = conn.execute('SELECT payload FROM parameter_snapshots WHERE id = ?',
+                                   (saved['id'],)).fetchone()[0]
+            persisted = json.loads(zlib.decompress(payload))
+            # A snapshot written by an older build must also be scrubbed on read.
+            conn.execute('UPDATE parameter_snapshots SET payload = ? WHERE id = ?',
+                         (zlib.compress(json.dumps(raw).encode('utf-8')), saved['id']))
+        loaded = self.store.parameter_snapshot_get(saved['id'])['snapshot']
+        exported = compare_api.response('/api/config/snapshots/get', {'id': saved['id']}, self.store)['snapshot']
+        report = compare_api.response('/api/config/compare', {
+            'source': {'snapshot': saved['id']}, 'target': {'file': json.dumps(raw)}}, self.store)
+        self.assertIs(report['secrets_shown'], False)
+        rows = {'saved': persisted['items'][0], 'reloaded': loaded['items'][0],
+                'exported': exported['items'][0], 'compare_source': report['items'][0]['source'],
+                'compare_target': report['items'][0]['target']}
+        return rows, P.compare_many({'a': raw, 'b': copy.deepcopy(raw)})[0]
+
+    def test_position_shaped_credentials_stay_redacted_at_every_boundary(self):
+        uuid = '12345678-1234-1234-1234-123456789abc'
+        values = (uuid + ':1-20', 'uuid:seqno', uuid + ':-1', uuid + ':123',
+                  uuid + ':1-20:30-40,\nabcdef12-3456-7890-abcd-1234567890ab:1-9',
+                  'user:password')
+        for name, flags in (('custom_setting', {}), ('wsrep_sst_auth', {}),
+                            ('report_password', {}), ('custom_setting', {'sensitive': True}),
+                            ('gtid_executed', {'sensitive': True})):
+            for value in values:
+                with self.subTest(name=name, flags=flags, value=value):
+                    raw = snapshot([item(name, value, 'string', value, values=[value], **flags)])
+                    rows, group = self.parameter_boundaries(raw)
+                    self.assertEqual({stage: row['value'] for stage, row in rows.items()},
+                                     {stage: '[redacted]' for stage in rows})
+                    for row in rows.values():
+                        self.assertEqual(row['default'], '[redacted]')
+                        self.assertIsNone(row['values'])
+                        self.assertTrue(row['redacted'])
+                    self.assertEqual(group['values'], {'a': '[redacted]', 'b': '[redacted]'})
+                    self.assertEqual(group['status'], 'missing')
+                    self.assertNotIn(value, json.dumps([rows, group]))
+
+    def test_replication_exemption_requires_the_variable_specific_format(self):
+        uuid = '12345678-1234-1234-1234-123456789abc'
+        names = ('wsrep_start_position', 'gtid_executed', 'gtid_purged', 'gtid_binlog_pos',
+                 'gtid_slave_pos', 'gtid_current_pos', 'gtid_binlog_state')
+        invalid = [(name, 'admin:secret') for name in names]
+        invalid += [('wsrep_start_position', uuid + ':1-20'),
+                    ('wsrep_start_position', uuid + ':-2'),
+                    ('gtid_executed', uuid + ':-1'), ('gtid_purged', uuid + ':-1')]
+        invalid += [(name, uuid + ':1-20') for name in names[3:]]
+        for name, value in invalid:
+            with self.subTest(name=name, value=value):
+                rows, group = self.parameter_boundaries(
+                    snapshot([item(name, value, 'string', value, values=[value])]))
+                self.assertEqual({stage: row['value'] for stage, row in rows.items()},
+                                 {stage: '[redacted]' for stage in rows})
+                self.assertTrue(all(row['redacted'] and row['values'] is None
+                                    and row['default'] == '[redacted]' for row in rows.values()))
+                self.assertEqual(group['values'], {'a': '[redacted]', 'b': '[redacted]'})
+
     def screen_connection(self, password='screen-secret'):
         from _perf_replay import replay
         from myflames.config_review import CONFIG_TAG
@@ -929,16 +996,30 @@ class ScreenRedactionTest(unittest.TestCase):
     def test_replication_identifiers_are_not_credential_pairs(self):
         uuid = '00000000-0000-0000-0000-000000000000'
         other = 'abcdef12-3456-7890-abcd-1234567890ab'
-        for value in (uuid, uuid + ':-1', uuid + ':0', uuid + ':123',
-                      uuid + ':1-20', uuid + ':1-20:30-40',
-                      uuid + ':1-20,\n' + other + ':1:3-9', '0-1-123,1-2-456'):
-            with self.subTest(value=value):
-                clean = P.validate_snapshot(snapshot([item('wsrep_start_position', value, 'string')]))
-                self.assertEqual(clean['items'][0]['value'], value)
-                self.assertFalse(clean['items'][0].get('redacted'))
-                self.assertEqual(P.compare(clean, clean)['items'][0]['status'], 'identical')
-                for name in ('wsrep_sst_auth', 'report_password'):
-                    clean = P.validate_snapshot(snapshot([item(name, value, 'string')]))
+        positions = [('server_uuid', uuid, 'mysql')]
+        positions += [('wsrep_start_position', value, engine)
+                      for engine in ('mysql', 'mariadb')
+                      for value in (uuid + ':-1', uuid + ':0', uuid + ':123', uuid + ':123,0-1-123')]
+        positions += [(name, value, 'mysql') for name in ('gtid_executed', 'gtid_purged')
+                      for value in (uuid + ':1-20', uuid + ':1-20:30-40',
+                                    uuid + ':1-20,\n' + other + ':1:3-9',
+                                    uuid + ':tag:1-20,\n' + other + ':1:3-9')]
+        positions += [(name, '0-1-123,1-2-456', 'mariadb')
+                      for name in ('gtid_binlog_pos', 'gtid_slave_pos', 'gtid_current_pos', 'gtid_binlog_state')]
+        positions += [('GTID_EXECUTED', other.upper() + ':1-20', 'mysql')]
+        for name, value, engine in positions:
+            with self.subTest(name=name, value=value, engine=engine):
+                raw = snapshot([item(name, value, 'string', value, values=[value])], engine=engine)
+                rows, group = self.parameter_boundaries(raw)
+                for row in rows.values():
+                    self.assertEqual(row['value'], value)
+                    self.assertEqual(row['default'], value)
+                    self.assertEqual(row['values'], [value])
+                    self.assertFalse(row.get('redacted'))
+                self.assertEqual(group['values'], {'a': value, 'b': value})
+                self.assertEqual(P.compare(raw, raw)['items'][0]['status'], 'identical')
+                for secret_name in ('wsrep_sst_auth', 'report_password'):
+                    clean = P.validate_snapshot(snapshot([item(secret_name, value, 'string')]))
                     self.assertEqual(clean['items'][0]['value'], '[redacted]')
         for value in (uuid + ':not-a-seqno', uuid + ':1-20password', 'alice:secret',
                       'mysql://' + uuid + ':secret@db', uuid + ':1-20@db'):

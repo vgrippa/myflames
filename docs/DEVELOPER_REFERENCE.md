@@ -12404,12 +12404,18 @@ failures are HTTP 400.
   allowed-value lists keep no recognized credential. Password policy
   settings, authentication plugin tuning (such as the `caching_sha2_password`
   settings) and key file paths stay comparable; numeric host:port values and
-  Windows paths are kept. Plain UUIDs, complete UUID:sequence values (including
-  Galera's UUID:-1), MySQL GTID intervals and GTID sets also remain visible on
-  non-secret parameters. The exception matches the entire value; it never
-  overrides secret-name or server-sensitive classification, credential URLs or
-  SQL credential redaction. Snapshots saved before this rule need a fresh
-  capture to recover values that were redacted.
+  Windows paths and plain UUIDs are kept. The position exception is limited
+  to `wsrep_start_position` (Galera UUID:sequence, including UUID:-1 and an
+  optional MariaDB GTID suffix), `gtid_executed` and `gtid_purged` (MySQL GTID
+  sets), and `gtid_binlog_pos`, `gtid_slave_pos`, `gtid_current_pos` and
+  `gtid_binlog_state` (MariaDB domain-server-sequence sets). Each exception
+  matches the entire value in that variable's format; it never overrides
+  secret-name or server-sensitive classification, credential URLs or SQL
+  credential redaction. A UUID followed by a colon on any other parameter,
+  or with the wrong position format, stays redacted, including numeric pairs
+  and multi-line GTID sets. Save, reload, export and group comparison all
+  apply this same name-aware rule. Snapshots saved before this rule need a
+  fresh capture to recover values that were redacted.
 - Account rows pair exact (name, host) with a structured `name` and `host`, a
   display `account`, the `source` and `target` projections, `differences`
   (`grants`, `roles` and `default_roles`, each with `only_in_source` and
