@@ -2910,7 +2910,7 @@ def target_galera_identity(conn, engine, identity, variables, tag=""):
 
 
 MYSQL_ROUTER_SESSION_CLAUSE = (
-    "EXISTS (SELECT 1 FROM performance_schema.session_connect_attrs "
+    "EXISTS (SELECT 1 FROM performance_schema.session_account_connect_attrs "
     "WHERE PROCESSLIST_ID = CONNECTION_ID() AND ATTR_NAME IN ('_client_ip','_client_socket'))")
 
 

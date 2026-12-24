@@ -3111,16 +3111,21 @@ def _action_plan(kind, module, conn, payload, target=None, group_checks=None):
 
 
 def _cluster_routing_probe(conn, module, *, bind_node=False):
-    """Read Router evidence, binding topology target reads to one node."""
+    """Bind both Router reads to one node, including single connections."""
     from . import dbops
     from .connection_groups import routing_evidence
     from .perf_common import Reader
     from .topology_links import _DB_VARS_SQL
-    reader_conn = dbops.TargetEvidenceConnection(conn) if bind_node else conn
-    values = Reader(reader_conn, module.CLUSTER_TAG).pairs(_DB_VARS_SQL)
-    probe = routing_evidence(reader_conn, values, strict_read=True)
-    if bind_node:
-        reader_conn.check()
+    reader_conn = conn if isinstance(conn, dbops.TargetEvidenceConnection) else dbops.TargetEvidenceConnection(conn)
+    try:
+        values = Reader(reader_conn, module.CLUSTER_TAG).pairs(_DB_VARS_SQL)
+        probe = routing_evidence(reader_conn, values, strict_read=True)
+    except ConnectorError as exc:
+        # Keep failed-login classification when the strict attribute reader
+        # replaces the diagnostic. ProfileReadError propagates unchanged.
+        exc.read_failure = reader_conn.read_failure
+        raise
+    reader_conn.check()
     return probe, values, (reader_conn.variables or {}) if bind_node else {}
 
 

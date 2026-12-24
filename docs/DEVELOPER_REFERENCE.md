@@ -3830,7 +3830,9 @@ session-attribute counts with Performance Schema enabled and attribute storage
 available, it binds `expect.router_attributes_readable: true` into the review
 token, including when that read session has no attributes. Every protected SQL
 packet then also rejects `_client_ip` or `_client_socket` in
-`performance_schema.session_connect_attrs` for `PROCESSLIST_ID = CONNECTION_ID()`.
+`performance_schema.session_account_connect_attrs` for `PROCESSLIST_ID = CONNECTION_ID()`.
+This account-readable table includes the current session without requiring a
+SELECT grant on `performance_schema.session_connect_attrs`.
 Replanning preserves this reviewed requirement; a later read cannot remove it.
 The MySQL Shell guard checks the same attributes in its global session on
 physical line 1 before any AdminAPI call; ClusterSet's private canonical guard
@@ -10521,7 +10523,11 @@ local-member identity, then records that identity before issuing a review
 token. A failed proof records nothing and issues no token, for example
 `prod-db-2 (db-2:3306) does not reach db-2: it reports a different server.`
 Cluster reviews check MySQL Router connection attributes for both single
-connections and topology targets. A detected Router refuses the review before a
+connections and topology targets. Each variables and attribute read carries
+the same node identity in its query packet. A missing version, or a missing
+UUID on MySQL, refuses the strict check even when no attribute query could run.
+Replica-cluster creation checks the selected spare through its UUID-bound
+reader during review and the pre-send refresh. A detected Router refuses the review before a
 token is issued; apply checks again before execution and at the send boundary.
 A failed or malformed attribute query refuses the action. Disabled or empty
 attribute storage remains unknown, as in topology reads, and does not by itself
@@ -12879,7 +12885,7 @@ logs in.
   - Alias annotation (`_duplicate_notes`): on every section, `_read_routed`
     runs one optional query for each MySQL database member (excluding ProxySQL,
     Readyset, proxies and caches) on
-    `performance_schema.session_connect_attrs` (`PROCESSLIST_ID =
+    `performance_schema.session_account_connect_attrs` (`PROCESSLIST_ID =
     CONNECTION_ID() AND ATTR_NAME IN ('_client_ip','_client_socket')`) to set
     `routed` (`True` when present, `False` when absent, `None` when unreadable
     or inapplicable). In `_duplicate_notes`,

@@ -822,7 +822,7 @@ class GroupActionTests(unittest.TestCase):
                     plan['expect'].pop('router_attributes_readable', None)
                     plan['session_guard'] = reviewed_writes.session_guard(plan)
                 self.assertEqual(plan['expect'].get('router_attributes_readable', False), required)
-                self.assertEqual('session_connect_attrs' in plan['session_guard'][0], required)
+                self.assertEqual('session_account_connect_attrs' in plan['session_guard'][0], required)
 
     def test_router_appearing_only_in_write_login_refuses_single_and_group(self):
         # All read logins, including before_send's final probe, remain direct.
@@ -843,7 +843,7 @@ class GroupActionTests(unittest.TestCase):
                         client.check_consent()
                         submitted.append(sql)
                         for guard, statement, line in guarded_packets(sql):
-                            if ('performance_schema.session_connect_attrs' in guard and
+                            if ('performance_schema.session_account_connect_attrs' in guard and
                                     repr(attribute) in guard):
                                 # MySQL stops this COM_QUERY before its private
                                 # acknowledgement and protected statement.
@@ -1732,43 +1732,73 @@ class GroupActionTests(unittest.TestCase):
 
 
 class SingleRoutingProbeTests(unittest.TestCase):
-    def test_ordinary_single_connection_reads_router_attributes_without_identity_packets(self):
-        from myflames.topology_links import _DB_VARS_SQL
+    def test_single_connection_refuses_node_switch_between_routing_reads(self):
+        scenario = copy.deepcopy(F.SCENARIOS['gr-8.4-two-members'])
+        scenario['variables'].update(performance_schema='ON', performance_schema_session_connect_attrs_size='512')
+        scenario['tables'].update({
+            'performance_schema.session_connect_attrs': [[4, 0]],
+            'performance_schema.session_account_connect_attrs': [[4, 0]],
+        })
 
-        class Connection(object):
-            def __init__(self):
-                self.queries = []
-
+        class SwitchingConnection(F.ScenarioConn):
             def run(self, sql, **kwargs):
-                self.queries.append(sql)
-                if sql == cluster.CLUSTER_TAG + _DB_VARS_SQL:
-                    return ('version\t8.4.0\nversion_comment\tMySQL Community Server\n'
-                            'server_uuid\t%s\nperformance_schema\tON\n'
-                            'performance_schema_session_connect_attrs_size\t512\n' % F.SERVER_UUIDS[0])
-                if 'performance_schema.session_connect_attrs' in sql:
-                    return '4\t1\n'
-                raise AssertionError('Unexpected SQL: ' + sql)
+                result = super().run(sql, **kwargs)
+                # The endpoint switches to another server after login one.
+                self.scenario['variables']['server_uuid'] = F.SERVER_UUIDS[1]
+                return result
 
-        conn = Connection()
+        conn = SwitchingConnection(scenario)
+        with self.assertRaisesRegex(ConnectorError, 'Could not read MySQL Router evidence'):
+            ui._cluster_routing_probe(conn, cluster, bind_node=False)
+        self.assertEqual(len(conn.calls), 2)
+
+    def test_ordinary_single_connection_binds_router_attributes_to_identity_packets(self):
+        scenario = copy.deepcopy(F.SCENARIOS['gr-8.4-two-members'])
+        scenario['variables'].update(performance_schema='ON', performance_schema_session_connect_attrs_size='512')
+        scenario['tables']['performance_schema.session_account_connect_attrs'] = [[4, 1]]
+        conn = F.ScenarioConn(scenario)
         probe, _, _ = ui._cluster_routing_probe(conn, cluster)
         self.assertTrue(probe['routed'])
-        self.assertEqual(len(conn.queries), 2)
+        self.assertEqual(len(conn.calls), 2)
+        for sql, flags in conn.calls:
+            self.assertIn('myflames_evidence_', sql)
+            self.assertIn('--skip-reconnect', flags)
 
     def test_mariadb_never_reads_mysql_router_attributes(self):
-        class Connection(object):
-            def __init__(self):
-                self.queries = []
-
-            def run(self, sql, **kwargs):
-                self.queries.append(sql)
-                return ('version\t11.4.0-MariaDB\nversion_comment\tMariaDB Server\n'
-                        'performance_schema\tON\nperformance_schema_session_connect_attrs_size\t512\n')
-
-        conn = Connection()
+        conn = F.ScenarioConn({'variables': dict(version='11.4.0-MariaDB', version_comment='MariaDB Server',
+                                               hostname='db', port='3306', server_id='1')})
         probe, _, _ = ui._cluster_routing_probe(conn, cluster)
         self.assertIsNone(probe['routed'])
-        self.assertEqual(len(conn.queries), 1)
-        self.assertNotIn('session_connect_attrs WHERE', conn.queries[0])
+        self.assertEqual(len(conn.calls), 1)
+        self.assertNotIn('session_account_connect_attrs WHERE', conn.calls[0][0])
+
+    def test_single_connection_preserves_consent_and_failed_login_errors(self):
+        from myflames.connector import PartialReadError
+        for failure in (connection_groups.ProfileReadError('The topology changed.'),
+                        PartialReadError('ERROR 1045 (28000): Access denied', '')):
+            for failed_login in (1, 2):
+                with self.subTest(failure=type(failure).__name__, failed_login=failed_login):
+                    scenario = copy.deepcopy(F.SCENARIOS['gr-8.4-two-members'])
+                    scenario['variables'].update(performance_schema='ON',
+                                                 performance_schema_session_connect_attrs_size='512')
+                    conn = F.ScenarioConn(scenario)
+                    original_run = conn.run
+
+                    def run(sql, **kwargs):
+                        if len(conn.calls) + 1 == failed_login:
+                            raise failure
+                        return original_run(sql, **kwargs)
+
+                    with mock.patch.object(conn, 'run', side_effect=run):
+                        if isinstance(failure, connection_groups.ProfileReadError):
+                            with self.assertRaises(connection_groups.ProfileReadError) as caught:
+                                ui._cluster_routing_probe(conn, cluster)
+                            self.assertIs(caught.exception, failure)
+                        else:
+                            with self.assertRaises(ConnectorError) as caught:
+                                ui._cluster_routing_probe(conn, cluster)
+                            self.assertIs(caught.exception.read_failure, failure)
+                            self.assertTrue(reviewed_writes.failed_read_login(caught.exception.read_failure))
 
 
 class RouterWriteSessionGuardTests(unittest.TestCase):
@@ -1784,7 +1814,7 @@ class RouterWriteSessionGuardTests(unittest.TestCase):
             self.assertIn(dbops.MYSQL_ROUTER_SESSION_CLAUSE, prefix)
             self.assertIn('PROCESSLIST_ID = CONNECTION_ID()', prefix)
         del plan['expect']['router_attributes_readable']
-        self.assertNotIn('session_connect_attrs', reviewed_writes.session_guard(plan)[0])
+        self.assertNotIn('session_account_connect_attrs', reviewed_writes.session_guard(plan)[0])
 
     def test_mariadb_does_not_read_mysql_router_attributes(self):
         conn = types.SimpleNamespace(variables={})
@@ -1795,7 +1825,7 @@ class RouterWriteSessionGuardTests(unittest.TestCase):
         self.assertNotIn('router_attributes_readable', probe)
         reader.rows.assert_not_called()
         guard = dbops.target_session_guard('mariadb', dict(server_id=1, hostname='db', port=3306))
-        self.assertNotIn('session_connect_attrs', guard[0])
+        self.assertNotIn('session_account_connect_attrs', guard[0])
 
     def test_shell_router_guard_runs_before_adminapi_on_first_physical_line(self):
         from myflames import shell_guard

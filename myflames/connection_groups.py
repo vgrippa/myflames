@@ -161,12 +161,14 @@ def routing_evidence(conn, variables=None, reader=None, strict_read=False):
     """Read this bound MySQL session's Router evidence once, never probe a peer.
 
     Empty or disabled attribute storage is unknown, not proof of a direct route.
-    strict_read refuses an attempted attribute query that fails.
+    strict_read requires version and MySQL identity before checking attributes,
+    and refuses an attempted attribute query that fails.
     """
     from .perf_common import Reader, _number
     from .server_info import product_identity, is_readyset_comment
     from .connector import ConnectorError
-    values = dict(variables or getattr(conn, 'variables', None) or {})
+    # An explicitly empty fresh read must not fall back to cached identity.
+    values = dict((getattr(conn, 'variables', None) if variables is None else variables) or {})
     if (is_readyset_comment(values.get('version_comment') or '') or
             is_readyset_comment((getattr(conn, 'variables', None) or {}).get('version_comment') or '')):
         raise ConnectorError('The member identity changed during the read.')
@@ -174,14 +176,20 @@ def routing_evidence(conn, variables=None, reader=None, strict_read=False):
     result = dict(hostname=values.get('hostname'), report_host=values.get('report_host'),
                   port=_number(values.get('port')), server_uuid=_uuid(values.get('server_uuid')),
                   routed=None)
-    if identity['engine'] != 'mysql' or identity['product'] in ('Readyset', 'ProxySQL Admin') or not values.get('server_uuid'):
+    if strict_read and not values.get('version'):
+        raise ConnectorError('Could not read MySQL Router evidence. Nothing was sent.')
+    if identity['engine'] != 'mysql' or identity['product'] in ('Readyset', 'ProxySQL Admin'):
+        return result
+    if not values.get('server_uuid'):
+        if strict_read:
+            raise ConnectorError('Could not read MySQL Router evidence. Nothing was sent.')
         return result
     reader = reader or Reader(conn, "/*myflames:topology*/ ")
     try:
         if str(values.get('performance_schema')).upper() not in ('ON', '1') or _number(values.get('performance_schema_session_connect_attrs_size')) in (None, 0):
             return result
         rows = reader.rows("SELECT COUNT(*), COALESCE(SUM(ATTR_NAME IN ('_client_ip','_client_socket')),0) "
-                           "FROM performance_schema.session_connect_attrs WHERE PROCESSLIST_ID = CONNECTION_ID()",
+                           "FROM performance_schema.session_account_connect_attrs WHERE PROCESSLIST_ID = CONNECTION_ID()",
                            timeout=2)
         valid_counts = False
         if rows and len(rows[0]) >= 2:

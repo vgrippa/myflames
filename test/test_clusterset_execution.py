@@ -110,6 +110,43 @@ class CandidateTests(Home):
             result = execution.read_candidate(self.source, self.report, "create_replica_cluster:spare", self.checks)
         return result, shell
 
+    def test_spare_router_evidence_refuses_before_shell_or_creation(self):
+        for answer, message in (([[4, 1]], 'This connection goes through MySQL Router'),
+                                ([], 'Could not read MySQL Router evidence'),
+                                (ConnectorError('ERROR 1142: SELECT denied'), 'Could not read MySQL Router evidence')):
+            with self.subTest(answer=answer):
+                self.candidate = CandidateConnection()
+                self.candidate.scenario['variables'].update(
+                    performance_schema='ON', performance_schema_session_connect_attrs_size='512')
+                self.candidate.scenario['tables'] = {
+                    'performance_schema.session_account_connect_attrs': answer}
+                output = cluster_shell._status_output('MYFLAMES_CONFIG={"status":"ok"}\n', None)
+                with mock.patch.object(cluster_shell.ShellWriter, 'run_write', return_value=output) as shell:
+                    with self.assertRaisesRegex((ValueError, ConnectorError), message):
+                        execution.read_candidate(self.source, self.report, 'create_replica_cluster:spare', self.checks)
+                shell.assert_not_called()
+                self.assertEqual(len(self.candidate.calls), 2)
+                for sql, flags in self.candidate.calls:
+                    self.assertTrue(sql.startswith(cluster.CLUSTER_TAG + 'SELECT @@GLOBAL.server_uuid; '), sql)
+                    self.assertIn('--skip-reconnect', flags)
+
+    def test_spare_direct_or_empty_attributes_use_the_uuid_bound_reader(self):
+        for counts in ([[4, 0]], [[0, 0]]):
+            with self.subTest(counts=counts):
+                self.candidate = CandidateConnection()
+                self.candidate.scenario['variables'].update(
+                    performance_schema='ON', performance_schema_session_connect_attrs_size='512')
+                self.candidate.scenario['tables'] = {
+                    'performance_schema.session_account_connect_attrs': counts}
+                candidate, shell = self.candidate_read()
+                self.assertEqual(candidate['server_uuid'], SPARE_UUID)
+                shell.assert_called_once()
+                self.assertEqual(len(self.candidate.calls), 5)
+                sql, flags = self.candidate.calls[1]
+                self.assertTrue(sql.startswith(cluster.CLUSTER_TAG + 'SELECT @@GLOBAL.server_uuid; '), sql)
+                self.assertIn('session_account_connect_attrs WHERE PROCESSLIST_ID = CONNECTION_ID()', sql)
+                self.assertIn('--skip-reconnect', flags)
+
     def test_known_spare_is_offered_without_opening_or_running_configuration_check(self):
         with mock.patch.object(execution, "read_candidate", side_effect=AssertionError("catalog preflight")):
             catalog = cluster.overview_actions(self.report, self.checks)
@@ -200,7 +237,9 @@ class CandidateTests(Home):
                 issue = cluster._clusterset_candidate_issue(self.report, self.checks, candidate, self.profile)
                 self.assertIn("8.0.27", issue[0])
                 self.candidate.scenario["variables"]["version"] = version
-                with self.assertRaisesRegex(ValueError, "8.0.27 or later"):
+                error = ValueError if version else ConnectorError
+                message = "8.0.27 or later" if version else "Could not read MySQL Router evidence"
+                with self.assertRaisesRegex(error, message):
                     self.candidate_read()
         self.candidate.scenario["variables"]["version"] = "10.11.6-MariaDB"
         with self.assertRaisesRegex(ValueError, "8.0.27 or later"):
@@ -1046,6 +1085,25 @@ class CandidateEndpointTests(EndpointHarness):
     # This class reuses endpoint helpers, not the unrelated routing test cases.
     def plan(self, action="create_replica_cluster:spare", parameters=None):
         return super().plan(action, parameters or {"name": "newcluster", "recoveryMethod": "incremental"})
+
+    def test_spare_router_appearing_after_review_refuses_creation(self):
+        self.candidate.scenario['variables'].update(
+            performance_schema='ON', performance_schema_session_connect_attrs_size='512')
+        self.candidate.scenario['tables'] = {'performance_schema.session_account_connect_attrs': [[4, 0]]}
+        plan = self.plan()
+        self.assertTrue(plan['review_token'])
+        self.assertEqual(self.config_reads, 1)
+        # The same UUID is reached through Router only after the review.
+        self.candidate.scenario['tables']['performance_schema.session_account_connect_attrs'] = [[4, 1]]
+        result = self.apply(plan)
+        self.assertEqual(result['status'], 'refused', result)
+        self.assertIn('This connection goes through MySQL Router', result['message'])
+        self.assertEqual(result['sent'], [])
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.config_reads, 1)
+        records = dbops.audit_report(self.store)['records']
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]['status'], 'refused')
 
     def test_clone_review_issues_token_and_sends_bound_action_with_clone_limits(self):
         tokens = ui._review_tokens(self.workspace)
