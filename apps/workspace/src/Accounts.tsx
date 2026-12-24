@@ -353,7 +353,7 @@ function AccountsListView({ connection, disabled = false, onBack, selection, rep
           rowContextMenuHeader={row => {
             const rowIsRole = report ? isRole(row, report) : !!row.role;
             const rowLabel = accountLabel({ ...row, role: rowIsRole });
-            return <><span>Account {rowLabel}</span><span>Type {metadataUnreadable ? "unknown" : rowIsRole ? "Role" : "User"}</span></>;
+            return <><span>Account <bdi>{rowLabel}</bdi></span><span>Type {metadataUnreadable ? "unknown" : rowIsRole ? "Role" : "User"}</span></>;
           }}
           empty="No matching accounts." />
     </>}

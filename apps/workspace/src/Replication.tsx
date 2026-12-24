@@ -857,7 +857,7 @@ export function ReplicationView({ connection, disabled, selection, report: bound
                 { label: `Copy ${word} name`, icon: "copy", onClick: () => { void copy(channelCell(r.name)); close(); } },
               ];
             }}
-            rowContextMenuHeader={(r) => <><span>{engine === "mariadb" ? "Connection" : "Channel"} <strong>{channelCell(r.name)}</strong></span><span>State <strong>I/O {r.io.running || "Unknown"} · SQL {r.sql.running || "Unknown"}</strong></span><span>Lag <strong>{lag(r.lag_s)}</strong></span></>} />
+            rowContextMenuHeader={(r) => <><span>{engine === "mariadb" ? "Connection" : "Channel"} <strong><bdi>{channelCell(r.name)}</bdi></strong></span><span>State <strong>I/O <bdi>{r.io.running || "Unknown"}</bdi> · SQL <bdi>{r.sql.running || "Unknown"}</bdi></strong></span><span>Lag <strong>{lag(r.lag_s)}</strong></span></>} />
         )}
 
       </> : <EmptyState icon="replication" title="Read replication status" action={<ToolbarButton primary disabled={disabled || !!reads.loading} onClick={() => { void load(); }}>Load</ToolbarButton>}>Channels, thread states, the last error and lag signals of the connection in use. It only reads.</EmptyState>}

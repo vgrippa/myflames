@@ -64,6 +64,8 @@
 }
 .refresh-all-list .hint {
   grid-column: 2;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .refresh-all-view {
   font-weight: 500;

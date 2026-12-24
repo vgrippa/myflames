@@ -420,7 +420,7 @@ export function TopologyMap({ map, selection, onOpenNode, openPlaceName, nodeAct
   if (!map.nodes.length && !map.clusters.length) return <p className="hint">No servers were reported.</p>;
   return <section className="topology-map-diagram" aria-label="Topology diagram">
     {menu && <ContextMenu {...menu} label={`${menu.node.label} actions`} className="has-facts"
-      header={<><strong>{menu.node.label}</strong><div>{mapAddress(menu.node)}</div></>}
+      header={<><strong><bdi>{menu.node.label}</bdi></strong><div><bdi>{mapAddress(menu.node)}</bdi></div></>}
       actions={[...(nodeActions?.(menu.node) || []),
         { label: "Inspect details", onClick: () => selection.select(menu.node.kind === "peer" ? menu.node.id : menu.node.profile_id, true) },
         { divider: true }, { label: "Copy host:port", onClick: () => { void copyToClipboardResult(mapAddress(menu.node)); } }]}

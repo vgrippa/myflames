@@ -369,7 +369,7 @@ export function TableData({ connection, currentConnectionKey, schema, table, onC
       title={unknown ? "Close with an unknown outcome?" : "Discard staged changes?"} description={unknown ? "Changes may have committed. Closing discards only the local draft. Open the table afresh and inspect its rows before making new changes. Do not resend this batch." : "These changes have not been applied."} confirmLabel={unknown ? "Close and inspect separately" : "Discard and close"} onConfirm={() => { resetDrafts(); onClose(); }} onCancel={() => setDiscard(false)} />}
     {toast && <div className="table-copy-toast" role="status">{toast}</div>}
     {contextMenu && activeCol && <ContextMenu x={contextMenu.x} y={contextMenu.y} label="Cell actions"
-      header={activeCol.name} opener={contextMenu.opener} actions={cellActions} onClose={() => setContextMenu(null)} />}
+      header={<bdi>{activeCol.name}</bdi>} opener={contextMenu.opener} actions={cellActions} onClose={() => setContextMenu(null)} />}
 
   </section>;
 }

@@ -1139,6 +1139,8 @@ try {
   await page.waitForSelector(ctx);
   assert.deepEqual(await ctxHeader(), [`Account ${target.name}@${target.host}`, "Type User"],
     "loaded user menu header shows account and type");
+  assert.equal(await page.$eval(`${ctx} .context-menu-header bdi`, e => e.textContent.trim()), `${target.name}@${target.host}`,
+    "account name in context menu header is isolated in bdi");
   const loadedItems = await ctxItems();
   assert.deepEqual(loadedItems.map(i => i.label),
     ["Lock", "Expire password", "Set password…", "Rename…", "Drop user…", "Copy account", "Copy grants", "Copy cell"],

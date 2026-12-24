@@ -503,6 +503,8 @@ try {
   const menuCard = '.topology-map-node[data-node="p-topo-1"]';
   await page.click(menuCard, { button: "right" });
   await page.waitForSelector('.context-menu[role="menu"]', { visible: true });
+  assert.equal(await page.$$eval('.context-menu .context-menu-header bdi', els => els.length), 2,
+    "topology map context menu header isolates node label and address in bdi");
   const mapMenuLabels = await page.$$eval('.context-menu [role="menuitem"]', els => els.map(e => e.textContent.trim()));
   assert.ok(mapMenuLabels.includes("Open in Server") && mapMenuLabels.includes("Inspect details") && mapMenuLabels.includes("Copy host:port"));
   await page.evaluate(() => [...document.querySelectorAll('.context-menu [role="menuitem"]')].find(e => e.textContent.trim() === "Copy host:port").click());

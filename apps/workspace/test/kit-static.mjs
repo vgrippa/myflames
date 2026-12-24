@@ -74,6 +74,12 @@ try {
   assert.match(rowMenu, /aria-disabled="true" title="This connection is read-only"/);
   assert.ok(rowMenu.indexOf('Kill query…') < rowMenu.indexOf('Copy cell'), 'copy follows the custom action');
   assert.doesNotMatch(rowMenu, / disabled=""/, 'explained disabled actions remain keyboard focusable');
+  const titledMenu = render('ContextMenu', { ...menuProps, actions: [
+    { label: 'Copy current value (abc…)', title: 'abcdef', onClick() {} },
+    { label: 'Disabled', disabled: true, hint: 'Reason', title: 'Fallback', onClick() {} },
+  ] });
+  assert.match(titledMenu, /title="abcdef"/);
+  assert.match(titledMenu, /title="Reason"/, 'disabled hint remains the title when present');
   const appBundle = await build({ stdin: { contents: 'export * from "./Connections"; export { Connections } from "./ConnectionsView"; export * from "./Home"; export { normalizeLab } from "./session";',
       resolveDir: path.join(here, '../src'), loader: 'tsx' }, bundle: true, platform: 'node', format: 'cjs', write: false,
     loader: { '.css': 'empty' }, external: ['react', 'react-dom'], jsx: 'automatic' });

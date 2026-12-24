@@ -21,13 +21,13 @@ if (process.argv.includes("--unit")) {
     plugins: [{ name: "config-unit", enforce: "pre", transform(code, id) {
       if (id.endsWith("/src/Config.tsx")) return code + "\nexport { parametersOf, allowedValues, unmodifiable, startValue, draftValue, sourceDetails, applyType, planParameterBatch, applyParameterBatch };";
     }, resolveId(id) { if (id === entry) return entry; }, load(id) {
-      if (id === entry) return `export { openSessionSql, documentationLink, oneLine, shortEngineLabel, relativeReadTime, shortPrivilegeText, sameVariableValue, isNoChangePlan, recommendationSummary, parametersOf, allowedValues, unmodifiable, startValue, draftValue, sourceDetails, applyType, planParameterBatch, applyParameterBatch } from ${JSON.stringify(path.join(workspace, "src/Config.tsx"))}; export { connectionKey } from ${JSON.stringify(path.join(workspace, "src/binding.ts"))};`;
+      if (id === entry) return `export { openSessionSql, documentationLink, oneLine, shortEngineLabel, relativeReadTime, shortPrivilegeText, sameVariableValue, isNoChangePlan, recommendationSummary, menuCopyPreview, parametersOf, allowedValues, unmodifiable, startValue, draftValue, sourceDetails, applyType, planParameterBatch, applyParameterBatch } from ${JSON.stringify(path.join(workspace, "src/Config.tsx"))}; export { connectionKey } from ${JSON.stringify(path.join(workspace, "src/binding.ts"))};`;
     } }], build: { ssr: true, write: false, rollupOptions: { input: entry, output: { inlineDynamicImports: true } } } });
   const temporary = await fs.mkdtemp(path.join(workspace, ".config-unit-"));
   try {
     const module = path.join(temporary, "unit.mjs");
     await fs.writeFile(module, compiled.output.find(f => f.type === "chunk").code);
-    const { openSessionSql, documentationLink, oneLine, shortEngineLabel, relativeReadTime, shortPrivilegeText, sameVariableValue, isNoChangePlan, recommendationSummary, parametersOf, allowedValues, unmodifiable, startValue, draftValue, sourceDetails, applyType, planParameterBatch, applyParameterBatch, connectionKey } = await import(pathToFileURL(module));
+    const { openSessionSql, documentationLink, oneLine, shortEngineLabel, relativeReadTime, shortPrivilegeText, sameVariableValue, isNoChangePlan, recommendationSummary, menuCopyPreview, parametersOf, allowedValues, unmodifiable, startValue, draftValue, sourceDetails, applyType, planParameterBatch, applyParameterBatch, connectionKey } = await import(pathToFileURL(module));
     globalThis.fetch = () => { throw new Error("A handoff must never call an API"); };
     const opened = [], callback = sql => opened.push(sql);
     for (const statement of ["SET SESSION character_set_results = NULL", "SET SESSION character_set_results = 'NULL'", "SET SESSION sql_mode = 'STRICT_TRANS_TABLES';"]) {
@@ -194,6 +194,10 @@ if (process.argv.includes("--unit")) {
     await planParameterBatch(many, aborted.signal, async () => { queued++; aborted.abort(); return {}; }, () => staleAnswers++, () => staleAnswers++);
     assert.equal(queued, 1, "abort leaves queued reads unstarted");
     assert.equal(staleAnswers, 0, "answers from an obsolete planning generation are ignored");
+    assert.equal(menuCopyPreview("ON"), "ON");
+    assert.equal(menuCopyPreview("line1\n\tline2"), "line1 line2");
+    assert.equal(menuCopyPreview("a".repeat(60)), `${"a".repeat(35)}…`);
+    assert.equal(menuCopyPreview(`${"a".repeat(35)}😀end`), `${"a".repeat(35)}…`);
     console.log("config unit: catalog and Session SQL; three-reader planning, obsolete responses, sequential apply, early stop, policy drift and connection changes passed");
   } finally { await fs.rm(temporary, { recursive: true, force: true }); }
   process.exit(0);
@@ -1759,6 +1763,35 @@ try {
   }
   assert.equal(await page.evaluate(() => window.__parameterRecommendationCopies.length), acceptedRecommendations);
   console.log("Config copy safety: SQL and option-file recommendations refuse unsafe names with the reason");
+
+  const longValue = "index_merge=on," + "long_option=on,".repeat(15);
+  const longValueReport = structuredClone(mysql);
+  const longBase = longValueReport.parameters.items.find(p => p.name === "max_connections");
+  longValueReport.parameters.items.push({ ...longBase, name: "long_preview_param", type: "string", value: longValue, checks: [] });
+  await refresh(longValueReport);
+  await search("long_preview_param", 1);
+  await page.setViewport({ width: 720, height: 600 });
+  await page.click(`${row("long_preview_param")} td`, { button: "right" });
+  await page.waitForSelector(".context-menu[role=menu]");
+  const menuBox = await page.$eval(".context-menu[role=menu]", menu => {
+    const items = [...menu.querySelectorAll("[role=menuitem]")];
+    const copyVal = items.find(e => e.textContent.startsWith("Copy current value"));
+    const rect = menu.getBoundingClientRect();
+    return {
+      overflowX: menu.scrollWidth > menu.clientWidth,
+      right: rect.right,
+      viewportWidth: window.innerWidth,
+      label: copyVal ? copyVal.textContent.trim() : "",
+      title: copyVal ? copyVal.getAttribute("title") || "" : "",
+    };
+  });
+  assert.equal(menuBox.overflowX, false, "long parameter value never overflows context menu horizontally");
+  assert.ok(menuBox.right <= menuBox.viewportWidth, "context menu stays inside 720 px viewport");
+  assert.match(menuBox.label, /^Copy current value \(index_merge=on,.+…\)$/);
+  assert.equal(menuBox.title, longValue, "full value stays in the Copy current value title");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".context-menu[role=menu]"));
+  await page.setViewport({ width: 1440, height: 1000 });
 
   assert.deepEqual(h.errors, []);
   console.log(`parameters view: ok; screenshots in ${h.shots}`);

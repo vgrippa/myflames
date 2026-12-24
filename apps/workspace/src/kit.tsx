@@ -1929,6 +1929,8 @@ export async function copyToClipboard(text: string): Promise<boolean> {
 export type TableContextAction =
   | {
       label: string;
+      /** Tooltip shown when the label truncates or summarizes a longer value. */
+      title?: string;
       icon?: ReactNode;
       shortcut?: string;
       danger?: boolean;
@@ -2021,9 +2023,9 @@ export function ContextMenu({ x, y, label, header, opener, actions, onClose, cla
     {items.map((action, index) => {
       if ("divider" in action) return <div key={`divider-${index}`} className="context-menu-divider" role="separator" />;
       const explained = !!action.disabled && !!action.hint;
-      return <button key={`${index}-${action.label}`} type="button" role="menuitem"
+      return <button key={`${index}-${action.label.slice(0, 80)}`} type="button" role="menuitem"
         className={[action.danger ? "is-danger" : "", action.hint ? "has-hint" : ""].filter(Boolean).join(" ")}
-        disabled={action.disabled && !explained} aria-disabled={explained ? true : undefined} title={action.hint}
+        disabled={action.disabled && !explained} aria-disabled={explained ? true : undefined} title={(action.hint || action.title) || undefined}
         onClick={() => { if (!action.disabled) { onClose(); action.onClick(); } }}>
         {action.icon && <span className="context-menu-icon">{typeof action.icon === "string" && isIconName(action.icon) ? <Icon name={action.icon} /> : action.icon}</span>}
         {action.hint ? <span className="context-menu-text"><span>{action.label}</span><small className="context-menu-hint">{action.hint}</small></span> : <span>{action.label}</span>}

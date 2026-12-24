@@ -1745,15 +1745,12 @@ function ConfigListView({ connection, disabled, onBack, selection, report: bound
           }] : []),
           { divider: true as const },
           {
-            label: `Copy variable name (${p.name})`,
+            label: `Copy variable name (${menuCopyPreview(p.name)})`,
+            title: copyMenuTitle(p.name),
             icon: "copy",
             onClick: () => void copy(p.name, "Copied variable name"),
           },
-          {
-            label: p.sensitive ? "Copy current value" : `Copy current value (${currentValueCopy()})`,
-            icon: "copy",
-            onClick: () => void copy(currentValueCopy(), "Copied current value"),
-          },
+          copyValueItem(!!p.sensitive, p.sensitive ? "" : currentValueCopy(), () => void copy(currentValueCopy(), "Copied current value")),
           ...(onOpenSql ? [{
             label: "Query in Editor (SHOW VARIABLES)",
             icon: "query",
@@ -1768,4 +1765,21 @@ function ConfigListView({ connection, disabled, onBack, selection, report: bound
       onLeave={at => { setBatchLeft(at); window.setTimeout(() => document.querySelector<HTMLElement>(".parameter-batch-pending .action-status")?.focus(), 0); }}
       onClose={() => setBatch(null)} onRemove={name => { if (batch.via.key === reads.currentKey()) discard(name); }} onDone={results => void batchDone(results)} />}
   </ViewLayout>;
+}
+
+/** Short single-line preview for variable names and non-sensitive values in row context-menu labels. */
+export function menuCopyPreview(value: string, max = 36): string {
+  const single = value.replace(/[\r\n\t]+/g, " ");
+  const chars = Array.from(single);
+  return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : single;
+}
+
+function copyMenuTitle(value: string): string | undefined {
+  return Array.from(value).length > 16 || /[\r\n\t]/.test(value) ? value : undefined;
+}
+
+function copyValueItem(sensitive: boolean, value: string, onClick: () => void) {
+  return sensitive
+    ? { label: "Copy current value", icon: "copy", onClick }
+    : { label: `Copy current value (${menuCopyPreview(value)})`, title: copyMenuTitle(value), icon: "copy", onClick };
 }

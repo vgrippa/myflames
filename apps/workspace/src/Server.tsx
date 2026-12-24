@@ -2601,13 +2601,14 @@ export function Server({
                     </span>
                   }
                 >
-                  <h3 className="popover-title">Refresh all on {refreshHere.label}</h3>
+                  <h3 className="popover-title">Refresh all on <bdi>{refreshHere.label}</bdi></h3>
                   <ul className="refresh-all-list">
                     {refreshHere.views.map((v) => {
                       const state = outcome(v);
                       const [tone, word] = REFRESH_TEXT[state];
                       const since = state !== "ok" && v.report !== undefined && reportOf(v.view) !== v.report;
                       const retained = v.report ? "The previous report stays." : "No report has been loaded yet.";
+                      const errorNote = v.error ? <><bdi>{v.error}</bdi>{" "}</> : null;
                       return (
                         <li key={v.view} data-view={v.view} data-state={state}>
                           <StatusPill tone={tone} label={word} />
@@ -2616,11 +2617,11 @@ export function Server({
                             {state === "ok"
                               ? ago(v.at, clock || Date.now())
                               : since
-                                ? `${state === "failed" ? `${v.error} ` : ""}Refreshed since by its own Refresh.`
+                                ? <>{state === "failed" ? errorNote : null}Refreshed since by its own Refresh.</>
                                 : state === "failed"
-                                  ? `${v.error} ${retained}`
+                                  ? <>{errorNote}{retained}</>
                                   : state === "skipped"
-                                    ? `${v.error ? `${v.error} ` : ""}${retained}`
+                                    ? <>{errorNote}{retained}</>
                                     : state === "stopped"
                                     ? retained
                                     : state === "replaced"

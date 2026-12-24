@@ -1292,6 +1292,8 @@ try {
     lines: ["Channel (default)", "State I/O Yes · SQL No", "Lag Not available"],
     stacked: true,
   });
+  assert.deepEqual(await page.$$eval(`${ctx}.has-facts .context-menu-header bdi`, (els) => els.map((e) => e.textContent.trim())),
+    ["(default)", "Yes", "No"], "channel name and thread states in context menu header are isolated in bdi");
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => !document.querySelector(".context-menu"));
 

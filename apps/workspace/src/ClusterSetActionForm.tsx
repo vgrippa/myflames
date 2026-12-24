@@ -361,7 +361,7 @@ function PromoteForm({ action, cs, onCancel, onReview }: {
     invalidating.size ? { invalidateReplicaClusters: [...invalidating] } : {};
   return (
     <ConfirmSheet className="clusterset-form"
-      eyebrow={failover ? "ClusterSet.forcePrimaryCluster" : "ClusterSet.setPrimaryCluster"}
+      eyebrow={failover ? "ClusterSet.force_primary_cluster" : "ClusterSet.set_primary_cluster"}
       title={failover ? `Fail over the ClusterSet to ${name}` : `Make ${name} the primary cluster`}
       description={failover
         ? "MySQL Shell promotes the target without the old primary and invalidates the old primary in metadata; the next step is the normal review with the exact call."
