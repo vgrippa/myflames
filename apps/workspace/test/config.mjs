@@ -1521,6 +1521,8 @@ try {
   // reason as the inspector's Change button (one blocker for both).
   await page.click(`${view} [data-action="other-connection-show"]`);
   await page.waitForSelector(`${view} .other-connection`, { visible: true });
+  const changeReason = await page.$eval('.view-inspector [data-change="max_connections"]', e => e.title);
+  await back();
   await page.click(`${row("max_connections")} td`, { button: "right" });
   await page.waitForSelector(".context-menu[role=menu]");
   const editItem = await page.$$eval(".context-menu [role=menuitem]", items => {
@@ -1529,7 +1531,7 @@ try {
   });
   assert.ok(editItem, "the row menu offers Edit parameter value…");
   assert.equal(editItem.off, true, "Edit parameter value… is off on another server's report");
-  assert.equal(editItem.title, await page.$eval('.view-inspector [data-change="max_connections"]', e => e.title), "the menu item and the button give one reason");
+  assert.equal(editItem.title, changeReason, "the menu item and the button give one reason");
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => !document.querySelector(".context-menu[role=menu]"));
   await h.view("health"); await h.view("config");

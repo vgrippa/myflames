@@ -2996,8 +2996,11 @@ try {
   // FA2: Confirm A, hold its policy refresh, Close, then open B in the same
   // topology. The policy check still resolves to A, so a key comparison of
   // the checked connection alone would send A's token after the switch.
+  // Section 8's group editor took nav-proxy out of mf-nav: put it back so the
+  // topology connect lists it, then add the second ProxySQL member.
+  profiles.find(p => p.id === "p-nav-proxy").group = "mf-nav";
   const scopeProxyB = { ...profiles.find(p => p.id === "p-nav-proxy"),
-    id: "p-fa2-proxy-b", name: "scope-proxy-b", host: "10.0.1.16" };
+    id: "p-fa2-proxy-b", name: "scope-proxy-b", host: "10.0.1.16", group: "mf-nav" };
   profiles.push(scopeProxyB);
   navMembers.push(navMember({ profile_id: scopeProxyB.id, profile_name: scopeProxyB.name,
     host: scopeProxyB.host, port: 6032, engine: null, product: "ProxySQL Admin", role: "proxy" }));
@@ -3010,9 +3013,14 @@ try {
   await page.click('[aria-label="Topology sections"] button[data-value="map"]');
   await page.click('.topology-place button[data-action="refresh"]');
   await page.waitForSelector(`.topology-map-node[data-node="${scopeProxyB.id}"]`, { visible: true });
+  const scopeReadsBeforeA = proxysqlReads.length;
   await page.click('.topology-map-node[data-node="p-nav-proxy"]');
   const scopeProxyView = '.server-view[data-view="proxysql"]';
+  await page.waitForSelector('.main-nav button[data-place="proxysql"].active');
   await page.waitForSelector(scopeProxyView, { visible: true });
+  for (let i = 0; i < 120 && !(proxysqlReads.length > scopeReadsBeforeA && proxysqlReads.at(-1).connection.profile_id === "p-nav-proxy"); i++) await pause(25);
+  assert.equal(proxysqlReads.at(-1).connection.profile_id, "p-nav-proxy", "A is the ProxySQL member in use before its review");
+  await page.waitForFunction(() => /nav-proxy/.test(document.querySelector('.nav-member-note')?.textContent || ""));
   await h.refresh();
   await page.waitForFunction(view => {
     const root = document.querySelector(view);
