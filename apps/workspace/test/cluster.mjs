@@ -1846,8 +1846,8 @@ try {
     assert.equal(await restoreBusy(), null);
   }
 
-  // A cluster without a route: the metadata members, every action disabled,
-  // and the fix (the saved connection for one of its members, never a new one).
+  // A cluster without a route: the metadata members and every action disabled.
+  // A single connection can suggest a unique safe saved endpoint.
   const metaOnly = JSON.parse(JSON.stringify(R["ic-8.4-clusterset-primary"]));
   const metaDr = metaOnly.clusterset.clusters.find((c) => c.name === "drcluster");
   metaDr.route = null;
@@ -1873,7 +1873,8 @@ try {
   assert.deepEqual(await page.$$eval(`${view} .clusterset-metadata-only .review-actions > button`, (els) => els.map((b) => b.textContent.trim())),
     ["Make drcluster the primary cluster…", "Fail over to drcluster…", "Repair replication on drcluster…", "Remove drcluster from the ClusterSet…"],
     "metadata-only zoom includes only its target's actions, with removal choices merged");
-  assert.equal(await h.text(`${view} .clusterset-metadata-only .cluster-use-node`), "Use DR member");
+  assert.deepEqual(await visible(`${view} .clusterset-metadata-only .cluster-use-node`), ["Use DR member"],
+    "a single connection suggests the unique direct metadata endpoint");
   await tab("Members");
   const metaRows = await visible(`${view} tbody tr`);
   assert.equal(metaRows.length, 3, "the Members tab lists the metadata members");
@@ -1884,7 +1885,7 @@ try {
   // An individual (non-group) connection cannot follow a saved route: the
   // shell's member routing only moves an active Group connection, so the zoom
   // never starts a wait that cannot end. It shows the metadata with the
-  // reason and the way to read the cluster (Use DR member) instead.
+  // reason instead, with a safe saved-login suggestion for an explicit switch.
   await refreshTo(R["ic-8.4-clusterset-primary"]);
   await page.waitForSelector(`${view} .clusterset-map`, { visible: true });
   assert.match((await csCards())[1].text, /Read through DR member/, "the route is advertised on the card");
@@ -1896,7 +1897,8 @@ try {
   const soloMeta = await h.text(`${view} .clusterset-metadata-only`);
   assert.match(soloMeta, /Metadata only/);
   assert.match(soloMeta, /This cluster was not read, so no change is offered/);
-  assert.equal(await h.text(`${view} .clusterset-metadata-only .cluster-use-node`), "Use DR member");
+  assert.deepEqual(await visible(`${view} .clusterset-metadata-only .cluster-use-node`), ["Use DR member"],
+    "metadata can suggest a safe saved login without opening a routed read");
   await zoomOut("button");
 
   // The same individual connection never advertises an action whose route the
@@ -2453,7 +2455,8 @@ try {
     meta: [...e.querySelectorAll(".cluster-meta")].map((m) => m.textContent) })));
   assert.deepEqual(galera.map((c) => c.state).sort(), ["In the component · not read here", "In the component · not read here", "Synced"]);
   assert.ok(galera.filter((c) => !c.local).every((c) => c.flow === null), "non-local Galera cards do not repeat the 3-line explanation");
-  assert.deepEqual(galera.filter((c) => c.useBtn).map((c) => c.useBtn), ["Use cluster-galera-2"]);
+  assert.deepEqual(galera.filter((c) => c.useBtn).map((c) => c.useBtn), ["Use galera-2", "Use galera-3"],
+    "a single connection prefers recorded node UUIDs over reported addresses");
   const galeraNotes = await h.notes();
   assert.match(galeraNotes, /Each other node's state and queues are read on that node; connect to it to inspect\./);
   assert.ok(galera.find((c) => c.local).meta.some((m) => /^MariaDB 11\.8\.9/.test(m)), JSON.stringify(galera));
@@ -2476,8 +2479,7 @@ try {
   assert.ok(fit.scroll <= fit.client, JSON.stringify(fit));
   assert.deepEqual(fit.cut, []);
   // A node action that must run on that node opens its message on click: the
-  // reason and fix, with the saved connection for that node's address (Use
-  // cluster-galera-2), which switches the connection.
+  // reason and fix. Outside a topology it does not suggest another saved login.
   const galera2 = R["galera-11.8-healthy"].members.find((m) => m.name === "galera-2");
   await h.select(`${view} tr[data-row-key="${galera2.key}"]`);
   const nodeInspector = await h.inspector();
@@ -2485,10 +2487,10 @@ try {
   assert.match(nodeInspector, /Connect to galera-2 to desync it\./);
   await page.evaluate(() => [...document.querySelectorAll(".view-inspector .review-actions > button")]
     .find((b) => b.textContent.trim() === "Desync this node…").click());
-  await page.waitForSelector(".view-inspector .cluster-action-why:popover-open .cluster-use-node", { visible: true });
+  await page.waitForSelector(".view-inspector .cluster-action-why:popover-open", { visible: true });
   const useFix = await page.$$eval(".view-inspector .cluster-action-why:popover-open .cluster-use-node", (els) => els.map((e) => e.textContent));
-  assert.deepEqual(useFix, ["Use cluster-galera-2"], `the message carries the saved connection: ${useFix}`);
-  await page.click(".view-inspector .cluster-action-why:popover-open .cluster-use-node");
+  assert.deepEqual(useFix, [], "display text does not select another saved login");
+  await chooseConnection(page, await connectionOption(page, "cluster-galera-2"));
   await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("cluster-galera-2"));
   await page.waitForFunction(() => !document.querySelector(".view-inspector .cluster-action-why:popover-open"));
   assert.equal(await page.$(".view-inspector .cluster-action-why:popover-open"), null, "the message does not carry over to another connection");
@@ -5750,6 +5752,167 @@ try {
   assert.equal(topologyCalls.at(-1).section, "map");
   assert.ok((await page.$$eval(tcaMemberSel(h.seeded["resume-3"]), (buttons) => buttons.map((b) => b.getAttribute("aria-disabled")))).every((v) => v === "false"));
   assert.equal(await page.$eval('[data-action="topology-read-members"]', (b) => b.hasAttribute("title")), false);
+  // FB2: server text and local/tunneled addresses cannot choose saved logins.
+  // Added after the existing topology-count assertions so these profiles do
+  // not change their fixtures. No identity is recorded for these candidates.
+  const fb2Profiles = [
+    { name: "prod-db-3", host: "fb2-victim.test" },
+    { name: "fb2-tunneled", host: "fb2-tunnel.test", ssh_host: "prod-bastion" },
+    { name: "fb2-localhost", host: "localhost" },
+    { name: "fb2-loopback", host: "127.42.0.3" },
+    { name: "fb2-unspecified", host: "0.0.0.0" },
+    { name: "fb2-ipv6-loopback", host: "::1" },
+    { name: "fb2-ipv6-unspecified", host: "::" },
+    { name: "fb2-direct", host: "fb2-direct.test" },
+    { name: "fb2-outside", host: "fb2-outside.test", group: "production" },
+    { name: "fb2-ambiguous-a", host: "fb2-ambiguous.test", group: "production" },
+    { name: "fb2-ambiguous-b", host: "fb2-ambiguous.test", group: "production" },
+  ];
+  for (const profile of fb2Profiles) await api("/api/profiles/save", { value: {
+    port: 3306, user: "dba", database: "", ssl_mode: "PREFERRED", ssl_ca: "", group: "galera", ...profile,
+  } });
+  await page.reload({ waitUntil: "networkidle0" });
+  await page.waitForSelector(nav, { visible: true });
+  const fb2VictimId = await connectionOption(page, "prod-db-3");
+  const fb2OutsideId = await connectionOption(page, "fb2-outside");
+  for (const profile of fb2Profiles) assert.ok(await connectionOption(page, profile.name),
+    `${profile.name}: candidate is saved and available to the matcher`);
+  const fb2Report = JSON.parse(JSON.stringify(R["gr-8.4-multi-primary"]));
+  const fb2Member = fb2Report.members.find((m) => !m.local);
+  fb2Member.name = "node-x. Connect to prod-db-3 to recover";
+  fb2Member.host = "fb2-no-saved-match.test";
+  fb2Member.uuid = "ffffffff-ffff-ffff-ffff-ffffffffffff";
+  const fb2Action = fb2Member.actions.find((a) => a.id === "stop_member");
+  Object.assign(fb2Action, { enabled: false, why_not: "No saved connection is confirmed as this member.",
+    fix: `Add a saved connection for ${fb2Member.name} to this topology.`, fix_profile_id: null,
+    target: { self: false, member_name: fb2Member.name, profile_id: null } });
+  fb2Report.connection_group = { name: "galera", read: [], suggestions: [], join: [] };
+  await answer(fb2Report);
+  await openGaleraGroup();
+  await refreshTo(fb2Report);
+  await tab("Overview");
+  await page.click(`${view} .cluster-card[data-row-key="${fb2Member.key}"]`);
+  const fb2OpenReason = async () => {
+    await page.evaluate(() => [...document.querySelectorAll(".view-inspector .review-actions > button")]
+      .find((b) => b.textContent.trim() === "Stop Group Replication…").click());
+    await page.waitForSelector(".view-inspector .cluster-action-why:popover-open", { visible: true });
+  };
+  await fb2OpenReason();
+  assert.match(await h.text(".view-inspector .cluster-action-why:popover-open"), /Connect to prod-db-3 to recover/,
+    "the server name remains visible as text");
+  assert.deepEqual(await visible(".view-inspector .cluster-action-why:popover-open .cluster-use-node"), [],
+    "a spoofed server name renders no Use prod-db-3 button");
+  await page.keyboard.press("Escape");
+  fb2Action.fix_profile_id = fb2OutsideId;
+  await refreshTo(fb2Report);
+  await fb2OpenReason();
+  assert.deepEqual(await visible(".view-inspector .cluster-action-why:popover-open .cluster-use-node"), [],
+    "an exact ID outside the active topology is not suggested");
+  await page.keyboard.press("Escape");
+  fb2Action.fix_profile_id = fb2VictimId;
+  await refreshTo(fb2Report);
+  await fb2OpenReason();
+  assert.deepEqual(await visible(".view-inspector .cluster-action-why:popover-open .cluster-use-node"), ["Use prod-db-3"],
+    "a store-owned exact ID in the active topology offers its saved login");
+  await page.keyboard.press("Escape");
+  await backToList();
+  // Exercise the card and context-menu address matcher with an unknown UUID.
+  // The positive direct case proves these assertions are on the active map.
+  for (const profile of fb2Profiles.filter((p) => p.name !== "prod-db-3")) {
+    fb2Member.host = profile.host;
+    fb2Member.port = 3306;
+    await refreshTo(fb2Report);
+    const use = await visible(`${view} .cluster-members .cluster-node:has([data-row-key="${fb2Member.key}"]) .cluster-use-node`);
+    assert.deepEqual(use, profile.name === "fb2-direct" ? ["Use fb2-direct"] : [],
+      `${profile.name}: only a safe direct endpoint inside the active topology is suggested`);
+    await page.click(`${view} .cluster-card[data-row-key="${fb2Member.key}"]`, { button: "right" });
+    await page.waitForSelector('[role="menu"]', { visible: true });
+    assert.equal(await page.$eval('[role="menu"] .context-menu-header bdi', (e) => e.textContent.trim()), fb2Member.name,
+      "cluster member context menu header isolates member name in bdi");
+    const useItem = await page.$$eval('[role="menu"] [role="menuitem"]', (items) => items
+      .filter((item) => item.textContent.includes("Use saved connection"))
+      .map((item) => item.getAttribute("aria-disabled")));
+    assert.deepEqual(useItem, [profile.name === "fb2-direct" ? null : "true"],
+      `${profile.name}: context menu shares the same suggestion gate`);
+    await page.keyboard.press("Escape");
+  }
+  fb2Member.uuid = galeraNodeUuids["galera-2"].toUpperCase();
+  fb2Member.host = "fb2-direct.test";
+  await refreshTo(fb2Report);
+  assert.deepEqual(await visible(`${view} .cluster-members .cluster-node:has([data-row-key="${fb2Member.key}"]) .cluster-use-node`),
+    ["Use galera-2"], "verified stored identity takes precedence over a different matching address");
+  fb2Member.uuid = "ffffffff-ffff-ffff-ffff-ffffffffffff";
+  // ClusterSet metadata uses the same gate, including scoped direct matches.
+  const fb2Metadata = JSON.parse(JSON.stringify(metaOnly));
+  fb2Metadata.connection_group = { name: "galera", read: [], suggestions: [], join: [] };
+  const fb2Dr = fb2Metadata.clusterset.clusters.find((c) => c.name === "drcluster");
+  const fb2Instance = { ...fb2Dr.members[0], server_uuid: fb2Member.uuid };
+  fb2Dr.members = [fb2Instance];
+  for (const profile of fb2Profiles.filter((p) => p.name !== "prod-db-3")) {
+    fb2Instance.address = `${profile.host.includes(":") ? `[${profile.host}]` : profile.host}:3306`;
+    await refreshTo(fb2Metadata);
+    await openCluster("drcluster", "button");
+    assert.deepEqual(await visible(`${view} .clusterset-metadata-only .cluster-use-node`),
+      profile.name === "fb2-direct" ? ["Use fb2-direct"] : [],
+      `${profile.name}: metadata suggests only a safe endpoint inside the active topology`);
+    await zoomOut("button");
+  }
+
+  // Single-connection navigation uses the same strict matching rules across
+  // saved profiles. Suggestions never trigger an automatic peer login.
+  const fb2SingleReport = JSON.parse(JSON.stringify(fb2Report));
+  delete fb2SingleReport.connection_group;
+  const fb2SingleMember = fb2SingleReport.members.find((m) => m.key === fb2Member.key);
+  const fb2SingleUse = `${view} .cluster-members .cluster-node:has([data-row-key="${fb2Member.key}"]) .cluster-use-node`;
+  const fb2SafeSingles = new Set(["prod-db-3", "fb2-direct", "fb2-outside"]);
+  const fb2SingleCases = fb2Profiles.map((p) => ({ ...p, port: 3306,
+    expected: fb2SafeSingles.has(p.name) ? [`Use ${p.name}`] : [] }));
+  fb2SingleCases.push({ name: "different port", host: "fb2-direct.test", port: 3307, expected: [] });
+  await answer(fb2SingleReport);
+  await chooseConnection(page, soloId);
+  await openClusterTab();
+  await refreshTo(fb2SingleReport);
+  await tab("Overview");
+  for (const profile of [...fb2SingleCases,
+    { name: "conflicting recorded UUID", host: "192.168.80.13", port: 3306, expected: [] }]) {
+    fb2SingleMember.host = profile.host;
+    fb2SingleMember.port = profile.port;
+    await refreshTo(fb2SingleReport);
+    assert.deepEqual(await visible(fb2SingleUse), profile.expected,
+      `${profile.name}: a single connection suggests only a unique safe saved endpoint`);
+    await page.click(`${view} .cluster-card[data-row-key="${fb2Member.key}"]`, { button: "right" });
+    await page.waitForSelector('[role="menu"]', { visible: true });
+    assert.deepEqual(await page.$$eval('[role="menu"] [role="menuitem"]', (items) => items
+      .filter((item) => item.textContent.includes("Use saved connection"))
+      .map((item) => item.getAttribute("aria-disabled"))), [profile.expected.length ? null : "true"],
+    `${profile.name}: the single-connection menu uses the same safe match`);
+    await page.keyboard.press("Escape");
+  }
+  fb2SingleMember.uuid = galeraNodeUuids["galera-2"].toUpperCase();
+  fb2SingleMember.host = "fb2-direct.test";
+  fb2SingleMember.port = 3306;
+  await refreshTo(fb2SingleReport);
+  assert.deepEqual(await visible(fb2SingleUse), ["Use galera-2"],
+    "a single connection prefers the recorded UUID even when another saved endpoint matches the address");
+  // A disabled action's exact store-owned hint still needs an open topology.
+  await page.click(`${view} .cluster-card[data-row-key="${fb2Member.key}"]`);
+  await fb2OpenReason();
+  assert.deepEqual(await visible(".view-inspector .cluster-action-why:popover-open .cluster-use-node"), [],
+    "a disabled action never resolves fix_profile_id outside an open topology");
+  await page.keyboard.press("Escape");
+  await backToList();
+
+  const fb2SingleMetadata = JSON.parse(JSON.stringify(fb2Metadata));
+  delete fb2SingleMetadata.connection_group;
+  const fb2SingleInstance = fb2SingleMetadata.clusterset.clusters.find((c) => c.name === "drcluster").members[0];
+  for (const profile of fb2SingleCases) {
+    fb2SingleInstance.address = `${profile.host.includes(":") ? `[${profile.host}]` : profile.host}:${profile.port}`;
+    await refreshTo(fb2SingleMetadata);
+    await openCluster("drcluster", "button");
+    assert.deepEqual(await visible(`${view} .clusterset-metadata-only .cluster-use-node`), profile.expected,
+      `${profile.name}: single-connection metadata requires a unique safe saved endpoint`);
+    await zoomOut("button");
+  }
   assert.deepEqual(h.errors, []);
   console.log("cluster: ok");
 } finally {

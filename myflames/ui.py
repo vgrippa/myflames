@@ -3105,6 +3105,20 @@ def _action_plan(kind, module, conn, payload, target=None, group_checks=None):
     return module.plan_action(report, payload.get("action"), payload.get("target"), payload.get("value"))
 
 
+def _cluster_routing_probe(conn, module, *, bind_node=False):
+    """Read Router evidence, binding topology target reads to one node."""
+    from . import dbops
+    from .connection_groups import routing_evidence
+    from .perf_common import Reader
+    from .topology_links import _DB_VARS_SQL
+    reader_conn = dbops.TargetEvidenceConnection(conn) if bind_node else conn
+    values = Reader(reader_conn, module.CLUSTER_TAG).pairs(_DB_VARS_SQL)
+    probe = routing_evidence(reader_conn, values, strict_read=True)
+    if bind_node:
+        reader_conn.check()
+    return probe, values, (reader_conn.variables or {}) if bind_node else {}
+
+
 def _action_target(payload, connection, kind, store, *, active_snapshot=None):
     """The group member a cluster action targets, checked against the store.
 
@@ -3382,23 +3396,21 @@ def _action_response(path, payload, workspace):
                     action_connection = conn
                     plan = _action_plan(kind, module, conn, payload, target=binding,
                                         group_checks=group_checks if routed or bootstrap_group else None)
-                    if routed:
-                        from .connection_groups import routing_evidence
-                        from .perf_common import Reader
-                        from .topology_links import _DB_VARS_SQL
-                        # Bind routing evidence to one node and compare it with
-                        # the node just reviewed before publishing anything.
-                        bound = dbops.TargetEvidenceConnection(conn)
-                        values = Reader(bound, module.CLUSTER_TAG).pairs(_DB_VARS_SQL)
-                        target_probe = dict(routing_evidence(bound, values), profile_id=target_profile["id"],
-                                            **plan["expect"]["target"]["server_identity"])
-                        bound.check()
-                        live_identity = plan["expect"]["target"]["server_identity"]
-                        observed = dict(server_uuid=values.get("server_uuid"),
-                                        wsrep_node_uuid=(bound.variables or {}).get("wsrep_gcomm_uuid"))
-                        if any(observed.get(key) != value for key, value in live_identity.items()):
-                            raise ValueError("The target server's identity changed. Nothing was sent. "
-                                             "Try reviewing the action again.")
+                    if kind == "cluster":
+                        # Topology identity publication requires one bound node.
+                        target_probe, values, bound_values = _cluster_routing_probe(conn, module, bind_node=routed)
+                        if routed:
+                            live_identity = plan["expect"]["target"]["server_identity"]
+                            target_probe.update(profile_id=target_profile["id"], **live_identity)
+                            observed = dict(server_uuid=module.normalize_target_uuid(values.get("server_uuid")),
+                                            wsrep_node_uuid=module.normalize_target_uuid(
+                                                bound_values.get("wsrep_gcomm_uuid")))
+                            if any(observed.get(key) != value for key, value in live_identity.items()):
+                                raise ValueError("The target server's identity changed. Nothing was sent. "
+                                                 "Try reviewing the action again.")
+                        elif target_probe.get("routed") is True:
+                            raise ValueError("This connection goes through MySQL Router. Nothing was sent. "
+                                             "Review node actions on a saved connection to the node itself.")
                 action_connection = None
                 candidate_expected = (plan.get("expect") or {}).get("replica_candidate")
                 if routed:
@@ -3414,28 +3426,28 @@ def _action_response(path, payload, workspace):
                     publication = dict(profiles=profiles, identity=live_identity, observation=observation,
                                        active=active_profile,
                                        require_password=target_profile["id"] != active_profile["id"])
-                    if target_probe.get("routed") is True:
-                        publish_identity(workspace.store, target_profile, target_probe, **publication)
-                        raise ValueError("This connection goes through MySQL Router. Nothing was sent. "
-                                         "Review node actions on a saved connection to the node itself.")
                     # Saved claims are conflicts, not live election evidence.
                     # They have no routing or endpoint facts and cannot lose to
                     # the target's live hints. This check opens no other member.
                     conflict = next((p for p in profiles
                         if p["id"] != target_profile["id"] and p.get("group") == target_profile.get("group")
-                        and any(target_probe.get(key) and target_probe[key] ==
-                                (p.get("topology_identity") or {}).get(key)
+                        and any(target_probe.get(key) and module.normalize_target_uuid(target_probe[key]) ==
+                                module.normalize_target_uuid((p.get("topology_identity") or {}).get(key))
                                 for key in ("server_uuid", "wsrep_node_uuid"))), None)
                     if conflict:
                         raise ValueError("%s already identifies this server. Nothing was sent. Review the action there."
                                          % (conflict.get("name") or conflict["id"]))
+                    if target_probe.get("routed") is True:
+                        publish_identity(workspace.store, target_profile, target_probe, **publication)
+                        raise ValueError("This connection goes through MySQL Router. Nothing was sent. "
+                                         "Review node actions on a saved connection to the node itself.")
                     try:
                         published = publish_identity(workspace.store, target_profile, target_probe,
                                                      **publication)
                         stored = workspace.store.get("profile", target_profile["id"])
                         if not published or not stored or any(
-                                (stored.get("topology_identity") or {}).get(key) != value
-                                for key, value in live_identity.items()):
+                                module.normalize_target_uuid((stored.get("topology_identity") or {}).get(key)) !=
+                                module.normalize_target_uuid(value) for key, value in live_identity.items()):
                             raise ValueError("Target identity was not published.")
                     except Exception:
                         raise ValueError(save_refusal) from None
@@ -3473,6 +3485,27 @@ def _action_response(path, payload, workspace):
         typed = payload.get("typed")
         typed = typed if isinstance(typed, str) else None
 
+        def check_cluster_routing(conn):
+            if kind != "cluster":
+                return
+            try:
+                probe, _, _ = _cluster_routing_probe(conn, module, bind_node=routed)
+            except ProfileReadError:
+                raise
+            except (ValueError, ConnectorError) as exc:
+                # Preserve the existing login-error and audit path when the
+                # first read could not establish a session at all.
+                from .connector import PartialReadError
+                cause = getattr(exc, "read_failure", None) or exc
+                if isinstance(cause, PartialReadError) and reviewed_writes.failed_read_login(cause):
+                    raise cause from None
+                raise reviewed_writes.Refusal("Could not read MySQL Router evidence. Nothing was sent. "
+                                              "Review the action again.", "changed") from None
+            if probe.get("routed") is True:
+                raise reviewed_writes.Refusal("This connection goes through MySQL Router. Nothing was sent. "
+                                              "Review node actions on a saved connection to the node itself.",
+                                              "changed")
+
         def before_send():
             # The saved policy is read again right before sending: a profile made
             # Read-only (or changed) while the target was read sends nothing.
@@ -3484,6 +3517,7 @@ def _action_response(path, payload, workspace):
                     confirmed=True):
                 raise reviewed_writes.Refusal("The connection's write policy changed after the review, so nothing was "
                                               "sent. Review the change again.", "policy_changed")
+            check_cluster_routing(action_connection)
             consume()
         password = audit.password
         try:
@@ -3502,6 +3536,7 @@ def _action_response(path, payload, workspace):
                                   str(reviewed.get("action") or "").startswith("create_replica_cluster:"))
                               else None)
                 with supervise_shell(conn, supervisor, audit):
+                    check_cluster_routing(conn)
                     result = module.execute_action(conn, reviewed, audit=audit, typed=typed, before_send=before_send,
                                                    progress=progress, **extra)
             action_connection = None

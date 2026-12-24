@@ -1780,6 +1780,7 @@
         "enabled",
         "why_not",
         "fix",
+        "fix_profile_id",
         "missing_privileges",
         "grant_sql",
         "privileges_unreadable",
@@ -1866,6 +1867,10 @@
             "string",
             "null"
           ]
+        },
+        "fix_profile_id": {
+          "type": ["string", "null"],
+          "description": "Optional store-owned saved profile ID to open within the active topology. Display text never selects this ID."
         },
         "missing_privileges": {
           "type": "array",

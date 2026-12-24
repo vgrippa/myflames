@@ -157,10 +157,11 @@ def mark_probe_aliases(probes, profiles, linked=()):
                 probe['duplicate_of'] = first['profile_id']
 
 
-def routing_evidence(conn, variables=None, reader=None):
+def routing_evidence(conn, variables=None, reader=None, strict_read=False):
     """Read this bound MySQL session's Router evidence once, never probe a peer.
 
     Empty or disabled attribute storage is unknown, not proof of a direct route.
+    strict_read refuses an attempted attribute query that fails.
     """
     from .perf_common import Reader, _number
     from .server_info import product_identity, is_readyset_comment
@@ -182,13 +183,19 @@ def routing_evidence(conn, variables=None, reader=None):
         rows = reader.rows("SELECT COUNT(*), COALESCE(SUM(ATTR_NAME IN ('_client_ip','_client_socket')),0) "
                            "FROM performance_schema.session_connect_attrs WHERE PROCESSLIST_ID = CONNECTION_ID()",
                            timeout=2)
+        valid_counts = False
         if rows and len(rows[0]) >= 2:
             total, routers = _number(rows[0][0]), _number(rows[0][1])
-            if (isinstance(total, int) and total > 0 and
+            if (isinstance(total, int) and total >= 0 and
                     isinstance(routers, int) and 0 <= routers <= total):
-                result['routed'] = routers > 0
+                valid_counts = True
+                if total:
+                    result['routed'] = routers > 0
+        if strict_read and not valid_counts:
+            raise ConnectorError('Incomplete MySQL Router evidence.')
     except ConnectorError:
-        pass
+        if strict_read:
+            raise ConnectorError('Could not read MySQL Router evidence. Nothing was sent.') from None
     return result
 
 

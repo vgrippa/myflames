@@ -9881,11 +9881,24 @@ and reviewed write routes stay unchanged, with no additional login or query.
 list. Coverage: `test_connection_groups` and `apps/workspace/test/cluster.mjs`.
 
 Member cards and rows offer Use saved connection, Cluster actions, Copy address
-and Copy UUID. Switching requires a current report and a saved match inside the
-active topology; unavailable actions retain their reasons. Cluster actions opens
+and Copy UUID. Switching requires a current report and a safe saved match in the
+scope below; unavailable actions retain their reasons. Cluster actions opens
 the existing actions tab and its reviews. Router cards and rows copy their
 address or ports. Right click, Shift+F10 and the ContextMenu key open the menus;
 Escape returns focus to the card or row.
+
+Cluster member cards, menus and ClusterSet metadata suggestions search only
+the active topology when one is open, or all saved connections in a
+single-connection view. Within that scope, a unique recorded
+`server_uuid` (or `wsrep_node_uuid` for a Galera member) takes precedence over
+the reported address; conflicting identity matches offer no suggestion.
+Address fallback requires a unique direct host-and-port match without
+contradictory stored identity. It excludes SSH-tunneled profiles and loopback or unspecified hosts
+(`127.0.0.0/8`, `localhost`, `::1`, `0.0.0.0`, `::`, including normalized IPv4
+and IPv6 forms). A verified identity can still identify a tunneled connection.
+These navigation hints neither prove current identity nor authorize a write.
+Disabled-action hints (`fixProfile`) stay topology-only and resolve the
+store-owned `fix_profile_id` by exact ID, never from display text.
 
 ClusterSet execution (`clusterset_execution.py`, `clusterset_verify.py`) uses the
 shared review token and typed confirmation gate. Plan parameters, target cluster
@@ -10445,6 +10458,10 @@ The reason names all conflicting saved connections, for example
 `A MySQL Router or ProxySQL connection reaches whichever server is primary. Connect to cluster-ic-1 to act on this member, or keep only one of them in the topology.`
 Names are sorted, and the fix names the first connection without assuming
 which endpoint is direct or treating either identity record as stale.
+The optional nullable `fix_profile_id` carries that first saved connection's
+store-owned ID (equal names are ordered by ID). The UI resolves it by exact
+ID within the active topology; it never parses `why_not`, `fix` or member names
+for navigation. Other member-route failures have null `fix_profile_id`.
 Planning and every apply login reject the same ambiguity without picking by
 store order. A confirmed profile without a saved password cannot be replaced
 by an address suggestion.
@@ -10481,6 +10498,13 @@ membership, endpoint, credential and policy checks, proves its own UUID and
 local-member identity, then records that identity before issuing a review
 token. A failed proof records nothing and issues no token, for example
 `prod-db-2 (db-2:3306) does not reach db-2: it reports a different server.`
+Cluster reviews check MySQL Router connection attributes for both single
+connections and topology targets. A detected Router refuses the review before a
+token is issued; apply checks again before execution and at the send boundary.
+A failed or malformed attribute query refuses the action. Disabled or empty
+attribute storage remains unknown, as in topology reads, and does not by itself
+refuse an action. UUIDs used for route identity and conflict checks are stripped
+and lowercased before comparison or publication.
 Remote grants are not inferred from the active account: planning reads
 grants on the target. MySQL Shell eligibility uses that target's SSH fields.
 Outside a topology, local-node SQL still requires the connected

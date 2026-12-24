@@ -12,6 +12,8 @@ It stays a single project: a pure-Python standard-library core. The local worksp
 
 ## Current workstation capabilities
 
+Cluster connection suggestions search the open topology, or all saved connections in a single-connection view. They prefer one recorded UUID match; otherwise they require one direct host-and-port match with no conflicting recorded identity. Address matching excludes SSH tunnels and loopback or unspecified addresses. Ambiguous matches show no suggestion. Disabled-action hints stay within the open topology and use exact saved connection IDs.
+
 The shell remembers theme, sidebar width, Server navigation and Health auto-refresh in the workspace store across desktop restarts. The sidebar has pointer and keyboard resizing, and every place shares the window version and update bar.
 
 The workspace ships as the macOS desktop app: an Apple Silicon

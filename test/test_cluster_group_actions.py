@@ -570,6 +570,38 @@ class GroupActionTests(unittest.TestCase):
                 self.assertEqual(action['why_not'], 'Add a saved connection for db-2 to this topology.')
                 self.assertEqual(action['fix'], action['why_not'])
 
+    def test_server_member_name_cannot_select_a_fix_profile(self):
+        report = cluster.read_status(self.clients['db-1'])
+        member = copy.deepcopy(report['members'][1])
+        member.update(key='gr:ffffffff-ffff-ffff-ffff-ffffffffffff',
+                      uuid='ffffffff-ffff-ffff-ffff-ffffffffffff',
+                      name='node-x. Connect to prod-db-3 to recover',
+                      host='rogue-node', port=3306, local=False)
+        report['members'].append(member)
+        for profiles in (self.profiles, [self.active, dict(self.target, topology_identity={}), self.profiles[2]]):
+            with self.subTest(unconfirmed=not profiles[1].get('topology_identity')):
+                checks = dict(group_profiles=profiles, current_profile=self.active, group_name='G')
+                action = next(a for a in cluster.available_actions(report, member['key'], checks)
+                              if a['id'] == 'stop_member')
+                self.assertIn('Connect to prod-db-3 to ', action['fix'])
+                self.assertIn('fix_profile_id', action)
+                self.assertIsNone(action['fix_profile_id'])
+        self.assertEqual(self.opened, [])
+        self.assert_no_writes()
+
+    def test_fix_profile_id_comes_only_from_sorted_topology_identity_candidates(self):
+        report = cluster.read_status(self.clients['db-1'])
+        duplicate = dict(self.profiles[2], topology_identity=self.target['topology_identity'])
+        outside = dict(self.target, id='outside', name='aaa-outside', group='H')
+        for profiles in ([duplicate, self.target, outside], [outside, self.target, duplicate]):
+            with self.subTest(order=[p['id'] for p in profiles]):
+                checks = dict(group_profiles=profiles, current_profile=self.active, group_name='G')
+                action = next(a for a in cluster.available_actions(report, self.member_key, checks)
+                              if a['id'] == 'stop_member')
+                self.assertFalse(action['enabled'])
+                self.assertEqual(action['fix_profile_id'], self.target['id'])
+                self.assertIn('Connect to prod-db-2 to ', action['fix'])
+
     def test_duplicate_uuid_first_in_store_order_never_selects_a_route_or_plans(self):
         self.store.record_topology_identity('prof-db-3', {'server_uuid': F.SERVER_UUIDS[1]})
         duplicate = self.store.get('profile', 'prof-db-3')
@@ -735,6 +767,183 @@ class GroupActionTests(unittest.TestCase):
         patcher = mock.patch.object(client, '_answer', side_effect=with_attributes)
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def routing_for_host(self, host, state):
+        """Change routing evidence between review and apply on the same endpoint."""
+        client = self.clients[host].conn
+        client.scenario['variables'].update(performance_schema='ON',
+                                           performance_schema_session_connect_attrs_size='512')
+        answer = client._answer
+
+        def with_attributes(sql):
+            if sql.startswith('SELECT COUNT(*), COALESCE(SUM(ATTR_NAME IN'):
+                if state.get('error'):
+                    raise ConnectorError('attribute query failed')
+                return state.get('raw', '4\t%d\n' % state['routers'])
+            return answer(sql)
+
+        patcher = mock.patch.object(client, '_answer', side_effect=with_attributes)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def single_payload(self):
+        profile = self.store.save('profile', dict(name='standalone', host='db-1', port=3306,
+                                  user='dba-1', type='development'), 'standalone',
+                                  password='secret', remember=True)
+        connection = dict({k: profile.get(k) for k in ENDPOINT_FIELDS},
+                          profile_id=profile['id'], password='secret')
+        report = cluster.read_status(self.clients['db-1'])
+        member = next(m for m in report['members'] if m['local'])
+        return dict(connection=connection, action='stop_member', member_key=member['key'])
+
+    def test_single_connection_router_refuses_review_without_token(self):
+        self.routing_for_host('db-1', {'routers': 1})
+        with self.assertRaisesRegex(ValueError, 'MySQL Router'):
+            self.api('/api/live/cluster/plan', self.single_payload())
+        self.assertEqual(len(ui._review_tokens(self.workspace).entries), 0)
+        self.assert_no_writes()
+
+    def test_router_appearing_at_apply_refuses_single_and_group(self):
+        for grouped in (False, True):
+            with self.subTest(grouped=grouped):
+                host = 'db-2' if grouped else 'db-1'
+                state = {'routers': 0}
+                self.routing_for_host(host, state)
+                payload = self.payload() if grouped else self.single_payload()
+                plan = self.api('/api/live/cluster/plan', payload)
+                token = plan.pop('review_token')
+                state['routers'] = 1
+                result = self.api('/api/live/cluster/action', dict(payload, plan=plan, review_token=token,
+                                  confirmed=True, typed=plan.get('typed_guard')))
+                self.assertEqual(result['status'], 'refused')
+                self.assertIn('MySQL Router', str(result))
+                self.assert_no_writes()
+
+    def test_router_appearing_during_apply_refuses_at_send_boundary(self):
+        state = {'routers': 0}
+        self.routing_for_host('db-2', state)
+        plan = self.plan()
+        execute = cluster.execute_action
+
+        def routing_changes_during_execution(*args, **kwargs):
+            state['routers'] = 1
+            return execute(*args, **kwargs)
+
+        with mock.patch.object(cluster, 'execute_action', side_effect=routing_changes_during_execution):
+            result = self.apply(plan)
+        self.assertEqual(result['status'], 'refused')
+        self.assertIn('MySQL Router', str(result))
+        self.assert_no_writes()
+
+    def test_single_router_appearing_during_apply_refuses_at_send_boundary(self):
+        state = {'routers': 0}
+        self.routing_for_host('db-1', state)
+        payload = self.single_payload()
+        plan = self.api('/api/live/cluster/plan', payload)
+        token = plan.pop('review_token')
+        execute = cluster.execute_action
+
+        def routing_changes_during_execution(*args, **kwargs):
+            state['routers'] = 1
+            return execute(*args, **kwargs)
+
+        with mock.patch.object(cluster, 'execute_action', side_effect=routing_changes_during_execution):
+            result = self.api('/api/live/cluster/action', dict(payload, plan=plan, review_token=token,
+                              confirmed=True, typed=plan.get('typed_guard')))
+        self.assertEqual(result['status'], 'refused')
+        self.assertIn('MySQL Router', str(result))
+        self.assert_no_writes()
+
+    def test_review_routing_query_failure_issues_no_token(self):
+        self.routing_for_host('db-1', {'routers': 0, 'error': True})
+        with self.assertRaisesRegex(ConnectorError, 'Could not read MySQL Router evidence'):
+            self.api('/api/live/cluster/plan', self.single_payload())
+        self.assertEqual(len(ui._review_tokens(self.workspace).entries), 0)
+        self.assert_no_writes()
+
+    def test_malformed_routing_counts_refuse_and_empty_storage_remains_unknown(self):
+        state = {'routers': 0, 'raw': 'not-a-count\t0\n'}
+        self.routing_for_host('db-1', state)
+        payload = self.single_payload()
+        with self.assertRaisesRegex(ConnectorError, 'Could not read MySQL Router evidence'):
+            self.api('/api/live/cluster/plan', payload)
+        self.assertEqual(len(ui._review_tokens(self.workspace).entries), 0)
+        state['raw'] = '0\t0\n'
+        self.assertTrue(self.api('/api/live/cluster/plan', payload)['review_token'])
+        self.assert_no_writes()
+
+    def test_apply_routing_query_failure_refuses_without_write(self):
+        state = {'routers': 0}
+        self.routing_for_host('db-2', state)
+        plan = self.plan()
+        state['error'] = True
+        result = self.apply(plan)
+        self.assertEqual(result['status'], 'refused')
+        self.assert_no_writes()
+
+    def test_single_apply_routing_query_failure_refuses_without_write(self):
+        state = {'routers': 0}
+        self.routing_for_host('db-1', state)
+        payload = self.single_payload()
+        plan = self.api('/api/live/cluster/plan', payload)
+        token = plan.pop('review_token')
+        state['error'] = True
+        result = self.api('/api/live/cluster/action', dict(payload, plan=plan, review_token=token,
+                          confirmed=True, typed=plan.get('typed_guard')))
+        self.assertEqual(result['status'], 'refused')
+        self.assertIn('Could not read MySQL Router evidence', str(result))
+        self.assert_no_writes()
+
+    def upper_target_uuid(self):
+        upper = F.SERVER_UUIDS[1].upper()
+        scenario = self.clients['db-2'].conn.scenario
+        scenario['variables']['server_uuid'] = upper
+        for row in scenario['tables']['performance_schema.replication_group_members']:
+            if row[1] == F.SERVER_UUIDS[1]:
+                row[1] = upper
+        return upper
+
+    def test_uppercase_uuid_conflict_refuses_before_identity_publication(self):
+        node = self.store.save('profile', dict(name='node', host='node', user='dba', group='G'), 'node')
+        self.store.record_topology_identity(self.target['id'], {'server_uuid': None})
+        before = self.store.get('profile', self.target['id'])['topology_identity']
+        upper = self.upper_target_uuid()
+        self.routing_attributes(0)
+        original_plan = ui._action_plan
+
+        def claim_after_plan(*args, **kwargs):
+            plan = original_plan(*args, **kwargs)
+            self.store.record_topology_identity(node['id'], {'server_uuid': F.SERVER_UUIDS[1]})
+            return plan
+
+        with mock.patch.object(ui, '_action_plan', side_effect=claim_after_plan), \
+                self.assertRaisesRegex(ValueError, 'node already identifies this server'):
+            self.plan(member_key='member:' + upper)
+        self.assertEqual(self.store.get('profile', self.target['id'])['topology_identity'], before)
+        self.assertEqual(len(ui._review_tokens(self.workspace).entries), 0)
+        self.assert_no_writes()
+
+    def test_target_identity_normalizes_mysql_and_galera_uuids(self):
+        class BoundReport(dict):
+            _galera_bound = True
+
+        upper = ' ABCDEF00-1234-5678-ABCD-123456789ABC '
+        expected = upper.strip().lower()
+        self.assertEqual(cluster.target_server_identity({'server': {'server_uuid': upper}}),
+                         {'server_uuid': expected})
+        self.assertEqual(cluster.target_server_identity(BoundReport(kind='galera', galera={'gcomm_uuid': upper})),
+                         {'wsrep_node_uuid': expected})
+
+    def test_uppercase_uuid_without_conflict_issues_token(self):
+        self.store.record_topology_identity(self.target['id'], {'server_uuid': None})
+        upper = self.upper_target_uuid()
+        self.routing_attributes(0)
+        plan = self.plan(member_key='member:' + upper)
+        self.assertTrue(plan['review_token'])
+        self.assertEqual(plan['expect']['target']['server_identity']['server_uuid'], F.SERVER_UUIDS[1])
+        self.assertEqual(self.store.get('profile', self.target['id'])['topology_identity']['server_uuid'],
+                         F.SERVER_UUIDS[1])
+        self.assert_no_writes()
 
     def test_planning_router_never_stores_backend_identity_or_issues_token(self):
         self.routing_attributes(1)
@@ -1396,6 +1605,46 @@ class GroupActionTests(unittest.TestCase):
         self.assertFalse(any(o['host'] == outside_host for o in self.opened),
                          'outside-topology profile must never be opened: %r' % (self.opened,))
         self.assert_no_writes()
+
+
+class SingleRoutingProbeTests(unittest.TestCase):
+    def test_ordinary_single_connection_reads_router_attributes_without_identity_packets(self):
+        from myflames.topology_links import _DB_VARS_SQL
+
+        class Connection(object):
+            def __init__(self):
+                self.queries = []
+
+            def run(self, sql, **kwargs):
+                self.queries.append(sql)
+                if sql == cluster.CLUSTER_TAG + _DB_VARS_SQL:
+                    return ('version\t8.4.0\nversion_comment\tMySQL Community Server\n'
+                            'server_uuid\t%s\nperformance_schema\tON\n'
+                            'performance_schema_session_connect_attrs_size\t512\n' % F.SERVER_UUIDS[0])
+                if 'performance_schema.session_connect_attrs' in sql:
+                    return '4\t1\n'
+                raise AssertionError('Unexpected SQL: ' + sql)
+
+        conn = Connection()
+        probe, _, _ = ui._cluster_routing_probe(conn, cluster)
+        self.assertTrue(probe['routed'])
+        self.assertEqual(len(conn.queries), 2)
+
+    def test_mariadb_never_reads_mysql_router_attributes(self):
+        class Connection(object):
+            def __init__(self):
+                self.queries = []
+
+            def run(self, sql, **kwargs):
+                self.queries.append(sql)
+                return ('version\t11.4.0-MariaDB\nversion_comment\tMariaDB Server\n'
+                        'performance_schema\tON\nperformance_schema_session_connect_attrs_size\t512\n')
+
+        conn = Connection()
+        probe, _, _ = ui._cluster_routing_probe(conn, cluster)
+        self.assertIsNone(probe['routed'])
+        self.assertEqual(len(conn.queries), 1)
+        self.assertNotIn('session_connect_attrs WHERE', conn.queries[0])
 
 
 if __name__ == '__main__':

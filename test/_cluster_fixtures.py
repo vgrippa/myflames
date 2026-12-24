@@ -135,6 +135,11 @@ def recorded(name, edit=None):
             calls.append([preflight_sql, var_text] + call[2:])
             calls.append([cluster_preflight_sql,
                           var_text + batch([[_CURRENT_USER_MARKER, "mf_admin@localhost"]])] + call[2:])
+            # The later Router projection reuses recorded values only. Missing
+            # attribute capacity stays unknown; do not invent a direct route.
+            routing_names = set(re.findall(r"'([^']+)'", tl._DB_VARS_SQL))
+            routing_rows = [row for row in parse(var_text) if row and row[0] in routing_names]
+            calls.append([CLUSTER_TAG + tl._DB_VARS_SQL, batch(routing_rows)] + call[2:])
         else:
             calls.append(call)
     from _grants_fixtures import grants_batch

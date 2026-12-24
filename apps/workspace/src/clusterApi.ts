@@ -715,6 +715,8 @@ export type ClusterAction = {
   enabled: boolean;
   why_not: string | null;
   fix: string | null;
+  /** Store-owned navigation hint; resolve by exact ID inside the active topology. */
+  fix_profile_id?: string | null;
   /** [privilege, scope] pairs the account lacks (filled by the backend when it can read them). */
   missing_privileges: string[][];
   grant_sql: string | null;
