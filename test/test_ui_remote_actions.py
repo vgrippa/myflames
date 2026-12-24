@@ -7,10 +7,12 @@ are replayed (the harness of test_remote_service_actions). The Phase 3 module
 (remote_cluster_actions) belongs to another lane: it is replaced by a recording
 double here. Responses are validated against docs/schemas/remote-action-1.0.json.
 """
+import contextlib
 import datetime
 import io
 import json
 import os
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -20,7 +22,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from myflames import cluster_recovery, dbops, remote_actions, remote_cluster_actions, secret_store, ui
-from myflames.workspace_store import WorkspaceStore, remote_unit
+from myflames.workspace_store import WorkspaceStore, _galera_key, remote_unit
 from test_chart_data import validate
 from test_remote_service_actions import RemoteActionsHarness, _fake_ssh_pubkey_line, _show_block
 
@@ -312,6 +314,39 @@ class RoutePlanRunTests(RouteHarness):
         self.assertNotIn('review_token', body)
         self.assertTrue(body['sudoers_line'])
         self.assertEqual(self.write_cmds, [])
+
+    def test_service_start_plan_refuses_damaged_galera_record_with_no_token(self):
+        self.show_text = _show_block(active='inactive', sub='dead', pid=0, started='')
+        self.default_sql = dict(self.default_sql, down=True)
+        self._record_proof('p1')
+
+        # Absent: Service Start plans cleanly with a review token.
+        status_ok, ok_body = self.post(BASE + 'plan', self._plan_payload('service_start'))
+        self.assertEqual(status_ok, 200, ok_body)
+        self.assertTrue(ok_body.get('review_token'))
+
+        # Valid Galera record: refuses galera_use_rejoin with no token.
+        self.store.save_connection_group('gal-route', ['p1'])
+        self.profile = self.store.get('profile', 'p1')
+        saved = self.store.galera_node_save('p1', {'ssh_connection_id': self.ssh['id'], 'sudo': True})
+        status_valid, valid_body = self.post(BASE + 'plan', self._plan_payload('service_start'))
+        self.assertEqual((status_valid, valid_body['code']), (400, 'galera_use_rejoin'))
+        self.assertNotIn('review_token', valid_body)
+
+        # Damaged Galera record: refuses cluster_state_unreadable (400, no token, no host I/O).
+        for bad_payload in ('{corrupt', json.dumps(saved)[:16], '[1, 2, 3]', '{}'):
+            with self.subTest(payload=bad_payload):
+                with contextlib.closing(sqlite3.connect(str(self.store.path))) as conn, conn:
+                    conn.execute('UPDATE records SET payload=? WHERE id=?', (bad_payload, _galera_key('p1')))
+                self.sql_opens.clear()
+                self.ro_cmds.clear()
+                self.write_cmds.clear()
+                status_dmg, dmg_body = self.post(BASE + 'plan', self._plan_payload('service_start'))
+                self.assertEqual((status_dmg, dmg_body['code']), (400, 'cluster_state_unreadable'), dmg_body)
+                self.assertNotIn('review_token', dmg_body)
+                self.assertIn('Read members', dmg_body['error'])
+                self.assertIn('Read members', dmg_body['fix'])
+                self.no_host_io()
 
     def test_unknown_outcome_after_spawn_is_http_500_with_audit_and_progress(self):
         planned = self.plan()

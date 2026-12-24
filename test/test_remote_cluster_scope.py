@@ -20,10 +20,12 @@
   another member of the same cluster across processes under BEGIN IMMEDIATE and
   in-process via the cluster run lock.
 """
+import contextlib
 import copy
 import datetime
 import json
 import os
+import sqlite3
 import uuid
 import sys
 import threading
@@ -45,7 +47,7 @@ from myflames import (
     ssh_connections,
 )
 from myflames.connector import ConnectorError
-from myflames.workspace_store import WorkspaceStore
+from myflames.workspace_store import WorkspaceStore, _galera_key
 
 from test_remote_cluster_actions import (
     ClusterActionsHarness,
@@ -319,6 +321,95 @@ class R2ServiceStartGaleraMembershipTests(RemoteActionsHarness):
         res_gal = remote_actions.run(self._run_payload(planned_gr, typed='db1-prod'), self.workspace)
         self.assertEqual(res_gal['status'], 'refused')
         self.assertEqual(res_gal['outcome'], 'galera_use_rejoin')
+        self.assertEqual(self.write_cmds, [])
+
+    def test_r2_service_start_distinguishes_absent_vs_damaged_vs_valid_galera_records(self):
+        self._make_stopped_standalone()
+        self.store.save('profile', {
+            'name': 'db2', 'host': 'db2.example', 'port': 3306, 'user': 'ops', 'type': 'production',
+        }, 'p2', password='peer2-password', remember=True)
+        self.store.save_connection_group('gal-topo-damaged', ['p1', 'p2'])
+        self.profile = self.store.get('profile', 'p1')
+        self.host_sql['db1.example'] = {'down': True}
+
+        # 1. Absent record: standalone Service Start succeeds with warning and issues a token.
+        planned_absent = remote_actions.plan(self._plan_payload('service_start'), self.workspace)
+        self.assertTrue(planned_absent['review_token'])
+        self.assertTrue(any('could not be confirmed' in w.lower() for w in planned_absent['warnings']))
+
+        # 2. Valid Galera record: Service Start refuses with galera_use_rejoin.
+        saved = self.store.galera_node_save('p1', {'ssh_connection_id': self.ssh['id'], 'sudo': True})
+        with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx_valid:
+            remote_actions.plan(self._plan_payload('service_start'), self.workspace)
+        self.assertEqual(ctx_valid.exception.code, 'galera_use_rejoin')
+
+        # 3. Damaged target Galera record (corrupt JSON, truncated JSON, wrong types, missing keys):
+        #    Service Start is refused without issuing a token, with zero SQL/SSH I/O, and directs to Read members.
+        key = _galera_key('p1')
+        valid_json = json.dumps(saved)
+        damaged_cases = [
+            ('corrupt_json', '{not-json'),
+            ('truncated_json', valid_json[:len(valid_json) // 2]),
+            ('wrong_type_list', '[1, 2, 3]'),
+            ('wrong_type_int', '42'),
+            ('missing_keys', '{}'),
+            ('wrong_field_type', json.dumps(dict(saved, sudo='yes'))),
+        ]
+        for label, payload in damaged_cases:
+            with self.subTest(case=label):
+                with contextlib.closing(sqlite3.connect(str(self.store.path))) as conn, conn:
+                    conn.execute('UPDATE records SET payload=? WHERE id=?', (payload, key))
+                self.sql_opens.clear()
+                self.ro_cmds.clear()
+                self.write_cmds.clear()
+                with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx_dmg:
+                    remote_actions.plan(self._plan_payload('service_start'), self.workspace)
+                self.assertEqual(ctx_dmg.exception.code, 'cluster_state_unreadable')
+                self.assertIn('cannot be read', str(ctx_dmg.exception).lower())
+                self.assertIn('Read members', str(ctx_dmg.exception))
+                self.assertIn('Read members', ctx_dmg.exception.fix or '')
+                self.assertEqual(self.sql_opens, [])
+                self.assertEqual(self.ro_cmds, [])
+                self.assertEqual(self.write_cmds, [])
+
+        # If a token was planned while absent and the record is damaged before run(), run() also refuses.
+        res_run = remote_actions.run(self._run_payload(planned_absent, typed='db1-prod'), self.workspace)
+        self.assertEqual(res_run['status'], 'refused')
+        self.assertEqual(res_run['outcome'], 'cluster_state_unreadable')
+        self.assertEqual(self.write_cmds, [])
+
+        # Start / Rejoin keeps its own incomplete_inventory refusal on an ineffective/damaged node record.
+        with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx_rejoin:
+            remote_cluster_actions.plan(
+                self._plan_payload('galera_rejoin', connection=self._conn_dict(group_name='gal-topo-damaged')),
+                self.workspace,
+            )
+        self.assertEqual(ctx_rejoin.exception.code, 'incomplete_inventory')
+
+        # 4. Target absent, sibling Galera record damaged: Service Start refuses fail-closed too.
+        self.store.galera_node_delete('p1')
+        self.store.galera_node_save('p2', {'ssh_connection_id': self.ssh['id'], 'sudo': True})
+        with contextlib.closing(sqlite3.connect(str(self.store.path))) as conn, conn:
+            conn.execute('UPDATE records SET payload=? WHERE id=?', ('{corrupt', _galera_key('p2')))
+        with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx_sib:
+            remote_actions.plan(self._plan_payload('service_start'), self.workspace)
+        self.assertEqual(ctx_sib.exception.code, 'cluster_state_unreadable')
+        self.assertIn('db2', str(ctx_sib.exception))
+        self.assertIn('Read members', str(ctx_sib.exception))
+        self.assertEqual(self.write_cmds, [])
+
+        # 5. Damaged topology_identity on the target profile also refuses fail-closed.
+        self.store.galera_node_delete('p2')
+        with contextlib.closing(sqlite3.connect(str(self.store.path))) as conn, conn:
+            row = conn.execute("SELECT payload FROM records WHERE id='p1' AND kind='profile'").fetchone()
+            prof_payload = json.loads(row[0])
+            prof_payload['topology_identity'] = 'not-a-dict'
+            conn.execute("UPDATE records SET payload=? WHERE id='p1' AND kind='profile'",
+                         (json.dumps(prof_payload),))
+        with self.assertRaises(remote_actions.RemoteActionRefusal) as ctx_id:
+            remote_actions.plan(self._plan_payload('service_start'), self.workspace)
+        self.assertEqual(ctx_id.exception.code, 'cluster_state_unreadable')
+        self.assertIn('Read members', str(ctx_id.exception))
         self.assertEqual(self.write_cmds, [])
 
 
@@ -833,7 +924,7 @@ class ShutdownUnknownRecoveryBlocksRemoteActionsTests(unittest.TestCase):
         import tempfile
         from unittest import mock
         from pathlib import Path
-        from myflames.workspace_store import WorkspaceStore
+        from myflames.workspace_store import WorkspaceStore, _galera_key
         self.tmp = tempfile.TemporaryDirectory(prefix='myflames-shutdown-unknown-')
         self.addCleanup(self.tmp.cleanup)
         env = mock.patch.dict(os.environ, HOME=self.tmp.name, USERPROFILE=self.tmp.name,
