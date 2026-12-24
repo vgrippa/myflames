@@ -19,6 +19,9 @@ const mocks = {
   "/api/auth/session": { token: "edit-menu-test" },
   "/api/session/load": { revision: 0, restore: false, skip_restore: false, state: null, saved_at: null },
   "/api/profiles/list": { items: [] },
+  // The Connections area reads saved metadata only (no server or SSH session).
+  "/api/ssh/connections/list": { connections: [], known_hosts_file: "" },
+  "/api/remote/access/list": { links: [] },
   "/api/news/settings": { enabled: false },
   "/api/app/update/status": { schema_version: "app-update-status-1.0", current_version: "3.3.4",
     last_check: null, auto_check: false, staging: null, staged: null, active_operations: [] },

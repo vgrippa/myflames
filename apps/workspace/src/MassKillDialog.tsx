@@ -8,6 +8,7 @@ import {
   prepareBulkKill,
   killBulkSessions,
   recordDeclined,
+  revokeReview,
   type BulkKillReview,
   type BulkKillTarget,
   type Connection,
@@ -19,7 +20,7 @@ import { connectionKey } from "./binding";
 import { ConnectionTypeBand, useWritePolicy } from "./Connections";
 import { Icon } from "./components";
 import { Duration } from "./PerfShared";
-import { ActionButton, ActionStatus, ConfirmSheet, NumberField, Segmented, errorText, useFocusScope, writeFailure } from "./kit";
+import { ActionButton, ActionStatus, ConfirmSheet, DialogCloseButton, NumberField, Segmented, errorText, useFocusScope, writeFailure } from "./kit";
 
 /** The Kill sessions send that is still waiting for its reply, across dialogs:
  * a sheet closed before the reply leaves it running, and a dialog opened
@@ -52,6 +53,33 @@ function waitingNote(count: number, label: string): KillNote {
     message: `Waiting for the reply to ${count} KILL ${count === 1 ? "statement" : "statements"} on ${label}. The outcome shows here when it arrives.`,
     outcome: [],
   };
+}
+
+/** Text the server returned whole, or null when it is a projection: a value
+ * shown as [redacted] or the whole statement omitted by the redaction budget.
+ * A selection that leads to a KILL never matches on projected text. */
+export function readableText(text: string | null | undefined, redacted?: boolean, omitted?: boolean): string | null {
+  if (!text) return null;
+  if (redacted || omitted || text.includes("[redacted]")) return null;
+  return text;
+}
+
+/** The text the query pattern (pt-kill --match-info) tests: the running
+ * statement, else the idle session's last statement; "" when the server has
+ * none; null when that text is a projection, so the pattern cannot test it. */
+export function patternText(s: Session): string | null {
+  if (s.info) return readableText(s.info, s.info_redacted, s.info_omitted);
+  if (s.info_short) return readableText(s.info_short, s.info_redacted, s.info_omitted);
+  if (s.last_statement) return readableText(s.last_statement, s.last_statement_redacted, s.last_statement_omitted);
+  return "";
+}
+
+/** "unread" for a row whose text is a projection: it never matches, and the
+ * dialog counts it as not tested. */
+export function patternVerdict(regex: RegExp, s: Session): "match" | "no-match" | "unread" {
+  const text = patternText(s);
+  if (text === null) return "unread";
+  return regex.test(text) ? "match" : "no-match";
 }
 
 export function MassKillDialog({
@@ -94,11 +122,18 @@ export function MassKillDialog({
   // A send from a dialog closed before its reply: this one waits for it.
   const earlier = useBulkInFlight();
   const waitingForEarlier = !!earlier && phase !== "sending";
-  const prepareRead = useRef<AbortController | null>(null);
+  // The prepare in flight, if any. A stopped or unmounted prepare goes stale,
+  // it is never aborted: aborting the transport could drop a review the
+  // server already issued and strand its token, so a stale prepare still
+  // answers and its review goes back.
+  const prepareAttempt = useRef<{ stale: boolean } | null>(null);
   // The sheet was closed while the KILLs had no reply: the outcome goes to the
   // Processlist note, and this dialog is not closed again by the late reply.
   const left = useRef(false);
-  useEffect(() => () => prepareRead.current?.abort(), []);
+  useEffect(() => () => {
+    const attempt = prepareAttempt.current;
+    if (attempt) attempt.stale = true;
+  }, []);
   // The outcome of an earlier send that arrived while this dialog is open:
   // shown here, and passed on to Processlist when this dialog closes.
   const [earlierNote, setEarlierNote] = useState<KillNote | null>(null);
@@ -125,6 +160,11 @@ export function MassKillDialog({
       if (index >= 0) openDialogs.splice(index, 1);
       const note = earlierOutcome.current;
       earlierOutcome.current = null;
+      // Closed without confirming (a connection switch unmounts the dialog):
+      // the review it still holds goes back. A send in flight keeps its token;
+      // a decline through recordDeclined already gave it back.
+      const held = pendingRef.current;
+      if (held && !sending.current) revokeReview(held.review.review_token);
       if (sending.current && !left.current) {
         // Its outcome goes where a late one goes (a dialog opened since, or
         // Processlist), and Processlist says it is waiting for it.
@@ -155,6 +195,9 @@ export function MassKillDialog({
   const [userOverridden, setUserOverridden] = useState<boolean>(false);
   // The reviewed KILL statements, shown in a confirmation sheet before anything is sent.
   const [pending, setPending] = useState<{ review: BulkKillReview; targets: BulkKillTarget[]; label: string; key: string; connection: Connection } | null>(null);
+  // The review the unmount cleanup can still give back (see below).
+  const pendingRef = useRef<typeof pending>(null);
+  pendingRef.current = pending;
   const [previewScrollTop, setPreviewScrollTop] = useState(0);
   const previewWrap = useRef<HTMLDivElement>(null);
   const previewRaf = useRef<number | null>(null);
@@ -245,10 +288,13 @@ export function MassKillDialog({
     catch { return { regex: null, invalid: true }; }
   }, [matchInfo]);
 
-  // Compute matched sessions based on active pt-kill filters
-  const matchedSessions = useMemo(() => {
-    if (queryPattern.invalid) return [];
-    return clientSessions.filter((s) => {
+  // Compute matched sessions based on active pt-kill filters; with a query
+  // pattern, count the rows that pass every other filter but whose text is a
+  // projection (never tested, never selected).
+  const { matchedSessions, unreadCount } = useMemo(() => {
+    if (queryPattern.invalid) return { matchedSessions: [] as Session[], unreadCount: 0 };
+    let unread = 0;
+    const matched = clientSessions.filter((s) => {
       // User match
       if (selectedUser !== "all" && s.user !== selectedUser) return false;
 
@@ -291,11 +337,17 @@ export function MassKillDialog({
         if (!isWaiting) return false;
       }
 
-      // Query pattern match (pt-kill --match-info)
-      if (queryPattern.regex && !queryPattern.regex.test(s.info || s.info_short || s.last_statement || "")) return false;
+      // Query pattern match (pt-kill --match-info), on text the server
+      // returned whole only.
+      if (queryPattern.regex) {
+        const verdict = patternVerdict(queryPattern.regex, s);
+        if (verdict === "unread") unread += 1;
+        if (verdict !== "match") return false;
+      }
 
       return true;
     });
+    return { matchedSessions: matched, unreadCount: unread };
   }, [
     clientSessions,
     selectedUser,
@@ -363,8 +415,8 @@ export function MassKillDialog({
 
     begin("preparing");
     setError("");
-    const controller = new AbortController();
-    prepareRead.current = controller;
+    const attempt = { stale: false };
+    prepareAttempt.current = attempt;
 
     try {
       const via = killVia(connection);
@@ -381,22 +433,26 @@ export function MassKillDialog({
         },
       }));
 
-      const review = await prepareBulkKill(connection, targets, controller.signal);
-      if (controller.signal.aborted) return;
+      const review = await prepareBulkKill(connection, targets);
+      // Stale (stopped waiting or unmounted) after the server issued the
+      // review: its token goes back instead of staying valid until it expires.
+      if (attempt.stale) { revokeReview(review.review_token); return; }
       setPending({ review, targets, label: via.label, key: via.key, connection: via.connection });
     } catch (e) {
-      if (!controller.signal.aborted) setError(`Could not prepare the review: ${errorText(e)} Nothing was sent.`);
+      if (!attempt.stale) setError(`Could not prepare the review: ${errorText(e)} Nothing was sent.`);
     } finally {
-      if (prepareRead.current === controller) {
-        prepareRead.current = null;
+      if (prepareAttempt.current === attempt) {
+        prepareAttempt.current = null;
         end();
       }
     }
   }
-  /** Stop waiting for the review: nothing was sent, and its answer is dropped. */
+  /** Stop waiting for the review: nothing was sent, and a review that still
+   * arrives goes back to the server (the prepare itself is left to finish). */
   function stopPreparing() {
-    prepareRead.current?.abort();
-    prepareRead.current = null;
+    const attempt = prepareAttempt.current;
+    if (attempt) attempt.stale = true;
+    prepareAttempt.current = null;
     end();
     setError("Stopped waiting for the review. Nothing was sent.");
   }
@@ -410,6 +466,7 @@ export function MassKillDialog({
       p.review.statements,
       connection,
       { mode: p.review.mode, connection_ids: p.targets.map((t) => t.connection_id) },
+      p.review.review_token,
     );
   }
 
@@ -444,6 +501,8 @@ export function MassKillDialog({
       const active = policy ? await policy.check(connection) : connection;
       if (connectionKey(active) !== connectionKey(connection)) {
         setPending(null);
+        // Nothing was sent, so the review's token goes back.
+        revokeReview(p.review.review_token);
         const message = "The connection or its type or read-only setting changed after this review, so nothing was sent. Check it and try again.";
         if (left.current) deliver({ status: "refused", message, outcome: [], on, sent: false });
         else setError(message);
@@ -460,6 +519,8 @@ export function MassKillDialog({
     } catch (e) {
       setPending(null);
       if (!attempted) {
+        // Nothing was sent, so the review's token goes back.
+        revokeReview(p.review.review_token);
         const message = `Could not check the connection's write policy: ${errorText(e)} Nothing was sent.`;
         if (left.current) deliver({ status: "error", message, outcome: [], on, sent: false });
         else setError(message);
@@ -522,16 +583,20 @@ export function MassKillDialog({
               { value: "connection", label: "Kill connection" },
             ]}
           />
-          <button
+          <DialogCloseButton
             ref={closeButton}
-            type="button"
-            className="icon-button"
-            aria-label="Close dialog"
-            disabled={busy || !!pending}
-            onClick={close}
-          >
-            <Icon name="close" size={14} />
-          </button>
+            blockedReason={
+              phase === "preparing"
+                ? "available when preparation finishes"
+                : phase === "sending"
+                  ? "available when the kill finishes"
+                  : "close the review first"
+            }
+            aria-disabled={busy || !!pending || undefined}
+            onClick={() => {
+              if (!busy && !pending) close();
+            }}
+          />
         </div>
       </div>
 
@@ -765,6 +830,13 @@ export function MassKillDialog({
               }}
             />
             {queryPattern.invalid && <span id="mk-query-error" role="alert">Not a valid pattern</span>}
+            {!queryPattern.invalid && queryPattern.regex && unreadCount > 0 && (
+              <p className="hint mass-kill-unread" role="status">
+                {unreadCount === 1
+                  ? "1 session was not tested: its statement text is hidden (a value redacted or the text omitted), so the pattern cannot match it."
+                  : `${unreadCount} sessions were not tested: their statement text is hidden (a value redacted or the text omitted), so the pattern cannot match them.`}
+              </p>
+            )}
           </div>
 
           <div className="mass-kill-field">

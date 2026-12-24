@@ -1,6 +1,7 @@
 """Server checks no other view covers: replication status, account basics,
 the query cache (MariaDB), binary log expiry, a memory scenario, dated
-version support, engine caches and Galera/wsrep.
+version support, engine caches and Galera/wsrep (state and, through
+galera_checks, configuration).
 
 :func:`server_checks` returns the ``checks-1.0`` envelope the Full analysis
 report (report.py) composes with the other views. It only reads: ``SHOW
@@ -88,7 +89,7 @@ Verified against server source (mysql-server 9.7 "M/", mariadb-server 13.0
 """
 import datetime
 
-from . import cluster, privileges
+from . import cluster, galera_checks, privileges, server_info
 from .connector import ConnectorError
 from .ps_instruments import BUILTIN_MEMORY
 from .perf_common import (Reader, Server, _bytes_text as _bytes, _count_text, _duration_text, _number, base_report,
@@ -110,7 +111,7 @@ SESSION_MEMORY = ("sort_buffer_size", "join_buffer_size", "read_buffer_size", "r
 MEMORY_VARIABLES = GLOBAL_MEMORY + SESSION_MEMORY + (
     "max_connections", "tmp_table_size", "max_heap_table_size", "internal_tmp_mem_storage_engine",
     "temptable_max_ram", "temptable_max_mmap", "aria_pagecache_buffer_size", "key_cache_block_size",
-    "aria_block_size", "wsrep_on", "wsrep_provider")
+    "aria_block_size", "wsrep_on", "wsrep_provider", "duckdb_mode", "duckdb_memory_limit")
 VARIABLES += MEMORY_VARIABLES
 CACHE_STATUS = ("Key_blocks_used", "Key_blocks_unused", "Key_read_requests", "Key_reads",
                 "Aria_pagecache_blocks_used", "Aria_pagecache_blocks_unused",
@@ -122,6 +123,12 @@ WSREP_STATUS = ("wsrep_cluster_size", "wsrep_cluster_status", "wsrep_connected",
 WSREP_IDENTITY_STATUS = ("wsrep_gcomm_uuid", "wsrep_incoming_addresses", "wsrep_local_index", "wsrep_cluster_weight")
 WSREP_IDENTITY_SQL = "SHOW GLOBAL STATUS WHERE Variable_name IN (%s)" % ", ".join(
     "'%s'" % n for n in WSREP_IDENTITY_STATUS)
+#: What the Galera configuration checks (galera_checks.config_findings) need
+#: beyond cluster.GALERA_VARIABLES. Read in the same SHOW GLOBAL VARIABLES as
+#: the membership variables, so a Galera node costs no extra round trip; SHOW
+#: omits the names a server does not have.
+GALERA_CONFIG_VARIABLES = ("binlog_format", "innodb_autoinc_lock_mode", "wsrep_applier_threads",
+                           "wsrep_certify_nonpk", "wsrep_mode", "wsrep_slave_threads", "wsrep_sst_method")
 STATUS_VARIABLES = QCACHE_STATUS + CACHE_STATUS + WSREP_STATUS + ("Max_used_connections",)
 STATUS_SQL = "SHOW GLOBAL STATUS WHERE Variable_name IN (%s)" % ", ".join(
     "'%s'" % n for n in STATUS_VARIABLES)
@@ -238,7 +245,7 @@ RULES = {
     "engine_cache": ("watch at %.0f%% cache misses with at least %d read requests; unknown without readable "
                      "inventory and counters; skip efficiency when no engine tables are visible" %
                      (CACHE_MISS_WATCH_PCT, CACHE_MIN_REQUESTS)),
-    "wsrep": ("the Cluster place's Galera rules (cluster.py): problem when disconnected, not ready, non-Primary or "
+    "wsrep": ("Topology's Galera rules (cluster.py): problem when disconnected, not ready, non-Primary or "
               "not replicating (wsrep_on OFF); watch while not Synced, with fewer nodes than wsrep_cluster_address "
               "names (when this node is identified there), when one more failure would lose the majority (a "
               "singleton or two nodes), for any certification failures, maintenance mode, or flow-control paused "
@@ -454,10 +461,12 @@ def _replication(server, raw):
             parts.append("receiver %s, applier %s" % (io or "?", sql or "?"))
         if sql_errno:
             status = "problem"
-            parts.append("applier error %d: %s" % (sql_errno, " ".join((row.get("Last_SQL_Error") or "").split())))
+            parts.append("applier error %d: %s" % (sql_errno, " ".join(
+                (cluster._display_error(row.get("Last_SQL_Error") or "", sql_errno) or "").split())))
         if io_errno:
             status = "problem"
-            parts.append("receiver error %d: %s" % (io_errno, " ".join((row.get("Last_IO_Error") or "").split())))
+            parts.append("receiver error %d: %s" % (io_errno, " ".join(
+                (cluster._display_error(row.get("Last_IO_Error") or "", io_errno) or "").split())))
         if lag is None:
             parts.append("lag unknown (NULL)")
             # NULL with both threads running: the receiver is not connected
@@ -781,6 +790,13 @@ def _memory_budget(server, raw):
     global_names = list(GLOBAL_MEMORY)
     if server.engine == "mariadb":
         global_names += ["query_cache_size", "aria_pagecache_buffer_size"]
+    # MariaDB registers the limit only while the plugin is loaded (ha_duckdb.cc
+    # MYSQL_SYSVAR(memory_limit)). AliSQL registers it even with DuckDB off, so
+    # there duckdb_mode must be ON.
+    duckdb_active = (server.engine == "mariadb" and "duckdb_memory_limit" in variables) or (
+        getattr(server, "flavor", None) == "alisql" and _on(variables.get("duckdb_mode")))
+    if duckdb_active:
+        global_names.append("duckdb_memory_limit")
     binlog_names = ("binlog_cache_size", "binlog_stmt_cache_size")
     log_bin = (variables.get("log_bin") or "").upper()
     # Count both caches only with logging ON. An unknown state leaves a
@@ -795,10 +811,18 @@ def _memory_budget(server, raw):
         value = _nonnegative(variables.get(name))
         if value is None:
             missing.append(name)
-        numbers.append(_evidence(name, value, True))
+        if name == "duckdb_memory_limit" and value == 0:
+            # Zero selects DuckDB's automatic limit, not zero bytes.
+            numbers.append(_number_item(name, "0 (automatic)", 0))
+        else:
+            numbers.append(_evidence(name, value, True))
         return value or 0
 
     global_bytes = sum(read(n) for n in global_names)
+    if duckdb_active and _nonnegative(variables.get("duckdb_memory_limit")) == 0:
+        # Automatic caps depend on memory detected by the server, unavailable
+        # over SQL. Zero is not a zero-byte allocation or measured usage.
+        missing.append("duckdb_memory_limit is 0 (automatic limit is unknown)")
     # MariaDB allocates two redo buffers on its non-mmap path. This is a
     # configured scenario: mmap can bypass them (see caveat), not measured RSS.
     if server.engine == "mariadb":
@@ -850,6 +874,8 @@ def _memory_budget(server, raw):
                 _evidence("Physical memory bytes", ram, True)]
     status = "unknown"
     observation = "Computed configured global capacities plus per-connection scenario times each connection count"
+    if duckdb_active:
+        observation += " and DuckDB limit (configured cap, not measured usage)"
     if missing:
         observation += "; incomplete inputs: " + ", ".join(missing)
     if ram is None:
@@ -890,6 +916,13 @@ def _version_support(server, as_of=None):
               "Listed end dates come from vendor policy/release pages, not server source or tag timestamps. "
               "Month-only dates use the first day after the final maintenance month. "
               "Verify vendor policy before scheduling an upgrade; this table can become stale.")
+    if getattr(server, "flavor", None) == "alisql":
+        label = server_info.server_label({"flavor": "alisql", "server_version": server.version})
+        return _check("version_support", "observability", "Version support", "unknown",
+                      "%s: AliSQL publishes its own releases without upstream MySQL lifecycle dates" % label,
+                      "version_support", caveat=caveat, numbers=numbers, value="unknown",
+                      sources=["version", "version_comment"],
+                      action={"text": "Check AliSQL's release and support policy."})
     if getattr(server, "flavor", None) == "villagesql":
         # VillageSQL has its own release maturity; upstream dates are reference only.
         upstream = ("MySQL %d.%d maintenance ends %s" %
@@ -1039,7 +1072,7 @@ def _wsrep(server, raw):
                          and (raw.get("status_error") or _wsrep_active(variables, status)))):
         return []
     caveat = ("Expected membership comes from wsrep_cluster_address only when this node is identified there (as in "
-              "the Cluster place); a component larger than the list is not compared with it. Failures tolerated "
+              "Topology); a component larger than the list is not compared with it. Failures tolerated "
               "assume equal pc.weight. Flow-control paused is a fraction reported over the provider's reset period, "
               "not this report's sampling window. " + cluster.CERT_FAILURES_CAVEAT + " These counter meanings and "
               "reset periods are provider-dependent. A single node's view does not establish the health of the "
@@ -1085,7 +1118,7 @@ def _wsrep(server, raw):
                    numbers=numbers, sources=list(WSREP_STATUS) + list(WSREP_IDENTITY_STATUS) + [
                        "wsrep_provider", "wsrep_on", "wsrep_cluster_address", "mysql.wsrep_cluster_members"],
                    value=check_status,
-                   action={"text": "Open the Cluster place for the members and the reasons; no recovery is applied."}
+                   action={"text": "Open Topology for the members and the reasons; no recovery is applied."}
                    if check_status in ("watch", "problem") else None)]
 
 
@@ -1099,11 +1132,58 @@ def _wsrep_active(variables, status):
             and (_on(status.get("wsrep_connected")) or (_number(status.get("wsrep_cluster_size")) or 0) > 0))
 
 
+def _galera_config(server, raw):
+    """Galera configuration checks (galera_checks.config_findings) from the
+    variables and wsrep status this analysis already read: no extra round trip
+    and no table inventory, so the two table rules are withheld here (the
+    analysis does not read user tables for this check). A server without a
+    Galera provider gets no check, as in checks.wsrep."""
+    galera = raw.get("galera") or {}
+    variables = dict(server.variables, **(galera.get("variables") or {}))
+    provider = variables.get("wsrep_provider")
+    if provider is not None and str(provider).strip().lower() in ("", "none"):
+        # Galera explicitly disabled (checks.wsrep's scope rule).
+        return []
+    judged = galera_checks.config_findings(server.engine, server.product, server.version, variables,
+                                           status=raw.get("status") or {})
+    findings, notes = judged["findings"], judged["notes"]
+    if not findings and not notes:
+        return []
+    check_status = "info"
+    if any(f["status"] == "watch" for f in findings):
+        check_status = "watch"
+    if any(f["status"] == "problem" for f in findings):
+        check_status = "problem"
+    observation = "; ".join(f["title"] for f in findings) or \
+        "The reported Galera settings raised no finding"
+    explain = " ".join("%s: %s" % (f["title"], f["text"]) for f in findings)
+    if notes:
+        explain += (" " if explain else "") + " ".join(n["text"] for n in notes)
+    lower = dict((str(name).lower(), value) for name, value in variables.items())
+    names = []
+    for item in findings + notes:
+        if item["setting"] not in names:
+            names.append(item["setting"])
+    settings = [{"name": name, "value": lower[name.lower()], "display": lower[name.lower()]}
+                for name in names if name.lower() in lower and lower[name.lower()] is not None]
+    caveat = ("Runtime values are judged as observed, whether or not startup checks permit them (for example, "
+              "pxc_strict_mode or binlog_format changed at runtime in a session with wsrep_on OFF); a restart can "
+              "refuse a value this check judged while running. Global values are the defaults new sessions "
+              "inherit; a session can differ (wsrep_on, wsrep_replicate_myisam). User tables are not scanned "
+              "here, so non-InnoDB tables and InnoDB tables without a primary key are not judged in this report.")
+    return [_check("galera_config", "replication", "Galera configuration", check_status, observation,
+                   explain=explain, caveat=caveat, settings=settings, sources=names,
+                   value="%d finding%s, %d note%s" % (len(findings), "" if len(findings) == 1 else "s",
+                                                      len(notes), "" if len(notes) == 1 else "s"))]
+
+
 def _read_galera_inputs(reader, server):
     """The variables, status and member rows cluster.py's Galera rules read,
-    so checks.wsrep judges as the Cluster place does."""
+    so checks.wsrep judges as the Cluster place does. The one variables read
+    also carries the Galera configuration variables (GALERA_CONFIG_VARIABLES)
+    for checks.galera_config."""
     notes = []
-    variables = show_variables(reader, cluster.GALERA_VARIABLES)
+    variables = show_variables(reader, cluster.GALERA_VARIABLES + GALERA_CONFIG_VARIABLES)
     status = reader.pairs(WSREP_IDENTITY_SQL)
     table = reader.optional(cluster.WSREP_MEMBERS_SQL, "mysql.wsrep_cluster_members", notes)
     merged = dict(server.variables, **variables)
@@ -1116,7 +1196,8 @@ def compute_checks(server, raw, notes=None, as_of=None):
     """The ``checks-1.0`` report from the raw rows. Pure."""
     notes = list(notes or [])
     checks = (_replication(server, raw) + _accounts(server, raw) + _query_cache(server, raw) +
-              [_binlog_expiry(server), _memory_budget(server, raw), _version_support(server, as_of)] + _wsrep(server, raw))
+              [_binlog_expiry(server), _memory_budget(server, raw), _version_support(server, as_of)] +
+              _wsrep(server, raw) + _galera_config(server, raw))
     summary = {"status": "ok", "problem": 0, "watch": 0, "ok": 0, "info": 0, "unknown": 0}
     for check in checks:
         summary[check["status"]] += 1

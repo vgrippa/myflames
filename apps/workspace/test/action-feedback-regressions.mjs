@@ -107,7 +107,16 @@ const refresh = SCENARIOS.find(s => s.name === 'server-refresh-all');
 const replies = [];
 const ctx = { hold: new Set(refresh.paths), mocks: {}, held: refresh.paths.map(path => ({ path,
   request: { respond: async reply => replies.push(reply.status) } })) };
-await refresh.error({ ctx, page: { waitForFunction: async () => true } });
+let refreshViewport = 1440;
+const refreshTotal = refresh.paths.length;
+const refreshLong = `0 of ${refreshTotal} refreshed · ${refreshTotal} failed`;
+const refreshShort = `${refreshTotal} failed`;
+await refresh.error({ ctx, page: {
+  waitForFunction: async () => true,
+  setViewport: async ({ width }) => { refreshViewport = width; },
+  $eval: async selector => selector.endsWith('-long') ? refreshLong
+    : { text: [refreshViewport >= 1280 ? refreshLong : refreshShort], width: 120, scroll: 120, title: 'Health failed' },
+} });
 assert.equal(ctx.hold.size, 0);
 assert.equal(ctx.held.length, 0);
 assert.deepEqual(replies, refresh.paths.map(() => 400));
@@ -131,10 +140,14 @@ for (const file of ['ClusterPlace.tsx', 'ProxySqlPlace.tsx']) {
   const marker = React.createElement('pending-review');
   const rendered = executable(`() => (${status.initializer.expression.getText(tree)})`, {
     React, reads: {}, digestReads: {}, actions: { sheet: marker }, failed: '', shownResult: null,
+    peersHere: null, windowHere: null, planningHost: '', activeHostOutcome: null,
+    restoring: false, onStopRestore: undefined,
     ViewStatus: 'ViewStatus', ActionResult: 'ActionResult',
   })();
   const ViewLayout = executable(named(kit, 'ViewLayout'), {
-    React, useContext: () => null, useEffect() {}, useRef: () => ({ current: null }),
+    React, useContext: () => null, useEffect() {}, useLayoutEffect() {}, useRef: () => ({ current: null }),
+    useId: () => 'id', useState: v => [v, () => {}], useConnectionInUse: () => null,
+    INSPECTOR_DEFAULT: 340,
     useInspector: () => ({ open: true, sheet: false }),
     RefreshAllContext: {}, ViewActivityContext: {}, ViewBackLabelContext: {}, ViewSwitcherContext: { Provider: 'provider' },
     ViewServerContext: {},

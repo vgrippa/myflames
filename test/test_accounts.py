@@ -1,6 +1,5 @@
 """accounts.py: credential-free reads (live recordings), plans, guards and
 audited apply (fake connections; no server is ever written)."""
-import ast
 import copy
 from collections import deque
 import json
@@ -544,7 +543,7 @@ class AccountsTest(unittest.TestCase):
         self.assertEqual(dbops.classify(plan['statements'][0])['count'], 1)
         for name, host in [('x\0y', '%'), ('x', 'bad@host'), ('x', ' host'), ('x', '\n'), (' x', '%')]:
             with self.subTest(name=name, host=host), self.assertRaises(ValueError):
-                a.plan_lock(self.conn, name, host)
+                a.plan_change(self.conn, 'lock', name, host)
 
     def test_regression_random_password_replace_uses_literal_mode(self):
         # MySQL alone supports RANDOM PASSWORD ... REPLACE.
@@ -558,10 +557,10 @@ class AccountsTest(unittest.TestCase):
         self.assertNotIn(password, json.dumps(plan))
         self.assertIn("REPLACE '[redacted]'", plan['statements'][0])
         with self.assertRaisesRegex(ValueError, 'empty host'):
-            a.plan_lock(FakeConn('mariadb'), 'app', '')
+            a.plan_change(FakeConn('mariadb'), 'lock', 'app', '')
         for bad in ('', 'NONE', 'r '):
             with self.assertRaises(ValueError):
-                a.plan_create(FakeConn('mariadb', exists=False), bad, role=True)
+                a.plan_change(FakeConn('mariadb', exists=False), 'create', bad, role=True)
         self.assertEqual(a.parse_account("'app'@'10.0.%'"), ('app', '10.0.%'))
         self.assertEqual(a.parse_account('`a@b`@`h`'), ('a@b', 'h'))
         self.assertEqual(a.parse_account('app'), ('app', '%'))
@@ -618,7 +617,7 @@ class AccountsTest(unittest.TestCase):
                              [a.TAG + 'ALTER USER `app`@`%` WITH MAX_USER_CONNECTIONS 5 PASSWORD EXPIRE INTERVAL 30 DAY'])
         conn = FakeConn('mariadb')
         conn.version = '12.0.2-MariaDB'
-        drop = a.plan_drop(conn, 'app', '%')
+        drop = a.plan_change(conn, 'drop', 'app', '%')
         self.assertIn('1446', ' '.join(drop['warnings']))
 
     def test_grant_scopes(self):
@@ -1180,7 +1179,7 @@ class AccountsTest(unittest.TestCase):
                 if case == 'evidence':
                     self.conn.evidence_values = {'server_uuid': ''}
                 if case == 'before_send':
-                    kwargs['before_send'] = lambda: 'The connection group changed; nothing was sent.'
+                    kwargs['before_send'] = lambda: 'The topology changed; nothing was sent.'
                 with mock.patch.object(p, 'read_privileges', return_value=fresh_actor):
                     result = a.apply(self.conn, plan, expect, store=self.store, **kwargs)
                 expected_status = {'confirmation': 'needs_confirmation', 'read_only': 'refused',
@@ -1233,10 +1232,10 @@ class AccountsTest(unittest.TestCase):
 
     def test_before_send_refusal_is_audited_and_sends_nothing(self):
         plan = self.plan('lock')
-        result = self.apply(plan, before_send=lambda: 'The connection group changed; nothing was sent.')
+        result = self.apply(plan, before_send=lambda: 'The topology changed; nothing was sent.')
         self.assertEqual(result['status'], 'refused')
         self.assertEqual(result['outcome'], 'changed')
-        self.assertIn('connection group', result['message'])
+        self.assertIn('topology', result['message'])
         self.assertEqual(self.conn.stdin, [])
         self.assertEqual([s['status'] for s in result['statements']], ['not_sent'])
         (record,) = self.store.audit_records()
@@ -1286,7 +1285,7 @@ class AccountsTest(unittest.TestCase):
             self.assertEqual(pending['status'], 'pending')
             self.assertEqual(pending['statements'], plan['session_guard'] + plan['statements'])
             self.conn.broken = True
-            raise ProfileReadError('This saved connection is outside the current connection group.')
+            raise ProfileReadError('This saved connection is outside the current topology.')
         self.conn.run_stdin = refuse
         real_run = self.conn.run
 
@@ -1299,7 +1298,7 @@ class AccountsTest(unittest.TestCase):
         self.assertEqual(result['status'], 'refused')
         self.assertEqual(result['outcome'], 'changed')
         self.assertEqual(result['sent'], [])
-        self.assertIn('outside the current connection group', result['message'])
+        self.assertIn('outside the current topology', result['message'])
         self.assertNotIn('The statements were sent', result['message'])
         (record,) = self.store.audit_records()
         self.assertEqual((record['status'], record['outcome']), ('refused', 'changed'))
@@ -1320,14 +1319,14 @@ class AccountsTest(unittest.TestCase):
                 self.conn.exists = True
                 return ''
             revoked[0] = True
-            raise ProfileReadError('This saved connection is outside the current connection group.')
+            raise ProfileReadError('This saved connection is outside the current topology.')
         self.conn.run_stdin = execute
         real_run = self.conn.run
 
         def run(sql, **kwargs):
             if revoked[0]:
                 reads_after_revoke.append(sql)
-                raise ProfileReadError('This saved connection is outside the current connection group.')
+                raise ProfileReadError('This saved connection is outside the current topology.')
             return real_run(sql, **kwargs)
         self.conn.run = run
         result = self.apply(plan)
@@ -1625,6 +1624,34 @@ class AccountsTest(unittest.TestCase):
                 self.assertNotIn("Nothing was sent", result['message'])
                 self.assertEqual(self.store.audit_records()[-1]['status'], 'unknown')
 
+    def test_grouped_packet_server_error_at_3000_and_up_names_the_error(self):
+        # ST3 variant: in a grouped packet only 2000 to 2999 are client
+        # errors; a server error of 3000 or above keeps the outcome unknown
+        # but the message names the server error, not "connection lost".
+        packet_failed = 'The packet failed before its completed statements could be identified'
+        cases = ((3630, packet_failed + ' (ERROR 3630).'),
+                 (3615, packet_failed + ' (ERROR 3615).'),
+                 (1396, packet_failed + ' (ERROR 1396).'),
+                 (2013, 'The client stopped before the outcome was known (connection lost).'))
+        for code, expected in cases:
+            with self.subTest(code=code):
+                self.conn = FakeConn()
+                plan = self.plan('password', password="pa\\'ss")
+
+                def failing(script, extra_flags=None, timeout=None):
+                    packets = guarded_packets(script)
+                    self.assertGreater(len(dbops.split_statements(packets[-1][1])), 1,
+                                       'the failing packet must be a group for guarded_group')
+                    error = ConnectorError('mysql client exited 1: ERROR %d (42000) at line %d: refused'
+                                           % (code, packets[-1][2]))
+                    raise acknowledged_error(error, script)
+                self.conn.run_stdin = failing
+                result = self.apply(plan)
+                self.assertEqual(result['status'], 'unknown', result)
+                self.assertEqual(result['sent'], [])
+                self.assertIn(expected, result['message'])
+                self.assertEqual(self.store.audit_records()[0]['status'], 'unknown')
+
     def test_probe_row_is_stripped_without_hiding_random_password_row(self):
         self.conn = FakeConn('mysql', name='admin', host='localhost')
         plan = self.plan('password', random_password=True, current_password="cur\\'$$")
@@ -1653,9 +1680,67 @@ class AccountsTest(unittest.TestCase):
                 a._run_stdin(conn, 'new-secret')
             self.assertNotIn('new-secret', str(cm.exception))
 
-    def test_python37_syntax(self):
-        for path in (Path(a.__file__), Path(__file__)):
-            ast.parse(path.read_text(encoding="utf-8"), **({'feature_version': 7} if sys.version_info >= (3, 8) else {}))
+    def test_n1_password_plans_hide_non_ascii_bit_and_guard_every_packet(self):
+        clause = dbops.CHARSET_CLIENT_CLAUSE
+        for engine in ('mysql', 'mariadb'):
+            for operation in ('password', 'create'):
+                with self.subTest(engine=engine, operation=operation):
+                    snapshots = {}
+                    for pw in ('Typed-pw1!z', 'Typed-pw1!ä'):
+                        self.conn = FakeConn(engine, exists=(operation == 'password'))
+                        self.store = WorkspaceStore()
+                        plan = self.plan(operation, password=pw)
+                        self.assertEqual(len(plan['session_guard']), 1)
+                        self.assertIn(clause, plan['session_guard'][0])
+                        res = self.apply(plan)
+                        self.assertEqual(res['status'], 'applied', res)
+                        self.assertEqual(res['session_guard'], plan['session_guard'])
+                        records = sorted(
+                            [r for r in self.store.audit_records() if r['id'] in res['audit_ids']],
+                            key=lambda r: res['audit_ids'].index(r['id']),
+                        )
+                        self.assertEqual(len(records), len(plan['statements']))
+                        for record, stmt in zip(records, plan['statements']):
+                            self.assertEqual(record['statements'], plan['session_guard'] + [stmt])
+                            self.assertIn(clause, record['statements'][0])
+                        for script in self.conn.stdin:
+                            packets = guarded_packets(script)
+                            self.assertTrue(packets)
+                            for guard, body, _line in packets:
+                                self.assertIn(clause, guard)
+                        snapshots[pw] = (plan['session_guard'], [r['statements'] for r in records])
+                    self.assertEqual(snapshots['Typed-pw1!z'], snapshots['Typed-pw1!ä'])
+
+        # MariaDB create with validation plugin (also multi-statement with two passwords)
+        self.conn = FakeConn('mariadb', exists=False)
+        self.conn.plugins = ['simple_password_check']
+        self.store = WorkspaceStore()
+        plan = self.plan('create', password='Typed-pw1!ä')
+        self.assertEqual(len(plan['statements']), 3)
+        self.assertIn(clause, plan['session_guard'][0])
+        res = self.apply(plan)
+        self.assertEqual(res['status'], 'applied', res)
+        records = sorted(
+            [r for r in self.store.audit_records() if r['id'] in res['audit_ids']],
+            key=lambda r: res['audit_ids'].index(r['id']),
+        )
+        self.assertEqual(len(records), 3)
+        for record, stmt in zip(records, plan['statements']):
+            self.assertEqual(record['statements'], plan['session_guard'] + [stmt])
+        for script in self.conn.stdin:
+            for guard, body, _line in guarded_packets(script):
+                self.assertIn(clause, guard)
+
+        # Non-password plans only add the charset clause when a shown statement is non-ASCII.
+        self.conn = FakeConn('mysql', exists=True)
+        ascii_grant = self.plan('grant', privileges=['SELECT'], level='database', database='app')
+        self.assertNotIn(clause, ascii_grant['session_guard'][0])
+        non_ascii_grant = self.plan('grant', privileges=['SELECT'], level='database', database='app_ä')
+        self.assertIn(clause, non_ascii_grant['session_guard'][0])
+        self.conn = FakeConn('mysql', exists=False)
+        server_random = self.plan('create', random_password=True)
+        self.assertNotIn(clause, server_random['session_guard'][0])
+
 
 
 

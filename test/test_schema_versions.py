@@ -531,7 +531,7 @@ class TestSourceTargetContract(unittest.TestCase):
         self.assertEqual(report['sync']['database'], target['database'])
         self.assertEqual(report['sync']['statements'][0]['sql'], 'USE `sv_m`')
         self.assertEqual(report['sync']['script'].splitlines()[:3],
-                         ['-- myflames schema sync', '-- Changes the target: deployed',
+                         ['-- Schema sync by myflames', '-- Changes the target: deployed',
                           '-- To match the source: desired'])
         text = schema_versions.format_text(report)
         self.assertLess(text.index('Source: desired'), text.index('Target: deployed'))
@@ -922,7 +922,6 @@ class TestSshTarget(IsolatedStoreTest):
         self.assertEqual(schema_versions.source_key(self.through(ssh_host='bastion')), '127.0.0.1:33584 via bastion/sv_m')
         self.assertIn('sv_m on 127.0.0.1:33584 via deploy@bastion:2222',
                       schema_versions.describe_side(through, {'kind': 'live'})['label'])
-        self.assertIn('at 127.0.0.1:33584 via deploy@bastion:2222,', schema_versions.format_snapshot_text(through))
 
     def test_two_ssh_hosts_keep_two_histories_and_latest_matches_the_route(self):
         store = self.workspace.store
@@ -970,6 +969,19 @@ class TestApi(IsolatedStoreTest):
                          {'connection': {'host': '127.0.0.1', 'port': 33584,
                                          'user': 'root'},
                           'database': 'sv_m', 'name': name, 'note': 'n'})
+
+    def test_connection_failure_redacts_the_password(self):
+        from myflames.connector import ConnectorError
+        password = 'schema-versions-secret'
+        with mock.patch('myflames.schema_versions_api.MySQLConnection',
+                        side_effect=ConnectorError('ERROR 1045: Access denied, password %s' % password)):
+            with self.assertRaises(ConnectorError) as caught:
+                self.call('/api/schema-versions/save',
+                          {'connection': {'host': '127.0.0.1', 'port': 33584, 'user': 'root',
+                                          'password': password},
+                           'database': 'sv_m', 'name': '', 'note': ''})
+        self.assertNotIn(password, str(caught.exception))
+        self.assertIn('[redacted]', str(caught.exception))
 
     def test_paths_are_registered_in_the_ui_allowlist(self):
         # ui.py imports PATHS as _SCHEMA_VERSION_PATHS and adds that name to

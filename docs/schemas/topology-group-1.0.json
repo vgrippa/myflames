@@ -169,7 +169,7 @@
             },
             "additionalProperties": false
           },
-          "description": "Incomplete inventories are excluded entirely. Individual unreadable accounts are named in the affected member reason and omitted from all group rows so they cannot be mistaken for absent accounts."
+          "description": "Incomplete inventories are excluded entirely. Individual unreadable accounts are named in the affected member reason and omitted from all topology rows so they cannot be mistaken for absent accounts."
         }
       },
       "additionalProperties": false
@@ -271,7 +271,7 @@
   },
   "additionalProperties": false,
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "title": "Topology connection group read, version 1.0",
+  "title": "Topology read, version 1.0",
   "definitions": {
     "safety": {
       "type": "object",
@@ -951,7 +951,7 @@
           }
         },
         "reason": {
-          "const": "Not in this group"
+          "const": "Not in this topology"
         }
       },
       "additionalProperties": false

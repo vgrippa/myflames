@@ -12,8 +12,7 @@ import json
 import unittest
 from unittest import mock
 
-from _perf_replay import (MARIADB_PS, MYSQL, PASSWORD, FakeFactory, ReplayConn, assert_read_only, batch, index_partition_keys, replay,
-                          run_cli, run_main)
+from _perf_replay import (MARIADB_PS, MYSQL, PASSWORD, FakeFactory, ReplayConn, assert_read_only, batch, index_partition_keys, replay)
 from myflames import indexes, ui, perf_common
 from myflames.advisor import advise, find_redundant_indexes
 from myflames.collectors import parse_show_create_table
@@ -388,7 +387,7 @@ class TestRules(IndexCase):
                 report = indexes.compute_indexes(server(engine), raw(rows, usage=usage), 'shop')
                 text = indexes.format_text(report)
                 self.assertEqual(text.count('Statements: '), 1)
-                self.assertIn('Statements: myflames top --order no_index --table shop.u', text)
+                self.assertIn("Statements: the Top statements view, order 'Reads without an index', table shop.u", text)
                 self.assertGreater(text.index('Statements: '), text.index('TABLES READ WITHOUT AN INDEX'))
                 report['full_scans'] = []
                 self.assertNotIn('Statements: ', indexes.format_text(report))
@@ -532,29 +531,26 @@ class TestPartitioning(IndexCase):
                 self.assertEqual([n['reason'] for n in report['no_data']], ['partitioned'])
                 self.assertEqual(sum('CREATE_OPTIONS' in sql for sql, _ in conn.calls), 1)
 
-    def test_cli_text_and_json_explain_why_partitioned_actions_are_unavailable(self):
+    def test_text_and_json_explain_why_partitioned_actions_are_unavailable(self):
         for engine in ('mysql', 'mariadb'):
             for option, reason in (('partitioned', 'partitioned'), (None, 'partitioning_unknown')):
-                for as_json in (False, True):
-                    with self.subTest(engine=engine, option=option, as_json=as_json):
-                        definitions = [stat('t', name, 1, 'a', engine=engine) for name in ('k', 'k_dup')]
-                        usage = [['shop', 't', 'k', '0', '0', '0'], ['shop', 't', None, '2', '2', '1000']]
-                        conn, _ = self.scripted(engine, definitions, usage, {('shop', 't'): option})
-                        argv = ['--schema', 'shop', '--all-schemas', '-q'] + (['--json'] if as_json else [])
-                        code, text, err, _ = run_cli('indexes', argv, conn)
-                        self.assertEqual((code, err), (0, ''))
-                        if as_json:
-                            report = json.loads(text)
-                            self.assertEqual(report['unused'], [])
-                            self.assertEqual(report['no_data'][0]['reason'], reason)
-                            reason_text = report['no_data'][0]['reason_text']
-                            self.assertEqual(report['redundant'][0]['action_blocked_reason'], reason_text)
-                            self.assertEqual(report['redundant'][0]['test_sql'], '')
-                            self.assertEqual(report['redundant'][0]['drop_sql'], '')
-                        else:
-                            self.assertIn('NO DATA', text)
-                            self.assertIn('partitioned, and Performance Schema' if option else 'partitioning could not be read', text)
-                            self.assertNotIn('ALTER TABLE `shop`.`t`', text)
+                with self.subTest(engine=engine, option=option):
+                    definitions = [stat('t', name, 1, 'a', engine=engine) for name in ('k', 'k_dup')]
+                    usage = [['shop', 't', 'k', '0', '0', '0'], ['shop', 't', None, '2', '2', '1000']]
+                    conn, schemas = self.scripted(engine, definitions, usage, {('shop', 't'): option})
+                    report = indexes.index_report(conn, schemas=schemas, require_choice_above=None)
+                    json.dumps(report, allow_nan=False)
+                    self.assertEqual(report['unused'], [])
+                    self.assertEqual(report['no_data'][0]['reason'], reason)
+                    reason_text = report['no_data'][0]['reason_text']
+                    self.assertEqual(report['redundant'][0]['action_blocked_reason'], reason_text)
+                    self.assertEqual(report['redundant'][0]['test_sql'], '')
+                    self.assertEqual(report['redundant'][0]['drop_sql'], '')
+                    text = indexes.format_text(report)
+                    self.assertIn('NO DATA', text)
+                    self.assertIn('partitioned, and Performance Schema' if option else 'partitioning could not be read',
+                                  text)
+                    self.assertNotIn('ALTER TABLE `shop`.`t`', text)
 
     def test_userstat_source_cannot_offer_partitioned_indexes_both_engines(self):
         for engine in ('mysql', 'mariadb'):
@@ -696,75 +692,6 @@ class TestSQL(IndexCase):
                             for n in report['notes']))
 
 
-class TestIndexesCLI(IndexCase):
-    def call(self, name, *argv, conn=None):
-        if conn is None:
-            conn, _ = replay('indexes', name)
-        return run_cli('indexes', argv, conn) + (conn,)
-
-    def test_json_with_schema(self):
-        code, out, err, factory, conn = self.call('mysql-9.7', '--schema', 'mfshop', '--json', '-u', 'app',
-                                                  '-p' + PASSWORD)
-        self.assertEqual((code, err), (0, ''))
-        data = json.loads(out)
-        self.assertEqual(data['scope']['schema'], 'mfshop')
-        self.assertEqual(factory.options['query_timeout'], 60)
-        assert_read_only(self, conn, TAG)
-
-    def test_server_wide_warns_unless_quiet(self):
-        conn, data = replay('indexes', 'mysql-8.4')
-        # Replay the schema-scoped answers for the server-wide statements.
-        conn.answers = {sql.replace("= CONVERT(X'%s' USING utf8mb4)" % 'mfshop'.encode().hex(),
-                                    "NOT IN ('mysql', 'performance_schema', 'information_schema', 'sys')"): v
-                        for sql, v in conn.answers.items()}
-        code, out, err, _, _ = self.call('', conn=conn)
-        self.assertEqual(code, 0)
-        self.assertIn('note: no --schema, so every schema except the system ones is read', err)
-        self.assertIn('every schema', out.split('\n')[0])
-        conn.seen = {}
-        code, out, err, _, _ = self.call('', '-q', conn=conn)
-        self.assertEqual((code, err), (0, ''))
-
-    def test_repeated_schema_and_all_schemas(self):
-        conn, data = replay('indexes', 'mysql-8.4')
-        code, out, err, _, _ = self.call('', '--schema', 'mfshop', '--schema', 'mfshop', '-q', conn=conn)
-        self.assertEqual((code, err), (0, ''), 'a repeated name is read once (the replay matches)')
-        self.assertIn('schema mfshop', out.split('\n')[0])
-        conn = TestIndexesAPI.scripted(None, 0)
-        code, out, err, _, _ = self.call('', '--schema', 'a', '--schema', 'b', '--json', conn=conn)
-        self.assertEqual(json.loads(out)['scope']['schemas'], ['a', 'b'])
-        conn = TestIndexesAPI.scripted(None, 99999)
-        code, out, err, _, _ = self.call('', '--all-schemas', conn=conn)
-        self.assertEqual(code, 0)
-        self.assertNotIn('no --schema', err, '--all-schemas is an explicit choice: no note, no table-count guard')
-        self.assertFalse(any('COUNT(*)' in sql for sql, _ in conn.calls))
-        # --all-schemas with --schema lifts the limit for that scope only (the API's all_schemas): the
-        # gate's own message asks for it, and argparse used to refuse the pair (found live, 3,000 tables).
-        conn = TestIndexesAPI.scripted(None, 99999)
-        code, out, err, _, _ = self.call('', '--schema', 'a', '--all-schemas', '--json', conn=conn)
-        self.assertEqual(code, 0, err)
-        self.assertEqual(json.loads(out)['scope']['schemas'], ['a'])
-        self.assertFalse(any('COUNT(*)' in sql for sql, _ in conn.calls))
-
-    def test_bad_arguments_and_failures_exit_2(self):
-        for argv in (['--limit', '0'], ['--limit', 'x']):
-            conn = ReplayConn([])
-            code, out, _, factory, _ = self.call('', *argv, conn=conn)
-            self.assertEqual((code, out, factory.options), (2, '', None))
-        conn = ReplayConn([], error=ConnectorError('mysql client exited 1: ERROR 1045: denied ' + PASSWORD))
-        code, out, err, _, _ = self.call('', '--schema', 'x', '-p' + PASSWORD, conn=conn)
-        self.assertEqual((code, out), (2, ''))
-        self.assertNotIn(PASSWORD, err)
-        self.assertIn('Could not read index health', err)
-
-    def test_root_help(self):
-        code, out, _ = run_main(['myflames', '--help'])
-        self.assertIn('  indexes   Unused and redundant indexes, tables read mostly by full scans (--schema)', out)
-        code, out, _ = run_main(['myflames', 'indexes', '--help'])
-        self.assertEqual(code, 0)
-        for flag in ('--schema NAME', '--all-schemas', '--limit N', '--json', '--profile'):
-            self.assertIn(flag, out)
-
 
 class TestIndexesAPI(IndexCase):
     connection = {'host': '127.0.0.1', 'port': 3306, 'user': 'app', 'password': PASSWORD}
@@ -834,7 +761,6 @@ class TestIndexesAPI(IndexCase):
         self.assertIn('/api/live/indexes', ui._CONNECTION_PATHS)
 
 
-
 class TestScaleGate(unittest.TestCase):
     def test_all_schema_gate_explains_mariadb_table_cache_cost(self):
         for engine in ('mysql', 'mariadb'):
@@ -860,17 +786,6 @@ class TestScaleGate(unittest.TestCase):
                 conn.calls = []
                 indexes.index_report(conn, schema='big', require_choice_above=None)
                 self.assertFalse(any('COUNT(*)' in sql for sql, _ in conn.calls))
-
-    def test_cli_gate_and_all_schemas_override(self):
-        conn = TestIndexesAPI().scripted(5000)
-        code, out, err, _ = run_cli('indexes', ['--schema', 'big', '-p' + PASSWORD], conn)
-        self.assertEqual(code, 2)
-        self.assertIn('5,000 tables', err)
-        self.assertFalse(any('STATISTICS' in sql for sql, _ in conn.calls))
-        conn = TestIndexesAPI().scripted(5000)
-        code, out, err, _ = run_cli('indexes', ['--all-schemas', '--json', '-p' + PASSWORD], conn)
-        self.assertEqual(code, 0, err)
-        self.assertFalse(any('COUNT(*)' in sql for sql, _ in conn.calls))
 
 
 if __name__ == '__main__':

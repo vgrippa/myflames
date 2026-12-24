@@ -99,21 +99,30 @@ def evidence_output(output, marker, values, xml=False):
         if key in dbops._EVIDENCE_STATUS]) + result([[('marker', marker)]]) + output
 
 
-def evidence_call(answer, marker, values, xml=False):
+def evidence_call(answer, marker, values, xml=False, *, preserve_login_errors=False):
     """Retain the prefix when the recorded READ raises a server error.
 
     Transport failures never gain synthetic success evidence. The test's
     fake explicitly supplies the identity, separately from recorded state.
+    Galera fixtures opt into preserving login failures; legacy recordings
+    keep treating unlocated server errors as statement failures by default.
     """
     try:
         output = answer()
     except ConnectorError as exc:
+        from myflames.reviewed_writes import failed_read_login
         code = dbops.error_code(str(exc))
         if not _RETAIN_PARTIAL_STDOUT.get() or code is None or 2000 <= code <= 2999:
+            raise
+        # Opted-in fixtures preserve real-shaped login failures without a
+        # statement location or a synthetic successful identity prefix.
+        if preserve_login_errors and isinstance(exc, PartialReadError) and failed_read_login(exc):
             raise
         message = re.sub(r'\bat line \d+:', 'at line 2:', str(exc))
         if not re.search(r'\bat line 2:', message):
             message = re.sub(r'(ERROR\s+\d+(?:\s+\([^)]*\))?):', r'\1 at line 2:', message)
+        if preserve_login_errors and failed_read_login(PartialReadError(message, '')):
+            raise
         raise PartialReadError(message, evidence_output('', marker, values, xml)) from None
     return evidence_output(output, marker, values, xml)
 

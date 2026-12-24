@@ -12,6 +12,7 @@ import {
   number,
   time,
   type Capture,
+  type CaptureOrigin,
   type Connection,
   type Plan,
   type TopCoverage,
@@ -21,6 +22,7 @@ import {
   type TopTable,
   type TopTextLimitPart,
 } from "./api";
+import { ALISQL_DUCKDB_PLAN_ERROR, ShowDuckdbPlan } from "./DuckdbPlan";
 import { normalizeSource } from "./session";
 import { StatementInspector } from "./StatementInspector";
 import { STATEMENT_FLAGS as FLAGS, type SqlOpenOptions } from "./statementThread";
@@ -47,7 +49,7 @@ import {
   type InspectorContent,
   type Selection,
 } from "./kit";
-import { digestName, digestQuery } from "./placeholders";
+import { digestName, digestQuery, isRedactedSql } from "./placeholders";
 import { useOpenRead } from "./viewOnScreen";
 import { isPrivilegeDenial, privilegeButtonProps, usePrivilege, usePrivileges } from "./privileges";
 import "./digest.css";
@@ -72,6 +74,7 @@ type BatchItem = {
   findings?: string[];
   total?: number;
   error?: string;
+  origin?: CaptureOrigin;
 };
 type Batch = {
   state: "running" | "done" | "cancelled";
@@ -84,6 +87,8 @@ type Batch = {
   items: BatchItem[];
   notSelect: number[];
   needValues: number[];
+  /** Ranks whose SQL holds [redacted]: never run. */
+  hidden?: number[];
 };
 export const BATCH_MAX = 20;
 /** Plan-shape findings worth a chip in the Explain top N summary. */
@@ -232,7 +237,7 @@ export function useTopStatements({
   order: string;
   /** Adds a plan; *cancelled* is asked again once its analysis returns, so a
    * cancelled batch adds nothing (the result is then undefined). */
-  onAddPlan: (capture: Capture, name: string, cancelled?: () => boolean) => Promise<Plan | undefined>;
+  onAddPlan: (capture: Capture, name: string, cancelled?: () => boolean, origin?: CaptureOrigin) => Promise<Plan | undefined>;
   onBatchChange?: (running: boolean) => void;
 }) {
   /** The report and the connection it was read from (binding.ts). */
@@ -376,10 +381,12 @@ export function useTopStatements({
     const picked: { row: TopStatement; rank: number; sql: string }[] = [];
     const notSelect: number[] = [];
     const needValues: number[] = [];
+    const hidden: number[] = [];
     top.report.statements.forEach((row, i) => {
       if (picked.length >= batchSize) return;
       const q = digestQuery(row);
       if (row.capture_problem || row.analysis_warning || q.reason === "missing") notSelect.push(i + 1);
+      else if (isRedactedSql(q.sql)) hidden.push(i + 1);
       else if (q.names.length) needValues.push(i + 1);
       else picked.push({ row, rank: i + 1, sql: q.sql });
     });
@@ -396,6 +403,7 @@ export function useTopStatements({
       items,
       notSelect,
       needValues,
+      hidden,
     });
     let cancelled = false;
     for (const [index, p] of picked.entries()) {
@@ -409,7 +417,8 @@ export function useTopStatements({
         const capture = await explainOne(p.row, p.sql, target, ctl);
         // Cancelled while the plan was on its way: it is not imported.
         if (ctl.cancelled) throw new Cancelled();
-        const plan = await latest.current.onAddPlan(capture, name, () => ctl.cancelled);
+        const plan = await latest.current.onAddPlan(capture, name, () => ctl.cancelled,
+          { key: target.key, schema: target.connection.database || p.row.schema || "" });
         // Cancelled while the plan was being analyzed: the importer added
         // nothing, and the batch ends as cancelled.
         if (ctl.cancelled) throw new Cancelled();
@@ -429,7 +438,8 @@ export function useTopStatements({
           cancelled = true;
           break;
         }
-        items.push({ rank: p.rank, name, sql: p.sql, error: (e as Error).message });
+        items.push({ rank: p.rank, name, sql: p.sql, error: (e as Error).message,
+          origin: { key: target.key, schema: target.connection.database || p.row.schema || "" } });
       }
       setBatch((b) => b && { ...b, done: index + 1, items: [...items] });
     }
@@ -476,10 +486,14 @@ export function useTopStatements({
 
 function BatchSummary({
   batch,
+  connection,
+  onOpenSql,
   onOpenPlan,
   onDismiss,
 }: {
   batch: Batch;
+  connection: Connection;
+  onOpenSql?: (sql: string, options?: SqlOpenOptions) => void;
   onOpenPlan?: (id: string) => void;
   onDismiss?: () => void;
 }) {
@@ -540,7 +554,12 @@ function BatchSummary({
                   <td className="num">{item.error ? "—" : item.rows == null ? "—" : number(item.rows)}</td>
                   <td>
                     {item.error ? (
-                      <span className="batch-error">Failed: {item.error}</span>
+                      <span className="batch-error">Failed: {item.error}
+                        {item.error === ALISQL_DUCKDB_PLAN_ERROR && onOpenSql && <ShowDuckdbPlan
+                          target={item.origin && item.origin.key === connectionKey(connection)
+                            ? { connection: { ...connection, database: item.origin.schema }, schema: item.origin.schema, query: item.sql } : null}
+                          onOpenSql={onOpenSql} />}
+                      </span>
                     ) : item.findings && item.findings.length ? (
                       <ul className="pill-list" aria-label="Key findings">
                         {item.findings.map((f) => (
@@ -572,7 +591,7 @@ function BatchSummary({
           </table>
         </div>
       )}
-      {(batch.notSelect.length > 0 || batch.needValues.length > 0) && (
+      {(batch.notSelect.length > 0 || batch.needValues.length > 0 || (batch.hidden?.length ?? 0) > 0) && (
         <ul className="batch-skipped">
           {batch.needValues.length > 0 && (
             <li className="hint">
@@ -582,6 +601,12 @@ function BatchSummary({
             </li>
           )}
           {batch.notSelect.length > 0 && <li className="hint">Skipped {rankList(batch.notSelect)}: not a read-only SELECT, or its converted SELECT needs individual review.</li>}
+          {!!batch.hidden?.length && (
+            <li className="hint">
+              Skipped {rankList(batch.hidden)}: {batch.hidden.length === 1 ? "its text holds" : "their text holds"} [redacted], so{" "}
+              {batch.hidden.length === 1 ? "it never runs" : "they never run"} as is.
+            </li>
+          )}
         </ul>
       )}
     </section>
@@ -639,7 +664,11 @@ export function TopActions({
   const privilegeId = useId();
   const text = row.sample_text || row.digest_text || "";
   const q = digestQuery(row);
-  const problem = row.capture_problem || (q.reason === "missing" ? "No statement text was recorded." : "");
+  // SQL that holds [redacted] (a hidden value or an omitted statement) only
+  // loads in the editor: Explain opens it with the notice and runs nothing.
+  const hiddenSql = isRedactedSql(q.sql);
+  const problem = row.capture_problem || (q.reason === "missing" ? "No statement text was recorded."
+    : hiddenSql ? "Its text holds [redacted], so it never runs as is." : "");
   // Explain runs EXPLAIN in the editor tab and never runs the statement, so
   // only missing text turns it off; capture limits apply to Run analysis.
   const explainProblem = q.reason === "missing" ? problem : "";
@@ -723,7 +752,9 @@ export function TopActions({
           aria-label={`Explain ${label}`}
           aria-describedby={explainProblem ? reasonId : undefined}
           title={
-            needsValues
+            hiddenSql
+              ? "Open in a new tab. Its text holds [redacted], so nothing runs."
+              : needsValues
               ? "Open in a new tab with parameters to fill in. Nothing runs until you do."
               : "Open in a new tab and show the server's EXPLAIN (the statement does not run)"
           }
@@ -1217,7 +1248,7 @@ export function TopStatementsView({
             {shownTable && ` · naming ${tableName(shownTable)} (${top.match?.label || "text match, not proof"})`}
             {scope && ` · run with schema ${scope}`}
           </SummaryLine>
-          {batch && <BatchSummary batch={batch} onOpenPlan={onOpenPlan} onDismiss={batchRunning ? undefined : state.dismissBatch} />}
+          {batch && <BatchSummary batch={batch} connection={connection} onOpenSql={onOpenSql} onOpenPlan={onOpenPlan} onDismiss={batchRunning ? undefined : state.dismissBatch} />}
           {top.statements.length === 0 ? (
             <div className="table-empty">
               {shownTable

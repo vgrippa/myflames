@@ -5,8 +5,8 @@ Remote removal counts its complete lstat-based tree before the first deletion,
 and never descends through links. No database passwords or SQL policy apply.
 """
 import atexit
-import collections
 import contextlib
+import hashlib
 import os
 import posixpath
 import re
@@ -16,78 +16,216 @@ import sys
 import threading
 import time
 
-from . import dbops, request_secrets, sftp, sftp_jobs, ssh_connections, ssh_tunnel
+from . import request_secrets, secret_store, sftp, sftp_jobs, ssh_connections, ssh_tunnel
+from .sftp import (
+    _CACHE_LOCK, _SESSIONS, SessionCacheKey, SessionRecordKey,
+    _close_entry, drop, session_connection_id,
+)
 
 IDLE_SECONDS = 120.0
 MAX_SESSIONS = 8
 MAX_REMOVE_ENTRIES = 10000
 MAX_REMOVE_DEPTH = 64
 LOCAL_LIST_MAX_ENTRIES = 100000
-_CACHE_LOCK = threading.RLock()
-_SESSIONS = collections.OrderedDict()
+KNOWN_HOSTS_MAX_BYTES = 1 << 20
+
+
+class SessionChanged(ValueError):
+    """A checked SSH record was replaced before its lease was acquired."""
+
+
+def _known_hosts_digest(path):
+    digest = hashlib.sha256()
+    total = 0
+    try:
+        fd, _ = secret_store._open_private_file(path, os.O_RDONLY)
+        try:
+            stream = os.fdopen(fd, 'rb')
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        with stream:
+            while True:
+                chunk = stream.read(min(65536, KNOWN_HOSTS_MAX_BYTES + 1 - total))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > KNOWN_HOSTS_MAX_BYTES:
+                    raise ValueError('The trusted host keys could not be read: the file exceeds 1 MiB.')
+                digest.update(chunk)
+    except OSError:
+        raise ValueError('The trusted host keys could not be read.') from None
+    return digest.digest()
 
 
 def _cache_key(record):
     spec = ssh_connections.session_spec(record)
-    return (record['id'], tuple(sorted(spec['spec'].items())), spec['auth'], spec['key_path'],
-            spec['known_hosts'], record.get('secret_ref'), record.get('updated_at'))
-
-
-def _close_entry(entry):
-    if entry.get('timer') is not None:
-        entry['timer'].cancel()
-    entry['session'].close()
-
-
-def drop(key):
-    with _CACHE_LOCK:
-        for cache_key, entry in list(_SESSIONS.items()):
-            if cache_key[0] == key:
-                del _SESSIONS[cache_key]
-                _close_entry(entry)
+    # Bind file contents too: replacing workspace trust outside the trust API
+    # must not make a connection authenticated against old keys reusable.
+    return SessionRecordKey(
+        connection_id=record['id'],
+        spec=tuple(sorted(spec['spec'].items())),
+        auth=spec['auth'],
+        key_path=spec['key_path'],
+        known_hosts=spec['known_hosts'],
+        secret_ref=record.get('secret_ref'),
+        updated_at=record.get('updated_at'),
+        known_hosts_digest=_known_hosts_digest(spec['known_hosts']),
+    )
 
 
 def _expire(key, entry):
     with _CACHE_LOCK:
-        if _SESSIONS.get(key) is entry and time.monotonic() - entry['idle'] >= IDLE_SECONDS:
-            del _SESSIONS[key]
-            _close_entry(entry)
+        if _SESSIONS.get(key) is not entry or time.monotonic() - entry['idle'] < IDLE_SECONDS:
+            return
+        del _SESSIONS[key]
+    _close_entry(entry)
 
 
 @contextlib.contextmanager
 def _session(store, key):
-    # Fetch under the cache lock so an edit's drop cannot miss an older opener.
+    with _lease(store, key, True) as session:
+        yield session
+
+
+@contextlib.contextmanager
+def cached_session(store, ssh_connection_id, open_new, *, expected_record=None,
+                   before_login=None, host_key_alias=None, pin_known_hosts=False):
+    """Yield the cached open SFTP session of an SSH connection, or None.
+
+    With ``open_new`` false this never signs in: it yields the session an
+    earlier click already opened (alive, not expired) or None, and leaves the
+    cache untouched when there is none. With ``open_new`` true it behaves
+    exactly like ``_session`` (opens and caches the session). Both share one
+    lock and idle-timer implementation. A checked opener binds the record
+    and passes its consent/trust guard through to the SSH spawn boundary.
+    """
+    with _lease(store, ssh_connection_id, bool(open_new), expected_record=expected_record,
+                before_login=before_login, host_key_alias=host_key_alias,
+                pin_known_hosts=pin_known_hosts) as session:
+        yield session
+
+
+@contextlib.contextmanager
+def _lease(store, key, open_new, *, expected_record=None, before_login=None,
+           host_key_alias=None, pin_known_hosts=False):
+    # The cache lock covers lookup, the bounded trust-file digest and
+    # bookkeeping, so an edit's drop() or trust()'s drop_known_hosts() cannot
+    # miss an opener reading older state. Sign-in and remote operations run
+    # outside it under the entry's own lock.
     with _CACHE_LOCK:
-        record = ssh_connections.get(store, key)
-        cache_key, now = _cache_key(record), time.monotonic()
-        for old_key, old in list(_SESSIONS.items()):
-            if (now - old['idle'] >= IDLE_SECONDS or not old['session'].alive()
-                    or (old_key[0] == key and old_key != cache_key)):
-                del _SESSIONS[old_key]
-                _close_entry(old)
-        entry = _SESSIONS.get(cache_key)
-        if entry is None:
-            if len(_SESSIONS) >= MAX_SESSIONS:
-                _, old = _SESSIONS.popitem(last=False)
-                _close_entry(old)
-            entry = {'session': ssh_connections.open_session(record), 'idle': now, 'timer': None}
-            _SESSIONS[cache_key] = entry
-        if entry['timer'] is not None:
-            entry['timer'].cancel()
-        _SESSIONS.move_to_end(cache_key)
         try:
+            record = ssh_connections.get(store, key)
+        except secret_store.SecretStoreError:
+            raise
+        except ValueError:
+            if expected_record is not None:
+                raise SessionChanged('The SSH connection changed. Review again; nothing was run.') from None
+            raise
+        if expected_record is not None and record != expected_record:
+            raise SessionChanged('The SSH connection changed. Review again; nothing was run.')
+        if pin_known_hosts and host_key_alias is None:
+            host, port = record['host'].lower(), record.get('port') or 22
+            host_key_alias = '[%s]:%s' % (host, port) if port != 22 else host
+        # Trust modes coexist; an unpinned Files session can never satisfy a
+        # Remote management lookup, nor can a different lookup alias.
+        cache_key = SessionCacheKey(_cache_key(record), pin_known_hosts, host_key_alias)
+        now = time.monotonic()
+        closing = []
+        for old_key, old in list(_SESSIONS.items()):
+            old_session = old['session']
+            if (now - old['idle'] >= IDLE_SECONDS
+                    or (old_session is not None and not old_session.alive())
+                    or (session_connection_id(old_key) == key
+                        and (not isinstance(old_key, SessionCacheKey) or old_key.record != cache_key.record))):
+                del _SESSIONS[old_key]
+                closing.append(old)
+        entry = _SESSIONS.get(cache_key)
+        if not open_new:
+            # Look only: no entry, no cache growth, no timer change.
+            held = entry['session'] if entry is not None else None
+            if held is None or not held.alive():
+                entry = None
+        elif entry is None:
+            if len(_SESSIONS) >= MAX_SESSIONS:
+                # Never evict a session with an operation in flight (closing
+                # it would fail that operation); the cap is exceeded until an
+                # idle session can take its place.
+                for old_key, old in list(_SESSIONS.items()):
+                    if not old['lock'].locked():
+                        del _SESSIONS[old_key]
+                        closing.append(old)
+                        break
+            entry = {'session': None, 'idle': now, 'timer': None, 'lock': threading.Lock()}
+            _SESSIONS[cache_key] = entry
+        if entry is not None and entry['timer'] is not None:
+            entry['timer'].cancel()
+        # A timer started before this acquisition can be running already:
+        # touching idle keeps its check from expiring a session in use.
+        if entry is not None:
+            entry['idle'] = now
+            _SESSIONS.move_to_end(cache_key)
+    for old in closing:
+        _close_entry(old)
+    if entry is None:
+        yield None
+        return
+    with entry['lock']:
+        with _CACHE_LOCK:
+            gone = _SESSIONS.get(cache_key) is not entry
+        if gone and not open_new:
+            yield None
+            return
+        if gone:
+            # Dropped, expired or evicted while waiting for the lock.
+            raise sftp.SftpError('The SSH connection changed while it was opened. Try again.')
+        try:
+            # Also guard reuse after waiting for another caller's lease.
+            # New sessions run this guard again immediately before SSH spawn.
+            if before_login is not None:
+                before_login()
+            if entry['session'] is None and not open_new:
+                # The opener failed or closed while this caller waited.
+                yield None
+                return
+            if entry['session'] is None:
+                if before_login is not None or pin_known_hosts or host_key_alias is not None:
+                    session = ssh_connections.open_session(
+                        record, before_login=before_login, host_key_alias=host_key_alias,
+                        pin_known_hosts=pin_known_hosts)
+                else:
+                    session = ssh_connections.open_session(record)
+                with _CACHE_LOCK:
+                    kept = _SESSIONS.get(cache_key) is entry
+                    if kept:
+                        entry['session'] = session
+                if not kept:
+                    # Dropped or evicted while the sign-in ran: never hand out
+                    # a session nothing owns.
+                    session.close()
+                    raise sftp.SftpError('The SSH connection changed while it was opened. Try again.')
             request_secrets.capture(entry['session']._password)
             yield entry['session']
         except BaseException:
-            _SESSIONS.pop(cache_key, None)
-            _close_entry(entry)
+            session = entry['session']
+            entry['session'] = None
+            with _CACHE_LOCK:
+                if _SESSIONS.get(cache_key) is entry:
+                    del _SESSIONS[cache_key]
+            if session is not None:
+                session.close()
             raise
         else:
-            entry['idle'] = time.monotonic()
-            timer = threading.Timer(IDLE_SECONDS, _expire, (cache_key, entry))
-            timer.daemon = True
-            entry['timer'] = timer
-            timer.start()
+            with _CACHE_LOCK:
+                entry['idle'] = time.monotonic()
+                if _SESSIONS.get(cache_key) is entry:
+                    timer = threading.Timer(IDLE_SECONDS, _expire, (cache_key, entry))
+                    timer.daemon = True
+                    entry['timer'] = timer
+                    timer.start()
 
 
 def _remote(path, mutation=False):
@@ -147,21 +285,25 @@ def api_listdir(store, ssh, path):
                     if exc.code not in (2, 3, 4):
                         raise
             entries.append(entry)
-        return dbops.redact_value({'path': resolved, 'home': home, 'entries': entries}, session._password)
+        # Names and paths are the server's own data and the keys of later
+        # requests: answer them unchanged (redacting a name that happens to
+        # contain the secret would rewrite the path every follow-up request
+        # uses). Redaction covers error text only (session.safe in sftp.py).
+        return {'path': resolved, 'home': home, 'entries': entries}
 
 
 def api_mkdir(store, ssh, path):
     path = _remote(path, mutation=True)
     with _session(store, ssh) as session:
         session.mkdir(path)
-        return {'path': session.safe(path)}
+        return {'path': path}
 
 
 def api_rename(store, ssh, source, target):
     source, target = _remote(source, True), _remote(target, True)
     with _session(store, ssh) as session:
         session.rename(source, target)
-        return {'path': session.safe(target)}
+        return {'path': target}
 
 
 def _paths(paths, label, check):
@@ -249,6 +391,7 @@ def _local_realpath(path):
 def api_local_list(path):
     home = _local_realpath(ssh_tunnel.ssh_home())
     resolved = home if path == '' else _local_realpath(_local(path))
+    secret_store.check_public_path(resolved)
     if not os.path.isdir(resolved):
         raise ValueError('There is no local folder at this path.')
     entries, links = [], 0
@@ -278,9 +421,11 @@ def _local_target(path):
     path = _local(path, True)
     # Resolve the parent only: rename operates on a link itself, not its target.
     parent = _local_realpath(os.path.dirname(path))
+    target = os.path.join(parent, os.path.basename(path))
+    secret_store.check_public_path(target)
     if not os.path.isdir(parent):
         raise ValueError('The local parent folder must exist.')
-    return os.path.join(parent, os.path.basename(path))
+    return target
 
 
 def _absent(path):
@@ -351,6 +496,16 @@ def _reveal_argv(path):
     raise ValueError('No file manager was found on this computer (xdg-open is missing).')
 
 
+def _reveal_environment():
+    """File Explorer resolves shell folders from USERPROFILE: on Windows it
+    gets the real profile, never the desktop backend's isolated one
+    (folder_picker.chooser_environment); elsewhere None (inherited)."""
+    if os.name != 'nt':
+        return None
+    from . import folder_picker
+    return folder_picker.chooser_environment()
+
+
 def _trim_separators(path, module=os.path):
     """A folder given with a trailing separator is that folder, not a child;
     a root (``/``, ``C:\\``, ``\\\\server\\share\\``) stays a root, never the
@@ -367,11 +522,12 @@ def api_local_reveal(path):
     path = _local(path)
     trimmed = _trim_separators(path)
     resolved = os.path.join(_local_realpath(os.path.dirname(trimmed)), os.path.basename(trimmed))
+    secret_store.check_public_path(resolved)
     if not os.path.lexists(resolved):
         raise ValueError('There is nothing at this path on this computer any more.')
     try:
         subprocess.run(_reveal_argv(resolved), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=10, check=False)
+                       stderr=subprocess.DEVNULL, timeout=10, check=False, env=_reveal_environment())
     except (OSError, subprocess.SubprocessError):
         raise ValueError('The file manager could not be opened.') from None
     return {'revealed': resolved}
@@ -379,6 +535,8 @@ def api_local_reveal(path):
 
 def api_local_rename(source, target):
     source, target = _local_target(source), _local_target(target)
+    secret_store.check_not_private_ancestor(source)
+    secret_store.check_not_private_ancestor(target)
     try:
         os.lstat(source)
         _absent(target)
@@ -479,8 +637,8 @@ def close_sessions():
     with _CACHE_LOCK:
         entries = list(_SESSIONS.values())
         _SESSIONS.clear()
-        for entry in entries:
-            _close_entry(entry)
+    for entry in entries:
+        _close_entry(entry)
 
 
 atexit.register(close_sessions)

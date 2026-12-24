@@ -33,6 +33,26 @@ class TestBackendReadLimits(unittest.TestCase):
         self.assertNotIn('Zq9/S3cr3t', str(caught.exception))
         self.assertIn('mysql://fed:[redacted]@remote:3306/db/t', str(caught.exception))
 
+    def test_reraise_redacted_keeps_classification_attributes_on_a_rebuild(self):
+        from myflames import ui
+        from myflames.connector import ConnectorError
+        # A one-character password still forces a rebuild of the exception.
+        error = ConnectorError("ERROR 1045 (28000): Access denied for user 'reader'@'h' (password R)")
+        error.server_error_code = 1045
+        error.read_failure = ConnectorError('ERROR 1045 (28000): denied')
+        with self.assertRaises(ConnectorError) as caught:
+            ui._reraise_redacted(error, 'R')
+        rebuilt = caught.exception
+        self.assertIsNot(rebuilt, error)
+        self.assertNotIn('password R', str(rebuilt))
+        self.assertEqual(rebuilt.server_error_code, 1045)
+        self.assertIs(rebuilt.read_failure, error.read_failure)
+        # An unchanged text raises the original object, attributes and all.
+        plain = ConnectorError('ERROR 1045 (28000): Access denied')
+        with self.assertRaises(ConnectorError) as caught:
+            ui._reraise_redacted(plain, 'a password that does not appear')
+        self.assertIs(caught.exception, plain)
+
     def call(self, path, payload, target):
         from myflames import ui
         with mock.patch('myflames.connector.MySQLConnection') as factory, mock.patch(target) as collect:
@@ -140,7 +160,8 @@ class TestBackendReadLimits(unittest.TestCase):
         for override, limit in ((False, 2000), (True, None)):
             _, kwargs = self.call('/api/live/report', {'schemas': ['shop'], 'all_schemas': override},
                                   'myflames.report.analysis_report')
-            self.assertEqual(kwargs, {'schemas': ('shop',), 'require_choice_above': limit})
+            # host: None without a Remote management link (ui._report_host).
+        self.assertEqual(kwargs, {'schemas': ('shop',), 'require_choice_above': limit, 'host': None})
 
 
 class TestWorkspaceRequestLimits(unittest.TestCase):
@@ -164,6 +185,22 @@ class TestWorkspaceRequestLimits(unittest.TestCase):
             server.server_close()
         self.assertEqual(calls.mock_calls, [mock.call.lifecycle(), mock.call.shell(timeout=1.0)])
 
+    def test_server_close_still_closes_editor_when_recovery_shutdown_raises(self):
+        import sqlite3
+        from myflames import cluster_recovery, managed_shell, ui
+        server = self.server()
+        server.lifecycle, server.jobs, server.editor = mock.Mock(), mock.Mock(), mock.Mock()
+        with mock.patch.object(cluster_recovery, 'shutdown',
+                               side_effect=sqlite3.OperationalError('database is locked')), \
+                mock.patch.object(managed_shell, 'shutdown') as shell_shutdown, \
+                mock.patch.object(ui.ThreadingHTTPServer, 'server_close') as super_close:
+            server.server_close()
+        shell_shutdown.assert_called_once_with(timeout=1.0)
+        server.jobs.close.assert_called_once_with()
+        server.editor.close.assert_called_once_with()
+        server.lifecycle.close.assert_called_once_with()
+        super_close.assert_called_once_with()
+
     @staticmethod
     def immediate_thread(**kwargs):
         # Run the mocked socket's drain deterministically, without a thread.
@@ -172,7 +209,7 @@ class TestWorkspaceRequestLimits(unittest.TestCase):
         return thread
 
     def test_handler_socket_has_timeout(self):
-        self.assertEqual(WorkspaceHandler.timeout, 30)
+        self.assertEqual(WorkspaceHandler.timeout, 5)
         request = mock.Mock()
         # BaseHTTPRequestHandler's inherited setup applies the class timeout.
         handler = object.__new__(WorkspaceHandler)
@@ -210,7 +247,7 @@ class TestWorkspaceRequestLimits(unittest.TestCase):
         handler = object.__new__(WorkspaceHandler)
         handler.connection = mock.Mock()
         def headers():
-            self.assertEqual(handler._header_deadline, 130)
+            self.assertEqual(handler._header_deadline, 100 + WorkspaceHandler.timeout)
             with mock.patch.object(BaseHTTPRequestHandler, 'parse_request', return_value=True):
                 self.assertTrue(handler.parse_request())
             self.assertIsNone(handler._header_deadline)
@@ -218,7 +255,8 @@ class TestWorkspaceRequestLimits(unittest.TestCase):
                 mock.patch.object(BaseHTTPRequestHandler, 'handle_one_request', side_effect=headers):
             handler.handle_one_request()
             handler.handle_one_request()
-        self.assertEqual(handler.connection.settimeout.call_args_list, [mock.call(30), mock.call(30)])
+        self.assertEqual(handler.connection.settimeout.call_args_list,
+                         [mock.call(WorkspaceHandler.timeout), mock.call(WorkspaceHandler.timeout)])
 
     def test_admission_is_bounded_and_rejected_sockets_are_closed(self):
         from http.server import ThreadingHTTPServer
@@ -430,7 +468,7 @@ class TestClientToolsAPI(unittest.TestCase):
 
     def setUp(self):
         import types
-        from myflames import connector, lifecycle
+        from myflames import client_tools, connector
         from myflames.workspace_store import WorkspaceStore
         from myflames.editor_session import EditorSessions
         self.temp = tempfile.TemporaryDirectory()
@@ -439,13 +477,18 @@ class TestClientToolsAPI(unittest.TestCase):
                                          'PATH': '', 'MYFLAMES_SECRET_BACKEND': 'vault'})
         env.start()
         self.addCleanup(env.stop)
-        folders = mock.patch.object(lifecycle, 'COMMON_BIN_DIRS', ())
+        folders = mock.patch.object(client_tools, 'COMMON_BIN_DIRS', ())
         folders.start()
         self.addCleanup(folders.stop)
         previous = connector.client_choices()
         connector.set_client_choices({})
         self.addCleanup(connector.set_client_choices, previous)
-        self.workspace = types.SimpleNamespace(store=WorkspaceStore(Path(self.temp.name) / 'workspace.sqlite3'),
+        # The remembered server facts are process wide: every test starts with none.
+        import collections
+        facts = mock.patch.object(client_tools, '_FACTS', collections.OrderedDict())
+        facts.start()
+        self.addCleanup(facts.stop)
+        self.workspace = types.SimpleNamespace(store=WorkspaceStore(Path(self.temp.name) / '.myflames' / 'workspace.sqlite3'),
                                                token='test-token', editor=EditorSessions())
         self.addCleanup(self.workspace.editor.close)
 
@@ -553,6 +596,32 @@ class TestClientToolsAPI(unittest.TestCase):
             self.assertEqual(self.post('/api/connection/test', {}),
                              (400, {'error': 'SSH failed', 'code': 'ssh-failed'}))
 
+    def test_session_capture_error_exposes_bound_query_only_on_capture_route(self):
+        from myflames import ui, live
+        from myflames.editor_session import EditorError
+        error = EditorError(live.ALISQL_DUCKDB_PLAN_ERROR, 'plan_failed')
+        error.capture_query = 'SELECT * FROM events WHERE id = 42'
+        with mock.patch.object(ui, 'api_response', side_effect=error):
+            status, body = self.post('/api/live/start', {})
+            self.assertEqual(status, 400)
+            self.assertEqual(body['query'], error.capture_query)
+            _, other = self.post('/api/connection/test', {})
+            self.assertNotIn('query', other)
+
+    def test_lifecycle_tools_reports_the_product_flavor(self):
+        # Review rr-b1: the workspace withholds MySQL fallback upgrade targets
+        # from VillageSQL and AliSQL using this flavor while targets load.
+        from myflames import lifecycle
+        for flavor in ('alisql', 'villagesql', 'mysql'):
+            with self.subTest(flavor=flavor):
+                server = dict(engine='mysql', flavor=flavor, version='8.0.44-3-alisql-dev', product='x',
+                              identity={'server_uuid': 'test'})
+                with mock.patch.object(lifecycle, '_connect'), \
+                        mock.patch.object(lifecycle, 'read_server', return_value=server):
+                    result = api_response('/api/lifecycle/tools', {'connection': {'host': 'db.example'}},
+                                          self.workspace)
+                self.assertEqual(result['server'], dict(engine='mysql', version='8.0.44-3-alisql-dev', flavor=flavor))
+
     def test_tools_without_clients_shape_and_no_localhost_connection(self):
         from myflames import connector
         expected = {'schema_version': 'client-tools-1.0', 'installations': [], 'shells': [], 'skipped': [],
@@ -620,14 +689,266 @@ class TestClientToolsAPI(unittest.TestCase):
         with mock.patch.dict(os.environ, {'PATH': str(Path(binary).parent)}), \
                 mock.patch.object(lifecycle, 'read_server', return_value=dict(
                     engine='mysql', version='8.4.13', product='MySQL')) as read:
-            status, result = self.post('/api/client/tools', {'connection': {'host': 'db'}})
+            status, result = self.post('/api/client/tools', {'connection': {'host': 'db'}, 'read_server': True})
         self.assertEqual(status, 200, result)
         read.assert_called_once()
         self.assertEqual(result['server'], dict(engine='mysql', version='8.4.13', product='MySQL'))
+        self.assertEqual(result['server_read'], 'read')
         self.assertIsNone(result['server_error'])
         self.assertEqual(result['used']['client']['path'], binary)
         self.assertEqual(result['used']['client']['reason'], 'series')
         self.assertEqual(set(result['used']), {'client', 'dump', 'load', 'backup', 'shell', 'missing', 'notes'})
+
+    def no_login(self):
+        """Patch every way this route could sign in; any call fails the test."""
+        from myflames import connector, lifecycle
+        from myflames.workspace_store import WorkspaceStore
+        patches = [mock.patch.object(lifecycle, '_connect', side_effect=AssertionError('login attempted')),
+                   mock.patch.object(lifecycle, 'read_server', side_effect=AssertionError('server read')),
+                   mock.patch.object(connector, 'MySQLConnection', side_effect=AssertionError('connector login')),
+                   mock.patch.object(WorkspaceStore, 'connection_with_saved_password',
+                                     side_effect=AssertionError('saved password read'))]
+        mocks = [patch.start() for patch in patches]
+        for patch in patches:
+            self.addCleanup(patch.stop)
+        return mocks
+
+    def test_tools_connection_without_read_server_never_connects(self):
+        # A first start: the untouched default form is handed to the route and
+        # nothing has been read. The dialog must not log in by itself.
+        connect, read, _, _ = self.no_login()
+        binary = self.binary()
+        for connection in ({'host': '127.0.0.1', 'port': 3306, 'name': 'Local MySQL'},
+                           {'host': 'db', 'profile_id': 'saved-profile'}):
+            with self.subTest(connection=connection), mock.patch.dict(os.environ, {'PATH': str(Path(binary).parent)}):
+                status, result = self.post('/api/client/tools', {'connection': connection})
+                self.assertEqual(status, 200, result)
+                self.assertEqual(result['server_read'], 'not-read')
+                self.assertIsNone(result['server'])
+                self.assertIsNone(result['server_error'])
+                # The roles are still chosen, without server facts.
+                self.assertEqual(set(result['used']), {'client', 'dump', 'load', 'backup', 'shell', 'missing', 'notes'})
+                self.assertEqual(result['used']['client']['path'], binary)
+        connect.assert_not_called()
+        read.assert_not_called()
+
+    def test_tools_connection_uses_remembered_server_without_connecting(self):
+        from myflames import client_tools
+        connect, read, _, _ = self.no_login()
+        binary = self.binary()
+        client_tools.remember_server(client_tools.endpoint_key({'host': 'db'}), 'mysql', '8.4.13')
+        with mock.patch.dict(os.environ, {'PATH': str(Path(binary).parent)}):
+            status, result = self.post('/api/client/tools', {'connection': {'host': 'db', 'profile_id': 'saved-profile'}})
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result['server_read'], 'remembered')
+        self.assertEqual(result['server'], dict(engine='mysql', version='8.4.13'))
+        self.assertIsNone(result['server_error'])
+        self.assertEqual(result['used']['client']['path'], binary)
+        self.assertEqual(result['used']['client']['reason'], 'series')
+        connect.assert_not_called()
+        read.assert_not_called()
+        # Another endpoint (another port) is not that server.
+        with mock.patch.dict(os.environ, {'PATH': str(Path(binary).parent)}):
+            status, other = self.post('/api/client/tools', {'connection': {'host': 'db', 'port': 3307}})
+        self.assertEqual((status, other['server_read'], other['server']), (200, 'not-read', None))
+
+    def test_tools_connection_unidentified_endpoint_counts_as_not_known(self):
+        from myflames import client_tools
+        connect, read, _, _ = self.no_login()
+        client_tools.remember_unidentified_server(client_tools.endpoint_key({'host': 'proxy', 'port': 6032}))
+        status, result = self.post('/api/client/tools', {'connection': {'host': 'proxy', 'port': 6032}})
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result['server_read'], 'not-read')
+        self.assertIsNone(result['server'])
+        connect.assert_not_called()
+        read.assert_not_called()
+
+    def test_tools_read_server_true_signs_in_and_remembers_the_server(self):
+        from myflames import client_tools, lifecycle
+        with mock.patch.object(lifecycle, '_connect') as connect, \
+                mock.patch.object(lifecycle, 'read_server', return_value=dict(
+                    engine='mariadb', version='11.4.5-MariaDB', product='MariaDB')) as read:
+            status, result = self.post('/api/client/tools', {'connection': {'host': 'db'}, 'read_server': True})
+        self.assertEqual(status, 200, result)
+        connect.assert_called_once()
+        read.assert_called_once()
+        self.assertEqual(result['server_read'], 'read')
+        self.assertEqual(result['server'], dict(engine='mariadb', version='11.4.5-MariaDB', product='MariaDB'))
+        # What the click read is what the next plain request answers, with no login.
+        self.assertEqual(client_tools.known_server({'host': 'db'}), dict(engine='mariadb', version='11.4.5-MariaDB'))
+        connect.reset_mock()
+        read.reset_mock()
+        status, again = self.post('/api/client/tools', {'connection': {'host': 'db'}})
+        self.assertEqual((status, again['server_read'], again['server']),
+                         (200, 'remembered', dict(engine='mariadb', version='11.4.5-MariaDB')))
+        connect.assert_not_called()
+        read.assert_not_called()
+
+    def test_tools_read_server_false_is_not_a_read(self):
+        connect, read, _, _ = self.no_login()
+        status, result = self.post('/api/client/tools', {'connection': {'host': 'db'}, 'read_server': False})
+        self.assertEqual((status, result['server_read']), (200, 'not-read'))
+        connect.assert_not_called()
+        read.assert_not_called()
+
+    def test_choose_connection_follows_the_same_read_rules(self):
+        from myflames import client_tools, lifecycle
+        connect, read, _, _ = self.no_login()
+        mysql = self.binary(folder='mysql')
+        for body, expected in (({}, 'not-read'), ({'read_server': False}, 'not-read')):
+            with self.subTest(body=body):
+                status, result = self.post('/api/client/tools/choose', dict(
+                    engine='mysql', path=mysql, connection={'host': 'db'}, **body))
+                self.assertEqual(status, 200, result)
+                self.assertEqual((result['server_read'], result['server']), (expected, None))
+        client_tools.remember_server(client_tools.endpoint_key({'host': 'db'}), 'mysql', '8.4.13')
+        status, result = self.post('/api/client/tools/choose', dict(engine='mysql', path=mysql, connection={'host': 'db'}))
+        self.assertEqual((status, result['server_read'], result['server']),
+                         (200, 'remembered', dict(engine='mysql', version='8.4.13')))
+        self.assertEqual(result['used']['client']['path'], mysql)
+        self.assertEqual(result['used']['client']['reason'], 'chosen')
+        connect.assert_not_called()
+        read.assert_not_called()
+        # Only read_server: true signs in, here as well.
+        with mock.patch.object(lifecycle, '_connect') as connect2, \
+                mock.patch.object(lifecycle, 'read_server', return_value=dict(
+                    engine='mysql', version='8.4.14', product='MySQL')) as read2:
+            status, result = self.post('/api/client/tools/choose', dict(
+                engine='mysql', path=mysql, connection={'host': 'db2'}, read_server=True))
+        self.assertEqual((status, result['server_read']), (200, 'read'))
+        connect2.assert_called_once()
+        read2.assert_called_once()
+
+    def test_tools_and_choose_refuse_unexpected_and_malformed_fields(self):
+        connect, read, _, _ = self.no_login()
+        mysql = self.binary(folder='mysql')
+        for route, body in (('/api/client/tools', {'connection': {'host': 'db'}, 'read': True}),
+                            ('/api/client/tools', {'connection': {'host': 'db'}, 'readServer': True}),
+                            ('/api/client/tools/choose', {'engine': 'mysql', 'path': mysql, 'read': True}),
+                            ('/api/client/tools/choose', {'engine': 'mysql', 'path': mysql, 'refresh': True}),
+                            ('/api/client/tools', {'connection': {'host': 'db'}, 'read_server': 'yes'}),
+                            ('/api/client/tools', {'connection': {'host': 'db'}, 'read_server': 1}),
+                            ('/api/client/tools/choose', {'engine': 'mysql', 'path': mysql, 'read_server': None})):
+            with self.subTest(route=route, body=body):
+                status, result = self.post(route, body)
+                self.assertEqual(status, 400, result)
+                self.assertEqual(set(result), {'error'})
+        self.assertIsNone(self.workspace.store.client_choice('mysql'), 'a refused request chose nothing')
+        connect.assert_not_called()
+        read.assert_not_called()
+
+    def test_tools_ssh_fields_never_reach_the_tunnel_without_read_server(self):
+        # A connection through SSH, even with refresh: true, signs in nowhere and
+        # opens no tunnel: acquire, lease and spawn all fail the test.
+        from myflames import ssh_tunnel
+        connect, read, _, _ = self.no_login()
+        tunnel = AssertionError('an SSH tunnel was touched')
+        patches = [mock.patch.object(ssh_tunnel.TunnelManager, name, side_effect=tunnel)
+                   for name in ('acquire', 'lease', '_spawn')]
+        patches.append(mock.patch.object(ssh_tunnel, 'find_ssh', side_effect=tunnel))
+        mocks = [patch.start() for patch in patches]
+        for patch in patches:
+            self.addCleanup(patch.stop)
+        mysql = self.binary(folder='mysql')
+        connection = {'host': '127.0.0.1', 'port': 3306, 'ssh_host': 'bastion', 'ssh_user': 'deploy', 'ssh_port': 2222}
+        for route, body in (('/api/client/tools', {'connection': connection, 'refresh': True}),
+                            ('/api/client/tools', {'connection': connection, 'refresh': True, 'read_server': False}),
+                            ('/api/client/tools/choose', {'engine': 'mysql', 'path': mysql, 'connection': connection})):
+            with self.subTest(route=route, body=body):
+                status, result = self.post(route, body)
+                self.assertEqual(status, 200, result)
+                self.assertEqual((result['server_read'], result['server']), ('not-read', None))
+        for mock_ in [connect, read] + mocks:
+            mock_.assert_not_called()
+
+    def test_tools_read_server_with_a_profile_of_another_endpoint_is_refused(self):
+        # A saved password goes only to its own endpoint: a request that names the
+        # profile but another host answers 400 and signs in nowhere.
+        from myflames import connector, lifecycle
+        saved = self.workspace.store.save('profile', {'name': 'prod', 'host': 'db.prod', 'port': 3306, 'user': 'app'},
+                                          password='not-a-real-secret', remember=True)
+        with mock.patch.object(lifecycle, '_connect', side_effect=AssertionError('login attempted')) as connect, \
+                mock.patch.object(lifecycle, 'read_server', side_effect=AssertionError('server read')) as read, \
+                mock.patch.object(connector, 'MySQLConnection', side_effect=AssertionError('connector login')) as client:
+            mysql = self.binary(folder='mysql')
+            for route, body in (('/api/client/tools', {}), ('/api/client/tools/choose', {'engine': 'mysql', 'path': mysql})):
+                for other in ({'host': 'other.host', 'port': 3306, 'user': 'app'},
+                              {'host': 'db.prod', 'port': 3307, 'user': 'app'},
+                              {'host': 'db.prod', 'port': 3306, 'user': 'someone-else'}):
+                    with self.subTest(route=route, other=other):
+                        status, result = self.post(route, dict(
+                            body, read_server=True, connection=dict(other, profile_id=saved['id'])))
+                        self.assertEqual(status, 400, result)
+                        self.assertIn('only sent to its own host', result['error'])
+                        self.assertNotIn('not-a-real-secret', json.dumps(result))
+            for mock_ in (connect, read, client):
+                mock_.assert_not_called()
+
+    def test_choose_with_read_server_changes_nothing_when_the_request_is_refused(self):
+        # /choose stores the client the user picked and then reads the server. A
+        # read that is refused (a saved password for another endpoint, or fields
+        # that are not a connection) must refuse before the choice is written, so a
+        # refused request leaves the stored choice, and the clients in use, as they were.
+        from myflames import connector, lifecycle
+        saved = self.workspace.store.save('profile', {'name': 'prod', 'host': 'db.prod', 'port': 3306, 'user': 'app'},
+                                          password='not-a-real-secret', remember=True)
+        kept = self.binary(folder='kept')
+        self.workspace.store.set_client_choice('mysql', kept)
+        connector.set_client_choices({'mysql': kept, 'mariadb': None})
+        chosen = self.binary(folder='chosen')
+        with mock.patch.object(lifecycle, '_connect', side_effect=AssertionError('login attempted')) as connect:
+            for name, connection in (
+                    ('another host', {'host': 'other.host', 'port': 3306, 'user': 'app', 'profile_id': saved['id']}),
+                    ('another port', {'host': 'db.prod', 'port': 3307, 'user': 'app', 'profile_id': saved['id']}),
+                    ('not a connection', {'host': 'db.prod', 'port': 'not-a-port', 'user': 'app'})):
+                with self.subTest(name):
+                    status, result = self.post('/api/client/tools/choose', dict(
+                        engine='mysql', path=chosen, read_server=True, connection=connection))
+                    self.assertEqual(status, 400, result)
+                    self.assertEqual(self.workspace.store.client_choice('mysql'), kept,
+                                     'the stored choice is unchanged')
+                    self.assertEqual(connector.client_choices()['mysql'], kept,
+                                     'the client in use is unchanged')
+            connect.assert_not_called()
+
+    def test_the_dialog_finds_a_fact_remembered_under_the_connectors_key(self):
+        # The connector, editor sessions and lifecycle reads remember facts under
+        # MySQLConnection._endpoint_key(); the dialog looks them up through
+        # ui._lifecycle_connection. The two must name the same endpoint.
+        from myflames import client_tools, connector, ui
+        from myflames.live import connection_options
+
+        def produced(connection):
+            options = connection_options(connection)
+            return connector.MySQLConnection(
+                host=options.get('host'), port=options.get('port'), user=options.get('user'),
+                password=options.get('password'), ssl_mode=options.get('ssl_mode'),
+                ssh_host=options.get('ssh_host'), ssh_user=options.get('ssh_user'),
+                ssh_port=options.get('ssh_port'))._endpoint_key()
+
+        def looked_up(connection):
+            return client_tools.endpoint_key(ui._lifecycle_connection(connection))
+
+        direct = {'host': '127.0.0.1', 'port': 3306, 'user': '', 'ssl_mode': 'PREFERRED'}
+        through = dict(direct, ssh_host='bastion', ssh_user='deploy', ssh_port=2222)
+        other = dict(direct, ssh_host='other-bastion', ssh_user='deploy', ssh_port=2222)
+        for name, connection in (('direct', direct), ('through SSH', through), ('another SSH host', other),
+                                 ('pasted spaces', {'host': ' db1 ', 'port': 3306}),
+                                 ('localhost', {'host': 'localhost', 'port': 3306})):
+            with self.subTest(connection=name):
+                self.assertEqual(produced(connection), looked_up(connection))
+        client_tools.remember_server(produced(through), 'mariadb', '11.4.5-MariaDB')
+        known = client_tools.known_server(ui._lifecycle_connection(through))
+        self.assertEqual(known, dict(engine='mariadb', version='11.4.5-MariaDB'))
+        # Not for the same server reached another way, nor through another SSH target.
+        for name, connection in (('direct', direct), ('another SSH host', other),
+                                 ('another SSH port', dict(through, ssh_port=2223)),
+                                 ('another SSH user', dict(through, ssh_user='root'))):
+            with self.subTest(not_found=name):
+                self.assertIsNone(client_tools.known_server(ui._lifecycle_connection(connection)))
+        self.no_login()
+        status, result = self.post('/api/client/tools', {'connection': other})
+        self.assertEqual((status, result['server_read'], result['server']), (200, 'not-read', None))
 
     def test_untrusted_path_copy_is_skipped_with_a_plain_reason(self):
         marker = str(Path(self.temp.name) / 'ran')
@@ -667,8 +988,9 @@ class TestClientToolsAPI(unittest.TestCase):
         from myflames import lifecycle, connector
         for kind in (connector.ClientMissingError, connector.ClientAuthPluginError):
             with mock.patch.object(lifecycle, 'read_server', side_effect=kind('client unavailable')):
-                status, result = self.post('/api/client/tools', {'connection': {'host': 'db'}})
+                status, result = self.post('/api/client/tools', {'connection': {'host': 'db'}, 'read_server': True})
             self.assertEqual(status, 200, result)
+            self.assertEqual(result['server_read'], 'read')
             self.assertIsNone(result['server'])
             self.assertEqual(result['server_error'], dict(code=kind.code, error='client unavailable'))
             self.assertIsNone(result['used']['client'])
@@ -1295,10 +1617,10 @@ class TestWorkspaceHTTP(unittest.TestCase):
         from myflames import ui
         secret = 'hunter2-Pa55'
         cases = (
-            ('/api/live/sessions', 'Could not read this from the server. Try Refresh or the CLI.'),
-            ('/api/live/replication', 'Could not read this from the server. Try Refresh or the CLI.'),
-            ('/api/analyze', 'Could not render this plan. Try another view or the CLI.'),
-            ('/api/profiles/list', 'Could not complete the request. Try again or use the CLI.'),
+            ('/api/live/sessions', 'Could not read this from the server. Try Refresh.'),
+            ('/api/live/replication', 'Could not read this from the server. Try Refresh.'),
+            ('/api/analyze', 'Could not render this plan. Try another view.'),
+            ('/api/profiles/list', 'Could not complete the request. Try again.'),
         )
         for path, message in cases:
             with self.subTest(path=path):
@@ -1457,6 +1779,146 @@ class TestWorkspaceHTTP(unittest.TestCase):
         self.assertIsNotNone(match, 'the page has a myflames-version meta tag')
         self.assertEqual(match.group(1), __version__)
         self.assertRegex(match.group(1), r'^\d+\.\d+')
+
+    @mock.patch('myflames.ui.ASSET_DIR', TEST_DIR / 'fixtures' / 'workspace')
+    def test_index_sends_strict_content_security_policy(self):
+        from myflames.ui import CONTENT_SECURITY_POLICY
+        expected = (
+            "default-src 'none'; "
+            "script-src 'self'; "
+            "style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data:; "
+            "font-src 'self'; "
+            "connect-src 'self'; "
+            "frame-src 'self'; "
+            "worker-src 'self'; "
+            "object-src 'none'; "
+            "base-uri 'none'; "
+            "frame-ancestors 'none'; "
+            "form-action 'none'"
+        )
+        self.assertEqual(CONTENT_SECURITY_POLICY, expected)
+        directives = dict(part.strip().split(' ', 1) for part in CONTENT_SECURITY_POLICY.split(';'))
+        self.assertEqual(directives['default-src'], "'none'")
+        self.assertEqual(directives['script-src'], "'self'")
+        self.assertNotIn('unsafe-inline', directives['script-src'])
+        self.assertNotIn('unsafe-eval', directives['script-src'])
+        self.assertEqual(directives['connect-src'], "'self'")
+        self.assertEqual(directives['object-src'], "'none'")
+        self.assertEqual(directives['base-uri'], "'none'")
+        self.assertEqual(directives['frame-ancestors'], "'none'")
+        self.assertEqual(directives['form-action'], "'none'")
+        status, body, headers = self.request('GET', '/')
+        self.assertEqual(status, 200)
+        self.assertEqual(headers['Content-Security-Policy'], CONTENT_SECURITY_POLICY)
+        self.assertEqual(headers['X-Frame-Options'], 'DENY')
+        # The policy is only for HTML pages; API and asset answers stay unchanged.
+        status, body, headers = self.request('GET', '/assets/missing.js')
+        self.assertEqual(status, 404)
+        self.assertIsNone(headers.get('Content-Security-Policy'))
+
+    def test_preview_endpoint_serves_sandboxed_html_with_isolated_csp(self):
+        from myflames.ui import MAX_PREVIEWS, MAX_PREVIEW_BYTES, PREVIEW_CSP_MODES
+        # Registration requires authentication and valid inputs.
+        self.assertEqual(self.request('POST', '/api/preview', {'html': '<p>x</p>'},
+                                      headers={'X-Myflames-Token': ''})[0], 403)
+        self.assertEqual(self.request('POST', '/api/preview', {'html': ''})[0], 400)
+        self.assertEqual(self.request('POST', '/api/preview', {'html': '<p>x</p>', 'mode': 'bogus'})[0], 400)
+        with mock.patch('myflames.ui.MAX_PREVIEW_BYTES', 32):
+            self.assertEqual(self.request('POST', '/api/preview', {'html': 'x' * 33})[0], 400)
+        self.assertGreater(MAX_PREVIEW_BYTES, 1024 * 1024)
+
+        frame_headers = {'Sec-Fetch-Dest': 'iframe', 'Sec-Fetch-Site': 'same-origin'}
+        for mode in ('comparison', 'interactive'):
+            with self.subTest(mode=mode):
+                doc = '<!doctype html><html><body><p>preview-%s</p></body></html>' % mode
+                status, body, _ = self.request('POST', '/api/preview', {'html': doc, 'mode': mode})
+                self.assertEqual(status, 200)
+                url = json.loads(body)['url']
+                self.assertRegex(url, r'^/preview/[A-Za-z0-9_-]{32,64}$')
+                # Non-iframe destinations and non-same-origin sites are refused (403).
+                for bad_dest in ('document', '', 'script', None):
+                    hdrs = {'Sec-Fetch-Site': 'same-origin'}
+                    if bad_dest is not None:
+                        hdrs['Sec-Fetch-Dest'] = bad_dest
+                    self.assertEqual(self.request('GET', url, headers=hdrs)[0], 403, f'dest={bad_dest!r}')
+                for bad_site in ('cross-site', 'same-site', 'none', '', None):
+                    hdrs = {'Sec-Fetch-Dest': 'iframe'}
+                    if bad_site is not None:
+                        hdrs['Sec-Fetch-Site'] = bad_site
+                    self.assertEqual(self.request('GET', url, headers=hdrs)[0], 403, f'site={bad_site!r}')
+                # Only iframe + same-origin serves the preview (token-only GET exception).
+                status, served, headers = self.request(
+                    'GET', url, headers={**frame_headers, 'Cookie': '', 'X-Myflames-Token': ''})
+                self.assertEqual(status, 200)
+                self.assertEqual(served.decode('utf-8'), doc)
+                self.assertEqual(headers['Content-Type'], 'text/html; charset=utf-8')
+                self.assertEqual(headers['Content-Security-Policy'], PREVIEW_CSP_MODES[mode])
+                self.assertIn('sandbox allow-scripts', headers['Content-Security-Policy'])
+                self.assertNotIn('allow-same-origin', headers['Content-Security-Policy'])
+                self.assertIn("frame-ancestors 'self'", headers['Content-Security-Policy'])
+                self.assertEqual(headers['X-Frame-Options'], 'SAMEORIGIN')
+                self.assertEqual(headers['Cache-Control'], 'no-store')
+                self.assertEqual(headers['X-Content-Type-Options'], 'nosniff')
+                self.assertEqual(headers['Referrer-Policy'], 'no-referrer')
+                self.assertEqual(headers['Cross-Origin-Resource-Policy'], 'same-origin')
+                # Wrong Host is refused even with iframe + same-origin metadata.
+                self.assertEqual(self.request('GET', url, headers={**frame_headers, 'Host': 'evil.example'})[0], 403)
+
+        # Unknown or malformed tokens return 404 for iframe + same-origin, 403 without.
+        for bad in ('/preview/', '/preview/short', '/preview/../index.html', '/preview/' + 'a' * 43):
+            self.assertEqual(self.request('GET', bad)[0], 403)
+            self.assertEqual(self.request('GET', bad, headers=frame_headers)[0], 404)
+
+        # Bounded ring evicts the oldest preview once MAX_PREVIEWS is exceeded.
+        urls = []
+        for idx in range(MAX_PREVIEWS + 2):
+            status, body, _ = self.request('POST', '/api/preview', {'html': '<p>%d</p>' % idx})
+            self.assertEqual(status, 200)
+            urls.append(json.loads(body)['url'])
+        self.assertEqual(self.request('GET', urls[0], headers=frame_headers)[0], 404)
+        self.assertEqual(self.request('GET', urls[1], headers=frame_headers)[0], 404)
+        self.assertEqual(self.request('GET', urls[-1], headers=frame_headers)[0], 200)
+
+    def test_find_worker_asset_serves_strict_csp(self):
+        from myflames.ui import WORKER_CONTENT_SECURITY_POLICY
+        self.assertEqual(WORKER_CONTENT_SECURITY_POLICY, "default-src 'none'")
+        with tempfile.TemporaryDirectory() as tmp:
+            assets = Path(tmp) / 'assets'
+            assets.mkdir()
+            (assets / 'find-worker.js').write_text('self.onmessage = () => {};\n', encoding='utf-8')
+            (assets / 'theme-boot.js').write_text('/* boot */\n', encoding='utf-8')
+            with mock.patch('myflames.ui.ASSET_DIR', Path(tmp)):
+                status, _, headers = self.request('GET', '/assets/find-worker.js')
+                self.assertEqual(status, 200)
+                self.assertEqual(headers['Content-Security-Policy'], "default-src 'none'")
+                status, _, headers = self.request('GET', '/assets/theme-boot.js')
+                self.assertEqual(status, 200)
+                self.assertIsNone(headers.get('Content-Security-Policy'))
+
+    def test_built_workspace_has_no_inline_scripts_and_serves_worker(self):
+        from myflames.ui import ASSET_DIR
+        index_path = ASSET_DIR / 'index.html'
+        if not index_path.is_file():
+            self.skipTest('Workspace assets are not built; run `npm ci` and `npm run build` in apps/workspace')
+        status, body, _ = self.request('GET', '/')
+        self.assertEqual(status, 200)
+        page = body.decode('utf-8')
+        # Every <script> tag in the served workspace index must carry src= (no inline scripts).
+        scripts = re.findall(r'<script\b[^>]*>', page, re.I)
+        self.assertTrue(scripts)
+        for tag in scripts:
+            self.assertRegex(tag, r'\bsrc="/assets/[^"]+\.js"', 'inline script found: ' + tag)
+        self.assertIn('<script src="/assets/theme-boot.js"></script>', page)
+        for asset in ('/assets/theme-boot.js', '/assets/find-worker.js'):
+            status, content, headers = self.request('GET', asset)
+            self.assertEqual(status, 200, asset)
+            self.assertTrue(headers['Content-Type'].startswith('text/javascript'))
+            self.assertGreater(len(content), 20)
+            if asset == '/assets/find-worker.js':
+                self.assertEqual(headers.get('Content-Security-Policy'), "default-src 'none'")
+            else:
+                self.assertIsNone(headers.get('Content-Security-Policy'))
 
     def test_missing_index_returns_plain_503_with_build_command_and_security_headers(self):
         with tempfile.TemporaryDirectory() as missing, mock.patch('myflames.ui.ASSET_DIR', Path(missing)):
@@ -1731,7 +2193,7 @@ class TestProfilePasswordAPI(unittest.TestCase):
         self.assertIsNone(dbops.gate(after_leave, True))
 
         # Deleting the group also keeps the saved connections and their loop running.
-        store.save_connection_group('mf-loop', [p1['id'], p2['id']])
+        store.save_connection_group('mf-loop', [p1['id'], p2['id']], previous_name='mf-loop')
         store.delete_connection_group('mf-loop')
         after_delete_group = state['decision_reader']()
         self.assertEqual(replication._policy_key(after_delete_group), ('production', False))
@@ -1791,11 +2253,18 @@ class TestProfilePasswordAPI(unittest.TestCase):
             with self.subTest(version=version, comment=comment):
                 answers = {'SELECT @@version': version + '\n',
                            'SELECT @@version_comment': comment + '\n',
-                           'SHOW DATABASES': 'shop\n'}
+                           'SHOW DATABASES': 'shop\n',
+                           # MariaDB reports whether the DuckDB plugin runs; no row means it does not.
+                           "SHOW GLOBAL STATUS LIKE 'Duckdb_version'": ''}
                 with mock.patch('myflames.connector.MySQLConnection.run',
                                 side_effect=lambda sql, **kwargs: answers[sql]) as run:
                     result = self.call('/api/connection/test', {'connection': self.settings})
                 self.assertEqual((result['engine'], result['flavor'], result['product']), identity)
+                if identity[0] == 'mariadb':
+                    self.assertEqual(result['duckdb'], {'route': 'mariadb-plugin', 'enabled': False,
+                                                        'duckdb_version': None})
+                else:
+                    self.assertNotIn('duckdb', result)
                 self.assertEqual(result['version'], version)
                 self.assertEqual(result['schemas'], ['shop'])
                 self.assertEqual(result['databases'], ['shop'])

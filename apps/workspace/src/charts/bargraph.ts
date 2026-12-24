@@ -196,14 +196,39 @@ export function renderBargraph(context: ViewContext): ViewInstance {
     target.addEventListener(type, fn as EventListener);
     cleanups.push(() => target.removeEventListener(type, fn as EventListener));
   };
+  const onNodeContextMenu = typeof context.options.onNodeContextMenu === "function"
+    ? (context.options.onNodeContextMenu as (detail: { id: string; x: number; y: number; opener: Element }) => void)
+    : null;
   for (const item of items) {
     byId.set(item.node.id, item);
     selection.register(item.node.id, item.rect);
     // A click always selects (and tells the parent); clicking the chart
     // background or pressing Esc releases the pinned details.
     const choose = () => selection.select(item.node.id, true);
-    listen(item.rect, "click", (event: MouseEvent) => { event.stopPropagation(); choose(); });
+    const openMenu = (event: MouseEvent | KeyboardEvent) => {
+      if (!onNodeContextMenu) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const rect = item.rect.getBoundingClientRect();
+      const pointer = "clientX" in event && (event.clientX || event.clientY);
+      onNodeContextMenu({
+        id: item.node.id,
+        x: pointer ? event.clientX : rect.left + Math.min(24, rect.width / 2),
+        y: pointer ? event.clientY : rect.bottom + 4,
+        opener: item.rect,
+      });
+    };
+    listen(item.rect, "click", (event: MouseEvent) => {
+      if (event.button !== 0 || event.ctrlKey) return;
+      event.stopPropagation();
+      choose();
+    });
+    if (onNodeContextMenu) listen(item.rect, "contextmenu", openMenu);
     listen(item.rect, "keydown", (event: KeyboardEvent) => {
+      if (onNodeContextMenu && (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10"))) {
+        openMenu(event);
+        return;
+      }
       if (event.key === "Enter" || event.key === " ") { event.preventDefault(); choose(); }
     });
     listen(item.rect, "pointerenter", () => { if (!pinned) show(item); });

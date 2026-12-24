@@ -1,4 +1,4 @@
-"""Consent canary: network-level proof that reading one connection group never
+"""Consent canary: network-level proof that reading one topology never
 makes a login attempt to a saved connection in another group.
 
 test_connection_groups.py proves the consent rules with every connection faked

@@ -20,6 +20,7 @@
 import assert from "node:assert/strict";
 import path from "node:path";
 import { chooseConnection, connectionOption, layoutMatrix, openConnectionPicker } from "./chrome-helpers.mjs";
+import { showHomeList } from "./connection-helpers.mjs";
 import { load, open, pause, setUiPreferences } from "./perf-harness.mjs";
 
 const clusterBase = await load("cluster-ic-8.4-healthy.json");
@@ -207,7 +208,7 @@ const navMapReport = {
       navMapNode({ id: "p-nav-1", profile_id: "p-nav-1", label: "nav-db-1", host: "10.0.1.11", role: "primary", state: "ONLINE", server_uuid: "11111111-1111-1111-1111-1111111111aa" }),
       navMapNode({ id: "p-nav-2", profile_id: "p-nav-2", label: "nav-db-2", host: "10.0.1.12", role: "source", state: "running", server_uuid: "22222222-2222-2222-2222-2222222222aa" }),
       navMapNode({ id: "p-nav-3", profile_id: "p-nav-3", label: "nav-db-3", host: "10.0.1.13", server_uuid: "33333333-3333-3333-3333-3333333333aa" }),
-      { id: "peer:10.0.0.88:3306", kind: "peer", profile_id: null, label: "10.0.0.88:3306", host: "10.0.0.88", port: 3306, server_uuid: null, seen_by: ["p-nav-2"], reason: "Not in this group" },
+      { id: "peer:10.0.0.88:3306", kind: "peer", profile_id: null, label: "10.0.0.88:3306", host: "10.0.0.88", port: 3306, server_uuid: null, seen_by: ["p-nav-2"], reason: "Not in this topology" },
     ],
     edges: [
       { from: "p-nav-proxy", to: "p-nav-rs", kind: "proxy_route", evidence: "endpoint", verified: true, state: "ONLINE", label: "ProxySQL route" },
@@ -384,7 +385,7 @@ const h = await open("/api/live/cluster", "topology-groups", {
     connectCalls.push(body);
     const name = typeof body.group_name === "string" ? body.group_name.trim() : "";
     const grouped = profiles.filter((p) => (p.group || "") === name && (!navGroupMemberIds || name !== "mf-nav" || navGroupMemberIds.includes(p.id)));
-    if (!grouped.length) return { status: 400, body: { error: "No saved connection belongs to this connection group." } };
+    if (!grouped.length) return { status: 400, body: { error: "No saved connection belongs to this topology." } };
     const active = grouped.find((m) => m.id === body.active_member_profile_id) || grouped[0];
     return { status: 200, body: {
       version: "8.4.6",
@@ -429,6 +430,16 @@ const h = await open("/api/live/cluster", "topology-groups", {
 });
 
 const { page, state } = h;
+
+// The Cluster place moved into Topology: open Topology and, on a Group
+// connection, its Cluster tab (a single server shows the cluster view directly).
+async function openCluster(page) {
+  await page.click('.main-nav button[data-place="topology"]');
+  await page.waitForSelector(".topology-place", { visible: true });
+  const tab = await page.$('[aria-label="Topology sections"] button[data-value="cluster"]');
+  if (tab && (await tab.evaluate((b) => b.getAttribute("aria-pressed"))) !== "true") await tab.click();
+  await page.waitForSelector('.server-view[data-view="cluster"]', { visible: true });
+}
 const clusterView = '.server-view[data-view="cluster"]';
 const writtenShots = [];
 
@@ -476,7 +487,7 @@ try {
   const hintText = await page.$eval('#connection-group-hint', (el) => el.textContent.trim());
   assert.equal(
     hintText,
-    "Connections in the same group may be read together to draw a cluster or replication topology. myflames never reads a saved connection outside the group of the connection in use.",
+    "Connections in the same topology may be read together to draw a cluster or replication environment. myflames never reads a saved connection outside the topology of the connection in use.",
   );
 
   const datalistOptions = await page.$$eval(
@@ -526,15 +537,15 @@ try {
     '.window-toolbar .connection-pill .connection-group-tag',
     (el) => el.textContent.trim(),
   );
-  assert.equal(pillGroup, "mf-ic", "Connection picker pill shows the active connection group");
+  assert.equal(pillGroup, "mf-ic", "Connection picker pill shows the active topology");
   await openConnectionPicker(page);
   const pickerOptionTexts = await page.$$eval(
-    '.window-toolbar select[aria-label="Connection"] option',
+    '.window-toolbar .picker-choice[data-profile-id] .picker-choice-name',
     (els) => els.map((e) => e.textContent.trim()),
   );
   assert.ok(
-    pickerOptionTexts.includes("cluster-ic-1 (mf-ic)"),
-    `Picker options include group name: ${pickerOptionTexts.join(", ")}`,
+    pickerOptionTexts.includes("cluster-ic-1"),
+    `Picker rows include the connection: ${pickerOptionTexts.join(", ")}`,
   );
   await page.keyboard.press("Escape");
 
@@ -569,14 +580,14 @@ try {
     },
   };
   state.fallback = { status: 200, body: reportGroupRead };
-  await page.click('.main-nav button[data-place="cluster"]');
+  await openCluster(page);
   await page.waitForSelector(`${clusterView} .connection-group-bar [data-state="group-read"]`, { visible: true });
 
   const barText1 = await page.$eval(
     `${clusterView} .connection-group-bar`,
     (el) => el.textContent.replace(/\s+/g, " ").trim(),
   );
-  assert.match(barText1, /Group mf-ic · read cluster-ic-2, cluster-ic-3/);
+  assert.match(barText1, /Topology mf-ic · read cluster-ic-2, cluster-ic-3/);
   assert.match(barText1, /cluster-ic-router not reached: connection timed out/);
   assert.match(barText1, /cluster-ic-4 failed: Access denied/);
 
@@ -600,6 +611,12 @@ try {
   // 3. Cluster place — State 2: join callout with Not now and Add to G (+ error state)
   // ---------------------------------------------------------------------------
   await chooseConnection(page, await connectionOption(page, "cluster-ic-2"));
+  await page.waitForSelector(`${clusterView} .other-connection-empty`, { visible: true });
+  await page.waitForSelector(`${clusterView} .connection-group-line[data-state="no-group"]`, { visible: true });
+  assert.equal(await page.$eval(`${clusterView} .cluster-topology`, (e) => e.getClientRects().length), 0,
+    "switching connections hides the previous cluster topology");
+  assert.doesNotMatch(await page.$eval(`${clusterView} .connection-group-bar`, (e) => e.textContent),
+    /read cluster-ic-2|not reached|Access denied/, "current topology controls contain no previous read outcomes");
   const reportJoin = {
     ...structuredClone(clusterBase),
     connection_group: {
@@ -630,7 +647,7 @@ try {
   assert.equal(joinLines.length, 2);
   assert.match(
     joinLines[0],
-    /This connection is part of the topology of group mf-ic \(same Group Replication group_name as cluster-ic-1\)\. Add it to mf-ic\?/,
+    /This connection is part of the mf-ic topology \(same Group Replication group_name as cluster-ic-1\)\. Add it to mf-ic\?/,
   );
 
   // Clicking "Not now" on the second join callout hides it for this connection across refreshes.
@@ -686,7 +703,7 @@ try {
     (sel) =>
       document
         .querySelector(`${sel} .connection-group-bar [data-state="group-read"]`)
-        ?.textContent?.includes("Group mf-ic · read cluster-ic-1"),
+        ?.textContent?.includes("Topology mf-ic · read cluster-ic-1"),
     {},
     clusterView,
   );
@@ -786,7 +803,7 @@ try {
       typePill: "Production",
       typeClass: "type-tag is-production",
       address: "10.0.0.13:3306",
-      currentGroup: "Moves it from group legacy-ic",
+      currentGroup: "Moves it from topology legacy-ic",
       evidence: "secondary member in performance_schema.replication_group_members",
     },
   ]);
@@ -873,8 +890,8 @@ try {
     `${clusterView} .connection-group-bar [data-state="no-group"]`,
     (el) => el.textContent.replace(/\s+/g, " ").trim(),
   );
-  assert.match(noGroupText, /No connection group: myflames reads only this connection\./);
-  assert.match(noGroupText, /Create a group…/);
+  assert.match(noGroupText, /No topology: myflames reads only this connection\./);
+  assert.match(noGroupText, /Create a topology…/);
 
   await page.click(`${clusterView} .connection-group-bar button[data-action="create-group"]`);
   await page.waitForSelector(sheetSel, { visible: true });
@@ -1001,7 +1018,7 @@ try {
     () =>
       document
         .querySelector('.replication-place .connection-group-bar [data-state="group-read"]')
-        ?.textContent?.includes("Group repl-group · read cluster-ic-2"),
+        ?.textContent?.includes("Topology repl-group · read cluster-ic-2"),
   );
   assert.ok(replicationReads.length > replReadsBefore, "Replication place re-reads after group update");
   onGroupSuccess = null;
@@ -1046,7 +1063,7 @@ try {
     '.proxysql-view .connection-group-bar [data-state="group-read"]',
     (el) => el.textContent.replace(/\s+/g, " ").trim(),
   );
-  assert.match(proxyBarText, /Group repl-group · read cluster-ic-2/);
+  assert.match(proxyBarText, /Topology repl-group · read cluster-ic-2/);
 
   // ---------------------------------------------------------------------------
   // 7. Unsaved connections with colliding display fields never become profiles.
@@ -1062,8 +1079,8 @@ try {
   for (const name of ["solo-db", "unsaved endpoint twin"]) {
     await page.click('.main-nav button[data-place="home"]');
     // Home's Connections editor: no sub-section buttons exist.
-    await page.waitForSelector('.server-view[data-view="connections"] .connections-header-actions .pane-action', { visible: true });
-    await page.click('.connections-header-actions .pane-action');
+    await page.waitForSelector('.server-view[data-view="connections"] .connections-table-toolbar .button.small', { visible: true });
+    await page.click('.connections-table-toolbar .button.small');
     await page.waitForSelector('.connection-panel', { visible: true });
     // Both cases share the saved endpoint; one also shares its exact name.
     for (const [label, value] of [["Host", "10.0.0.99"], ["Port", "3306"], ["User", "dba"], ["Connection name", name]]) {
@@ -1077,11 +1094,11 @@ try {
     }
     await page.locator('.connection-panel button ::-p-text(Use without saving)').click();
     state.fallback = { status: 200, body: unsavedJoin };
-    await page.click('.main-nav button[data-place="cluster"]');
+    await openCluster(page);
     // The picker lives in a connection place's toolbar, never on Home: check
     // the cleared identity here, on the Cluster place.
     await openConnectionPicker(page);
-    assert.equal(await page.$eval('.window-toolbar select[aria-label="Connection"]', (el) => el.value), "",
+    assert.equal(await page.$eval('.window-toolbar .picker-choice[aria-current="true"]', (e) => e.dataset.profileId), "",
       "Use without saving clears the saved profile identity");
     await page.keyboard.press("Escape");
     // Opening the place on a connection it has not read reads once on its own
@@ -1092,7 +1109,7 @@ try {
     await refreshClusterTo(unsavedJoin);
     await page.waitForSelector(`${clusterView} [data-state="unsaved-connection"]`, { visible: true });
     assert.equal(await page.$eval(`${clusterView} [data-state="unsaved-connection"]`, (el) => el.textContent.trim()),
-      "Save this connection to add it to a group.");
+      "Save this connection to add it to a topology.");
     assert.equal(await page.$$eval(`${clusterView} [data-action="join-add"], ${clusterView} [data-action="create-group"]`, (els) => els.length),
       0, "Unsaved connections have no Add or Create action, even with a matching saved name or endpoint");
     assert.equal(state.seen.at(-1).connection.profile_id, undefined, "The active connection is unsaved");
@@ -1130,11 +1147,12 @@ try {
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await pause(1100);
   await page.click('.main-nav button[data-place="home"]');
-  await page.waitForSelector('button[aria-label="Open group connection mf-nav"]', { visible: true });
-  await page.click('button[aria-label="Open group connection mf-nav"]');
+  await showHomeList(page, "topologies");
+  await page.waitForSelector('button[aria-label="Open topology mf-nav"]', { visible: true });
+  await page.click('button[aria-label="Open topology mf-nav"]');
   await page.waitForSelector('.topology-map-node[data-node="p-nav-rs"]', { visible: true });
   assert.equal(topologyCalls.length, 1, "the Map tab read once when shown");
-  assert.equal(connectCalls.length, 1, "opening the group connection is the one /api/connect");
+  assert.equal(connectCalls.length, 1, "opening the topology is the one /api/connect");
   const connectsBefore = connectCalls.length;
   const rsCard = '.topology-map-node[data-node="p-nav-rs"]';
   // Screenshots go through the harness's shots folder; layoutMatrix adds the
@@ -1200,7 +1218,7 @@ try {
   assert.ok(cardA11y.label.startsWith("Open nav-rs in Readyset: "), `the card's name states the navigation: ${cardA11y.label}`);
   assert.match(cardA11y.title, /Opens the Readyset place on this member/, "the card's title states the navigation");
   const clusterCardA11y = await page.$eval('.topology-map-node[data-node="p-nav-1"]', (e) => e.getAttribute("aria-label") || "");
-  assert.ok(clusterCardA11y.startsWith("Open nav-db-1 in Cluster: "), `the cluster card's name states the navigation: ${clusterCardA11y}`);
+  assert.ok(clusterCardA11y.startsWith("Open nav-db-1 in the Cluster tab: "), `the cluster card's name states the navigation: ${clusterCardA11y}`);
   assert.equal(await page.$('.topology-map-node-details[data-details="peer:10.0.0.88:3306"]'), null, "a peer card has no Details button");
 
   // The Details button opens the inspector without navigating.
@@ -1217,7 +1235,7 @@ try {
 
   // A peer card opens the inspector and never navigates.
   await page.click('.topology-map-node[data-node="peer:10.0.0.88:3306"]');
-  assert.match(await h.inspector(), /Not in this group/, "a peer keeps its inspector");
+  assert.match(await h.inspector(), /Not in this topology/, "a peer keeps its inspector");
   assert.ok(await page.$('.main-nav button[data-place="topology"].active'), "a peer never navigates");
   await page.click('.topology-place .inspector-close');
 
@@ -1230,7 +1248,7 @@ try {
   assert.equal(readysetReads[0].connection.group_name, "mf-nav", "the read re-checks group membership");
   assert.equal(readysetReads[0].connection.database, "shop", "the read carries the member's database");
   assert.equal(connectCalls.length, connectsBefore, "navigation never opens a new connection");
-  const rsNote = "Using nav-rs from group mf-nav.";
+  const rsNote = "Using nav-rs from topology mf-nav.";
   assert.equal(await page.$eval('.nav-member-note', (e) => e.textContent.trim()), rsNote);
   assert.equal(await page.$eval('.nav-member-note', (e) => e.getAttribute("title")), rsNote, "the truncated note keeps its full text in the title");
   // The sidebar badge and the top-edge strip are the member's own: nav-rs is
@@ -1245,18 +1263,18 @@ try {
   // The Readyset report of its own member mutes nothing else: the ProxySQL
   // and Cluster places read other members and stay plain sidebar items.
   assert.equal(await page.$eval('.main-nav button[data-place="proxysql"]', (e) => e.dataset.muted || ""), "", "a Readyset member's report never mutes ProxySQL");
-  assert.equal(await page.$eval('.main-nav button[data-place="cluster"]', (e) => e.dataset.muted || ""), "", "a Readyset member's report never mutes Cluster");
+  assert.equal(await page.$eval('.main-nav button[data-place="topology"]', (e) => e.dataset.muted || ""), "", "a Readyset member's report never mutes Topology");
   // The arrival note in the Readyset place, with the picker intact at 720 px.
   writtenShots.push(...await layoutMatrix(page, h.shots, "topo-arrive-readyset", { frame: ".window-toolbar" }));
   await page.setViewport({ width: 1440, height: 900 });
   await setUiPreferences(page, { theme: "light" });
+  // (Changed: the chip names the Topology tab it returns to, "Topology · Map".)
   // Back to Topology returns with the same selection kept and focus on the card.
-  await page.click('button.nav-back-chip[aria-label="Back to Topology"]');
+  await page.click('button.nav-back-chip[aria-label^="Back to Topology"]');
   await page.waitForSelector('.main-nav button[data-place="topology"].active');
-  assert.ok(await page.$(`${rsCard}.is-selected`), "the clicked card stays selected on return");
-  // Focus returns to the card: the Topology place drives it from its own
-  // layout, so no settle pause is needed.
-  await page.waitForFunction(() => document.activeElement?.getAttribute("data-node") === "p-nav-rs");
+  // Back asks for the tab it left (the Map), which keeps the selection.
+  await page.waitForSelector(`${rsCard}.is-selected`, { timeout: 3000 });
+  await page.waitForFunction(() => document.activeElement?.getAttribute("data-node") === "p-nav-rs", { timeout: 3000 });
 
   // The note is the place's own: from the sidebar, Server and ProxySQL read
   // the active member (no member was chosen for them) and show no note.
@@ -1284,7 +1302,7 @@ try {
   for (let i = 0; i < 100 && proxysqlReads.length === proxyBeforeCard; i++) await pause(25);
   assert.equal(proxysqlReads.at(-1).connection.profile_id, "p-nav-proxy", "the read carries the clicked member");
   assert.equal(proxysqlReads.at(-1).connection.group_name, "mf-nav", "the read re-checks group membership");
-  assert.equal(await page.$eval('.nav-member-note', (e) => e.textContent.trim()), "Using nav-proxy from group mf-nav.");
+  assert.equal(await page.$eval('.nav-member-note', (e) => e.textContent.trim()), "Using nav-proxy from topology mf-nav.");
   // The badge is keyed to the member the place reads: the read above answered
   // for nav-proxy, so the sidebar names nav-proxy's state.
   let proxyBadgeHtml = "";
@@ -1296,7 +1314,7 @@ try {
   // The ProxySQL report of its own member mutes nothing else either: Readyset
   // still reads nav-rs, and Cluster still reads nav-db-1.
   assert.equal(await page.$eval('.main-nav button[data-place="readyset"]', (e) => e.dataset.muted || ""), "", "a ProxySQL member's report never mutes Readyset");
-  assert.equal(await page.$eval('.main-nav button[data-place="cluster"]', (e) => e.dataset.muted || ""), "", "a ProxySQL member's report never mutes Cluster");
+  assert.equal(await page.$eval('.main-nav button[data-place="topology"]', (e) => e.dataset.muted || ""), "", "a ProxySQL member's report never mutes Topology");
 
   // Switching places through the sidebar keeps each place's own note: Readyset
   // still reads nav-rs, never nav-proxy.
@@ -1306,19 +1324,24 @@ try {
   await page.click('.main-nav button[data-place="topology"]');
   await page.waitForSelector('.main-nav button[data-place="topology"].active');
 
-  // A cluster member opens the Cluster place on that member.
+  // A cluster member switches Topology to its Cluster tab on that member
+  // (changed: the Cluster place is gone, so the sidebar stays on Topology).
   state.fallback = { status: 200, body: clusterBase };
   const clusterReadsNav = state.seen.length;
   await page.click('.topology-map-node[data-node="p-nav-1"]');
-  await page.waitForSelector('.main-nav button[data-place="cluster"].active');
+  await page.waitForSelector('.server-view[data-view="cluster"]', { visible: true });
   for (let i = 0; i < 100 && state.seen.length === clusterReadsNav; i++) await pause(25);
   assert.equal(state.seen.at(-1).connection.profile_id, "p-nav-1", "the Cluster place reads the clicked member");
   assert.equal(state.seen.at(-1).connection.group_name, "mf-nav", "the read re-checks group membership");
   // The clicked member is the active member: the place reads the connection
   // in use and no note is needed.
   assert.equal(await page.$('.nav-member-note'), null, "no member note when the place reads the active member");
-  await page.click('button.nav-back-chip[aria-label="Back to Topology"]');
+  await page.click('button.nav-back-chip[aria-label^="Back to Topology"]');
   await page.waitForSelector('.main-nav button[data-place="topology"].active');
+  // Back from the Cluster tab the card opened (the same place) keeps the card
+  // selected and focused, as Back from another place does.
+  await page.waitForSelector('.topology-map-node[data-node="p-nav-1"].is-selected', { timeout: 3000 });
+  await page.waitForFunction(() => document.activeElement?.getAttribute("data-node") === "p-nav-1", { timeout: 3000 });
 
   // Keyboard Enter on a focused card navigates the same way, on a member not
   // read yet: the wait is for that member's own read. nav-db-2 answers as a
@@ -1337,14 +1360,14 @@ try {
   for (let i = 0; i < 100 && replicationReads.length === replReadsNav; i++) await pause(25);
   assert.equal(replicationReads.at(-1).connection.profile_id, "p-nav-2", "Enter opens the clicked member's Replication place");
   assert.equal(replicationReads.at(-1).connection.group_name, "mf-nav", "the read re-checks group membership");
-  assert.equal(await page.$eval('.nav-member-note', (e) => e.textContent.trim()), "Using nav-db-2 from group mf-nav.");
+  assert.equal(await page.$eval('.nav-member-note', (e) => e.textContent.trim()), "Using nav-db-2 from topology mf-nav.");
   // Keyboard activation lands focus on the place's heading.
   await page.waitForFunction(() => document.activeElement?.id === "replication-title");
   // The cluster report read on nav-db-1 never lends its kind to this member:
   // nav-db-2's Not a replica state offers no Open Cluster action.
   await page.waitForFunction(() => document.querySelector('.replication-place')?.textContent.includes("Not a replica"));
   assert.equal(await page.evaluate(() =>
-    [...document.querySelectorAll('.replication-place button')].some((b) => b.textContent.trim() === "Open Cluster")),
+    [...document.querySelectorAll('.replication-place button')].some((b) => b.textContent.trim() === "Open in Topology")),
     false, "another member's cluster report never lends Open Cluster to this member");
   // A skip loop running on this non-active member. The replica answer turns
   // the loop status poll on; Server's banner must show it and stop it there.
@@ -1354,7 +1377,7 @@ try {
   await page.click(`${replicationView} button[data-action="refresh"]`);
   for (let i = 0; i < 100 && loopStatusReads.length === loopStatusBefore; i++) await pause(25);
   assert.equal(loopStatusReads.at(-1).connection.profile_id, "p-nav-2", "loop status reads on the replication member");
-  await page.click('button.nav-back-chip[aria-label="Back to Topology"]');
+  await page.click('button.nav-back-chip[aria-label^="Back to Topology"]');
   await page.waitForSelector('.main-nav button[data-place="topology"].active');
   // Focus returns to the card that opened the place, driven by the Topology
   // place itself once its map shows the card (no settle pause).
@@ -1386,20 +1409,20 @@ try {
   await page.waitForSelector('.main-nav button[data-place="server"].active');
   // Five members: the Server: control is a select naming the chosen member.
   await page.waitForFunction(() => document.querySelector('.server-view[data-view="health"] .group-server-select')?.value === "p-nav-3");
-  assert.equal(await page.$eval('.server-place .group-server-note', (e) => e.textContent.trim()), "Using nav-db-3 from group mf-nav.");
+  assert.equal(await page.$eval('.server-place .group-server-note', (e) => e.textContent.trim()), "Using nav-db-3 from topology mf-nav.");
   const healthBefore = healthReads.length;
   await h.refresh();
   for (let i = 0; i < 100 && healthReads.length === healthBefore; i++) await pause(25);
   assert.equal(healthReads.at(-1).connection.profile_id, "p-nav-3", "the explicit read is the login to the clicked member");
   assert.equal(healthReads.at(-1).connection.group_name, "mf-nav", "the read re-checks group membership");
-  await page.click('button.nav-back-chip[aria-label="Back to Topology"]');
+  await page.click('button.nav-back-chip[aria-label^="Back to Topology"]');
   await page.waitForSelector('.main-nav button[data-place="topology"].active');
 
   // Refresh all reads the reports of the members the Replication and Cluster
   // places read, never overwriting them with the connection in use.
   await page.click('.main-nav button[data-place="server"]');
   await page.waitForSelector('.main-nav button[data-place="server"].active');
-  const clusterBadgeBefore = await page.$eval('.main-nav button[data-place="cluster"]', (e) => e.textContent);
+  const clusterBadgeBefore = await page.$eval('.main-nav button[data-place="topology"]', (e) => e.textContent);
   const replReadsBeforeAll = replicationReads.length, clusterReadsBeforeAll = state.seen.length;
   await page.click('.server-view[data-view="health"] button[aria-label="Refresh options"]');
   await page.click('[data-action="refresh-all"]');
@@ -1409,7 +1432,7 @@ try {
   assert.equal(replicationReads.at(-1).connection.profile_id, "p-nav-2", "Refresh all keeps the member the Replication place reads");
   assert.equal(replicationReads.at(-1).connection.group_name, "mf-nav", "the read re-checks group membership");
   assert.equal(state.seen.at(-1).connection.profile_id, "p-nav-1", "Refresh all keeps the member the Cluster place reads");
-  assert.equal(await page.$eval('.main-nav button[data-place="cluster"]', (e) => e.textContent), clusterBadgeBefore, "the Cluster badge is the same report after Refresh all");
+  assert.equal(await page.$eval('.main-nav button[data-place="topology"]', (e) => e.textContent), clusterBadgeBefore, "the Cluster badge is the same report after Refresh all");
   // The replication place still shows its own member's report, never a report
   // the connection in use overwrote it with.
   await page.click('.main-nav button[data-place="replication"]');
@@ -1433,12 +1456,12 @@ try {
   await page.waitForFunction(() => !document.querySelector('dialog.group-editor-sheet[open]'));
   await page.waitForFunction(() => {
     const text = document.querySelector('.nav-member-note')?.textContent || "";
-    return text.includes("nav-proxy is not in this group any more; its views moved to nav-db-1.") &&
-      text.includes("Using nav-rs from group mf-nav.");
+    return text.includes("nav-proxy is not in this topology any more; its views moved to nav-db-1.") &&
+      text.includes("Using nav-rs from topology mf-nav.");
   });
   assert.equal(await page.$eval('.nav-member-note', (e) => e.getAttribute("title")), await page.$eval('.nav-member-note', (e) => e.textContent.trim()), "the joined note keeps its full text in the title");
-  await page.click('.main-nav button[data-place="cluster"]');
-  await page.waitForSelector('.main-nav button[data-place="cluster"].active');
+  await openCluster(page);
+  await page.waitForSelector('.main-nav button[data-place="topology"].active');
   assert.equal(await page.$('.nav-member-note'), null, "the removal notice clears on navigation");
   await page.click('.main-nav button[data-place="readyset"]');
   await page.waitForSelector('.main-nav button[data-place="readyset"].active');
@@ -1456,8 +1479,11 @@ try {
   navMapReport.map.nodes.find((n) => n.id === "p-nav-3").role = "replica";
   await page.click('.main-nav button[data-place="topology"]');
   await page.waitForSelector('.main-nav button[data-place="topology"].active');
+  // Changed: Topology may be on its Cluster tab here (the previous step opened
+  // it); the map card and its Refresh live on the Map tab.
+  await page.click('[aria-label="Topology sections"] button[data-value="map"]');
   const topoBeforeRefresh = topologyCalls.length;
-  await page.click('.topology-place button[data-action="refresh"]');
+  await page.click('.topology-place:not([hidden]) button[data-action="refresh"]');
   for (let i = 0; i < 100 && topologyCalls.length === topoBeforeRefresh; i++) await pause(25);
   await page.waitForFunction(() => (document.querySelector('.topology-map-node[data-node="p-nav-3"]')?.getAttribute("aria-label") || "").startsWith("Open nav-db-3 in Replication:"));
 
@@ -1702,8 +1728,8 @@ try {
   // stays visible in Server's banner with a working Cancel bound to that member.
   lifecycleJobs.set("10.0.1.12:3306:dba", [{ ...structuredClone(lifecycleJobRunning), id: "job-nav-2" }]);
   await page.click('.main-nav button[data-place="home"]');
-  await page.waitForSelector('button[aria-label="Open group connection mf-nav"]', { visible: true });
-  await page.click('button[aria-label="Open group connection mf-nav"]');
+  await page.waitForSelector('button[aria-label="Open topology mf-nav"]', { visible: true });
+  await page.click('button[aria-label="Open topology mf-nav"]');
   await page.waitForSelector('.topology-map-node[data-node="p-nav-2"]', { visible: true });
   await h.view("maintenance");
   await page.waitForSelector('.server-view[data-view="maintenance"] .group-server-select, .server-view[data-view="maintenance"] .group-server-segmented', { visible: true });
@@ -1768,9 +1794,9 @@ try {
   await chooseConnection(page, soloOpt);
   await page.waitForFunction(() => /10\.0\.0\.99/.test(document.querySelector(".window-toolbar .picker-target")?.textContent || ""));
   await page.click('.main-nav button[data-place="home"]');
-  await page.waitForSelector('button[aria-label="Open group connection mf-nav"]', { visible: true });
+  await page.waitForSelector('button[aria-label="Open topology mf-nav"]', { visible: true });
   const stBeforeMulti = loopStatusReads.length;
-  await page.click('button[aria-label="Open group connection mf-nav"]');
+  await page.click('button[aria-label="Open topology mf-nav"]');
   await page.waitForSelector('.topology-map-node[data-node="p-nav-2"]', { visible: true });
   await page.click('.main-nav button[data-place="replication"]');
   await page.waitForSelector('.main-nav button[data-place="replication"].active');
@@ -1832,8 +1858,8 @@ try {
   loopRegistry.clear();
   loopRegistry.set("10.0.1.12:3306:dba", [{ ...structuredClone(loopRunning), job_id: "job-s7" }]);
   await page.click('.main-nav button[data-place="home"]');
-  await page.waitForSelector('button[aria-label="Open group connection mf-nav"]', { visible: true });
-  await page.click('button[aria-label="Open group connection mf-nav"]');
+  await page.waitForSelector('button[aria-label="Open topology mf-nav"]', { visible: true });
+  await page.click('button[aria-label="Open topology mf-nav"]');
   await page.waitForSelector('.topology-map-node[data-node="p-nav-2"]', { visible: true });
   await page.click('.topology-map-node[data-node="p-nav-2"]');
   await page.waitForSelector('.main-nav button[data-place="replication"].active');
@@ -1893,8 +1919,8 @@ try {
   await page.click(`${replicationView} button[data-action="refresh"]`);
   await page.waitForSelector('.replication-place .ops-loop[data-loop="running"]', { visible: true });
   await page.click('.main-nav button[data-place="home"]');
-  await page.waitForSelector('button[aria-label="Open group connection mf-nav"]', { visible: true });
-  await page.click('button[aria-label="Open group connection mf-nav"]');
+  await page.waitForSelector('button[aria-label="Open topology mf-nav"]', { visible: true });
+  await page.click('button[aria-label="Open topology mf-nav"]');
   await page.waitForSelector('.topology-map-node[data-node="p-nav-2"]', { visible: true });
   await page.click('.main-nav button[data-place="server"]');
   await page.waitForSelector('.main-nav button[data-place="server"].active');
@@ -1973,7 +1999,7 @@ try {
   await page.waitForSelector('.replication-place .ops-note', { visible: true });
   assert.equal(loopStatusReads.slice(statusBeforeLeft).some((b) => b.connection.profile_id === "p-nav-2"), false,
     "S10 never polls a saved loop member that left its group");
-  const noGroupPattern = /nav-db-2, which is not in a connection group\. Open nav-db-2 to check or stop it\./;
+  const noGroupPattern = /nav-db-2, which is not in a topology\. Open nav-db-2 to check or stop it\./;
   assert.match(await page.$eval('.replication-place .ops-note', (e) => e.textContent.trim()), noGroupPattern,
     "S10 Replication note names the member with the no-group wording after reload");
   await page.click('.main-nav button[data-place="server"]');
@@ -2000,8 +2026,8 @@ try {
   nav2Profile.group = "mf-nav";
   await focusProfilesRefresh();
   await page.click('.main-nav button[data-place="home"]');
-  await page.waitForSelector('button[aria-label="Open group connection mf-nav"]', { visible: true });
-  await page.click('button[aria-label="Open group connection mf-nav"]');
+  await page.waitForSelector('button[aria-label="Open topology mf-nav"]', { visible: true });
+  await page.click('button[aria-label="Open topology mf-nav"]');
   await page.waitForSelector('.topology-map-node[data-node="p-nav-2"]', { visible: true });
   await page.click('.topology-map-node[data-node="p-nav-2"]');
   await page.waitForSelector('.main-nav button[data-place="replication"].active');
@@ -2021,16 +2047,16 @@ try {
   nav2Profile.group = "";
   await focusProfilesRefresh();
   await page.click('.main-nav button[data-place="home"]');
-  await page.waitForSelector('button[aria-label="Refresh group connection mf-nav"]', { visible: true });
+  await page.waitForSelector('button[aria-label="Refresh topology mf-nav"]', { visible: true });
   const connectsBeforeS10Refresh = connectCalls.length;
-  await page.click('button[aria-label="Refresh group connection mf-nav"]');
+  await page.click('button[aria-label="Refresh topology mf-nav"]');
   for (let i = 0; i < 120 && connectCalls.length === connectsBeforeS10Refresh; i++) await pause(25);
   await pause(400);
   await page.click('.main-nav button[data-place="server"]');
   await page.waitForSelector('.main-nav button[data-place="server"].active');
   await page.waitForFunction(() => !document.querySelector('.server-content > .ops-loop[data-loop="running"]'));
   await page.waitForSelector('.server-content > .ops-note', { visible: true });
-  assert.match(await page.$eval('.server-content > .ops-note', (e) => e.textContent.trim()), /nav-db-2, which is no longer in a connection group\. Open nav-db-2 to check or stop it\./,
+  assert.match(await page.$eval('.server-content > .ops-note', (e) => e.textContent.trim()), /nav-db-2, which is no longer in a topology\. Open nav-db-2 to check or stop it\./,
     "S10 in-window refresh moves the removed member's running loop into the no-group note");
   const pollsAfterInWindowLeave = loopStatusReads.length;
   await pause(2500);
@@ -2056,9 +2082,9 @@ try {
   // and clears when the loop ends.
   loopRegistry.set("10.0.1.12:3306:dba", [{ ...structuredClone(loopRunning), job_id: "job-s11" }]);
   await page.click('.main-nav button[data-place="home"]');
-  await page.waitForSelector('button[aria-label="Refresh group connection mf-nav"]', { visible: true });
+  await page.waitForSelector('button[aria-label="Refresh topology mf-nav"]', { visible: true });
   const connectsBeforeS11 = connectCalls.length;
-  await page.click('button[aria-label="Refresh group connection mf-nav"]');
+  await page.click('button[aria-label="Refresh topology mf-nav"]');
   for (let i = 0; i < 120 && connectCalls.length === connectsBeforeS11; i++) await pause(25);
   await page.waitForSelector('.main-nav button[data-place="topology"].active');
   await page.click('.topology-place button[data-action="refresh"]');
@@ -2095,7 +2121,7 @@ try {
   assert.equal(loopStops.length, stopsBeforeH1, "H1 sends no Stop while the saved-connections list failed");
   const h1Error = await page.$eval('.server-content > .ops-loop[data-loop="running"] .ops-loop-error', (e) => e.textContent.trim());
   assert.match(h1Error, /saved connections list could not be read/, "H1 says the saved connections list could not be read");
-  assert.doesNotMatch(h1Error, /no longer in the active connection group/, "H1 does not blame group membership");
+  assert.doesNotMatch(h1Error, /no longer in the active topology/, "H1 does not blame group membership");
   // Let at least one LOOP_POLL_MS tick fire while no target resolves.
   await pause(2500);
   profilesFail = false;
@@ -2128,8 +2154,8 @@ try {
   loopRegistry.set("10.0.1.12:3306:dba", [{ ...structuredClone(loopRunning), job_id: "job-s12-2" }]);
   loopRegistry.set("10.0.1.13:3306:dba", [{ ...structuredClone(loopRunning), job_id: "job-s12-3" }]);
   await page.click('.main-nav button[data-place="home"]');
-  await page.waitForSelector('button[aria-label="Open group connection mf-nav"]', { visible: true });
-  await page.click('button[aria-label="Open group connection mf-nav"]');
+  await page.waitForSelector('button[aria-label="Open topology mf-nav"]', { visible: true });
+  await page.click('button[aria-label="Open topology mf-nav"]');
   await page.waitForSelector('.topology-map-node[data-node="p-nav-2"]', { visible: true });
   for (const id of ["p-nav-2", "p-nav-3"]) {
     await page.click('.main-nav button[data-place="topology"]');
@@ -2185,8 +2211,8 @@ try {
   loopRegistry.set("10.0.1.13:3306:dba", [{ ...structuredClone(loopRunning), job_id: "job-h3" }]);
   const nav3Profile = profiles.find((p) => p.id === "p-nav-3");
   await page.click('.main-nav button[data-place="home"]');
-  await page.waitForSelector('button[aria-label="Open group connection mf-nav"]', { visible: true });
-  await page.click('button[aria-label="Open group connection mf-nav"]');
+  await page.waitForSelector('button[aria-label="Open topology mf-nav"]', { visible: true });
+  await page.click('button[aria-label="Open topology mf-nav"]');
   await page.waitForSelector('.topology-map-node[data-node="p-nav-3"]', { visible: true });
   await page.click('.topology-map-node[data-node="p-nav-3"]');
   await page.waitForSelector('.main-nav button[data-place="replication"].active');
@@ -2209,10 +2235,10 @@ try {
   nav3Profile.group = "other-group";
   await focusProfilesRefresh();
   await page.waitForFunction(() =>
-    /outside the active connection's group/.test(document.querySelector('.server-content > .ops-note')?.textContent || ""),
+    /outside the active connection's topology/.test(document.querySelector('.server-content > .ops-note')?.textContent || ""),
     { timeout: 6000 });
   // Rejoin while the reads still fail: back to "Status not refreshed", never
-  // "outside the active connection's group".
+  // "outside the active connection's topology".
   nav3Profile.group = "mf-nav";
   await focusProfilesRefresh();
   await page.waitForFunction(() =>
@@ -2220,7 +2246,7 @@ try {
     { timeout: 6000 });
   const h3Note = await page.$eval('.server-content > .ops-note', (e) => e.textContent.trim());
   assert.match(h3Note, /Status not refreshed.*nav-db-3/, "H3 rejoined member with failing reads is Status not refreshed");
-  assert.doesNotMatch(h3Note, /outside the active connection's group/, "H3 never calls the rejoined member outside the group");
+  assert.doesNotMatch(h3Note, /outside the active connection's topology/, "H3 never calls the rejoined member outside the group");
   // Reads succeed again: the banner returns and the note clears.
   holdNav3LoopFailure = false;
   await page.waitForSelector('.server-content > .ops-loop[data-loop="running"]', { visible: true, timeout: 6000 });
@@ -2241,8 +2267,8 @@ try {
   lifecycleJobs.clear();
   lifecycleJobs.set("10.0.1.12:3306:dba", [{ ...structuredClone(lifecycleJobRunning), id: "job-s13" }]);
   await page.click('.main-nav button[data-place="home"]');
-  await page.waitForSelector('button[aria-label="Open group connection mf-nav"]', { visible: true });
-  await page.click('button[aria-label="Open group connection mf-nav"]');
+  await page.waitForSelector('button[aria-label="Open topology mf-nav"]', { visible: true });
+  await page.click('button[aria-label="Open topology mf-nav"]');
   await page.waitForSelector('.topology-map-node[data-node="p-nav-2"]', { visible: true });
   await h.view("maintenance");
   await page.waitForSelector('.server-view[data-view="maintenance"] .group-server-select, .server-view[data-view="maintenance"] .group-server-segmented', { visible: true });
@@ -2253,9 +2279,9 @@ try {
   nav2Profile.group = "";
   await focusProfilesRefresh();
   await page.click('.main-nav button[data-place="home"]');
-  await page.waitForSelector('button[aria-label="Refresh group connection mf-nav"]', { visible: true });
+  await page.waitForSelector('button[aria-label="Refresh topology mf-nav"]', { visible: true });
   const connectsBeforeS13 = connectCalls.length;
-  await page.click('button[aria-label="Refresh group connection mf-nav"]');
+  await page.click('button[aria-label="Refresh topology mf-nav"]');
   for (let i = 0; i < 120 && connectCalls.length === connectsBeforeS13; i++) await pause(25);
   await pause(400);
   await page.click('.main-nav button[data-place="server"]');
@@ -2263,7 +2289,7 @@ try {
   await page.waitForFunction(() => !document.querySelector('.server-content > .ops-loop[data-maintenance-job="job-s13"]'));
   await page.waitForSelector('.server-content > .ops-note', { visible: true });
   const s13Note = await page.$eval('.server-content > .ops-note', (e) => e.textContent.trim());
-  assert.match(s13Note, /dump was running on nav-db-2, which is no longer in a connection group\. Open nav-db-2 to check or cancel it\./,
+  assert.match(s13Note, /dump was running on nav-db-2, which is no longer in a topology\. Open nav-db-2 to check or cancel it\./,
     "S13 names the out-of-scope running maintenance job in a note");
   assert.equal(await page.$$eval('.server-content > .ops-note button, .server-content > .ops-note a', (els) => els.length), 0,
     "S13 note has no Cancel button or link");
@@ -2281,11 +2307,11 @@ try {
     /saved connections list could not be read/.test(document.querySelector('.server-content > .ops-note')?.textContent || ""),
     { timeout: 4000 });
   assert.doesNotMatch(await page.$eval('.server-content > .ops-note', (e) => e.textContent.trim()),
-    /no longer in a connection group/, "H2 list-failing note does not claim the member left a group");
+    /no longer in a topology/, "H2 list-failing note does not claim the member left a group");
   profilesFail = false;
   await focusProfilesRefresh();
   await page.waitForFunction(() =>
-    /no longer in a connection group/.test(document.querySelector('.server-content > .ops-note')?.textContent || ""),
+    /no longer in a topology/.test(document.querySelector('.server-content > .ops-note')?.textContent || ""),
     { timeout: 4000 });
   // S13 control: deleting the saved connection drops the maintenance job note.
   const nav2Pos = profiles.indexOf(nav2Profile);
@@ -2304,11 +2330,11 @@ try {
   lifecycleJobs.clear();
   lifecycleJobs.set("10.0.1.12:3306:dba", [{ ...structuredClone(lifecycleJobRunning), id: "job-s14" }]);
   await page.click('.main-nav button[data-place="home"]');
-  await page.waitForSelector('button[aria-label="Refresh group connection mf-nav"]', { visible: true });
+  await page.waitForSelector('button[aria-label="Refresh topology mf-nav"]', { visible: true });
   const connectsBeforeS14 = connectCalls.length;
-  await page.click('button[aria-label="Refresh group connection mf-nav"]');
+  await page.click('button[aria-label="Refresh topology mf-nav"]');
   for (let i = 0; i < 120 && connectCalls.length === connectsBeforeS14; i++) await pause(25);
-  assert.ok(connectCalls.length > connectsBeforeS14, "S14 opened the group connection");
+  assert.ok(connectCalls.length > connectsBeforeS14, "S14 opened the topology");
   await pause(400);
   await h.view("maintenance");
   await page.waitForSelector('.server-view[data-view="maintenance"] .group-server-select, .server-view[data-view="maintenance"] .group-server-segmented', { visible: true });
@@ -2341,7 +2367,7 @@ try {
   await page.waitForSelector('.main-nav button[data-place="server"].active');
   await page.waitForSelector('.server-content > .ops-note', { visible: true, timeout: 8000 });
   const s14Note = await page.$eval('.server-content > .ops-note', (e) => e.textContent.trim());
-  assert.match(s14Note, /maintenance job was running on nav-db-2, which is not in a connection group\. Open nav-db-2 to check or cancel it\./,
+  assert.match(s14Note, /maintenance job was running on nav-db-2, which is not in a topology\. Open nav-db-2 to check or cancel it\./,
     "S14 names the outside member's running job after reload");
   const listsBeforeS14Leave = lifecycleJobLists.length;
   await pause(2500);
@@ -2364,12 +2390,12 @@ try {
     // Reload restores a saved member, not the live Group connection. Open
     // the group explicitly before using its Server picker in this setup.
     await page.click('.main-nav button[data-place="home"]');
-    const opener = 'button[aria-label="Open group connection mf-nav"], button[aria-label="Refresh group connection mf-nav"]';
+    const opener = 'button[aria-label="Open topology mf-nav"], button[aria-label="Refresh topology mf-nav"]';
     await page.waitForSelector(opener, { visible: true });
     const before = connectCalls.length;
     await page.click(opener);
     for (let i = 0; i < 120 && connectCalls.length === before; i++) await pause(25);
-    assert.ok(connectCalls.length > before, "the test explicitly opened its group connection");
+    assert.ok(connectCalls.length > before, "the test explicitly opened its topology");
     await h.view("maintenance");
     await page.waitForSelector('.server-view[data-view="maintenance"] .group-server-select, .server-view[data-view="maintenance"] .group-server-segmented', { visible: true });
     await page.evaluate(() => {
@@ -2413,7 +2439,7 @@ try {
   assert.equal(lifecycleStatusReads.filter(b => b.id === editedJobId).length, outStatus,
     "a stale open-group snapshot cannot poll an edited saved owner outside its group");
   assert.equal(lifecycleCancels.length, outCancels);
-  assert.match(await page.$eval('.server-content > .ops-note', e => e.textContent), /other-group.*outside the active connection's group/);
+  assert.match(await page.$eval('.server-content > .ops-note', e => e.textContent), /other-group.*outside the active connection's topology/);
   nav2Profile.group = "mf-nav";
   await focusProfilesRefresh();
   await page.waitForSelector(editedJobBanner, { visible: true });
@@ -2528,12 +2554,12 @@ try {
   // group connection is active: take either, and wait for the connect.
   async function openOrRefreshNavGroup() {
     await page.click('.main-nav button[data-place="home"]');
-    const both = 'button[aria-label="Refresh group connection mf-nav"], button[aria-label="Open group connection mf-nav"]';
+    const both = 'button[aria-label="Refresh topology mf-nav"], button[aria-label="Open topology mf-nav"]';
     await page.waitForSelector(both, { visible: true });
     const before = connectCalls.length;
     await page.click(both);
     for (let i = 0; i < 120 && connectCalls.length === before; i++) await pause(25);
-    assert.ok(connectCalls.length > before, "opened the group connection mf-nav");
+    assert.ok(connectCalls.length > before, "opened the topology mf-nav");
     await pause(400);
   }
 
@@ -2562,7 +2588,7 @@ try {
   await page.waitForSelector('.main-nav button[data-place="server"].active');
   await page.waitForSelector('.server-content > .ops-note', { visible: true, timeout: 8000 });
   assert.match(await page.$eval('.server-content > .ops-note', (e) => e.textContent.trim()),
-    /maintenance job was running on nav-db-2 \(group mf-nav\), which is outside the active connection's group\./,
+    /maintenance job was running on nav-db-2 \(topology mf-nav\), which is outside the active connection's topology\./,
     "JB4 names the outside member with its group after reload");
   await pause(2000);
   assert.equal(lifecycleJobLists.slice(listsBeforeJB4Reload).some((b) => b.connection.profile_id === "p-nav-2"), false,
@@ -2571,7 +2597,7 @@ try {
   nav2Profile.name = "nav-db-2-renamed";
   await focusProfilesRefresh();
   await page.waitForFunction(() =>
-    /nav-db-2-renamed \(group mf-nav\)/.test(document.querySelector('.server-content > .ops-note')?.textContent || ""),
+    /nav-db-2-renamed \(topology mf-nav\)/.test(document.querySelector('.server-content > .ops-note')?.textContent || ""),
     { timeout: 4000 });
   // Switching the active connection into the member's group rechecks it.
   const nav1OptJB4 = await connectionOption(page, "nav-db-1");
@@ -2603,7 +2629,7 @@ try {
   await focusProfilesRefresh();
   await page.waitForFunction(() => {
     const t = document.querySelector('.server-content > .ops-note')?.textContent || "";
-    return /no longer in a connection group/.test(t) && !/Status not refreshed/.test(t);
+    return /no longer in a topology/.test(t) && !/Status not refreshed/.test(t);
   }, { timeout: 8000 });
   const jb6ListCount = lifecycleJobLists.filter((b) => b.connection.profile_id === "p-nav-2").length;
   await pause(4000);
@@ -2698,7 +2724,8 @@ try {
     await page.keyboard.press("Escape");
     await chooseConnection(page, option);
     await page.waitForFunction(wanted => document.querySelector(".window-toolbar .picker-target")?.textContent.includes(wanted), {}, host);
-    await h.view("health");
+    const onHealth = await page.$eval('.server-view[data-view="health"]', e => !e.closest("[hidden]") && e.offsetParent !== null).catch(() => false);
+    if (!onHealth) await h.view("health");
     await savedConnectionHost(host);
   }
   async function restoreJobMembers(ids, waitUntil = "networkidle0") {
@@ -2925,8 +2952,8 @@ try {
   await page.waitForFunction(() => /10\.0\.1\.11/.test(document.querySelector(".window-toolbar .picker-target")?.textContent || ""));
   await page.waitForSelector('.replication-place .ops-note', { visible: true });
   const h2PlainNote = await page.$eval('.replication-place .ops-note', (e) => e.textContent.trim());
-  assert.match(h2PlainNote, /plain-db, which is not in a connection group\. Open plain-db to check or stop it\./,
-    "H2 plain connection never in a group says 'not in a connection group'");
+  assert.match(h2PlainNote, /plain-db, which is not in a topology\. Open plain-db to check or stop it\./,
+    "H2 plain connection never in a group says 'not in a topology'");
   assert.doesNotMatch(h2PlainNote, /no longer/, "H2 plain connection never says 'no longer'");
   const plainOptBack = await connectionOption(page, "plain-db");
   await page.keyboard.press("Escape");

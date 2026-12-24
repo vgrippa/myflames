@@ -236,9 +236,10 @@ try {
   await page.reload({ waitUntil: "networkidle0" });
   await h.server();
   await connect("Primary");
-  // Maintenance is the last view in Setup.
+  // Maintenance and Service are the last two views in Setup (Extensions appears only on VillageSQL).
   assert.deepEqual(await page.$$eval(".source-list .source-group", (groups) =>
-    [...groups.find((g) => g.querySelector("h3").textContent === "Setup").querySelectorAll(".source-item")].at(-1).dataset.view), "maintenance");
+    [...groups.find((g) => g.querySelector("h3").textContent === "Setup").querySelectorAll(".source-item")]
+      .slice(-2).map((item) => item.dataset.view)), ["maintenance", "service"]);
   state.fallback = { status: 200, body: tools };
   await h.view("maintenance");
   await page.waitForSelector(`${view} [data-row-key="tool:/usr/local/bin/mysqlsh"]`);
@@ -267,6 +268,16 @@ try {
   assert.match(await text(usedBlock), /MySQL Shellmysqlsh 9\.6\.0 · Homebrew mysql-shell · newest MySQL Shell found/);
   assert.equal(await page.$(`${usedBlock} [data-role=backup]`), null, "no physical backup line without one");
   assert.match(await text(usedBlock), /Change…/);
+  // Change… opens Client tools. Opening it signs in to nothing: the request never carries read_server.
+  const toolsReads = () => state.other.filter((o) => o.path === "/api/client/tools");
+  const toolsBefore = toolsReads().length;
+  await page.locator(`${usedBlock} button ::-p-text(Change…)`).click();
+  await page.waitForSelector("dialog.client-tools-dialog[open]");
+  for (let i = 0; i < 100 && toolsReads().length === toolsBefore; i++) await new Promise((r) => setTimeout(r, 25));
+  assert.equal(toolsReads().length, toolsBefore + 1, "opening Client tools from Change… reads the tools once");
+  assert.equal(toolsReads().at(-1).body.read_server, undefined, "Change… never sends read_server");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector("dialog.client-tools-dialog"));
   // One row per copy: From and Path columns, and the Used marker on the copy
   // chosen for this server (never on the bundled mysqldump beside it).
   const shellRow = `${view} [data-row-key="tool:/usr/local/bin/mysqlsh"]`;
@@ -297,7 +308,7 @@ try {
   // Targets come from the release notes and the upgrade paths: 8.4 patches and
   // the next LTS (9.7), newest first. 9.7 needs a newer MySQL Shell than the
   // installed 9.6.0: marked in its option, never the suggested default.
-  await page.waitForSelector(`${view} .ops-targets strong`);
+  await page.waitForSelector(`${view} .ops-targets .fact-strip`);
   assert.equal(calls(TARGETS).length, 1, "the target list reads once when Upgrade check opens");
   assert.deepEqual(await page.$$eval(`${view} select[aria-label="Target version"] option`, (els) => els.map((e) => e.value)),
     ["", "9.7.4", "9.7.3", "9.7.2", "9.7.1", "9.7.0", "8.4.13", "8.4.12", "8.4.11", "8.4.10", "8.4.9", "8.4.8", "8.4.7", "8.4.6", "8.4.5", "8.4.4", "custom"]);
@@ -305,13 +316,14 @@ try {
   assert.match(await text(`${view} select[aria-label="Target version"] option[value="9.7.4"]`), /^9\.7\.4 · next LTS · needs MySQL Shell 9\.7 or newer$/);
   assert.match(await text(`${view} select[aria-label="Target version"] option[value="8.4.13"]`), /^8\.4\.13 · same series · suggested$/);
   const notes = await text(`${view} .ops-targets`);
-  assert.match(notes, /Installed from: RPM packages · MySQL release notes · read 21:20 UTC · 15 releases offered/);
-  assert.match(notes, /MySQL Yum repository/);
-  assert.match(notes, /8\.4\.13 \(2026-10-20\): same series · Release notes/);
+  assert.match(notes, /Installed fromRPM packagesSourceMySQL release notes · read 21:20 UTC · 15 releases/);
+  assert.doesNotMatch(await text(`${view} .ops-targets .fact-strip`), /MySQL Yum repository/);
+  assert.match(await text(`${view} .ops-targets details.ops-details`), /MySQL Yum repository/);
+  assert.match(notes, /Target8\.4\.13 \(2026-10-20\) · same series · Release notes/);
   assert.equal(await page.$eval(`${view} .ops-targets a[href*="news-8-4-13"]`, (a) => a.getAttribute("href")), "https://dev.mysql.com/doc/relnotes/mysql/8.4/en/news-8-4-13.html");
   assert.doesNotMatch(notes, /needs MySQL Shell/);
   await page.select(`${view} select[aria-label="Target version"]`, "9.7.4");
-  assert.match(await text(`${view} .ops-targets`), /9\.7\.4 \(2026-10-20\): next LTS · needs MySQL Shell 9\.7 or newer for the full check · Release notes/);
+  assert.match(await text(`${view} .ops-targets`), /Target9\.7\.4 \(2026-10-20\) · next LTS · needs MySQL Shell 9\.7 or newer · Release notes/);
   assert.equal(await page.$eval(`${view} .ops-targets a[href*="news-9-7-4"]`, (a) => a.getAttribute("href")), "https://dev.mysql.com/doc/relnotes/mysql/9.7/en/news-9-7-4.html");
   await captureSheet("upgrade-targets");
   await page.select(`${view} select[aria-label="Target version"]`, "custom");
@@ -728,7 +740,7 @@ try {
   const donorValue = (label) => page.$eval(`${view} label.ops-field ::-p-text(${label})`, (span) => span.closest("label").querySelector("input, select").value);
   assert.deepEqual([await donorValue("Donor host"), await donorValue("Donor port"), await donorValue("Donor user"), await donorValue("Donor password"),
     await page.$eval(`${view} select[aria-label="TLS mode"]`, (e) => e.value)], ["archive.test", "3307", "dba", "", "REQUIRED"]);
-  assert.match(await page.$eval(fillChoice, (e) => e.closest("label").textContent), /Filled from Archive; TLS set to Required, which clone needs\. Enter the password\./);
+  assert.match(await page.$eval(fillChoice, (e) => e.closest("label").textContent), /Filled from Archive \(TLS set to Required\); enter password\./);
   await field("Donor port", "3306");
   assert.equal(await page.$eval(fillChoice, (e) => e.value), "", "edited fields no longer claim the saved connection");
   // Clone: a preflight with failures explains each one and offers no Start.
@@ -1035,11 +1047,13 @@ try {
     [["No dump tool for this server", true]], "no runnable tool is offered");
   assert.equal(await page.$eval(`${view} select[aria-label="Tool"]`, (e) => e.disabled), true);
   assert.equal(await page.$eval(`${view} .ops-actions button.primary`, (e) => e.disabled || e.getAttribute("aria-disabled") === "true"), true, "Start dump stays greyed");
-  assert.match(await text(`${view} .ops-actions`), /No usable mariadb-dump was found\./);
-  assert.doesNotMatch(await text(`${view} .ops-actions`), /Checks first/, "the reason replaces the Checks first hint");
+  assert.doesNotMatch(await text(`${view} .ops-actions`), /No usable mariadb-dump|Checks first/, "missing-tool reason stays in the gate above without repeating beside Start");
   await captureSheet("dump-no-tool");
+  const gateReadsBefore = toolsReads().length;
   await h.button("Choose client tools…", `${view} .gate `);
   await page.waitForSelector("dialog.client-tools-dialog[open]");
+  for (let i = 0; i < 100 && toolsReads().length === gateReadsBefore; i++) await new Promise((r) => setTimeout(r, 25));
+  assert.equal(toolsReads().at(-1).body.read_server, undefined, "Choose client tools… never sends read_server");
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => !document.querySelector("dialog.client-tools-dialog"));
   assert.equal(await page.evaluate(() => document.activeElement?.textContent), "Choose client tools…", "closing the dialog returns focus to the gate button");
@@ -1047,8 +1061,7 @@ try {
   await page.waitForSelector(`${view} .gate`);
   assert.match(await text(`${view} .gate`), /No usable mariadb was found\./);
   assert.match(await text(`${view} .gate`), /Dumps and restores need MariaDB client tools\./);
-  assert.match(await text(`${view} .ops-actions`), /No usable mariadb was found\./);
-  assert.doesNotMatch(await text(`${view} .ops-actions`), /Checks first/);
+  assert.doesNotMatch(await text(`${view} .ops-actions`), /No usable mariadb|Checks first/);
   await captureSheet("restore-no-tool");
   // Back to the MySQL tools for the closing screenshots.
   state.queue.push({ status: 200, body: tools });

@@ -140,13 +140,15 @@ assert 'IDENTIFIED' not in f['export']['text']
       plugins: [{ name: "server-compare-fixture", resolveId(id) { if (id === entry) return id; }, async load(id) {
         if (id !== entry) return null;
         const code = `
-          import React, {useState} from ${JSON.stringify(path.join(workspace, "node_modules/react/index.js"))};
+          import React, {useEffect,useState} from ${JSON.stringify(path.join(workspace, "node_modules/react/index.js"))};
           import {createRoot} from ${JSON.stringify(path.join(workspace, "node_modules/react-dom/client.js"))};
+          import {SettingsPage} from ${source("SettingsPage.tsx")};
           import {ConfigView} from ${source("Config.tsx")}; import {AccountsView} from ${source("Accounts.tsx")};
           import {InspectorContext} from ${source("kit.tsx")}; import {ViewOnScreenContext} from ${source("viewOnScreen.ts")};
           import ${source("styles.ts")};
           function Panel({kind,connection,visible}) {
             const [report,setReport]=useState(null), [selected,setSelected]=useState(''), [open,setOpen]=useState(false);
+            if (kind==='parameters') window.__parametersReport = report;
             const View=kind==='parameters'?ConfigView:AccountsView;
             return <ViewOnScreenContext.Provider value={visible}><div hidden={!visible}>
               <InspectorContext.Provider value={{open,setOpen,width:400,setWidth:()=>{},sheet:false}}>
@@ -156,10 +158,15 @@ assert 'IDENTIFIED' not in f['export']['text']
           }
           function Fixture() {
             const [kind,setKind]=useState('parameters'),[visible,setVisible]=useState(true),[host,setHost]=useState('db1');
+            const [privacy,setPrivacy]=useState(false);
+            useEffect(()=>{const open=()=>setPrivacy(true);window.addEventListener('myflames-open-parameter-privacy',open);
+              return ()=>window.removeEventListener('myflames-open-parameter-privacy',open);},[]);
             const connection={name:host,host,port:3306,user:'operator',database:'',ssl_mode:'DISABLED'};
             return <><nav aria-label="Test controls"><button onClick={()=>setKind('parameters')}>Parameters screen</button><button onClick={()=>setKind('accounts')}>Accounts screen</button>
-              <button onClick={()=>setHost(h=>h==='db1'?'db2':'db1')}>Switch connection</button><button onClick={()=>setVisible(v=>!v)}>Toggle screen</button></nav>
-              <Panel kind="parameters" connection={connection} visible={visible&&kind==='parameters'}/><Panel kind="accounts" connection={connection} visible={visible&&kind==='accounts'}/></>;
+              <button onClick={()=>setPrivacy(true)}>Privacy settings</button><button onClick={()=>setHost(h=>h==='db1'?'db2':'db1')}>Switch connection</button><button onClick={()=>setVisible(v=>!v)}>Toggle screen</button></nav>
+              <Panel kind="parameters" connection={connection} visible={visible&&!privacy&&kind==='parameters'}/><Panel kind="accounts" connection={connection} visible={visible&&!privacy&&kind==='accounts'}/>
+              {privacy&&<SettingsPage logo="" section="workspace" focusRequest={0} onSection={()=>{}} onBack={()=>setPrivacy(false)}
+                ready={true} restoreEnabled={true} skipRestore={false} onToggleRestore={()=>{}} onStartFresh={()=>{}} onAuditLog={()=>{}}/>}</>;
           }
           createRoot(document.getElementById('root')).render(<Fixture/>);
         `;
@@ -170,11 +177,14 @@ assert 'IDENTIFIED' not in f['export']['text']
       browser = await puppeteer.launch({ headless: "shell", pipe: true, userDataDir: path.join(temporary, "chromium"), env: { ...process.env, HOME: temporary, USERPROFILE: temporary } });
       const page = await browser.newPage();
       const errors = []; page.on("pageerror", error => errors.push(String(error)));
+      const aborted = [];
       page.on("requestfailed", request => {
         const pathname = new URL(request.url()).pathname;
+        if (request.failure()?.errorText === "net::ERR_ABORTED") aborted.push(pathname);
         if (pathname.endsWith(".woff2")) errors.push(`Font request failed: ${pathname} ${request.failure()?.errorText || "Unknown reason"}`);
       });
-      const seen = []; let sideError = false, compareDelay = 0;
+      const seen = []; let sideError = false, compareDelay = 0, compareFail = false, privacyMode = false, hideSecrets = true;
+      let configFail = false, configHold = null, compareHold = null, secretValue = "browser-secret";
       let snapshots = structuredClone(fixture.snapshot_list.items);
       const css = compiled.output.filter(o => o.type === "asset" && o.fileName.endsWith(".css")).map(o => o.source).join("\n");
       const js = compiled.output.find(o => o.type === "chunk").code;
@@ -194,14 +204,39 @@ assert 'IDENTIFIED' not in f['export']['text']
             .catch(error => errors.push(`Font response failed: ${pathname} ${error}`));
         const body = JSON.parse(request.postData() || "{}"); seen.push({ pathname, body });
         if (pathname === "/api/auth/session") return void respond({ token: "fixture" });
-        if (pathname === "/api/live/config") return void respond(config);
+        if (pathname === "/api/settings/ui") {
+          if (body.set && "hide_secret_parameter_values" in body.set) hideSecrets = body.set.hide_secret_parameter_values;
+          return void respond({ preferences: { hide_secret_parameter_values: hideSecrets } });
+        }
+        if (pathname === "/api/live/config") {
+          if (configFail) return void request.respond({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "config read failed" }) }).catch(() => {});
+          const reply = structuredClone(config);
+          reply.secrets_shown = !hideSecrets;
+          if (privacyMode) reply.parameters.items.unshift({ ...reply.parameters.items[0], name: "report_password",
+            value: hideSecrets ? "[redacted]" : secretValue, default: "[redacted]", sensitive: true });
+          if (configHold) return void configHold.push(() => void respond(reply));
+          return void respond(reply);
+        }
         if (pathname === "/api/accounts/list") return void respond({ schema_version: "accounts-1.0", engine: "mysql", version: "8.4.0", complete: true, accounts: [], role_grants: [], default_roles: [], warnings: [] });
         if (pathname === "/api/profiles/list") return void respond({ items: profiles });
         if (pathname === "/api/config/snapshots/list") return void respond({ schema_version: "parameter-snapshot-list-1.0", items: snapshots });
         if (pathname === "/api/config/snapshots/save") { const saved = { ...snapshots[0], id: "22222222-2222-4222-8222-222222222222", number: 2, label: body.label }; snapshots.unshift(saved); return void respond(saved); }
         if (pathname === "/api/config/snapshots/delete") { snapshots = snapshots.filter(s => s.id !== body.id); return void respond({ deleted: true, id: body.id }); }
         if (pathname === "/api/config/compare" || pathname === "/api/accounts/compare") {
-          const data = pathname.includes("config") ? (sideError ? fixture.side_error : fixture.parameters) : (sideError ? fixture.accounts_side_error : fixture.accounts);
+          if (compareFail) return void request.respond({ status: 500, contentType: "application/json; charset=utf-8", body: JSON.stringify({ error: "Synthetic compare failure" }) }).catch(() => {});
+          const data = structuredClone(pathname.includes("config") ? (sideError ? fixture.side_error : fixture.parameters) : (sideError ? fixture.accounts_side_error : fixture.accounts));
+          if (pathname.includes("config") && privacyMode) {
+            data.secrets_shown = !hideSecrets;
+            for (const [name, equal] of [["report_password", false], ["wsrep_sst_auth", true]]) {
+              const side = value => ({name, value: hideSecrets ? "[redacted]" : value,
+                default: "[redacted]", sensitive: true, redacted: hideSecrets, type: "string"});
+              data.items.unshift({...data.items[0], name, identity: false, hidden: hideSecrets, hidden_equal: equal,
+                status: equal ? "identical" : "different", status_text: hideSecrets ? (equal ? "Hidden · same" : "Hidden · differs") : (equal ? "Identical" : "Different"),
+                source: side(secretValue), target: side(equal ? secretValue : `other-${secretValue}`)});
+            }
+            for (const status of Object.keys(data.counts)) data.counts[status] = data.items.filter(row => row.status === status).length;
+          }
+          if (compareHold) return void compareHold.push(() => void respond(data));
           if (compareDelay) return void setTimeout(() => void respond(data), compareDelay);
           return void respond(data);
         }
@@ -315,6 +350,27 @@ assert 'IDENTIFIED' not in f['export']['text']
       await page.click(change("parameters"));
       await click("Switch connection", 'nav[aria-label="Test controls"] ');
       await page.waitForSelector(`${panel("parameters")}[data-other-connection="true"]`);
+      // The old result is hidden until asked: the view says it was not read here yet.
+      assert.match(await page.$eval(`${panel("parameters")} .other-connection-empty`, e => e.textContent), /Not read on .* yet/);
+      // Starting Compare from the empty state keeps progress, Stop and errors
+      // visible above the hidden report and disables the load button while pending.
+      compareDelay = 5000;
+      await page.click(`${panel("parameters")} [data-action="other-connection-load"]`);
+      await page.waitForSelector(`${panel("parameters")} .server-compare-status[data-phase="pending"] button`, { visible: true });
+      assert.equal(await page.$eval(`${panel("parameters")} [data-action="other-connection-load"]`, b => b.disabled), true, "Compare button is disabled while loading");
+      assert.equal(await page.$eval(`${panel("parameters")} .server-compare-status[data-phase="pending"]`, e => e.offsetParent !== null), true, "compare progress stays visible while report is hidden");
+      await click("Stop", `${panel("parameters")} .server-compare-status `); compareDelay = 0;
+      await page.waitForFunction(() => document.querySelector('[data-view="parameters-compare"] .server-compare-status')?.textContent.includes("Comparison stopped"));
+      assert.equal(await page.$eval(`${panel("parameters")} .server-compare-status`, e => e.offsetParent !== null), true, "stopped status stays visible while report is hidden");
+      assert.equal(await page.$eval(`${panel("parameters")} .other-connection-empty`, e => e.offsetParent !== null), true, "old report remains hidden after Stop");
+      compareFail = true;
+      await page.click(`${panel("parameters")} [data-action="other-connection-load"]`);
+      await page.waitForSelector(`${panel("parameters")} .server-compare-status[data-phase="failed"]`, { visible: true });
+      assert.match(await page.$eval(`${panel("parameters")} .server-compare-status[data-phase="failed"]`, e => e.textContent), /Synthetic compare failure/);
+      assert.equal(await page.$eval(`${panel("parameters")} .server-compare-status[data-phase="failed"]`, e => e.offsetParent !== null), true, "compare error stays visible while report is hidden");
+      compareFail = false;
+      await click("Dismiss", `${panel("parameters")} .server-compare-status `);
+      await page.click(`${panel("parameters")} [data-action=other-connection-show]`);
       assert.match(await page.$eval(panel("parameters"), e => e.textContent), /From .*db1/);
       // The old result is greyed; the bar that compares again is not.
       const look = sel => page.$eval(sel, e => ({ opacity: Number(getComputedStyle(e).opacity), filter: getComputedStyle(e).filter }));
@@ -385,6 +441,246 @@ assert 'IDENTIFIED' not in f['export']['text']
           assert.equal(await page.$eval(`${panel(kind)} .view-main`, e => e.scrollWidth > e.clientWidth + 1), false, `${kind} ${width} ${theme} compare pane overflow`);
         }
       }
+      // The real Settings control updates the stored preference; only screen
+      // replies change. An old revealed report must disappear on re-hiding.
+      privacyMode = true;
+      await click("Parameters screen", 'nav[aria-label="Test controls"] ');
+      await page.setViewport({ width: 1440, height: 1000 });
+      await compare("parameters");
+      await page.waitForSelector(`${panel("parameters")} [data-row-key="report_password"]`);
+      assert.match(await page.$eval(`${panel("parameters")} [data-row-key="report_password"]`, e => e.textContent), /Hidden · differs/);
+      await page.$$eval(`${panel("parameters")} label.checkbox`, labels => {
+        const input = labels.find(e => e.textContent.trim() === "Show identical")?.querySelector("input");
+        if (input && !input.checked) input.click();
+      });
+      assert.match(await page.$eval(`${panel("parameters")} [data-row-key="wsrep_sst_auth"]`, e => e.textContent), /Hidden · same/);
+      assert.doesNotMatch(await page.$eval("body", e => e.textContent), /browser-secret/);
+      await click("Privacy settings", 'nav[aria-label="Test controls"] ');
+      await page.waitForSelector('.settings-page label.checkbox input:not([disabled])');
+      const togglePrivacy = () => page.$$eval('.settings-page label.checkbox', labels =>
+        labels.find(e => e.textContent.trim() === "Hide secret parameter values").querySelector("input").click());
+      assert.equal(await page.$$eval('.settings-page label.checkbox', labels =>
+        labels.find(e => e.textContent.trim() === "Hide secret parameter values").querySelector("input").checked), true);
+      await togglePrivacy();
+      await page.waitForFunction(() => ![...document.querySelectorAll('.settings-page label.checkbox')]
+        .find(e => e.textContent.trim() === "Hide secret parameter values").querySelector("input").disabled);
+      assert.equal(hideSecrets, false);
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => !document.querySelector('.settings-page'));
+      await compare("parameters");
+      await page.waitForFunction(() => document.querySelector('[data-view="parameters-compare"] [data-row-key="report_password"]')?.textContent.includes("browser-secret"));
+      const hoverClippedSecret = async selector => {
+        // Force real layout clipping without changing the value used by the
+        // clipboard cases below. This also covers short values in narrow cells.
+        await page.$eval(selector, td => {
+          const secret = td.querySelector('[data-secret-copy]');
+          secret.style.display = "inline-block";
+          secret.style.width = "1400px";
+          td.scrollIntoView({block:"center",inline:"center"});
+        });
+        assert.equal(await page.$eval(selector, td => td.scrollWidth > td.clientWidth + 1), true, "secret cell is clipped");
+        await new Promise(resolve => setTimeout(resolve, 120));
+        await page.mouse.move(0, 0);
+        await page.hover(selector);
+        assert.equal(await page.$$eval('table [title]', nodes => nodes.some(node => node.title.includes("browser-secret"))), false,
+          "hover never stores a revealed secret in a table title");
+        // A stale generated title must be removed even when the pointer stays
+        // on the last hovered cell (before the normal hover fast path).
+        await page.$eval(selector, td => {
+          td.title = "browser-secret"; td.dataset.autoTitle = "true";
+          td.dispatchEvent(new PointerEvent("pointerover", {bubbles:true}));
+        });
+        assert.equal(await page.$eval(selector, td => td.hasAttribute("title") || !!td.dataset.autoTitle), false,
+          "hover clears a stale secret auto title");
+        await page.$eval(selector, td => td.querySelector('[data-secret-copy]').removeAttribute("style"));
+      };
+      await hoverClippedSecret(`${panel("parameters")} [data-row-key="report_password"] td[data-col="source"]`);
+      // Clipboard: explicit single copy works while shown; bulk copies always redact.
+      const menuCopy = async (cellSelector, label) => {
+        await page.evaluate(() => { window.__copied = ""; });
+        await page.click(cellSelector, { button: "right" });
+        await page.waitForSelector('.context-menu[role="menu"]');
+        await page.$$eval('.context-menu[role="menu"] button', (btns, target) => {
+          const btn = btns.find(b => b.textContent.trim().startsWith(target));
+          if (!btn) throw new Error(`Menu item not found: ${target}`);
+          btn.click();
+        }, label);
+        await page.waitForFunction(() => window.__copied !== "");
+        return page.evaluate(() => window.__copied);
+      };
+      const selectionCopy = (mode, selector) => page.evaluate((mode, selector) => {
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        const range = document.createRange();
+        const el = document.querySelector(selector);
+        if (!el) throw new Error(`Missing element: ${selector}`);
+        if (mode === "single-inner") {
+          const secret = el.querySelector("[data-secret-copy]") || el;
+          range.selectNodeContents(secret);
+        } else if (mode === "partial-with-name") {
+          const nameCell = el.querySelector('td[data-col="name"]');
+          const secretText = el.querySelector("[data-secret-copy]")?.firstChild;
+          range.setStart(nameCell, 0);
+          range.setEnd(secretText, 4);
+        } else {
+          range.selectNodeContents(el);
+        }
+        sel.addRange(range);
+        let written = null;
+        const dt = { setData: (_type, data) => { written = data; } };
+        const ev = new Event("copy", { bubbles: true, cancelable: true });
+        Object.defineProperty(ev, "clipboardData", { value: dt });
+        el.dispatchEvent(ev);
+        sel.removeAllRanges();
+        return { prevented: ev.defaultPrevented, written };
+      }, mode, selector);
+      assert.equal(await menuCopy(`${panel("parameters")} [data-row-key="report_password"] td[data-col="source"]`, "Copy cell"), "browser-secret", "Compare Copy cell copies revealed source while shown");
+      assert.equal(await menuCopy(`${panel("parameters")} [data-row-key="report_password"] td[data-col="target"]`, "Copy cell"), "other-browser-secret", "Compare Copy cell copies revealed target while shown");
+      assert.equal((await selectionCopy("single-inner", `${panel("parameters")} [data-row-key="report_password"] td[data-col="source"]`)).prevented, false, "single secret cell selection copy stays allowed on Compare");
+      for (const [label, selector] of [
+        ["Compare row", `${panel("parameters")} [data-row-key="report_password"]`],
+        ["Compare table", `${panel("parameters")} table[aria-label="Differences"]`],
+        ["Compare select all", "body"],
+      ]) {
+        const res = await selectionCopy("contents", selector);
+        assert.equal(res.prevented, true, `${label} bulk copy is intercepted`);
+        assert.match(res.written, /\[redacted\]/, `${label} bulk copy replaces secret with [redacted]`);
+        assert.doesNotMatch(res.written, /browser-secret/, `${label} bulk copy never leaks revealed secrets`);
+      }
+      await click("Secrets shown", `${panel("parameters")} `);
+      await page.waitForSelector('.settings-page');
+      assert.equal(await page.$eval('.settings-page', e => e.dataset.section), "workspace");
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => !document.querySelector('.settings-page'));
+      await click("Parameters", `${panel("parameters")} .segmented `);
+      await page.waitForFunction(() => document.querySelector('[data-view="config"] [data-row-key="report_password"]')?.textContent.includes("browser-secret"));
+      await hoverClippedSecret('[data-view="config"] [data-row-key="report_password"] td[data-col="value"]');
+      assert.equal(await page.$$eval('[data-view="config"] [title]', nodes => nodes.some(node => node.title.includes("browser-secret"))), false, "parameter titles never contain revealed secrets");
+      assert.equal(await menuCopy('[data-view="config"] [data-row-key="report_password"] td[data-col="value"]', "Copy current value"), "browser-secret", "Parameters Copy current value copies revealed value while shown");
+      assert.equal(await menuCopy('[data-view="config"] [data-row-key="report_password"] td[data-col="value"]', "Copy cell"), "browser-secret", "Parameters Copy cell copies revealed value while shown");
+      await page.click('[data-view="config"] [data-row-key="report_password"] td[data-col="value"]', { button: "right" });
+      await page.waitForSelector('.context-menu[role="menu"]');
+      assert.doesNotMatch(await page.$eval('.context-menu[role="menu"]', e => e.textContent), /browser-secret|brow/);
+      const menuSelection = await selectionCopy("contents", "body");
+      assert.equal(menuSelection.prevented, true, "select all with menu open is intercepted");
+      assert.doesNotMatch(menuSelection.written, /browser-secret|browser-s/, "menu selection does not leak the secret or its prefix");
+      await page.keyboard.press("Escape");
+      assert.equal((await selectionCopy("single-inner", '[data-view="config"] [data-row-key="report_password"] td[data-col="value"]')).prevented, false, "single secret cell selection copy stays allowed on Parameters");
+      for (const [label, mode, selector, forbidden] of [
+        ["Parameters row", "contents", '[data-view="config"] [data-row-key="report_password"]', /browser-secret/],
+        ["Parameters partial secret", "partial-with-name", '[data-view="config"] [data-row-key="report_password"]', /browser-secret|brow/],
+        ["Parameters table", "contents", '[data-view="config"] table[aria-label="Parameters"]', /browser-secret/],
+        ["Parameters select all", "contents", "body", /browser-secret/],
+      ]) {
+        const res = await selectionCopy(mode, selector);
+        assert.equal(res.prevented, true, `${label} bulk copy is intercepted`);
+        assert.match(res.written, /\[redacted\]/, `${label} bulk copy replaces secret with [redacted]`);
+        assert.doesNotMatch(res.written, forbidden, `${label} bulk copy never leaks revealed secrets or prefixes`);
+      }
+      await click("Secrets shown", '[data-view="config"] ');
+      await page.waitForSelector('.settings-page');
+      await togglePrivacy();
+      await page.waitForFunction(() => ![...document.querySelectorAll('.settings-page label.checkbox')]
+        .find(e => e.textContent.trim() === "Hide secret parameter values").querySelector("input").disabled);
+      assert.equal(hideSecrets, true);
+      // Re-hiding must immediately scrub cached Parameters report state (not only mask rendering).
+      assert.equal(await page.evaluate(() => JSON.stringify(window.__parametersReport || null).includes("browser-secret")), false,
+        "cached Parameters report holds no revealed secret after re-hiding");
+      assert.equal(await page.evaluate(() => window.__parametersReport?.report?.secrets_shown), false,
+        "cached Parameters report marks secrets_shown false after re-hiding");
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => !document.querySelector('.settings-page'));
+      assert.doesNotMatch(await page.$eval("body", e => e.textContent), /browser-secret/);
+      assert.equal(await page.$$eval('table [title]', nodes => nodes.some(node => node.title.includes("browser-secret"))), false,
+        "re-hiding leaves no revealed secret in any table title");
+      assert.equal(await menuCopy('[data-view="config"] [data-row-key="report_password"] td[data-col="value"]', "Copy current value"), "[redacted]",
+        "Parameters Copy current value copies [redacted] when hidden");
+      assert.equal(await menuCopy('[data-view="config"] [data-row-key="report_password"] td[data-col="value"]', "Copy cell"), "[redacted]",
+        "Parameters Copy cell copies [redacted] when hidden");
+      // Compare result was dropped on re-hiding; hidden Compare copies Hidden, never the secret.
+      await click("Compare", '[data-view="config"] .segmented ');
+      assert.equal(await page.$(`${panel("parameters")} [data-row-key="report_password"]`), null, "Compare dropped revealed result on re-hiding");
+      await compare("parameters");
+      await page.waitForSelector(`${panel("parameters")} [data-row-key="report_password"]`);
+      assert.equal(await menuCopy(`${panel("parameters")} [data-row-key="report_password"] td[data-col="source"]`, "Copy cell"), "Hidden",
+        "Compare Copy cell copies Hidden when hidden");
+      const plainPopoverCopy = await page.evaluate(() => {
+        const el = document.createElement("div"); el.className = "popover"; el.textContent = "ordinary popover text"; document.body.appendChild(el);
+        const range = document.createRange(); range.selectNodeContents(el);
+        const selection = window.getSelection(); selection.removeAllRanges(); selection.addRange(range);
+        let written = null; const event = new Event("copy", { bubbles: true, cancelable: true });
+        Object.defineProperty(event, "clipboardData", { value: { setData: (_, value) => { written = value; } } });
+        el.dispatchEvent(event); const result = { prevented: event.defaultPrevented, selected: selection.toString(), written };
+        selection.removeAllRanges(); el.remove(); return result;
+      });
+      assert.equal(plainPopoverCopy.prevented, false, "ordinary popover copy is left to the browser");
+      assert.equal(plainPopoverCopy.selected, "ordinary popover text");
+      // Re-opening reveal requires a fresh server read: a failed read must never resurface the old secret.
+      await click("Parameters", `${panel("parameters")} .segmented `);
+      const configReadsBefore = seen.filter(r => r.pathname === "/api/live/config").length;
+      configFail = true;
+      await click("Privacy settings", 'nav[aria-label="Test controls"] ');
+      await page.waitForSelector('.settings-page label.checkbox input:not([disabled])');
+      await togglePrivacy();
+      await page.waitForFunction(() => ![...document.querySelectorAll('.settings-page label.checkbox')]
+        .find(e => e.textContent.trim() === "Hide secret parameter values").querySelector("input").disabled);
+      assert.equal(hideSecrets, false);
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => !document.querySelector('.settings-page'));
+      await page.waitForFunction(() => document.querySelector('[data-view="config"] .view-status')?.textContent.includes("config read failed"));
+      assert.ok(seen.filter(r => r.pathname === "/api/live/config").length > configReadsBefore, "re-revealing required a fresh /api/live/config read");
+      assert.doesNotMatch(await page.$eval("body", e => e.textContent), /browser-secret/, "failed fresh read never re-exposes previous secret");
+      configFail = false;
+      secretValue = "fresh-server-secret";
+      await click("Try again", '[data-view="config"] .view-status ');
+      await page.waitForFunction(() => document.querySelector('[data-view="config"] [data-row-key="report_password"]')?.textContent.includes("fresh-server-secret"));
+      assert.doesNotMatch(await page.$eval("body", e => e.textContent), /browser-secret/);
+      // In-flight /api/live/config started while revealed is aborted immediately when hiding turns back on.
+      configHold = [];
+      const abortsBeforeConfig = aborted.filter(p => p === "/api/live/config").length;
+      await page.click('[data-view="config"] button[aria-label="Refresh"]');
+      await new Promise(resolve => { const check = () => configHold.length ? resolve() : setTimeout(check, 20); check(); });
+      await click("Secrets shown", '[data-view="config"] ');
+      await page.waitForSelector('.settings-page label.checkbox input:not([disabled])');
+      await togglePrivacy();
+      await page.waitForFunction(() => ![...document.querySelectorAll('.settings-page label.checkbox')]
+        .find(e => e.textContent.trim() === "Hide secret parameter values").querySelector("input").disabled);
+      for (let i = 0; i < 40 && aborted.filter(p => p === "/api/live/config").length === abortsBeforeConfig; i++) await new Promise(r => setTimeout(r, 25));
+      assert.ok(aborted.filter(p => p === "/api/live/config").length > abortsBeforeConfig, "in-flight /api/live/config read aborted when hiding turned on");
+      configHold.splice(0).forEach(fn => fn());
+      configHold = null;
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => !document.querySelector('.settings-page'));
+      assert.doesNotMatch(await page.$eval("body", e => e.textContent), /fresh-server-secret/);
+      // In-flight /api/config/compare started while revealed is aborted immediately when hiding turns back on.
+      await click("Privacy settings", 'nav[aria-label="Test controls"] ');
+      await page.waitForSelector('.settings-page label.checkbox input:not([disabled])');
+      await togglePrivacy();
+      await page.waitForFunction(() => ![...document.querySelectorAll('.settings-page label.checkbox')]
+        .find(e => e.textContent.trim() === "Hide secret parameter values").querySelector("input").disabled);
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => !document.querySelector('.settings-page'));
+      await click("Compare", '[data-view="config"] .segmented ');
+      compareHold = [];
+      const abortsBeforeCompare = aborted.filter(p => p === "/api/config/compare").length;
+      await compare("parameters");
+      await new Promise(resolve => { const check = () => compareHold.length ? resolve() : setTimeout(check, 20); check(); });
+      await click("Secrets shown", `${panel("parameters")} `);
+      await page.waitForSelector('.settings-page label.checkbox input:not([disabled])');
+      await togglePrivacy();
+      await page.waitForFunction(() => ![...document.querySelectorAll('.settings-page label.checkbox')]
+        .find(e => e.textContent.trim() === "Hide secret parameter values").querySelector("input").disabled);
+      for (let i = 0; i < 40 && aborted.filter(p => p === "/api/config/compare").length === abortsBeforeCompare; i++) await new Promise(r => setTimeout(r, 25));
+      assert.ok(aborted.filter(p => p === "/api/config/compare").length > abortsBeforeCompare, "in-flight /api/config/compare read aborted when hiding turned on");
+      compareHold.splice(0).forEach(fn => fn());
+      compareHold = null;
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => !document.querySelector('.settings-page'));
+      assert.equal(await page.$(`${panel("parameters")} [data-row-key="report_password"]`), null, "aborted compare leaves no result");
+      assert.doesNotMatch(await page.$eval("body", e => e.textContent), /fresh-server-secret/);
+      assert.ok(seen.some(r => r.pathname === "/api/settings/ui" && r.body.set?.hide_secret_parameter_values === false));
+      assert.ok(seen.filter(r => r.pathname === "/api/config/compare" || r.pathname === "/api/live/config")
+        .every(r => !("hide_secret_parameter_values" in r.body)), "screen requests cannot override privacy");
       for (const family of await page.evaluate(async () => {
         await document.fonts.ready;
         return [...document.fonts].filter(f => f.status === "error").map(f => f.family);

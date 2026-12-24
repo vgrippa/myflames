@@ -1,4 +1,4 @@
-import { connectionAction } from "./connection-helpers.mjs";
+import { connectionAction, listView } from "./connection-helpers.mjs";
 import { chooseView, currentView, openConnectionPicker } from "./chrome-helpers.mjs";
 import { setEditorText } from "./editor-helpers.mjs";
 // Session restore: reload, server restart, Start fresh, a two-tab conflict,
@@ -66,6 +66,7 @@ try {
   let url = await start();
   browser = await puppeteer.launch({ headless: "shell", args: process.env.MYFLAMES_NO_SANDBOX ? ["--no-sandbox"] : [] });
   const page = await browser.newPage();
+  await listView(page);
   const errors = [];
   const dialogs = [];
   const watch = (p) => {
@@ -235,7 +236,7 @@ try {
   await page.locator('.topbar [aria-label="Save investigation"]').click();
   await page.waitForSelector("dialog.notebook-sheet[open]");
   await page.locator(".investigation-notes textarea").fill("Draft notes, not saved as an investigation.");
-  await page.locator("dialog.notebook-sheet .sheet-actions button ::-p-text(Close)").click();
+  await page.click('dialog.notebook-sheet [aria-label="Close"]');
   await page.waitForFunction(() => !document.querySelector("dialog.notebook-sheet"));
 
   // An unsaved connection, set up on Home and put in use with its password.
@@ -330,7 +331,7 @@ try {
     // The connection in use comes back, without its password.
     await openConnectionPicker(p);
     const picker = await p.$eval(".window-toolbar .connection-picker", (e) => e.textContent);
-    assert.match(picker, /analyst@db\.internal \(not saved\)/);
+    assert.match(picker, /Not saved/);
     assert.match(picker, /analyst@db\.internal:3306/);
     assert.equal(
       await p.$eval(".window-toolbar .picker-password", (e) => e.value),

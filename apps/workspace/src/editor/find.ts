@@ -88,13 +88,13 @@ export type RegexWorkerController = {
 };
 
 function defaultSpawnRegexWorker(): RegexWorkerLike {
-  const url = URL.createObjectURL(new Blob([FIND_WORKER_SOURCE], { type: "text/javascript" }));
-  const worker = new Worker(url);
+  // Served from the same origin (emitted by vite.config.ts) so worker-src 'self'
+  // needs no blob: exception.
+  const worker = new Worker("/assets/find-worker.js");
   return {
     postMessage: (data) => worker.postMessage(data),
     terminate: () => {
       worker.terminate();
-      URL.revokeObjectURL(url);
     },
     set onmessage(handler) {
       worker.onmessage = handler as ((this: AbstractWorker, ev: MessageEvent) => unknown) | null;

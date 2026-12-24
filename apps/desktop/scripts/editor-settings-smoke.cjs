@@ -9,6 +9,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { promisify } = require('node:util');
+// A first start may take the shell's whole backend readiness wait.
+const { BACKEND_READY_TIMEOUT_MS } = require('../backend.cjs');
 const execFileAsync = promisify(execFile);
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const EDITOR = '.query-lab .sql-editor.cm-content';
@@ -116,7 +118,10 @@ async function launch(executable, backendExecutable, data, puppeteer) {
   assertNotInterrupted();
   const env = { ...process.env, HOME: data, USERPROFILE: data,
     MYFLAMES_DESKTOP_DATA: data, MYFLAMES_SECRET_BACKEND: 'vault',
-    MYFLAMES_DESKTOP_PYTHON: '/missing/python-must-not-be-used' };
+    MYFLAMES_DESKTOP_PYTHON: '/missing/python-must-not-be-used',
+    // This smoke attaches through the debugging endpoint; the packaged app's
+    // remote debugging guard refuses the switch without this explicit opt-in.
+    MYFLAMES_DESKTOP_AUTOMATION: '1' };
   for (const key of Object.keys(env)) if (key.toUpperCase() === 'PATH') delete env[key];
   env.PATH = '/usr/bin:/bin:/usr/sbin:/sbin';
   for (const key of ['ELECTRON_RUN_AS_NODE', 'NODE_OPTIONS', 'MYFLAMES_DESKTOP_SMOKE', 'MYFLAMES_VAULT_PASSPHRASE']) delete env[key];
@@ -142,7 +147,7 @@ async function launch(executable, backendExecutable, data, puppeteer) {
     } catch { return false; }
   });
   run.browser = await puppeteer.connect({ browserURL, defaultViewport: null, protocolTimeout: 10000 });
-  run.page = await until('Workspace page', 45000, async () => {
+  run.page = await until('Workspace page', BACKEND_READY_TIMEOUT_MS + 45000, async () => {
     await alive();
     for (const target of run.browser.targets()) {
       if (target.type() === 'page' && /^http:\/\/127\.0\.0\.1:\d+\//.test(target.url())) {
@@ -472,7 +477,8 @@ async function cleanup(run) {
   process.on('SIGTERM', onTerm);
   process.on('SIGINT', onInt);
   const heartbeat = setInterval(() => console.log(`editor-settings-smoke: ${stage}; app ${active?.exited ? 'exited' : 'alive'}; backend ${active?.backendPid || 'pending'}`), 30000);
-  const watchdog = setTimeout(() => onSignal('overall 4-minute timeout'), 240000);
+  const overall = 240000 + BACKEND_READY_TIMEOUT_MS;
+  const watchdog = setTimeout(() => onSignal(`overall ${overall / 1000} s timeout`), overall);
   try {
     for (const number of [1, 2]) {
       stage = `launch ${number}`;

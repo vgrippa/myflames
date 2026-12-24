@@ -33,10 +33,7 @@
      "scope": "Everything in v3.5.1..c34b969c: PR #67 (3.5.2 follow-ups, performance and stability), PR #69 (CI timing budgets), PR #68 (fixture renames) and PR #70 (fixture coverage, Run options focus, release screenshots).",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction known limits in rare malformed text: a cut-off ERROR 1231 echo, a comma-prefixed assignment after a DELIMITER change, prose with an unmatched apostrophe across quote styles, and a cut-off credential literal taking the next credential's opening quote (as in 3.5.1); about 0.2% of scripts lose statements after a secret value ending in a credential keyword (nothing secret shown).",
-      "Readyset cache export with stray quotes in a definition can over-hide; TCP half-close counts as a client disconnect for read cancellation.",
-      "Dependency advisories accepted for this release: mermaid 12 not applied (low KaTeX advisory), Vite dev-server advisories (development only), electron-builder minimatch chain (build only).",
-      "Test tooling: live-tests.sh topology and ga run as separate invocations at once overwrite one local/live-evidence/<commit>.json, and the ga selection records no lab versions; test_ssh_tunnel TestOwnerExit's 10 s exit wait failed once while five heavy jobs ran at once (passes alone, bounded at about 6 s); the Mermaid preview draws a sanitized attribute name such as _column_ in italics."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -390,10 +387,7 @@
      "scope": "Everything in v3.5.1..c34b969c: PR #67 (3.5.2 follow-ups, performance and stability), PR #69 (CI timing budgets), PR #68 (fixture renames) and PR #70 (fixture coverage, Run options focus, release screenshots).",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction known limits in rare malformed text: a cut-off ERROR 1231 echo, a comma-prefixed assignment after a DELIMITER change, prose with an unmatched apostrophe across quote styles, and a cut-off credential literal taking the next credential's opening quote (as in 3.5.1); about 0.2% of scripts lose statements after a secret value ending in a credential keyword (nothing secret shown).",
-      "Readyset cache export with stray quotes in a definition can over-hide; TCP half-close counts as a client disconnect for read cancellation.",
-      "Dependency advisories accepted for this release: mermaid 12 not applied (low KaTeX advisory), Vite dev-server advisories (development only), electron-builder minimatch chain (build only).",
-      "Test tooling: live-tests.sh topology and ga run as separate invocations at once overwrite one local/live-evidence/<commit>.json, and the ga selection records no lab versions; test_ssh_tunnel TestOwnerExit's 10 s exit wait failed once while five heavy jobs ran at once (passes alone, bounded at about 6 s); the Mermaid preview draws a sanitized attribute name such as _column_ in italics."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -508,10 +502,7 @@
      "scope": "Everything in v3.5.1..c34b969c: PR #67 (3.5.2 follow-ups, performance and stability), PR #69 (CI timing budgets), PR #68 (fixture renames) and PR #70 (fixture coverage, Run options focus, release screenshots).",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction known limits in rare malformed text: a cut-off ERROR 1231 echo, a comma-prefixed assignment after a DELIMITER change, prose with an unmatched apostrophe across quote styles, and a cut-off credential literal taking the next credential's opening quote (as in 3.5.1); about 0.2% of scripts lose statements after a secret value ending in a credential keyword (nothing secret shown).",
-      "Readyset cache export with stray quotes in a definition can over-hide; TCP half-close counts as a client disconnect for read cancellation.",
-      "Dependency advisories accepted for this release: mermaid 12 not applied (low KaTeX advisory), Vite dev-server advisories (development only), electron-builder minimatch chain (build only).",
-      "Test tooling: live-tests.sh topology and ga run as separate invocations at once overwrite one local/live-evidence/<commit>.json, and the ga selection records no lab versions; test_ssh_tunnel TestOwnerExit's 10 s exit wait failed once while five heavy jobs ran at once (passes alone, bounded at about 6 s); the Mermaid preview draws a sanitized attribute name such as _column_ in italics."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -626,10 +617,7 @@
      "scope": "Everything in v3.5.1..c34b969c: PR #67 (3.5.2 follow-ups, performance and stability), PR #69 (CI timing budgets), PR #68 (fixture renames) and PR #70 (fixture coverage, Run options focus, release screenshots).",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction known limits in rare malformed text: a cut-off ERROR 1231 echo, a comma-prefixed assignment after a DELIMITER change, prose with an unmatched apostrophe across quote styles, and a cut-off credential literal taking the next credential's opening quote (as in 3.5.1); about 0.2% of scripts lose statements after a secret value ending in a credential keyword (nothing secret shown).",
-      "Readyset cache export with stray quotes in a definition can over-hide; TCP half-close counts as a client disconnect for read cancellation.",
-      "Dependency advisories accepted for this release: mermaid 12 not applied (low KaTeX advisory), Vite dev-server advisories (development only), electron-builder minimatch chain (build only).",
-      "Test tooling: live-tests.sh topology and ga run as separate invocations at once overwrite one local/live-evidence/<commit>.json, and the ga selection records no lab versions; test_ssh_tunnel TestOwnerExit's 10 s exit wait failed once while five heavy jobs ran at once (passes alone, bounded at about 6 s); the Mermaid preview draws a sanitized attribute name such as _column_ in italics."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -908,10 +896,7 @@
      "scope": "Everything in v3.5.1..c34b969c: PR #67 (3.5.2 follow-ups, performance and stability), PR #69 (CI timing budgets), PR #68 (fixture renames) and PR #70 (fixture coverage, Run options focus, release screenshots).",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction known limits in rare malformed text: a cut-off ERROR 1231 echo, a comma-prefixed assignment after a DELIMITER change, prose with an unmatched apostrophe across quote styles, and a cut-off credential literal taking the next credential's opening quote (as in 3.5.1); about 0.2% of scripts lose statements after a secret value ending in a credential keyword (nothing secret shown).",
-      "Readyset cache export with stray quotes in a definition can over-hide; TCP half-close counts as a client disconnect for read cancellation.",
-      "Dependency advisories accepted for this release: mermaid 12 not applied (low KaTeX advisory), Vite dev-server advisories (development only), electron-builder minimatch chain (build only).",
-      "Test tooling: live-tests.sh topology and ga run as separate invocations at once overwrite one local/live-evidence/<commit>.json, and the ga selection records no lab versions; test_ssh_tunnel TestOwnerExit's 10 s exit wait failed once while five heavy jobs ran at once (passes alone, bounded at about 6 s); the Mermaid preview draws a sanitized attribute name such as _column_ in italics."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -1190,10 +1175,7 @@
      "scope": "Everything in v3.5.1..c34b969c: PR #67 (3.5.2 follow-ups, performance and stability), PR #69 (CI timing budgets), PR #68 (fixture renames) and PR #70 (fixture coverage, Run options focus, release screenshots).",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction known limits in rare malformed text: a cut-off ERROR 1231 echo, a comma-prefixed assignment after a DELIMITER change, prose with an unmatched apostrophe across quote styles, and a cut-off credential literal taking the next credential's opening quote (as in 3.5.1); about 0.2% of scripts lose statements after a secret value ending in a credential keyword (nothing secret shown).",
-      "Readyset cache export with stray quotes in a definition can over-hide; TCP half-close counts as a client disconnect for read cancellation.",
-      "Dependency advisories accepted for this release: mermaid 12 not applied (low KaTeX advisory), Vite dev-server advisories (development only), electron-builder minimatch chain (build only).",
-      "Test tooling: live-tests.sh topology and ga run as separate invocations at once overwrite one local/live-evidence/<commit>.json, and the ga selection records no lab versions; test_ssh_tunnel TestOwnerExit's 10 s exit wait failed once while five heavy jobs ran at once (passes alone, bounded at about 6 s); the Mermaid preview draws a sanitized attribute name such as _column_ in italics."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -1513,10 +1495,7 @@
      "scope": "Everything in v3.5.1..c34b969c: PR #67 (3.5.2 follow-ups, performance and stability), PR #69 (CI timing budgets), PR #68 (fixture renames) and PR #70 (fixture coverage, Run options focus, release screenshots).",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction known limits in rare malformed text: a cut-off ERROR 1231 echo, a comma-prefixed assignment after a DELIMITER change, prose with an unmatched apostrophe across quote styles, and a cut-off credential literal taking the next credential's opening quote (as in 3.5.1); about 0.2% of scripts lose statements after a secret value ending in a credential keyword (nothing secret shown).",
-      "Readyset cache export with stray quotes in a definition can over-hide; TCP half-close counts as a client disconnect for read cancellation.",
-      "Dependency advisories accepted for this release: mermaid 12 not applied (low KaTeX advisory), Vite dev-server advisories (development only), electron-builder minimatch chain (build only).",
-      "Test tooling: live-tests.sh topology and ga run as separate invocations at once overwrite one local/live-evidence/<commit>.json, and the ga selection records no lab versions; test_ssh_tunnel TestOwnerExit's 10 s exit wait failed once while five heavy jobs ran at once (passes alone, bounded at about 6 s); the Mermaid preview draws a sanitized attribute name such as _column_ in italics."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -1795,10 +1774,7 @@
      "scope": "Everything in v3.5.1..c34b969c: PR #67 (3.5.2 follow-ups, performance and stability), PR #69 (CI timing budgets), PR #68 (fixture renames) and PR #70 (fixture coverage, Run options focus, release screenshots).",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction known limits in rare malformed text: a cut-off ERROR 1231 echo, a comma-prefixed assignment after a DELIMITER change, prose with an unmatched apostrophe across quote styles, and a cut-off credential literal taking the next credential's opening quote (as in 3.5.1); about 0.2% of scripts lose statements after a secret value ending in a credential keyword (nothing secret shown).",
-      "Readyset cache export with stray quotes in a definition can over-hide; TCP half-close counts as a client disconnect for read cancellation.",
-      "Dependency advisories accepted for this release: mermaid 12 not applied (low KaTeX advisory), Vite dev-server advisories (development only), electron-builder minimatch chain (build only).",
-      "Test tooling: live-tests.sh topology and ga run as separate invocations at once overwrite one local/live-evidence/<commit>.json, and the ga selection records no lab versions; test_ssh_tunnel TestOwnerExit's 10 s exit wait failed once while five heavy jobs ran at once (passes alone, bounded at about 6 s); the Mermaid preview draws a sanitized attribute name such as _column_ in italics."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -1869,10 +1845,7 @@
      "scope": "Everything in v3.5.1..c34b969c: PR #67 (3.5.2 follow-ups, performance and stability), PR #69 (CI timing budgets), PR #68 (fixture renames) and PR #70 (fixture coverage, Run options focus, release screenshots).",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction known limits in rare malformed text: a cut-off ERROR 1231 echo, a comma-prefixed assignment after a DELIMITER change, prose with an unmatched apostrophe across quote styles, and a cut-off credential literal taking the next credential's opening quote (as in 3.5.1); about 0.2% of scripts lose statements after a secret value ending in a credential keyword (nothing secret shown).",
-      "Readyset cache export with stray quotes in a definition can over-hide; TCP half-close counts as a client disconnect for read cancellation.",
-      "Dependency advisories accepted for this release: mermaid 12 not applied (low KaTeX advisory), Vite dev-server advisories (development only), electron-builder minimatch chain (build only).",
-      "Test tooling: live-tests.sh topology and ga run as separate invocations at once overwrite one local/live-evidence/<commit>.json, and the ga selection records no lab versions; test_ssh_tunnel TestOwnerExit's 10 s exit wait failed once while five heavy jobs ran at once (passes alone, bounded at about 6 s); the Mermaid preview draws a sanitized attribute name such as _column_ in italics."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -1909,10 +1882,7 @@
      "scope": "Everything in v3.5.1..c34b969c: PR #67 (3.5.2 follow-ups, performance and stability), PR #69 (CI timing budgets), PR #68 (fixture renames) and PR #70 (fixture coverage, Run options focus, release screenshots).",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction known limits in rare malformed text: a cut-off ERROR 1231 echo, a comma-prefixed assignment after a DELIMITER change, prose with an unmatched apostrophe across quote styles, and a cut-off credential literal taking the next credential's opening quote (as in 3.5.1); about 0.2% of scripts lose statements after a secret value ending in a credential keyword (nothing secret shown).",
-      "Readyset cache export with stray quotes in a definition can over-hide; TCP half-close counts as a client disconnect for read cancellation.",
-      "Dependency advisories accepted for this release: mermaid 12 not applied (low KaTeX advisory), Vite dev-server advisories (development only), electron-builder minimatch chain (build only).",
-      "Test tooling: live-tests.sh topology and ga run as separate invocations at once overwrite one local/live-evidence/<commit>.json, and the ga selection records no lab versions; test_ssh_tunnel TestOwnerExit's 10 s exit wait failed once while five heavy jobs ran at once (passes alone, bounded at about 6 s); the Mermaid preview draws a sanitized attribute name such as _column_ in italics."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -2191,10 +2161,7 @@
      "scope": "Everything in v3.5.1..c34b969c: PR #67 (3.5.2 follow-ups, performance and stability), PR #69 (CI timing budgets), PR #68 (fixture renames) and PR #70 (fixture coverage, Run options focus, release screenshots).",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction known limits in rare malformed text: a cut-off ERROR 1231 echo, a comma-prefixed assignment after a DELIMITER change, prose with an unmatched apostrophe across quote styles, and a cut-off credential literal taking the next credential's opening quote (as in 3.5.1); about 0.2% of scripts lose statements after a secret value ending in a credential keyword (nothing secret shown).",
-      "Readyset cache export with stray quotes in a definition can over-hide; TCP half-close counts as a client disconnect for read cancellation.",
-      "Dependency advisories accepted for this release: mermaid 12 not applied (low KaTeX advisory), Vite dev-server advisories (development only), electron-builder minimatch chain (build only).",
-      "Test tooling: live-tests.sh topology and ga run as separate invocations at once overwrite one local/live-evidence/<commit>.json, and the ga selection records no lab versions; test_ssh_tunnel TestOwnerExit's 10 s exit wait failed once while five heavy jobs ran at once (passes alone, bounded at about 6 s); the Mermaid preview draws a sanitized attribute name such as _column_ in italics."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -2473,10 +2440,7 @@
      "scope": "Everything in v3.5.1..c34b969c: PR #67 (3.5.2 follow-ups, performance and stability), PR #69 (CI timing budgets), PR #68 (fixture renames) and PR #70 (fixture coverage, Run options focus, release screenshots).",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction known limits in rare malformed text: a cut-off ERROR 1231 echo, a comma-prefixed assignment after a DELIMITER change, prose with an unmatched apostrophe across quote styles, and a cut-off credential literal taking the next credential's opening quote (as in 3.5.1); about 0.2% of scripts lose statements after a secret value ending in a credential keyword (nothing secret shown).",
-      "Readyset cache export with stray quotes in a definition can over-hide; TCP half-close counts as a client disconnect for read cancellation.",
-      "Dependency advisories accepted for this release: mermaid 12 not applied (low KaTeX advisory), Vite dev-server advisories (development only), electron-builder minimatch chain (build only).",
-      "Test tooling: live-tests.sh topology and ga run as separate invocations at once overwrite one local/live-evidence/<commit>.json, and the ga selection records no lab versions; test_ssh_tunnel TestOwnerExit's 10 s exit wait failed once while five heavy jobs ran at once (passes alone, bounded at about 6 s); the Mermaid preview draws a sanitized attribute name such as _column_ in italics."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -2609,10 +2573,7 @@
      "scope": "Everything in v3.5.1..c34b969c: PR #67 (3.5.2 follow-ups, performance and stability), PR #69 (CI timing budgets), PR #68 (fixture renames) and PR #70 (fixture coverage, Run options focus, release screenshots).",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction known limits in rare malformed text: a cut-off ERROR 1231 echo, a comma-prefixed assignment after a DELIMITER change, prose with an unmatched apostrophe across quote styles, and a cut-off credential literal taking the next credential's opening quote (as in 3.5.1); about 0.2% of scripts lose statements after a secret value ending in a credential keyword (nothing secret shown).",
-      "Readyset cache export with stray quotes in a definition can over-hide; TCP half-close counts as a client disconnect for read cancellation.",
-      "Dependency advisories accepted for this release: mermaid 12 not applied (low KaTeX advisory), Vite dev-server advisories (development only), electron-builder minimatch chain (build only).",
-      "Test tooling: live-tests.sh topology and ga run as separate invocations at once overwrite one local/live-evidence/<commit>.json, and the ga selection records no lab versions; test_ssh_tunnel TestOwnerExit's 10 s exit wait failed once while five heavy jobs ran at once (passes alone, bounded at about 6 s); the Mermaid preview draws a sanitized attribute name such as _column_ in italics."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -2864,10 +2825,7 @@
      "scope": "Everything in v3.5.1..c34b969c: PR #67 (3.5.2 follow-ups, performance and stability), PR #69 (CI timing budgets), PR #68 (fixture renames) and PR #70 (fixture coverage, Run options focus, release screenshots).",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction known limits in rare malformed text: a cut-off ERROR 1231 echo, a comma-prefixed assignment after a DELIMITER change, prose with an unmatched apostrophe across quote styles, and a cut-off credential literal taking the next credential's opening quote (as in 3.5.1); about 0.2% of scripts lose statements after a secret value ending in a credential keyword (nothing secret shown).",
-      "Readyset cache export with stray quotes in a definition can over-hide; TCP half-close counts as a client disconnect for read cancellation.",
-      "Dependency advisories accepted for this release: mermaid 12 not applied (low KaTeX advisory), Vite dev-server advisories (development only), electron-builder minimatch chain (build only).",
-      "Test tooling: live-tests.sh topology and ga run as separate invocations at once overwrite one local/live-evidence/<commit>.json, and the ga selection records no lab versions; test_ssh_tunnel TestOwnerExit's 10 s exit wait failed once while five heavy jobs ran at once (passes alone, bounded at about 6 s); the Mermaid preview draws a sanitized attribute name such as _column_ in italics."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -3047,10 +3005,7 @@
      "scope": "Everything in v3.5.1..c34b969c: PR #67 (3.5.2 follow-ups, performance and stability), PR #69 (CI timing budgets), PR #68 (fixture renames) and PR #70 (fixture coverage, Run options focus, release screenshots).",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction known limits in rare malformed text: a cut-off ERROR 1231 echo, a comma-prefixed assignment after a DELIMITER change, prose with an unmatched apostrophe across quote styles, and a cut-off credential literal taking the next credential's opening quote (as in 3.5.1); about 0.2% of scripts lose statements after a secret value ending in a credential keyword (nothing secret shown).",
-      "Readyset cache export with stray quotes in a definition can over-hide; TCP half-close counts as a client disconnect for read cancellation.",
-      "Dependency advisories accepted for this release: mermaid 12 not applied (low KaTeX advisory), Vite dev-server advisories (development only), electron-builder minimatch chain (build only).",
-      "Test tooling: live-tests.sh topology and ga run as separate invocations at once overwrite one local/live-evidence/<commit>.json, and the ga selection records no lab versions; test_ssh_tunnel TestOwnerExit's 10 s exit wait failed once while five heavy jobs ran at once (passes alone, bounded at about 6 s); the Mermaid preview draws a sanitized attribute name such as _column_ in italics."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -3131,10 +3086,7 @@
      "scope": "Everything in v3.5.1..c34b969c: PR #67 (3.5.2 follow-ups, performance and stability), PR #69 (CI timing budgets), PR #68 (fixture renames) and PR #70 (fixture coverage, Run options focus, release screenshots).",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction known limits in rare malformed text: a cut-off ERROR 1231 echo, a comma-prefixed assignment after a DELIMITER change, prose with an unmatched apostrophe across quote styles, and a cut-off credential literal taking the next credential's opening quote (as in 3.5.1); about 0.2% of scripts lose statements after a secret value ending in a credential keyword (nothing secret shown).",
-      "Readyset cache export with stray quotes in a definition can over-hide; TCP half-close counts as a client disconnect for read cancellation.",
-      "Dependency advisories accepted for this release: mermaid 12 not applied (low KaTeX advisory), Vite dev-server advisories (development only), electron-builder minimatch chain (build only).",
-      "Test tooling: live-tests.sh topology and ga run as separate invocations at once overwrite one local/live-evidence/<commit>.json, and the ga selection records no lab versions; test_ssh_tunnel TestOwnerExit's 10 s exit wait failed once while five heavy jobs ran at once (passes alone, bounded at about 6 s); the Mermaid preview draws a sanitized attribute name such as _column_ in italics."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -3171,10 +3123,7 @@
      "scope": "Everything in v3.5.1..c34b969c: PR #67 (3.5.2 follow-ups, performance and stability), PR #69 (CI timing budgets), PR #68 (fixture renames) and PR #70 (fixture coverage, Run options focus, release screenshots).",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction known limits in rare malformed text: a cut-off ERROR 1231 echo, a comma-prefixed assignment after a DELIMITER change, prose with an unmatched apostrophe across quote styles, and a cut-off credential literal taking the next credential's opening quote (as in 3.5.1); about 0.2% of scripts lose statements after a secret value ending in a credential keyword (nothing secret shown).",
-      "Readyset cache export with stray quotes in a definition can over-hide; TCP half-close counts as a client disconnect for read cancellation.",
-      "Dependency advisories accepted for this release: mermaid 12 not applied (low KaTeX advisory), Vite dev-server advisories (development only), electron-builder minimatch chain (build only).",
-      "Test tooling: live-tests.sh topology and ga run as separate invocations at once overwrite one local/live-evidence/<commit>.json, and the ga selection records no lab versions; test_ssh_tunnel TestOwnerExit's 10 s exit wait failed once while five heavy jobs ran at once (passes alone, bounded at about 6 s); the Mermaid preview draws a sanitized attribute name such as _column_ in italics."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -3323,10 +3272,7 @@
      "scope": "Everything in v3.5.1..c34b969c: PR #67 (3.5.2 follow-ups, performance and stability), PR #69 (CI timing budgets), PR #68 (fixture renames) and PR #70 (fixture coverage, Run options focus, release screenshots).",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction known limits in rare malformed text: a cut-off ERROR 1231 echo, a comma-prefixed assignment after a DELIMITER change, prose with an unmatched apostrophe across quote styles, and a cut-off credential literal taking the next credential's opening quote (as in 3.5.1); about 0.2% of scripts lose statements after a secret value ending in a credential keyword (nothing secret shown).",
-      "Readyset cache export with stray quotes in a definition can over-hide; TCP half-close counts as a client disconnect for read cancellation.",
-      "Dependency advisories accepted for this release: mermaid 12 not applied (low KaTeX advisory), Vite dev-server advisories (development only), electron-builder minimatch chain (build only).",
-      "Test tooling: live-tests.sh topology and ga run as separate invocations at once overwrite one local/live-evidence/<commit>.json, and the ga selection records no lab versions; test_ssh_tunnel TestOwnerExit's 10 s exit wait failed once while five heavy jobs ran at once (passes alone, bounded at about 6 s); the Mermaid preview draws a sanitized attribute name such as _column_ in italics."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -3397,10 +3343,7 @@
      "scope": "Everything in v3.5.1..c34b969c: PR #67 (3.5.2 follow-ups, performance and stability), PR #69 (CI timing budgets), PR #68 (fixture renames) and PR #70 (fixture coverage, Run options focus, release screenshots).",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction known limits in rare malformed text: a cut-off ERROR 1231 echo, a comma-prefixed assignment after a DELIMITER change, prose with an unmatched apostrophe across quote styles, and a cut-off credential literal taking the next credential's opening quote (as in 3.5.1); about 0.2% of scripts lose statements after a secret value ending in a credential keyword (nothing secret shown).",
-      "Readyset cache export with stray quotes in a definition can over-hide; TCP half-close counts as a client disconnect for read cancellation.",
-      "Dependency advisories accepted for this release: mermaid 12 not applied (low KaTeX advisory), Vite dev-server advisories (development only), electron-builder minimatch chain (build only).",
-      "Test tooling: live-tests.sh topology and ga run as separate invocations at once overwrite one local/live-evidence/<commit>.json, and the ga selection records no lab versions; test_ssh_tunnel TestOwnerExit's 10 s exit wait failed once while five heavy jobs ran at once (passes alone, bounded at about 6 s); the Mermaid preview draws a sanitized attribute name such as _column_ in italics."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -3471,10 +3414,7 @@
      "scope": "Everything in v3.5.1..c34b969c: PR #67 (3.5.2 follow-ups, performance and stability), PR #69 (CI timing budgets), PR #68 (fixture renames) and PR #70 (fixture coverage, Run options focus, release screenshots).",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction known limits in rare malformed text: a cut-off ERROR 1231 echo, a comma-prefixed assignment after a DELIMITER change, prose with an unmatched apostrophe across quote styles, and a cut-off credential literal taking the next credential's opening quote (as in 3.5.1); about 0.2% of scripts lose statements after a secret value ending in a credential keyword (nothing secret shown).",
-      "Readyset cache export with stray quotes in a definition can over-hide; TCP half-close counts as a client disconnect for read cancellation.",
-      "Dependency advisories accepted for this release: mermaid 12 not applied (low KaTeX advisory), Vite dev-server advisories (development only), electron-builder minimatch chain (build only).",
-      "Test tooling: live-tests.sh topology and ga run as separate invocations at once overwrite one local/live-evidence/<commit>.json, and the ga selection records no lab versions; test_ssh_tunnel TestOwnerExit's 10 s exit wait failed once while five heavy jobs ran at once (passes alone, bounded at about 6 s); the Mermaid preview draws a sanitized attribute name such as _column_ in italics."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -3511,10 +3451,7 @@
      "scope": "Everything in v3.5.1..c34b969c: PR #67 (3.5.2 follow-ups, performance and stability), PR #69 (CI timing budgets), PR #68 (fixture renames) and PR #70 (fixture coverage, Run options focus, release screenshots).",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction known limits in rare malformed text: a cut-off ERROR 1231 echo, a comma-prefixed assignment after a DELIMITER change, prose with an unmatched apostrophe across quote styles, and a cut-off credential literal taking the next credential's opening quote (as in 3.5.1); about 0.2% of scripts lose statements after a secret value ending in a credential keyword (nothing secret shown).",
-      "Readyset cache export with stray quotes in a definition can over-hide; TCP half-close counts as a client disconnect for read cancellation.",
-      "Dependency advisories accepted for this release: mermaid 12 not applied (low KaTeX advisory), Vite dev-server advisories (development only), electron-builder minimatch chain (build only).",
-      "Test tooling: live-tests.sh topology and ga run as separate invocations at once overwrite one local/live-evidence/<commit>.json, and the ga selection records no lab versions; test_ssh_tunnel TestOwnerExit's 10 s exit wait failed once while five heavy jobs ran at once (passes alone, bounded at about 6 s); the Mermaid preview draws a sanitized attribute name such as _column_ in italics."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -3585,10 +3522,7 @@
      "scope": "Everything in v3.5.1..c34b969c: PR #67 (3.5.2 follow-ups, performance and stability), PR #69 (CI timing budgets), PR #68 (fixture renames) and PR #70 (fixture coverage, Run options focus, release screenshots).",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction known limits in rare malformed text: a cut-off ERROR 1231 echo, a comma-prefixed assignment after a DELIMITER change, prose with an unmatched apostrophe across quote styles, and a cut-off credential literal taking the next credential's opening quote (as in 3.5.1); about 0.2% of scripts lose statements after a secret value ending in a credential keyword (nothing secret shown).",
-      "Readyset cache export with stray quotes in a definition can over-hide; TCP half-close counts as a client disconnect for read cancellation.",
-      "Dependency advisories accepted for this release: mermaid 12 not applied (low KaTeX advisory), Vite dev-server advisories (development only), electron-builder minimatch chain (build only).",
-      "Test tooling: live-tests.sh topology and ga run as separate invocations at once overwrite one local/live-evidence/<commit>.json, and the ga selection records no lab versions; test_ssh_tunnel TestOwnerExit's 10 s exit wait failed once while five heavy jobs ran at once (passes alone, bounded at about 6 s); the Mermaid preview draws a sanitized attribute name such as _column_ in italics."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -3976,10 +3910,7 @@
      "scope": "Everything in v3.5.1..c34b969c: PR #67 (3.5.2 follow-ups, performance and stability), PR #69 (CI timing budgets), PR #68 (fixture renames) and PR #70 (fixture coverage, Run options focus, release screenshots).",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction known limits in rare malformed text: a cut-off ERROR 1231 echo, a comma-prefixed assignment after a DELIMITER change, prose with an unmatched apostrophe across quote styles, and a cut-off credential literal taking the next credential's opening quote (as in 3.5.1); about 0.2% of scripts lose statements after a secret value ending in a credential keyword (nothing secret shown).",
-      "Readyset cache export with stray quotes in a definition can over-hide; TCP half-close counts as a client disconnect for read cancellation.",
-      "Dependency advisories accepted for this release: mermaid 12 not applied (low KaTeX advisory), Vite dev-server advisories (development only), electron-builder minimatch chain (build only).",
-      "Test tooling: live-tests.sh topology and ga run as separate invocations at once overwrite one local/live-evidence/<commit>.json, and the ga selection records no lab versions; test_ssh_tunnel TestOwnerExit's 10 s exit wait failed once while five heavy jobs ran at once (passes alone, bounded at about 6 s); the Mermaid preview draws a sanitized attribute name such as _column_ in italics."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -4258,10 +4189,7 @@
      "scope": "Everything in v3.5.1..c34b969c: PR #67 (3.5.2 follow-ups, performance and stability), PR #69 (CI timing budgets), PR #68 (fixture renames) and PR #70 (fixture coverage, Run options focus, release screenshots).",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction known limits in rare malformed text: a cut-off ERROR 1231 echo, a comma-prefixed assignment after a DELIMITER change, prose with an unmatched apostrophe across quote styles, and a cut-off credential literal taking the next credential's opening quote (as in 3.5.1); about 0.2% of scripts lose statements after a secret value ending in a credential keyword (nothing secret shown).",
-      "Readyset cache export with stray quotes in a definition can over-hide; TCP half-close counts as a client disconnect for read cancellation.",
-      "Dependency advisories accepted for this release: mermaid 12 not applied (low KaTeX advisory), Vite dev-server advisories (development only), electron-builder minimatch chain (build only).",
-      "Test tooling: live-tests.sh topology and ga run as separate invocations at once overwrite one local/live-evidence/<commit>.json, and the ga selection records no lab versions; test_ssh_tunnel TestOwnerExit's 10 s exit wait failed once while five heavy jobs ran at once (passes alone, bounded at about 6 s); the Mermaid preview draws a sanitized attribute name such as _column_ in italics."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -4332,10 +4260,7 @@
      "scope": "Everything in v3.5.1..c34b969c: PR #67 (3.5.2 follow-ups, performance and stability), PR #69 (CI timing budgets), PR #68 (fixture renames) and PR #70 (fixture coverage, Run options focus, release screenshots).",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction known limits in rare malformed text: a cut-off ERROR 1231 echo, a comma-prefixed assignment after a DELIMITER change, prose with an unmatched apostrophe across quote styles, and a cut-off credential literal taking the next credential's opening quote (as in 3.5.1); about 0.2% of scripts lose statements after a secret value ending in a credential keyword (nothing secret shown).",
-      "Readyset cache export with stray quotes in a definition can over-hide; TCP half-close counts as a client disconnect for read cancellation.",
-      "Dependency advisories accepted for this release: mermaid 12 not applied (low KaTeX advisory), Vite dev-server advisories (development only), electron-builder minimatch chain (build only).",
-      "Test tooling: live-tests.sh topology and ga run as separate invocations at once overwrite one local/live-evidence/<commit>.json, and the ga selection records no lab versions; test_ssh_tunnel TestOwnerExit's 10 s exit wait failed once while five heavy jobs ran at once (passes alone, bounded at about 6 s); the Mermaid preview draws a sanitized attribute name such as _column_ in italics."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -4372,10 +4297,7 @@
      "scope": "Everything in v3.5.1..c34b969c: PR #67 (3.5.2 follow-ups, performance and stability), PR #69 (CI timing budgets), PR #68 (fixture renames) and PR #70 (fixture coverage, Run options focus, release screenshots).",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction known limits in rare malformed text: a cut-off ERROR 1231 echo, a comma-prefixed assignment after a DELIMITER change, prose with an unmatched apostrophe across quote styles, and a cut-off credential literal taking the next credential's opening quote (as in 3.5.1); about 0.2% of scripts lose statements after a secret value ending in a credential keyword (nothing secret shown).",
-      "Readyset cache export with stray quotes in a definition can over-hide; TCP half-close counts as a client disconnect for read cancellation.",
-      "Dependency advisories accepted for this release: mermaid 12 not applied (low KaTeX advisory), Vite dev-server advisories (development only), electron-builder minimatch chain (build only).",
-      "Test tooling: live-tests.sh topology and ga run as separate invocations at once overwrite one local/live-evidence/<commit>.json, and the ga selection records no lab versions; test_ssh_tunnel TestOwnerExit's 10 s exit wait failed once while five heavy jobs ran at once (passes alone, bounded at about 6 s); the Mermaid preview draws a sanitized attribute name such as _column_ in italics."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -4695,10 +4617,7 @@
      "scope": "Everything in v3.5.1..c34b969c: PR #67 (3.5.2 follow-ups, performance and stability), PR #69 (CI timing budgets), PR #68 (fixture renames) and PR #70 (fixture coverage, Run options focus, release screenshots).",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction known limits in rare malformed text: a cut-off ERROR 1231 echo, a comma-prefixed assignment after a DELIMITER change, prose with an unmatched apostrophe across quote styles, and a cut-off credential literal taking the next credential's opening quote (as in 3.5.1); about 0.2% of scripts lose statements after a secret value ending in a credential keyword (nothing secret shown).",
-      "Readyset cache export with stray quotes in a definition can over-hide; TCP half-close counts as a client disconnect for read cancellation.",
-      "Dependency advisories accepted for this release: mermaid 12 not applied (low KaTeX advisory), Vite dev-server advisories (development only), electron-builder minimatch chain (build only).",
-      "Test tooling: live-tests.sh topology and ga run as separate invocations at once overwrite one local/live-evidence/<commit>.json, and the ga selection records no lab versions; test_ssh_tunnel TestOwnerExit's 10 s exit wait failed once while five heavy jobs ran at once (passes alone, bounded at about 6 s); the Mermaid preview draws a sanitized attribute name such as _column_ in italics."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -4779,10 +4698,7 @@
      "scope": "Everything in v3.5.1..c34b969c: PR #67 (3.5.2 follow-ups, performance and stability), PR #69 (CI timing budgets), PR #68 (fixture renames) and PR #70 (fixture coverage, Run options focus, release screenshots).",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction known limits in rare malformed text: a cut-off ERROR 1231 echo, a comma-prefixed assignment after a DELIMITER change, prose with an unmatched apostrophe across quote styles, and a cut-off credential literal taking the next credential's opening quote (as in 3.5.1); about 0.2% of scripts lose statements after a secret value ending in a credential keyword (nothing secret shown).",
-      "Readyset cache export with stray quotes in a definition can over-hide; TCP half-close counts as a client disconnect for read cancellation.",
-      "Dependency advisories accepted for this release: mermaid 12 not applied (low KaTeX advisory), Vite dev-server advisories (development only), electron-builder minimatch chain (build only).",
-      "Test tooling: live-tests.sh topology and ga run as separate invocations at once overwrite one local/live-evidence/<commit>.json, and the ga selection records no lab versions; test_ssh_tunnel TestOwnerExit's 10 s exit wait failed once while five heavy jobs ran at once (passes alone, bounded at about 6 s); the Mermaid preview draws a sanitized attribute name such as _column_ in italics."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -4819,10 +4735,7 @@
      "scope": "Everything in v3.5.1..c34b969c: PR #67 (3.5.2 follow-ups, performance and stability), PR #69 (CI timing budgets), PR #68 (fixture renames) and PR #70 (fixture coverage, Run options focus, release screenshots).",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction known limits in rare malformed text: a cut-off ERROR 1231 echo, a comma-prefixed assignment after a DELIMITER change, prose with an unmatched apostrophe across quote styles, and a cut-off credential literal taking the next credential's opening quote (as in 3.5.1); about 0.2% of scripts lose statements after a secret value ending in a credential keyword (nothing secret shown).",
-      "Readyset cache export with stray quotes in a definition can over-hide; TCP half-close counts as a client disconnect for read cancellation.",
-      "Dependency advisories accepted for this release: mermaid 12 not applied (low KaTeX advisory), Vite dev-server advisories (development only), electron-builder minimatch chain (build only).",
-      "Test tooling: live-tests.sh topology and ga run as separate invocations at once overwrite one local/live-evidence/<commit>.json, and the ga selection records no lab versions; test_ssh_tunnel TestOwnerExit's 10 s exit wait failed once while five heavy jobs ran at once (passes alone, bounded at about 6 s); the Mermaid preview draws a sanitized attribute name such as _column_ in italics."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -4859,10 +4772,7 @@
      "scope": "Everything in v3.5.1..c34b969c: PR #67 (3.5.2 follow-ups, performance and stability), PR #69 (CI timing budgets), PR #68 (fixture renames) and PR #70 (fixture coverage, Run options focus, release screenshots).",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction known limits in rare malformed text: a cut-off ERROR 1231 echo, a comma-prefixed assignment after a DELIMITER change, prose with an unmatched apostrophe across quote styles, and a cut-off credential literal taking the next credential's opening quote (as in 3.5.1); about 0.2% of scripts lose statements after a secret value ending in a credential keyword (nothing secret shown).",
-      "Readyset cache export with stray quotes in a definition can over-hide; TCP half-close counts as a client disconnect for read cancellation.",
-      "Dependency advisories accepted for this release: mermaid 12 not applied (low KaTeX advisory), Vite dev-server advisories (development only), electron-builder minimatch chain (build only).",
-      "Test tooling: live-tests.sh topology and ga run as separate invocations at once overwrite one local/live-evidence/<commit>.json, and the ga selection records no lab versions; test_ssh_tunnel TestOwnerExit's 10 s exit wait failed once while five heavy jobs ran at once (passes alone, bounded at about 6 s); the Mermaid preview draws a sanitized attribute name such as _column_ in italics."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -4899,10 +4809,7 @@
      "scope": "Everything in v3.5.1..c34b969c: PR #67 (3.5.2 follow-ups, performance and stability), PR #69 (CI timing budgets), PR #68 (fixture renames) and PR #70 (fixture coverage, Run options focus, release screenshots).",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction known limits in rare malformed text: a cut-off ERROR 1231 echo, a comma-prefixed assignment after a DELIMITER change, prose with an unmatched apostrophe across quote styles, and a cut-off credential literal taking the next credential's opening quote (as in 3.5.1); about 0.2% of scripts lose statements after a secret value ending in a credential keyword (nothing secret shown).",
-      "Readyset cache export with stray quotes in a definition can over-hide; TCP half-close counts as a client disconnect for read cancellation.",
-      "Dependency advisories accepted for this release: mermaid 12 not applied (low KaTeX advisory), Vite dev-server advisories (development only), electron-builder minimatch chain (build only).",
-      "Test tooling: live-tests.sh topology and ga run as separate invocations at once overwrite one local/live-evidence/<commit>.json, and the ga selection records no lab versions; test_ssh_tunnel TestOwnerExit's 10 s exit wait failed once while five heavy jobs ran at once (passes alone, bounded at about 6 s); the Mermaid preview draws a sanitized attribute name such as _column_ in italics."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]

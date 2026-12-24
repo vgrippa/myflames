@@ -13,7 +13,12 @@ name: Docs and release sync
 #   become docs/release-notes/VERSION.md (scripts/release_notes.py), and the
 #   release must carry
 #   the DMG, the macOS update zip and the Windows installer, each with its
-#   .sha256, the DMG uploaded before the zip (scripts/check_release_assets.py).
+#   .sha256, the DMG uploaded before the zip, plus windows-install-evidence.json
+#   whose commit is the tag commit and whose sha256 is the attached installer's
+#   digest (scripts/check_release_assets.py).
+#   Then, for a published final release (not a prerelease), the store job
+#   dispatches store-submit.yml on master to submit the Windows package to the
+#   Microsoft Store with publish mode immediate.
 
 on:
   pull_request:
@@ -40,15 +45,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           # Full history: check_release_verification.py tests evidence commits
           # against HEAD's ancestors and diffs them against HEAD.
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
-          python-version: "3.12"
+          python-version: "3.14"
       - name: CHANGELOG entry for user-facing changes
         env:
           NO_CHANGELOG: ${{ contains(github.event.pull_request.labels.*.name, 'no-changelog') }}
@@ -101,6 +106,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      actions: read
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
@@ -115,15 +121,15 @@ jobs:
             exit 1
           fi
           echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           # Read the generator and page from this run's commit, so a manual
           # sync of an older tag uses the selected branch's current notes.
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
-          python-version: "3.12"
+          python-version: "3.14"
       - name: Release notes are the release notes page
         run: |
           if ! python3 scripts/release_notes.py "$VERSION" > "$RUNNER_TEMP/notes.md"; then
@@ -131,7 +137,7 @@ jobs:
             exit 1
           fi
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body > "$RUNNER_TEMP/current.md"
-          if python3 - "$RUNNER_TEMP/notes.md" "$RUNNER_TEMP/current.md" <<'EOF'
+          if python3 -I - "$RUNNER_TEMP/notes.md" "$RUNNER_TEMP/current.md" <<'EOF'
           import sys
           notes, current = (open(p, encoding="utf-8").read().replace("\r\n", "\n").strip() for p in sys.argv[1:])
           sys.exit(0 if notes == current else 1)
@@ -142,9 +148,103 @@ jobs:
             gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/notes.md"
             echo "Replaced the release notes with docs/release-notes/$VERSION.md."
           fi
+      - name: Fetch Linux verify-signed job record
+        if: ${{ !cancelled() && env.VERSION != '' }}
+        run: |
+          if python3 -I -c 'import re, sys; v=tuple(int(p) for p in re.split(r"[-+]", sys.argv[1], maxsplit=1)[0].split(".")); sys.exit(0 if v >= (3, 7, 3) else 1)' "$VERSION"; then
+            mkdir -p "$RUNNER_TEMP/evidence"
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+              --pattern linux-verify-signed-evidence.json --dir "$RUNNER_TEMP/evidence"
+            ids=$(python3 -I - "$RUNNER_TEMP/evidence/linux-verify-signed-evidence.json" <<'PY'
+          import json, os, sys
+          try:
+              with open(sys.argv[1], encoding='utf-8') as source:
+                  evidence = json.load(source)
+          except (OSError, ValueError) as exc:
+              raise SystemExit('Cannot read Linux verify-signed evidence: %s' % exc)
+          values = {}
+          for field in ('run_id', 'run_attempt'):
+              value = evidence.get(field) if isinstance(evidence, dict) else None
+              if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+                  raise SystemExit('Linux verify-signed evidence has no valid positive integer %s.' % field)
+              values[field] = value
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as output:
+              output.write('LINUX_VERIFY_RUN_ID=%s\n' % values['run_id'])
+              output.write('LINUX_VERIFY_RUN_ATTEMPT=%s\n' % values['run_attempt'])
+          # GITHUB_ENV reaches only later steps, so this step reads the two values from stdout.
+          print('%d %d' % (values['run_id'], values['run_attempt']))
+          PY
+            )
+            read -r LINUX_VERIFY_RUN_ID LINUX_VERIFY_RUN_ATTEMPT <<< "$ids"
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$LINUX_VERIFY_RUN_ID/attempts/$LINUX_VERIFY_RUN_ATTEMPT/jobs?per_page=100" \
+              > "$RUNNER_TEMP/linux-verify-jobs.json"
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$LINUX_VERIFY_RUN_ID" \
+              > "$RUNNER_TEMP/linux-verify-run.json"
+          fi
       - name: Release files and upload order
         # Also when the notes step failed, so one run reports both problems.
         if: ${{ !cancelled() && env.VERSION != '' }}
         run: |
           gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > "$RUNNER_TEMP/release.json"
-          python3 scripts/check_release_assets.py "$VERSION" "$RUNNER_TEMP/release.json"
+          # Releases from 3.7.0 carry the Windows install evidence; older tags
+          # have none, and the check skips it for them.
+          if python3 -I -c 'import re, sys; v=tuple(int(p) for p in re.split(r"[-+]", sys.argv[1], maxsplit=1)[0].split(".")); sys.exit(0 if v >= (3, 7, 3) else 1)' "$VERSION"; then
+            commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+              --pattern windows-install-evidence.json --pattern linux-install-evidence.json \
+              --pattern linux-signing-evidence.json --pattern linux-signing-evidence.json.asc \
+              --pattern linux-verify-signed-evidence.json \
+              --dir "$RUNNER_TEMP/evidence"
+            python3 scripts/check_release_assets.py "$VERSION" "$RUNNER_TEMP/release.json" \
+              --evidence "$RUNNER_TEMP/evidence/windows-install-evidence.json" --commit "$commit" \
+              --linux-evidence "$RUNNER_TEMP/evidence/linux-install-evidence.json" \
+              --linux-signing-evidence "$RUNNER_TEMP/evidence/linux-signing-evidence.json" \
+              --linux-signing-evidence-sig "$RUNNER_TEMP/evidence/linux-signing-evidence.json.asc" \
+              --linux-verify-signed-evidence "$RUNNER_TEMP/evidence/linux-verify-signed-evidence.json" \
+              --linux-verify-run "$RUNNER_TEMP/linux-verify-run.json" \
+              --linux-verify-jobs "$RUNNER_TEMP/linux-verify-jobs.json"
+          elif python3 -I -c 'import re, sys; v=tuple(int(p) for p in re.split(r"[-+]", sys.argv[1], maxsplit=1)[0].split(".")); sys.exit(0 if v >= (3, 7, 0) else 1)' "$VERSION"; then
+            commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+              --pattern windows-install-evidence.json --dir "$RUNNER_TEMP/evidence"
+            python3 scripts/check_release_assets.py "$VERSION" "$RUNNER_TEMP/release.json" \
+              --evidence "$RUNNER_TEMP/evidence/windows-install-evidence.json" --commit "$commit"
+          else
+            python3 scripts/check_release_assets.py "$VERSION" "$RUNNER_TEMP/release.json"
+          fi
+
+  store:
+    # A published final release goes to the Microsoft Store by itself
+    # (DEVELOPER_REFERENCE "Microsoft Store submission"), after the release job
+    # has checked its files and the Windows install evidence. It dispatches
+    # store-submit.yml on master, the only ref allowed to read the Store
+    # credential, with publish mode immediate; this job
+    # holds no Store secret. Prereleases and manual syncs of a tag do not submit.
+    needs: release
+    if: github.repository == 'vgrippa/myflames' && github.event_name == 'release' && !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - name: Submit the release to the Microsoft Store
+        run: |
+          # The whole value must match a final release tag (no suffix).
+          if ! [[ $TAG =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "::error::Not a final release tag (expected vX.Y.Z); nothing was submitted."
+            exit 1
+          fi
+          version=${BASH_REMATCH[1]}
+          # The release event's own commit (the tag's), not a second lookup.
+          commit=$GITHUB_SHA
+          if ! [[ $commit =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The release event carries no commit SHA; nothing was submitted."
+            exit 1
+          fi
+          gh workflow run store-submit.yml --repo "$GITHUB_REPOSITORY" --ref master \
+            -f action=submit -f version="$version" -f commit="$commit" -f publish_mode=immediate
+          echo "Dispatched the Microsoft Store submission of $version ($commit) on master, publish mode immediate."

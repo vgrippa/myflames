@@ -1,5 +1,5 @@
 """Paired tests for lifecycle MySQL Shell Python-mode validation, error parsing,
-redaction, CRLF stderr handling, and CLI/handbook Python forms.
+redaction, CRLF stderr handling, and handbook Python forms.
 
 All child processes and files stay inside TemporaryDirectory; no live database
 server, real user ~/.myflames, or keychain is touched.
@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import socket
 import struct
@@ -22,7 +23,7 @@ from unittest import mock
 from _client_tools_fixture import private_client_dir
 from test_lifecycle import CONNECTION, ReplayConnection, server_variables
 
-from myflames import client_tools, cluster_shell, connector, lifecycle as lc, lifecycle_cli
+from myflames import client_tools, cluster_shell, connector, lifecycle as lc
 
 
 class LoneSurrogateRefusalTests(unittest.TestCase):
@@ -431,18 +432,10 @@ class ToolErrorRedactionAndTracebackTests(unittest.TestCase):
                          'ERROR: denied for [redacted]')
 
 
-class ShellPythonDocsAndHelpTests(unittest.TestCase):
-    """CLI help and handbook use Python-mode MySQL Shell forms."""
+class ShellPythonDocsTests(unittest.TestCase):
+    """The handbook uses Python-mode MySQL Shell forms."""
 
-    def test_cli_help_and_handbook_use_python_shell_forms(self):
-        out = io.StringIO()
-        with mock.patch('sys.stdout', out), self.assertRaises(SystemExit) as caught:
-            lifecycle_cli.cmd_upgrade_check(['--help'])
-        self.assertEqual(caught.exception.code, 0)
-        help_text = out.getvalue()
-        self.assertIn('util.check_for_server_upgrade', help_text)
-        self.assertNotIn('util.checkForServerUpgrade', help_text)
-
+    def test_handbook_uses_python_shell_forms(self):
         handbook = (Path(__file__).resolve().parent.parent / 'docs' / 'handbook' / 'server.md').read_text(
             encoding='utf-8')
         self.assertIn('util.check_for_server_upgrade()', handbook)
@@ -714,6 +707,138 @@ class _MinimalClassicServer(object):
             thread.join(1)
 
 
+class ShellProgramDataLineTests(unittest.TestCase):
+    """MySQL Shell on Windows prints one expected stderr line while it starts, because tools run
+    without SystemDrive (lifecycle._SHELL_PROGRAMDATA_LINE): as a Shell run's first stderr line
+    on Windows it is never logged and never taken as a failed run's error. Anywhere else (a
+    server message with a line break can start a line with it) it is shown."""
+
+    LINE = 'Error when gathering the PROGRAMDATA folder path: The system cannot find the path specified.'
+    PREFIX = 'Error when gathering the PROGRAMDATA folder path: '
+    DENIED = "MySQL Error 1045 (28000): Access denied for user 'app'@'10.0.0.5' (using password: YES)"
+
+    def setUp(self):
+        windows = mock.patch.object(lc, '_on_windows', return_value=True)
+        windows.start()
+        self.addCleanup(windows.stop)
+
+    def _texts(self, job):
+        return [event['text'] for event in job.snapshot()['events']]
+
+    def test_only_the_exact_line_as_the_first_stderr_line_on_windows_is_expected(self):
+        expected = (
+            self.LINE,
+            self.PREFIX + 'Das System kann den angegebenen Pfad nicht finden.',
+            self.PREFIX + 'x' * 512,
+        )
+        shown = (
+            '',
+            self.PREFIX,
+            ' ' + self.LINE,
+            'ERROR: ' + self.LINE,
+            'Dump failed. ' + self.LINE,
+            'error when gathering the programdata folder path: x',
+            'Error when gathering the APPDATA folder path: The system cannot find the path specified.',
+            self.PREFIX + 'x' * 513,
+            self.LINE + '\n' + self.DENIED,
+            self.LINE + '\r',
+        ) + tuple(self.PREFIX + 'a' + brk + 'b' for brk in ('\r', '\n', '\x0b', '\x0c', '\x85', '\u2028', '\u2029'))
+        for line in expected:
+            with self.subTest(line=line[:80]):
+                self.assertTrue(lc._expected_shell_stderr(line, 0))
+                self.assertFalse(lc._expected_shell_stderr(line, 1))
+                with mock.patch.object(lc, '_on_windows', return_value=False):
+                    self.assertFalse(lc._expected_shell_stderr(line, 0))
+        for line in shown:
+            with self.subTest(line=line[:80]):
+                self.assertFalse(lc._expected_shell_stderr(line, 0))
+
+    def test_a_shell_run_does_not_log_its_first_stderr_line_of_that_form_and_shows_later_ones(self):
+        job = lc.LifecycleJob('dump', lambda j: None, CONNECTION)
+        job._tool_shell = True
+        before = self._texts(job)
+        job.emit(self.LINE, 'stderr')
+        self.assertEqual(self._texts(job), before)
+        later = ('ERROR: ' + self.LINE, 'Acquiring global read lock', self.PREFIX + "zz' (MySQL Error 3100)", self.LINE)
+        for line in later:
+            job.emit(line, 'stderr')
+        self.assertEqual(self._texts(job)[len(before):], list(later))
+
+    def test_other_tools_other_streams_and_other_systems_still_log_the_line(self):
+        job = lc.LifecycleJob('dump', lambda j: None, CONNECTION)
+        before = len(self._texts(job))
+        job.emit(self.LINE, 'stderr')  # mysqldump, mariadb-dump, the mysql client
+        shell = lc.LifecycleJob('dump', lambda j: None, CONNECTION)
+        shell._tool_shell = True
+        shell.emit(self.LINE, 'stdout')
+        shell.emit(self.LINE, 'status')
+        posix = lc.LifecycleJob('dump', lambda j: None, CONNECTION)
+        posix._tool_shell = True
+        with mock.patch.object(lc, '_on_windows', return_value=False):
+            posix.emit(self.LINE, 'stderr')
+        self.assertEqual(self._texts(job)[before:], [self.LINE])
+        self.assertEqual(self._texts(shell)[before:], [self.LINE] * 2)
+        self.assertEqual(self._texts(posix)[before:], [self.LINE])
+
+    def test_a_failed_shell_run_names_its_real_error_not_the_line(self):
+        for newline in ('\n', '\r\n'):
+            with self.subTest(newline=repr(newline)):
+                stderr = newline.join((self.LINE, 'Acquiring global read lock', self.DENIED, ''))
+                self.assertEqual(lc.tool_error_line(stderr), self.DENIED)
+                self.assertEqual(lc._tool_error_code(stderr), 1045)
+        # Alone, the line is not an error line; process_tool then shows the
+        # whole stderr, so nothing is hidden from a failure.
+        self.assertEqual(lc.tool_error_line(self.LINE + '\n'), '')
+
+    def test_a_server_message_that_starts_a_later_line_with_the_words_still_counts(self):
+        injected = self.PREFIX + "zz' (MySQL Error 3100)"
+        self.assertEqual(lc.tool_error_line('ERROR: x\n' + injected + ' failed\n'), 'ERROR: x')
+        self.assertEqual(lc.tool_error_line('Acquiring global read lock\n' + injected + '\n'), injected)
+        self.assertEqual(lc.tool_error_line(self.LINE + '\n' + injected + '\n'), injected)
+        with mock.patch.object(lc, '_on_windows', return_value=False):
+            self.assertEqual(lc.tool_error_line(self.LINE + '\n' + self.DENIED + '\n'), self.LINE)
+
+    def test_the_prefix_and_bound_are_the_ones_the_developer_reference_states(self):
+        # The workspace's Shell output panel mirrors this sentence too, so the
+        # documented line is the one source for both.
+        reference = (Path(__file__).resolve().parents[1] / 'docs' / 'DEVELOPER_REFERENCE.md').read_text(encoding='utf-8')
+        found = re.findall(r'Expected MySQL Shell line prefix: `([^`]+)` \(exact and case-sensitive, ending with one '
+                           r'space, matched only from a line\'s first character and followed by 1 to (\d+) characters',
+                           reference)
+        self.assertEqual(len(found), 1)
+        prefix, bound = found[0]
+        self.assertTrue(prefix.endswith(': ') and not prefix.endswith('  '))
+        self.assertEqual(re.sub(r'[A-Za-z :]', '', prefix), '')  # plain text: no regular expression syntax
+        self.assertEqual(lc._SHELL_PROGRAMDATA_LINE.pattern,
+                         prefix + '[^\r\n\x0b\x0c\x85\u2028\u2029]{1,%s}\\Z' % bound)
+        self.assertIn('Line breaks there are CR, LF, VT, FF, NEL (U+0085), U+2028 and U+2029', reference)
+        self.assertTrue(self.LINE.startswith(prefix))
+
+    @unittest.skipUnless(os.name == 'posix', 'runs a fake mysqlsh script through its shebang')
+    def test_real_shell_process_runs_drop_the_line_from_the_log_and_the_error_each_run(self):
+        # Two runs in one job, as a dryRun and then the dump itself: each run's first stderr line
+        # is its own.
+        with tempfile.TemporaryDirectory(prefix='lc-pd-') as temp:
+            tool = Path(temp).resolve() / 'mysqlsh'
+            tool.write_text('#!%s\nimport sys\nsys.stderr.write(%r)\nsys.stderr.flush()\nsys.exit(1)\n' % (
+                sys.executable, self.LINE + '\nAcquiring global read lock\n' + self.DENIED + '\n'), encoding='utf-8')
+            tool.chmod(0o700)
+            job = lc.LifecycleJob('dump', lambda j: None, CONNECTION)
+            errors = []
+            with mock.patch('myflames.connector.checked_shell_program', side_effect=lambda p, **kw: p):
+                for unused in range(2):
+                    with self.assertRaises(lc.LifecycleError) as caught:
+                        job.process_tool([str(tool), '--py'], dict(os.environ))
+                    errors.append(caught.exception)
+        for error in errors:
+            self.assertEqual(str(error), 'Tool exited 1: ' + self.DENIED)
+            self.assertEqual(error.server_error_code, 1045)
+        texts = self._texts(job)
+        self.assertEqual(texts.count('Acquiring global read lock'), 2)
+        self.assertEqual(texts.count(self.DENIED), 2)
+        self.assertFalse(any('PROGRAMDATA' in text for text in texts))
+
+
 class ShellPre9ConnectionIdTests(unittest.TestCase):
     """Item 1: connection id marker works on MySQL Shell 8.0 and 8.4 (no get_connection_id)."""
 
@@ -891,7 +1016,6 @@ class FailureCategoryAfterMarkerTests(unittest.TestCase):
                 self.assertEqual(exc.server_error_code, expected_code)
                 self.assertEqual(snapshot['state'], 'failed')
                 self.assertEqual(snapshot['result']['failure_category'], 'operation')
-                self.assertEqual(lifecycle_cli._exit_code(snapshot), 1)
 
     def test_earlier_error_1045_line_ignored_after_marker(self):
         cases = (
@@ -916,7 +1040,6 @@ class FailureCategoryAfterMarkerTests(unittest.TestCase):
                 self.assertTrue(exc.marker_seen)
                 self.assertIsNone(exc.server_error_code)
                 self.assertEqual(snapshot['result']['failure_category'], 'operation')
-                self.assertEqual(lifecycle_cli._exit_code(snapshot), 1)
 
     def test_status_codes_1227_and_1317_after_marker_keep_status_and_operation_category(self):
         for code, expected_status in ((1227, 'denied'), (1317, 'interrupted')):
@@ -929,7 +1052,6 @@ class FailureCategoryAfterMarkerTests(unittest.TestCase):
                 self.assertEqual(exc.server_error_code, code)
                 self.assertEqual(snapshot['result']['status'], expected_status)
                 self.assertEqual(snapshot['result']['failure_category'], 'operation')
-                self.assertEqual(lifecycle_cli._exit_code(snapshot), 1)
 
     def test_nothing_listening_before_marker_gives_connection_and_cli_exit_2(self):
         # Fake-tool unit check (no marker emitted -> connection).
@@ -940,7 +1062,6 @@ class FailureCategoryAfterMarkerTests(unittest.TestCase):
         self.assertFalse(exc.marker_seen)
         self.assertEqual(exc.server_error_code, 2003)
         self.assertEqual(snapshot['result']['failure_category'], 'connection')
-        self.assertEqual(lifecycle_cli._exit_code(snapshot), 2)
 
         # Real mysqlsh offline against an unbound ephemeral localhost port.
         tool = _discover_local_mysqlsh()
@@ -959,7 +1080,6 @@ class FailureCategoryAfterMarkerTests(unittest.TestCase):
         real_snapshot = job.run()
         self.assertEqual(real_snapshot['state'], 'failed')
         self.assertEqual(real_snapshot['result']['failure_category'], 'connection')
-        self.assertEqual(lifecycle_cli._exit_code(real_snapshot), 2)
 
 
 class LinearStdinLocationTrimmingTests(unittest.TestCase):

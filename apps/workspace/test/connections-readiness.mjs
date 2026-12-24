@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import puppeteer from 'puppeteer';
-import { connectionAction, connectionRow } from './connection-helpers.mjs';
+import { connectionAction, connectionRow, listView } from './connection-helpers.mjs';
 import { chooseConnection, openConnectionPicker } from './chrome-helpers.mjs';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
@@ -56,6 +56,7 @@ try {
   });
   browser = await puppeteer.launch({ headless: 'shell' });
   const page = await browser.newPage();
+  await listView(page);
   page.setDefaultTimeout(10000);
   page.on('pageerror', e => diagnostics.push(String(e)));
   const consoleErrors = [];
@@ -228,12 +229,13 @@ try {
   await page.waitForSelector('.window-toolbar .connection-pill');
   await chooseConnection(page, primary.id);
   await openConnectionPicker(page);
-  await page.waitForFunction(() => {
-    const text = document.querySelector('.window-toolbar .picker-panel .connection-readiness')?.textContent || '';
-    return text.includes('MySQL 8.4.3') && !text.includes('stale') && !text.includes('Checking');
-  });
+  assert.equal(await page.$('.picker-panel .connection-readiness'), null, 'server facts live on Home');
   await page.keyboard.press('Escape');
-  await page.waitForFunction(() => !document.querySelector('.window-toolbar .picker-panel'));
+  await home();
+  await page.waitForFunction(selector => {
+    const text = document.querySelector(selector)?.textContent || '';
+    return text.includes('MySQL 8.4.3') && !text.includes('stale') && !text.includes('Checking');
+  }, {}, `${connectionRow('Primary')} [data-col=server]`);
   assert.equal(readinessRequests.length, beforeChoice + 1);
   const beforeReload = readinessRequests.length;
   await page.reload({ waitUntil: 'networkidle0' });

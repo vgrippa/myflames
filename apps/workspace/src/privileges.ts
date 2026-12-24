@@ -50,11 +50,17 @@ export function PrivilegesProvider({ connection, connected = true, connectRevisi
   const pending = useRef<{ key: string; controller: AbortController; promise: Promise<void> } | null>(null);
   const generation = useRef(0);
   const at = useRef(0);
+  // The last read of this connection failed. A window focus does not retry it:
+  // every retry is one more failed login, with the costs of an unwanted one
+  // (account locking, delays, Access denied lines). Refresh, a new Use, a new
+  // connection or password, and a successful read clear it.
+  const failed = useRef(false);
 
   const refresh = useCallback((fresh = false): Promise<void> => {
     const c = latest.current;
     // Focus and incidental refreshes must not authenticate with a draft either.
     if (!c.connected || !c.passwordCommitted) return Promise.resolve();
+    failed.current = false;
     if (!fresh && pending.current?.key === c.key) return pending.current.promise;
     pending.current?.controller.abort();
     const controller = new AbortController();
@@ -68,6 +74,7 @@ export function PrivilegesProvider({ connection, connected = true, connectRevisi
       }).catch((e: Error) => {
         if (seq !== generation.current || latest.current.key !== c.key || controller.signal.aborted) return;
         // A failed refresh invalidates earlier denials as well as allowances.
+        failed.current = true;
         setValue({ key: c.key, report: null, at: 0, error: e.message });
       }).finally(() => {
         if (seq === generation.current) { pending.current = null; setLoading(false); }
@@ -83,17 +90,19 @@ export function PrivilegesProvider({ connection, connected = true, connectRevisi
     pending.current = null;
     setValue(null);
     at.current = 0;
+    failed.current = false;
     await refresh(true);
   }, [refresh]);
 
   useEffect(() => {
-    setValue(null); setLoading(false); at.current = 0;
+    setValue(null); setLoading(false); at.current = 0; failed.current = false;
     void refresh(true);
     return () => { ++generation.current; pending.current?.controller.abort(); pending.current = null; };
   }, [key, connected, connectRevision, passwordRevision, refresh]);
   useEffect(() => {
     const focus = () => {
       if (document.activeElement?.matches(".picker-password")) return;
+      if (failed.current) return;
       if (Date.now() - at.current > 60_000) void refresh();
     };
     window.addEventListener("focus", focus);
@@ -107,85 +116,6 @@ export function PrivilegesProvider({ connection, connected = true, connectRevisi
 }
 
 /** What each action key means, for lists shown to people (never the raw key). */
-export const ACTION_LABELS: Record<string, string> = {
-  privileges: "Read your privileges",
-  health: "Health",
-  config: "Parameters",
-  config_sources: "Where settings come from",
-  top_statements: "Top statements",
-  sessions_own: "Your sessions",
-  sessions_all: "Every session",
-  explain_connection: "Show plan of a session",
-  locks_transactions: "Locks: transactions and row locks",
-  locks_metadata: "Locks: metadata locks",
-  innodb_status: "InnoDB status",
-  error_log: "Error log",
-  waits: "Waits",
-  io: "I/O",
-  instruments: "Instruments",
-  indexes_usage: "Index usage",
-  table_lists: "Table lists",
-  tablespaces: "Tablespaces",
-  database_picker: "Database list",
-  replication_status: "Replication status",
-  binlog_status: "Binary log status",
-  relay_events: "Relay log events",
-  routine_body: "Routine bodies",
-  view_definition: "View definitions",
-  accounts_list: "List users and roles",
-  grants_other: "Other accounts' grants",
-  explain: "Explain",
-  run_analysis: "Run analysis",
-  kill: "Kill another account's session",
-  kill_own: "Kill your own sessions",
-  set_global: "SET GLOBAL",
-  set_persist: "SET PERSIST",
-  set_persist_only: "SET PERSIST_ONLY",
-  reset_persist: "RESET PERSIST",
-  set_session_restricted: "SET SESSION of restricted variables",
-  replica_start_stop: "Start or stop replication",
-  skip_gtid: "Skip a transaction (GTID)",
-  skip_counter: "Skip a transaction (skip counter)",
-  clone_donor: "Clone from this server",
-  clone_recipient: "Clone into this server",
-  dump_shell: "Dump with MySQL Shell",
-  dump_mysqldump: "Dump with mysqldump",
-  dump_mariadb: "Dump with mariadb-dump",
-  restore: "Restore a dump",
-  insert: "INSERT",
-  update: "UPDATE",
-  delete: "DELETE",
-  create_table: "CREATE TABLE",
-  alter_table: "ALTER TABLE",
-  create_index: "CREATE INDEX",
-  create_view: "CREATE VIEW",
-  drop_table: "DROP TABLE",
-  truncate_table: "TRUNCATE TABLE",
-  create_temporary_table: "CREATE TEMPORARY TABLE",
-  analyze_table: "ANALYZE TABLE",
-  optimize_table: "OPTIMIZE TABLE",
-  flush: "FLUSH",
-  backup_lock: "LOCK INSTANCE FOR BACKUP",
-  instruments_presets: "Apply instrument presets",
-  read_only_bypass: "Write while the server is read-only",
-  create_user: "New user",
-  create_role: "New role",
-  drop_user: "Drop user",
-  drop_role: "Drop role",
-  rename_user: "Rename",
-  lock_account: "Lock",
-  unlock_account: "Unlock",
-  expire_password: "Expire password",
-  account_options: "Account options",
-  set_password: "Set another account's password",
-  set_own_password: "Set your own password",
-  grant: "Grant privileges",
-  revoke: "Revoke privileges",
-  grant_role: "Grant roles",
-  revoke_role: "Revoke roles",
-  default_roles: "Default roles"
-};
-export const actionLabel = (key: string) => ACTION_LABELS[key] || key.replace(/_/g, " ");
 
 export function usePrivileges() { return useContext(PrivilegesContext); }
 

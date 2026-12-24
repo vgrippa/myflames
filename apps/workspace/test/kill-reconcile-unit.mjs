@@ -410,4 +410,165 @@ for (const rejected of [{ ...emptyLocks, captured_at: "2026-11-13T12:00:00Z" },
   assert.equal(guardedCurrent.current, beforeGuard, "the bound-report effect ignores stale or other-server evidence");
 }
 guardedHook.unmount();
+
+// 6. Redacted running statements stay equal across kill-1.0, Sessions, and Locks re-reads.
+const secretValue = "S3cretHash9f8e7d";
+const redactedStmt = "UPDATE accounts SET password = '[redacted]' WHERE region = 'eu'";
+const redactedNote = {
+  ...note,
+  target: { connection_id: 41, info: redactedStmt, trx_checked: true, trx: before },
+  after: {
+    present: true, command: "Query", trx_checked: true, trx_started: before.started,
+    trx_state: "RUNNING", same_trx: true, statement: redactedStmt,
+  },
+  outcome: [],
+};
+assert.equal(locks.killStateLine(redactedNote), null, "redacted kill-1.0 initial read does not claim Query ended");
+const sessionStillRedacted = sessions.reconcileKillNote(redactedNote, {
+  ...full,
+  sessions: [{ id: 41, command: "Query", state: "updating", info: redactedStmt,
+    trx: { ...before, id: "17", state: "RUNNING" } }],
+});
+assert.equal(sessionStillRedacted.after.same_trx, true);
+assert.equal(locks.killStateLine(sessionStillRedacted), null, "redacted Sessions re-read of same running statement gives killStateLine null");
+const stmtRowSessions = locks.killEvidence(sessionStillRedacted).find(r => r.label === "Statement");
+assert.equal(stmtRowSessions.before, redactedStmt);
+assert.equal(stmtRowSessions.after, redactedStmt);
+assert.ok(!stmtRowSessions.before.includes(secretValue) && !stmtRowSessions.after.includes(secretValue));
+
+const locksStillRedacted = locks.reconcileKillNote(redactedNote, {
+  ...fresh,
+  transactions: [{ ...fresh.transactions[0], current_statement: redactedStmt }],
+  blocking_tree: [{ ...fresh.blocking_tree[0], query: redactedStmt }],
+});
+assert.equal(locksStillRedacted.after.same_trx, true);
+assert.equal(locks.killStateLine(locksStillRedacted), null, "redacted Locks re-read of same running statement gives killStateLine null");
+const stmtRowLocks = locks.killEvidence(locksStillRedacted).find(r => r.label === "Statement");
+assert.equal(stmtRowLocks.before, redactedStmt);
+assert.equal(stmtRowLocks.after, redactedStmt);
+
+const sessionEndedRedacted = sessions.reconcileKillNote(redactedNote, {
+  ...full,
+  sessions: [{ id: 41, command: "Sleep", state: "", info: null,
+    trx: { ...before, id: "17", state: "RUNNING" } }],
+});
+assert.equal(locks.killStateLine(sessionEndedRedacted)?.text, "Query ended; transaction and locks still open.");
+assert.equal(locks.killEvidence(sessionEndedRedacted).find(r => r.label === "Statement").after, "none");
+
+// 7. Token-based comparison (N4, P2, N2a): compare statement_token, treat missing tokens
+// or info_omitted rows as unknown (no "Query ended" line).
+const tokA = "a".repeat(32);
+const tokB = "b".repeat(32);
+const longFull = "UPDATE orders SET note = CONCAT(note, 'x') WHERE id IN (" + Array.from({ length: 400 }, (_, i) => i + 1).join(", ") + ")";
+const longCut = longFull.slice(0, 1024);
+assert.notEqual(longFull, longCut, "P2 fixture texts differ in length (1,024 vs >1,024)");
+const p2Note = {
+  ...note,
+  target: { connection_id: 41, info: longCut, statement_token: tokA, trx_checked: true, trx: before },
+  after: {
+    present: true, command: "Query", trx_checked: true, trx_started: before.started,
+    trx_state: "RUNNING", same_trx: true, statement: longCut, statement_token: tokA,
+  },
+  outcome: [],
+};
+assert.equal(locks.killStateLine(p2Note), null, "P2: matching statement_token on initial kill-1.0 gives null");
+const p2SessionsReRead = sessions.reconcileKillNote(p2Note, {
+  ...full,
+  sessions: [{ id: 41, command: "Query", state: "updating", info: longFull, statement_token: tokA,
+    trx: { ...before, id: "17", state: "RUNNING" } }],
+});
+assert.equal(p2SessionsReRead.after.same_trx, true);
+assert.equal(locks.killStateLine(p2SessionsReRead), null, "P2: 1,024-byte kill-1.0 vs full Sessions statement with same statement_token gives killStateLine null");
+
+const p2LocksReRead = locks.reconcileKillNote(p2Note, {
+  ...fresh,
+  transactions: [{ ...fresh.transactions[0], current_statement: longFull, statement_token: tokA }],
+  blocking_tree: [{ ...fresh.blocking_tree[0], query: longFull, statement_token: tokA }],
+});
+assert.equal(p2LocksReRead.after.same_trx, true);
+assert.equal(locks.killStateLine(p2LocksReRead), null, "P2: 1,024-byte kill-1.0 vs full Locks statement with same statement_token gives killStateLine null");
+
+// Different raw statement with identical redacted copy (different statement_token) proves Query ended.
+const diffSecretNote = {
+  ...note,
+  target: { connection_id: 41, info: redactedStmt, statement_token: tokA, trx_checked: true, trx: before },
+  after: {
+    present: true, command: "Query", trx_checked: true, trx_started: before.started,
+    trx_state: "RUNNING", same_trx: true, statement: redactedStmt, statement_token: tokB,
+  },
+  outcome: [],
+};
+assert.equal(locks.killStateLine(diffSecretNote)?.text, "Query ended; transaction and locks still open.");
+const diffSecretSessions = sessions.reconcileKillNote(diffSecretNote, {
+  ...full,
+  sessions: [{ id: 41, command: "Query", state: "updating", info: redactedStmt, statement_token: tokB,
+    trx: { ...before, id: "17", state: "RUNNING" } }],
+});
+assert.equal(locks.killStateLine(diffSecretSessions)?.text, "Query ended; transaction and locks still open.");
+
+// N2a: placeholder row (info_omitted: true, or missing statement_token) is treated as unknown.
+const omittedSessions = sessions.reconcileKillNote(p2Note, {
+  ...full,
+  sessions: [{ id: 41, command: "Query", state: "updating", info: "[redacted] (statement omitted)",
+    info_omitted: true, statement_token: tokB, trx: { ...before, id: "17", state: "RUNNING" } }],
+});
+assert.equal(omittedSessions.after.same_trx, true);
+assert.equal(locks.killStateLine(omittedSessions), null, "N2a: Sessions row with info_omitted gives killStateLine null");
+assert.equal(locks.killEvidence(omittedSessions).find(r => r.label === "Statement").after, "unknown");
+
+const omittedLocks = locks.reconcileKillNote(p2Note, {
+  ...fresh,
+  transactions: [{ ...fresh.transactions[0], current_statement: "[redacted] (statement omitted)", info_omitted: true, statement_token: tokB }],
+  blocking_tree: [{ ...fresh.blocking_tree[0], query: "[redacted] (statement omitted)", info_omitted: true, statement_token: tokB }],
+});
+assert.equal(locks.killStateLine(omittedLocks), null, "N2a: Locks row with info_omitted gives killStateLine null");
+assert.equal(locks.killEvidence(omittedLocks).find(r => r.label === "Statement").after, "unknown");
+
+// Missing statement_token with different displayed text is treated as unknown (never compares text).
+const missingTokenSessions = sessions.reconcileKillNote(p2Note, {
+  ...full,
+  sessions: [{ id: 41, command: "Query", state: "updating", info: "[redacted] (statement omitted)",
+    trx: { ...before, id: "17", state: "RUNNING" } }],
+});
+assert.equal(locks.killStateLine(missingTokenSessions), null, "missing statement_token gives killStateLine null even when text differs");
+
+// V3: Kill sessions tests its query pattern (pt-kill --match-info) only on
+// text the server returned whole. A row whose text is a projection (a value
+// shown as [redacted], or the whole statement omitted by the redaction budget)
+// never matches, so a pattern can neither select it by the placeholder's own
+// words nor miss it silently: the dialog counts it as not tested.
+const massKill = productionFunctions("MassKillDialog.tsx", ["readableText", "patternText", "patternVerdict"]);
+const OMITTED = "[redacted] (statement omitted)";
+const v11Rows = [
+  { id: 1, command: "Query", info: "SELECT SLEEP(3600) /* nightly report */", info_short: "SELECT SLEEP(3600) /* nightly report */",
+    info_redacted: false, info_omitted: false, last_statement: null },
+  { id: 2, command: "Query", info: "SELECT SLEEP(3600) /* /*!SET PASSWORD='[redacted]'\\,SET PASSWORD='[redacted]'\\",
+    info_short: "SELECT SLEEP(3600) /* /*!SET PASSWORD='[redacted]'", info_redacted: true, info_omitted: false, last_statement: null },
+  { id: 3, command: "Query", info: OMITTED, info_short: OMITTED, info_redacted: true, info_omitted: true, last_statement: null },
+  { id: 4, command: "Sleep", info: null, info_short: null, last_statement: OMITTED,
+    last_statement_redacted: true, last_statement_omitted: true },
+  { id: 5, command: "Sleep", info: null, info_short: null, last_statement: "SET PASSWORD = '[redacted]'",
+    last_statement_redacted: true, last_statement_omitted: false },
+  // An older backend without the flags: the marker alone makes the text unreadable.
+  { id: 6, command: "Query", info: "SELECT SLEEP(3600) /* SET PASSWORD='[redacted]' */", info_short: null, last_statement: null },
+  { id: 7, command: "Sleep", info: null, info_short: null, last_statement: "SELECT SLEEP(1)",
+    last_statement_redacted: false, last_statement_omitted: false },
+  { id: 8, command: "Sleep", info: null, info_short: null, last_statement: null },
+];
+const selects = pattern => v11Rows.filter(s => massKill.patternVerdict(new RegExp(pattern, "i"), s) === "match").map(s => s.id);
+const unread = pattern => v11Rows.filter(s => massKill.patternVerdict(new RegExp(pattern, "i"), s) === "unread").map(s => s.id);
+assert.deepEqual(selects("SLEEP"), [1, 7], "SLEEP selects only the rows whose text the server returned whole");
+assert.deepEqual(unread("SLEEP"), [2, 3, 4, 5, 6], "every projected row is counted as not tested");
+for (const pattern of ["state", "statement", "omit", "ment", "act", "red", "\\[redacted\\]", "password", "(statement omitted)"]) {
+  assert.deepEqual(selects(pattern), [], `${pattern} never matches a placeholder or a [redacted] value`);
+}
+assert.deepEqual(selects("^$"), [8], "a row with no text keeps today's empty-string test");
+assert.equal(massKill.patternText(v11Rows[0]), v11Rows[0].info);
+assert.equal(massKill.patternText(v11Rows[6]), "SELECT SLEEP(1)");
+for (const id of [2, 3, 4, 5, 6]) assert.equal(massKill.patternText(v11Rows[id - 1]), null, `row ${id} is a projection`);
+assert.equal(massKill.readableText("ALTER USER u IDENTIFIED BY '[redacted]'", false, false), null);
+assert.equal(massKill.readableText("ALTER TABLE t ADD c INT", false, false), "ALTER TABLE t ADD c INT");
+assert.equal(massKill.readableText("ALTER TABLE t ADD c INT", true, false), null);
+assert.equal(massKill.readableText(OMITTED, true, true), null);
+
 console.log("Kill reconciliation unit tests passed.");

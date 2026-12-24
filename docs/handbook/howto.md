@@ -77,7 +77,8 @@ Use Settings to choose a theme, fonts and text sizes, and change how the Query e
 3. Scroll to **Text** in **Appearance**. Open **Interface font** and choose **Inter (included)**, **System default** or an installed font from your computer, then choose **Smaller**, **Default**, **Large**, **Larger** or **Largest** in **Interface text size** (12 to 16 px) to scale workspace text.
 4. Open **Code font** and choose **JetBrains Mono (included)**, **System default** or an installed monospace font, then pick **11 px** to **20 px** in **Code text size** for the Query editor and SQL or code blocks. The preview lines and the workspace update right away; choose **Restore default text settings** to return to **System default**, **Default** and **13 px**.
 5. Choose **Query editor**. Switch **Multiple cursors** off, then on again, to try the control. Leave it on to use the multiple-cursor guide.
-6. Press **Esc** or choose **Back** to return to your previous view. Your theme, text and editor settings are kept on this computer across app restarts.
+6. In **Workspace**, **Hide secret parameter values** is on by default. Turn it off to reveal readable secrets in **Parameters** and **Compare**; their **Secrets shown** button returns here. Snapshots, exports and reports always hide secrets.
+7. Press **Esc** or choose **Back** to return to your previous view. Your theme, text and editor settings are kept on this computer across app restarts.
 
 ![Click the sidebar gear or press Command+comma on macOS or Ctrl+comma on Windows and Linux to open Settings. Choose Appearance and select Dark to try it, then System to follow the operating system again; there are 17 choices. Choose Query editor and switch Multiple cursors off and back on. Press Esc or choose Back to return to your previous view. Theme and editor settings are saved on this computer across restarts.](../screenshots/howto-settings-theme.gif)
 
@@ -115,7 +116,7 @@ Related: [Work with SQL and results](queries.md#work-with-sql-and-results) and [
 Use this when you have a saved connection and want to read rows from its database.
 
 1. Open the connection picker in the top bar.
-2. Choose the saved server in **Connection**.
+2. Choose the saved server under **Database connections** (or a topology under **Topologies**).
 3. Open **Query editor** in the sidebar.
 4. Choose **Database** above the SQL editor.
 5. Enter a SELECT using your table and column names, for example `SELECT id FROM orders LIMIT 10;`.
@@ -211,7 +212,7 @@ Good to know:
 
 - Filtering and sorting apply to loaded rows only. **Load more** runs the statement again with a larger row limit, so the rows can differ.
 - Sorting changes the grid's display order. Export keeps the loaded row order; use ORDER BY in SQL when the exported order matters.
-- CSV writes NULL as an empty field. Before choosing **CSV**, turn on **Protect spreadsheet formulas (CSV)** if values could be interpreted as spreadsheet formulas.
+- CSV writes NULL as an empty field. **Protect spreadsheet formulas (CSV, TSV)** starts on and prefixes values a spreadsheet would read as a formula (starting with `=`, `+`, `-` or `@`, or a tab) with a single quote; plain numbers such as `-5` or `-1.5e3` stay unchanged. Turn it off if you need the values exactly as the server returned them.
 
 ## Explain a query with named parameters
 

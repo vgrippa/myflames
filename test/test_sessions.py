@@ -10,12 +10,10 @@ run as an account without PROCESS (-noproc) and a MySQL 8.4 server with
 performance_schema=OFF (-ps-off).
 """
 import json
-import os
-import tempfile
 import unittest
 from unittest import mock
 
-from _perf_replay import FakeFactory, PASSWORD, ReplayConn, batch, fixture, run_cli, run_main
+from _perf_replay import FakeFactory, ReplayConn, batch, fixture
 from _reviewed_replay import evidence_body, evidence_call, evidence_options
 from myflames import locks, sessions, ui
 from myflames.connector import ConnectorError
@@ -141,11 +139,12 @@ class TestShowProcesslistBounds(unittest.TestCase):
             with self.subTest(version=version):
                 rows = [[i, 'app', 'localhost', 'shop', 'Query', seconds, 'executing', 'SELECT 1']
                         for i, seconds in ((1, 2), (2, 5), (3, 4), (4, 1), (5, 3))]
-                rows.append([6, 'app', 'localhost', 'shop', 'Query', 10, 'executing',
-                             sessions.SESSIONS_TAG + 'SHOW FULL PROCESSLIST'])
+                # The reading connection (id 6, from CONNECTION_ID() in the same
+                # client invocation) is left out by its id, whatever its text.
+                rows.append([6, 'app', 'localhost', 'shop', 'Query', 10, 'executing', 'SHOW FULL PROCESSLIST'])
                 with mock.patch.object(sessions, 'READ_CAP', 3), \
                         mock.patch.object(sessions, '_session', wraps=sessions._session) as build:
-                    report = sessions_report(synthetic([], version=version, pl_rows=rows),
+                    report = sessions_report(synthetic([], version=version, pl_rows=rows, reading_id=6),
                                              source_mode='show_processlist', active_only=False)
                 self.assertEqual([s['id'] for s in report['sessions']], [2, 3, 5])
                 self.assertEqual(build.call_count, 3)
@@ -163,7 +162,8 @@ class TestLiveReplay(unittest.TestCase):
                 row = ['420', 'app', 'localhost', 'shop', 'Query', '12', 'executing', 'SELECT 1']
                 if server.startswith('mariadb'):
                     row.append('12.5')
-                conn.answers[sessions.SESSIONS_TAG + 'SHOW FULL PROCESSLIST'] = [batch([row])]
+                conn.answers[sessions.SESSIONS_TAG + 'SELECT CONNECTION_ID(); ' + sessions.SESSIONS_TAG
+                             + 'SHOW FULL PROCESSLIST'] = [batch([['77'], row])]
                 if server.startswith('mysql'):
                     sql = sessions.SESSIONS_TAG + "SHOW GLOBAL VARIABLES LIKE 'performance_schema_show_processlist'"
                     conn.answers[sql] = [batch([['performance_schema_show_processlist', 'ON']])]
@@ -400,7 +400,7 @@ def processlist_row(id_, user='app', host='10.0.0.5:5000', db='shop', command='Q
 
 
 def synthetic(rows, trx=(), version='8.4.11', ps='ON', status=None, history='12', events='',
-              ps_show_processlist='ON', pl_rows=None, ddl_rows=None):
+              ps_show_processlist='ON', pl_rows=None, ddl_rows=None, reading_id=None):
     status = status or [['Max_used_connections', '9'], ['Threads_connected', '8'], ['Threads_running', '3'],
                         ['Uptime', '1000']]
     pl_rows = pl_rows if pl_rows is not None else rows
@@ -412,7 +412,7 @@ def synthetic(rows, trx=(), version='8.4.11', ps='ON', status=None, history='12'
                ('SHOW GLOBAL VARIABLES', batch([['max_connections', '10'], ['performance_schema', ps],
                                                 ['version', version], ['version_comment', 'MySQL']])),
                ('SHOW GLOBAL STATUS', batch(status)),
-               ('SHOW FULL PROCESSLIST', batch(pl_rows)),
+               ('SHOW FULL PROCESSLIST', (batch([[reading_id]]) if reading_id is not None else '') + batch(pl_rows)),
                ('processlist', batch(rows)), ('PROCESSLIST', batch(rows)),
                ('INNODB_TRX', batch(trx)),
                ('INNODB_METRICS', batch([[history, 'enabled']]))]
@@ -459,10 +459,20 @@ def trx_row(conn_id, age, state='RUNNING', wait=None, rows_locked=1):
 
 class TestRules(unittest.TestCase):
     def test_long_running_thresholds_and_own_connection(self):
+        # Connection 4 is myflames' own by the id it read (own_sessions), not by text.
         conn = synthetic([processlist_row(1, seconds=9), processlist_row(2, seconds=10), processlist_row(3, seconds=60),
-                          processlist_row(4, seconds=500, info='/*myflames:capture*/ SELECT 1'),
+                          processlist_row(4, seconds=500, info='EXPLAIN ANALYZE FORMAT=JSON SELECT 1'),
                           processlist_row(5, seconds=500, command='Sleep', info=None)])
+        from myflames import own_sessions
+        conn.host = 'db.example'
+
+        class Owner(object):
+            def own_connection(self):
+                return own_sessions.endpoint(conn), 4
+        owner = Owner()
+        own_sessions.track(owner)
         report = sessions_report(conn, active_only=False)
+        del owner
         status = {s['id']: (s['status'], s['flags']) for s in report['sessions']}
         self.assertEqual(status[1], ('ok', []))
         self.assertEqual(status[2], ('watch', ['long_running']))
@@ -577,220 +587,6 @@ class TestRules(unittest.TestCase):
                 return synthetic([]).run(sql)
         with self.assertRaisesRegex(ValueError, 'cannot read performance_schema.processlist'):
             sessions_report(Denied())
-
-
-class Closable(object):
-    def close(self):
-        pass
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        self.close()
-
-
-class TestCLI(unittest.TestCase):
-    def call(self, command, conn, *args):
-        return run_cli(command, ['-h', 'db', '-u', 'admin', '-p' + PASSWORD] + list(args), conn)
-
-    def test_text_summary_first_then_flagged_then_the_list(self):
-        code, out, err, factory = self.call('sessions', replay('mysql-8.4'))
-        self.assertEqual(code, 0, err)
-        self.assertLess(out.index('SUMMARY'), out.index('FLAGGED'))
-        self.assertLess(out.index('FLAGGED'), out.index('COMMAND'))
-        self.assertIn('idle_in_trx', out)
-        self.assertIn('last: SELECT * FROM u WHERE id = 1', out)
-        self.assertIn('note: ', err)
-        self.assertEqual(factory.options['query_timeout'], 12)
-        code, _, err, _ = self.call('sessions', replay('mysql-8.4'), '-q')
-        self.assertEqual((code, err), (0, ''))
-
-    def test_json_filters_and_flags(self):
-        code, out, _, _ = self.call('sessions', replay('mariadb-13.0'), '--json', '--all', '--session-user', 'root',
-                                    '--schema', 'mf', '--min-seconds', '1.5', '--limit', '50')
-        self.assertEqual(code, 0)
-        report = json.loads(out)
-        self.assertEqual(report['schema_version'], 'sessions-1.0')
-        self.assertEqual(report['filters'], {'active_only': False, 'user': 'root', 'host': None, 'db': 'mf',
-                                             'min_seconds': 1.5})
-        self.assertEqual(report['limit'], 50)
-        code, out, _, _ = self.call('sessions', replay('mariadb-13.0'), '--json', '--session-host', '172.17.0.1')
-        self.assertEqual(json.loads(out)['filters']['host'], '172.17.0.1')
-
-    def test_bad_input_exits_2(self):
-        for args in (['--min-seconds', '-1'], ['--min-seconds', 'soon'], ['--limit', '0']):
-            with self.subTest(args=args):
-                code, out, _, factory = self.call('sessions', replay('mysql-8.4'), *args)
-                self.assertEqual((code, out), (2, ''))
-                self.assertIsNone(factory.options)
-        conn = ReplayConn([], error=ConnectorError('ERROR 2003: cannot connect (password %s)' % PASSWORD))
-        code, _, err, _ = self.call('sessions', conn)
-        self.assertEqual(code, 2)
-        self.assertNotIn(PASSWORD, err)
-
-    def test_output_file(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = os.path.join(tmp, 's.json')
-            code, out, _, _ = self.call('sessions', replay('mysql-9.7'), '--json', '-o', path)
-            self.assertEqual((code, out), (0, ''))
-            with open(path, encoding='utf-8') as handle:
-                self.assertEqual(json.load(handle)['schema_version'], 'sessions-1.0')
-
-    def test_explain_moved_from_running(self):
-        plan = json.dumps({'query': 'SELECT 1', 'operation': 'Rows fetched before execution',
-                           'access_type': 'rows_fetched_before_execution'})
-
-        class Explain(Closable):
-            def run(self, sql, extra_flags=None, timeout=None):
-                if 'FOR CONNECTION' in sql:
-                    return plan
-                if '@@version' in sql:
-                    return batch([['8.4.3', 1]])
-                return batch([[42, 'app', 'h:1', 'db', 'Query', 3, 'executing', 'SELECT 1']])
-
-            def server_version(self):
-                return '8.4.3'
-
-            def is_mariadb(self):
-                return False
-        code, out, err, factory = self.call('sessions', Explain(), '--explain', '42')
-        self.assertEqual(code, 0, err)
-        self.assertEqual(json.loads(out)['query'], 'SELECT 1')
-        self.assertEqual(factory.options['query_timeout'], 40)
-
-    def test_running_is_a_deprecated_alias_with_its_old_output(self):
-        class Running(Closable):
-            def run(self, sql, extra_flags=None, timeout=None):
-                if '@@version' in sql:
-                    return batch([['8.4.3', 1]])
-                return batch([[9, 'app', 'h:1', 'db', 'Query', 3, 'x', 'SELECT 2']])
-        code, out, err, _ = self.call('running', Running(), '--json')
-        self.assertEqual(code, 0, err)
-        self.assertEqual(json.loads(out)['schema_version'], 'running-1.0')
-        self.assertEqual(json.loads(out)['statements'][0]['id'], 9)
-        self.assertIn("warning: 'running' is deprecated; use 'sessions'", err)
-        code, out, err, _ = self.call('running', Running(), '--json', '-q')
-        self.assertEqual((code, err), (0, ''), '-q also silences the deprecation warning')
-
-    def test_root_dispatch_and_help(self):
-        code, out, _ = run_main(['myflames', 'sessions', '-h', 'db', '-p' + PASSWORD, '--json'], replay('mysql-8.4'))
-        self.assertEqual(code, 0)
-        self.assertEqual(json.loads(out)['schema_version'], 'sessions-1.0')
-        code, out, _ = run_main(['myflames', '--help'])
-        self.assertIn('sessions  Every connection', out)
-        self.assertIn('running   Deprecated alias of sessions', out)
-
-
-class TestSessionsKillCLI(unittest.TestCase):
-    """The sessions alias retains the real locks confirmation and audit path."""
-
-    def setUp(self):
-        home = tempfile.TemporaryDirectory()
-        self.addCleanup(home.cleanup)
-        patch = mock.patch.dict(os.environ, {'HOME': home.name, 'USERPROFILE': home.name,
-                                            'MYFLAMES_SECRET_BACKEND': 'vault'})
-        patch.start()
-        self.addCleanup(patch.stop)
-        os.environ.pop('MYFLAMES_VAULT_PASSPHRASE', None)
-
-    def call(self, scenario, *args, **kwargs):
-        import test_locks as fixtures
-        from myflames import locks
-        return run_cli('sessions', list(args), scenario.conn, patches=(
-            mock.patch('sys.stdin', kwargs.get('stdin') or fixtures.FakeStdin('', tty=False)),
-            mock.patch.object(locks.time, 'sleep')))
-
-    def records(self):
-        from myflames.workspace_store import WorkspaceStore
-        return WorkspaceStore().audit_records()
-
-    def test_confirmed_kill_json_quiet_output_file_and_audit(self):
-        import test_locks as fixtures
-        for version in ('8.4.6', '11.4.13-MariaDB'):
-            with self.subTest(version=version), tempfile.TemporaryDirectory() as tmp:
-                scenario = fixtures.KillScenario(ma_waits=[], ma_locks=[], grants=(
-                    fixtures.MARIADB_GRANTS if 'MariaDB' in version else fixtures.MYSQL_GRANTS))
-                scenario.conn.version = version
-                scenario.conn.responses[0] = (fixtures.VERSION_SQL, batch([[version, 1]]))
-                path = os.path.join(tmp, 'kill.json')
-                code, out, err, _ = self.call(scenario, '--kill', '41', '--yes', '--json', '-q', '-o', path)
-                self.assertEqual((code, out, err), (0, '', ''))
-                with open(path, encoding='utf-8') as handle:
-                    result = json.load(handle)
-                self.assertEqual((result['schema_version'], result['status']), ('kill-1.0', 'killed'))
-                self.assertEqual(result['engine'], 'mariadb' if 'MariaDB' in version else 'mysql')
-                self.assertEqual(scenario.kills(), [fixtures.KILL_TAG + 'KILL CONNECTION 41'])
-                record = next(r for r in self.records() if r['id'] == result['audit_id'])
-                self.assertEqual((record['status'], record['operation']), ('ok', 'kill'))
-                self.assertIn('server identity', record['verified'])
-
-    def test_query_mode_stops_only_the_running_statement(self):
-        import test_locks as fixtures
-        running = list(fixtures.K_TARGET)
-        running[5], running[8] = 'Query', 'UPDATE t SET v = v + 1 WHERE id = 1'
-        scenario = fixtures.KillScenario(target=running, after=[fixtures.K_TARGET],
-                                        after_trx=fixtures.K_TARGET_TRX)
-        code, out, err, _ = self.call(scenario, '--kill', '41', '--query', '--yes', '--json', '-q')
-        self.assertEqual((code, err), (0, ''))
-        result = json.loads(out)
-        self.assertEqual((result['mode'], result['status']), ('query', 'killed'))
-        self.assertEqual(scenario.kills(), [fixtures.KILL_TAG + 'KILL QUERY 41'])
-        self.assertTrue(result['after']['present'])
-        self.assertEqual(self.records()[0]['operation'], 'kill_query')
-
-    def test_confirmation_decline_nonterminal_and_idle_query_refusal(self):
-        import test_locks as fixtures
-        for flags, stdin, status in (
-                ([], fixtures.FakeStdin('n\n'), 'declined'),
-                ([], fixtures.FakeStdin('y\n', tty=False), 'refused'),
-                (['--query', '--yes'], fixtures.FakeStdin('', tty=False), 'refused')):
-            with self.subTest(flags=flags, status=status):
-                scenario = fixtures.KillScenario()
-                code, out, err, _ = self.call(scenario, '--kill', '41', '--json', *flags, stdin=stdin)
-                self.assertEqual((code, out, scenario.kills()), (2, '', []))
-                self.assertTrue(err)
-                record = self.records()[0]
-                self.assertEqual(record['status'], status)
-
-    def test_tty_confirmation_identity_change_refuses(self):
-        import test_locks as fixtures
-        scenario = fixtures.KillScenario()
-        class SwitchOnConfirm(fixtures.FakeStdin):
-            def readline(self):
-                scenario.conn.responses = [(p, batch([['aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', 'OFF', None]])
-                                           if p == 'SELECT @@server_uuid' else value)
-                                           for p, value in scenario.conn.responses]
-                return super(SwitchOnConfirm, self).readline()
-
-        code, out, err, _ = self.call(scenario, '--kill', '41', stdin=SwitchOnConfirm('yes\n'))
-        self.assertEqual((code, out, scenario.kills()), (2, '', []))
-        self.assertIn('[y/N]', err)
-        self.assertIn('server identity', err)
-        self.assertEqual(self.records()[0]['outcome'], 'identity')
-
-    def test_read_only_refuses_before_password_and_connection(self):
-        import test_locks as fixtures
-        from myflames.workspace_store import WorkspaceStore
-        WorkspaceStore().save('profile', {'name': 'readonly', 'host': 'db', 'read_only': True})
-        scenario = fixtures.KillScenario()
-        with mock.patch('myflames.workspace_cli.getpass.getpass', side_effect=AssertionError('password')):
-            code, out, err, factory = self.call(scenario, '--profile', 'readonly', '-p',
-                                               '--kill', '41', '--yes', '--json', '-q')
-        self.assertEqual((code, out), (2, ''), err)
-        self.assertIn('read-only', err)
-        self.assertIsNone(factory.options)
-        self.assertEqual(self.records()[0]['outcome'], 'read_only')
-
-    def test_invalid_kill_flags_fail_before_connecting(self):
-        import test_locks as fixtures
-        for args in (['--query'], ['--yes'], ['--kill', '0'], ['--kill', 'x'],
-                     ['--kill', '41', '--explain', '41']):
-            with self.subTest(args=args):
-                code, out, _, factory = self.call(fixtures.KillScenario(), *args)
-                self.assertEqual((code, out), (2, ''))
-                self.assertIsNone(factory.options)
-        self.assertEqual(self.records(), [])
 
 
 class TestAPI(unittest.TestCase):

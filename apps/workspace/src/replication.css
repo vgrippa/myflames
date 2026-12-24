@@ -45,3 +45,43 @@
    The restriction still describes the button through aria-describedby. */
 .visible-privilege > .privilege-action.replication-checking + .account-sr { display: none; }
 .visible-privilege > .privilege-action.replication-checking[data-privilege-state="unknown"] ~ .privilege-status-note { display: block; }
+
+/* Failed statement and error text in the inspector and skip review sheet. */
+.replication-failure-block {
+  min-width: 0;
+  max-width: 100%;
+  margin-top: var(--space-2);
+}
+.replication-failure-label {
+  margin: 0 0 var(--space-1);
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+  color: var(--ink-muted);
+}
+.replication-failure-block .ops-pre {
+  margin: 0;
+}
+.replication-failure-block .hint {
+  margin: var(--space-1) 0 0;
+}
+.replication-status-message {
+  margin-top: var(--space-2);
+}
+.ops-confirm .replication-failure-block {
+  margin: 0 0 var(--space-3);
+}
+.ops-loop-options .checkbox {
+  white-space: normal;
+  align-items: flex-start;
+  min-height: 0;
+  padding-block: 4px;
+  min-width: 0;
+}
+.ops-loop-options .checkbox input {
+  flex: none;
+  margin-top: 2px;
+}
+.ops-loop-options .checkbox span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}

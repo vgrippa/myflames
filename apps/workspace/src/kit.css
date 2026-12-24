@@ -788,6 +788,9 @@
   min-height: 0;
   overflow: auto;
   padding: var(--space-3) var(--space-4) var(--space-4);
+  /* Match the bottom padding so scrollIntoView/focus clears the status bar
+     instead of stopping flush on a subpixel boundary. */
+  scroll-padding-bottom: var(--space-4);
   font-size: var(--text-md);
   line-height: var(--leading-md);
   /* Long identifiers (performance_schema.table_io_waits_summary_by_index_usage)
@@ -800,7 +803,7 @@
 }
 /* Selected objects use the full available width, including on a phone.
    The retained list remains mounted to keep its sort, filters and scroll. */
-.view-main[hidden], .toolbar-controls[hidden] { display: none; }
+.view-main[hidden], .toolbar-controls[hidden], .view-inspector[hidden] { display: none; }
 .view-inspector.is-detail {
   position: static;
   flex: 1 1 auto;
@@ -1105,7 +1108,7 @@
 }
 /* A report read from another connection: greyed until it is refreshed. The
    note names that connection (a neutral strip, not a warning). */
-.server-view.is-other-connection .view-main > :not(.other-connection),
+.server-view.is-other-connection .view-main > :not(.other-connection):not(.other-connection-empty):not([data-current-connection]),
 .server-view.is-other-connection .view-inspector .inspector-scroll {
   opacity: 0.55;
   filter: grayscale(1);
@@ -2007,11 +2010,49 @@ details[open]:not([class]) > summary:not([class]):not(:has(> svg))::before {
 .confirm-sheet::backdrop {
   background: var(--scrim);
 }
-.confirm-sheet .dialog-heading {
+.confirm-sheet .dialog-heading:has(> .dialog-close-button) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  row-gap: 0;
   margin-bottom: var(--space-2);
 }
+.confirm-sheet .dialog-heading:has(> .dialog-close-button) > div {
+  display: contents;
+}
+.confirm-sheet .dialog-heading:has(> .dialog-close-button) :is(.eyebrow, h2, .dialog-title-row) {
+  grid-column: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.dialog-title-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+}
+.confirm-sheet .dialog-heading > .dialog-close-button {
+  grid-column: 2;
+  grid-row: 1;
+  align-self: start;
+}
+.confirm-sheet .dialog-heading:has(.eyebrow) > .dialog-close-button {
+  grid-row: 2;
+}
+.dialog-close-button {
+  flex: none;
+  min-width: 28px;
+  min-height: 28px;
+}
+.confirm-sheet .dialog-heading h2 {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.dialog-close-button[aria-disabled="true"] {
+  opacity: 0.5;
+  cursor: default;
+}
 /* Title, a body that scrolls, then the actions: whatever the sheet holds,
-   Cancel and the confirm button never leave the window. */
+   the close control and action buttons never leave the window. */
 .confirm-sheet[open] {
   display: flex;
   flex-direction: column;
@@ -2520,6 +2561,28 @@ details[open]:not([class]) > summary:not([class]):not(:has(> svg))::before {
   text-transform: uppercase;
   letter-spacing: 0.5px;
 }
+/* A header of key facts (one short line each), not a section title. */
+.context-menu.has-facts .context-menu-header {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 6px 10px 8px;
+  margin-bottom: var(--space-1);
+  border-bottom: 1px solid var(--line);
+  font-weight: 400;
+  text-transform: none;
+  letter-spacing: 0;
+}
+.context-menu.has-facts .context-menu-header > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.context-menu.has-facts .context-menu-header strong {
+  color: var(--ink);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
 .context-menu [role="menuitem"] {
   display: flex;
   align-items: center;
@@ -2807,10 +2870,13 @@ details[open]:not([class]) > summary:not([class]):not(:has(> svg))::before {
 }
 .action-status[data-phase="idle"] {
   position: absolute;
+  top: 0;
+  left: 0;
   width: 1px;
   height: 1px;
-  /* Without it the box hangs 1 px past its container: at the bottom of the
-     window that is a page scroll bar on Windows. */
+  /* Without a top-left anchor and -1px margin, an idle live region inside a
+     non-positioned scroll container can sit past the viewport and add a
+     phantom page scroll bar that collapses when the action starts. */
   margin: -1px;
   overflow: hidden;
   clip-path: inset(50%);
@@ -2831,6 +2897,8 @@ details[open]:not([class]) > summary:not([class]):not(:has(> svg))::before {
 /* An idle status that keeps its (empty) line: nothing moves when it starts. */
 .action-status.keeps-line[data-phase="idle"] {
   position: static;
+  top: auto;
+  left: auto;
   width: auto;
   height: auto;
   margin: 0;
@@ -2992,18 +3060,22 @@ details[open]:not([class]) > summary:not([class]):not(:has(> svg))::before {
 /* Reduced motion: the spinners stand still (style.css stops every animation);
    the present-tense label and the seconds still say that it is working. */
 
-/* A Group connection: the Server: control and the member's name, address and
-   role in a single-server view's header (GroupServerPicker.tsx, provided
-   through ViewServerContext). Wraps under the title in a narrow toolbar. */
-.view-title {
-  flex-wrap: wrap;
-  row-gap: 0;
+/* A Group connection: the Server: control and the member's address and role
+   in a single-server view's header (GroupServerPicker.tsx, provided through
+   ViewServerContext). Takes its own full-width row directly under the title
+   row in both wide and narrow toolbars (before .toolbar-controls' order: 3). */
+.view-server-row {
+  order: 2;
+  flex: 1 0 100%;
+  min-width: 0;
+  max-width: 100%;
 }
 .group-server {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: var(--space-1) var(--space-2);
   min-width: 0;
+  max-width: 100%;
   flex-wrap: wrap;
 }
 .group-server-picker {
@@ -3011,17 +3083,20 @@ details[open]:not([class]) > summary:not([class]):not(:has(> svg))::before {
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
+  max-width: 100%;
 }
 .group-server-label {
+  flex: none;
   color: var(--ink-muted);
   font-size: var(--text-sm);
   white-space: nowrap;
 }
 .group-server-segmented {
-  flex-wrap: wrap;
+  min-width: 0;
 }
 .group-server-select {
   max-width: 300px;
+  min-width: 0;
 }
 .view-server-name {
   color: var(--ink-muted);
@@ -3030,10 +3105,19 @@ details[open]:not([class]) > summary:not([class]):not(:has(> svg))::before {
   overflow: hidden;
   text-overflow: ellipsis;
   min-width: 0;
+  max-width: 100%;
 }
 /* A removed member moved this place's views to the primary or source. */
 .group-server-note {
   color: var(--warn-text);
   font-size: var(--text-sm);
   flex-basis: 100%;
+}
+/* A report read on another connection is not shown until the user asks.
+   Only controls and facts of the connection in use may opt out. */
+.server-view.is-other-hidden .view-main > :not(.other-connection-empty):not([data-current-connection]) {
+  display: none;
+}
+.other-connection-empty {
+  max-height: none;
 }

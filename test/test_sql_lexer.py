@@ -7,7 +7,7 @@ connection is opened; the planner, classifier and target guards are real.
 import types
 import unittest
 
-from myflames import dbops, editor_session as ed, mcp_server
+from myflames import dbops, editor_session as ed
 
 
 SERVERS = (("mysql", "8.4.11"), ("mariadb", "11.8.9-MariaDB"))
@@ -200,12 +200,7 @@ class SQLLexerTests(unittest.TestCase):
         attack = "/*!999999 SELECT 1 FROM ( */ /*!50000 DELETE FROM t */ /*!999999 ) x */"
         self.assertEqual(dbops.classify(attack)["kind"], "risky")
         with self.assertRaises(ValueError):
-            mcp_server._read_sql(attack)
-
-    def test_mcp_cannot_mistake_g1_for_read(self):
-        for sql in (G1A, G2, "/*! # */ '\n*/ DELETE FROM t"):
-            with self.subTest(sql=sql), self.assertRaises(ValueError):
-                mcp_server._read_sql(sql)
+            dbops.target_statement(attack)
 
     def test_mode_combinations_and_delimited_identifier_escapes(self):
         # MySQL sys_vars.cc:4708-4716; MariaDB sys_vars.cc:3999-4039.
@@ -241,8 +236,6 @@ class SQLLexerTests(unittest.TestCase):
             with self.subTest(clause=clause):
                 verdict = dbops.classify(sql, sql_mode="")
                 self.assertEqual((verdict["kind"], verdict["category"]), ("write", category))
-                with self.assertRaises(ValueError):
-                    mcp_server._read_sql(sql)
                 with self.assertRaisesRegex(ValueError, "ambiguous"):
                     dbops.target_statement(sql, sql_mode="")
 
@@ -580,11 +573,6 @@ class VersionAndClientLexerTests(unittest.TestCase):
                     plan = ed._plan_run({"sql": sql}, bound)
                     self.assertEqual(plan["verdict"]["kind"], kind)
                     self.assertEqual(ed._decision(plan, SAFETY, bound)["action"], action)
-                    if kind == "read":
-                        self.assertEqual(mcp_server._read_sql(sql, engine="mysql", server_version=version), sql)
-                    else:
-                        with self.assertRaises(ValueError):
-                            mcp_server._read_sql(sql, engine="mysql", server_version=version)
                     for call in ("db.JSON_VALUE", "`JSON_VALUE`"):
                         self.assertNotEqual(dbops.classify(sql.replace("JSON_VALUE", call), engine="mysql",
                                                            server_version=version, sql_mode="")["kind"], "read")

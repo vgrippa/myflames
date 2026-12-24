@@ -311,11 +311,15 @@
   .server-compare-fields > .server-compare-side { padding: var(--space-2); }
   .server-compare-run { justify-content: flex-start; }
   .server-compare-table thead th:first-child { width: 34%; }
+  .server-compare-status:not([data-phase="idle"]) { padding-inline: var(--space-3); }
 }
 
 /* Swap and Compare live in the shared header once a result exists. */
 .comparison-header + div .server-compare-fields { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-areas: "source target"; }
 
 .server-compare-tools[hidden] { display: none; }
+.server-compare-status:not([data-phase="idle"]) {
+  padding: var(--space-2) var(--space-5) 0;
+}
 .server-compare-result .summary-line { margin: 0; flex-wrap: nowrap; }
 .server-compare-result .summary-line > p:first-child { margin: 0; white-space: nowrap; }

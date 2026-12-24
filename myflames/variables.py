@@ -1,7 +1,6 @@
 """Change server variables: SET GLOBAL, SET PERSIST, SET PERSIST_ONLY, RESET PERSIST and SET SESSION.
 
-The write side of the Parameters view and ``myflames config set`` /
-``myflames config reset-persist``. Every change follows the write contract
+The write side of the Parameters view. Every change follows the write contract
 in the db-operations skill (docs/DEVELOPER_REFERENCE.md, "Write safety and
 audit"), reusing :mod:`myflames.dbops`:
 
@@ -50,7 +49,7 @@ tag, Ma/ = mariadb-server 13.0 and the 10.11 and 11.4 tags):
   ``scripts/gen_mysql_sysvars.py`` extracts both tags, including plugin
   declarations and constructor flags. Conflicting facts stay unknown.
   A MySQL variable outside both maps has ``dynamic: None``: the UI offers
-  no change, the CLI tries and the server decides (1238 when read-only).
+  no change; the server decides when a change is attempted (1238 when read-only).
 * ``performance_schema.global_variables`` lists global and both-scope
   variables; ``session_variables`` (like SHOW SESSION VARIABLES) also lists
   global-only ones (non-strict scope, M/storage/perfschema/pfs_variable.cc:
@@ -108,10 +107,14 @@ import secrets
 from decimal import Decimal, DecimalException, localcontext
 
 from . import dbops, mysql_sysvars
-from .connector import ConnectorError, MySQLConnection, unescape_mysql
-from .perf_common import _bytes_text, _number, _version_tuple, connection_codebase, literal, reason
-from .reviewed_writes import same_reviewed_value
-from .server_info import percona_variable, product_identity, server_label, villagesql_variable
+from .connector import ConnectorError, unescape_mysql
+from .perf_common import _bytes_text, _number, _version_tuple, connection_codebase, ident, literal, reason
+from .privileges import (MARIADB_GLOBAL_PRIVILEGE, MARIADB_RESTRICTED_SESSION, MYSQL_RESTRICTED_APPLIER,
+                         MYSQL_RESTRICTED_NO_SUPER, MYSQL_RESTRICTED_SESSION)
+from .reviewed_writes import client_error, same_reviewed_value
+from .server_info import duckdb_route, percona_variable, product_identity, villagesql_variable
+from .variable_ops import (MAX_VALUE_LENGTH, OPERATIONS, _SENSITIVE_PROBLEM_FALLBACK,
+                           _SENSITIVE_PROBLEM_TEXT, _SensitiveAudit, _sensitive_problem)
 
 _unescape = unescape_mysql
 
@@ -124,19 +127,15 @@ _VALUE_BINDING_KEY = secrets.token_bytes(32)
 _BOUND_VALUES = ("global_value", "session_value", "persisted_value", "persisted_state")
 TAG = "/*myflames:variable*/ "
 MODES = ("global", "persist", "persist_only", "session", "reset_persist")
-#: The audit trail's operation name per mode (dbops.PRIVILEGE_OPERATIONS style).
-OPERATIONS = {"global": "set_global", "persist": "set_persist", "persist_only": "set_persist_only",
-              "session": "set_session", "reset_persist": "reset_persist"}
 MODE_LABELS = {"global": "Now only", "persist": "Now and after restart", "persist_only": "After restart only",
                "session": "This session only", "reset_persist": "Remove the persisted value"}
-MAX_VALUE_LENGTH = 4096
-_NAME = re.compile(r"^[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)?$")
-_INT = re.compile(r"^[+-]?\d+$")
-_DECIMAL = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
-_SIZE = re.compile(r"^(\d+(?:\.\d+)?)\s*([KMGTPE])(?:I?B)?$", re.I)
+_NAME = re.compile(r"\A[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)?\Z", re.ASCII)
+_INT = re.compile(r"\A[+-]?[0-9]+\Z", re.ASCII)
+_DECIMAL = re.compile(r"\A[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z", re.ASCII)
+_SIZE = re.compile(r"\A([0-9]+(?:\.[0-9]+)?)[ \t]*([KMGTPE])(?:I?B)?\Z", re.I | re.ASCII)
 _UNITS = {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40, "P": 1 << 50, "E": 1 << 60}
 #: Text that needs no escaping inside '...' under either backslash reading.
-_PLAIN_TEXT = re.compile(r"^[A-Za-z0-9 _.,:/=+@%*()\-]*$")
+_PLAIN_TEXT = re.compile(r"\A[A-Za-z0-9 _.,:/=+@%*()\-]*\Z", re.ASCII)
 _BOOL_TRUE = ("ON", "1", "TRUE", "YES")
 _BOOL_FALSE = ("OFF", "0", "FALSE", "NO")
 
@@ -254,78 +253,6 @@ MYSQL_VALUES = {
 #: is 31536000 (M/sql/sql_const.h:160).
 MYSQL_DOUBLE_RANGES = {"long_query_time": (0.0, 31536000.0), "innodb_max_dirty_pages_pct": (0.0, 99.999),
                        "innodb_max_dirty_pages_pct_lwm": (0.0, 99.999)}
-#: MySQL SET SESSION of these needs SESSION_VARIABLES_ADMIN, SYSTEM_VARIABLES_ADMIN
-#: or SUPER (check_session_admin and its callers, M/sql/sys_vars.cc).
-MYSQL_RESTRICTED_SESSION = frozenset((
-    "binlog_direct_non_transactional_updates", "binlog_format", "binlog_row_image", "binlog_row_value_options",
-    "binlog_rows_query_log_events", "binlog_transaction_compression", "binlog_transaction_compression_level_zstd",
-    "bulk_insert_buffer_size", "character_set_database", "character_set_filesystem", "connection_memory_chunk_size",
-    "connection_memory_limit", "debug", "debug_sync", "global_connection_memory_tracking", "gtid_next",
-    "histogram_generation_max_mem_size", "immediate_server_version", "internal_tmp_mem_storage_engine",
-    "low_priority_updates", "max_delayed_threads", "max_error_count", "max_insert_delayed_threads",
-    "min_examined_row_limit", "original_commit_timestamp", "original_server_version", "preload_buffer_size",
-    "pseudo_replica_mode", "pseudo_thread_id", "select_into_buffer_size", "select_into_disk_sync_delay",
-    "sql_generate_invisible_primary_key", "sql_log_bin", "sql_log_off", "sql_require_primary_key",
-    "xa_detach_on_prepare"))
-#: The ones whose check (check_session_admin_no_super) does not accept SUPER.
-MYSQL_RESTRICTED_NO_SUPER = frozenset((
-    "internal_tmp_mem_storage_engine", "low_priority_updates", "max_delayed_threads", "max_error_count",
-    "max_insert_delayed_threads", "min_examined_row_limit", "preload_buffer_size", "select_into_buffer_size",
-    "select_into_disk_sync_delay"))
-#: The ones whose check also accepts REPLICATION_APPLIER
-#: (check_session_admin_or_replication_applier, M/sql/sys_vars.cc:357-375).
-MYSQL_RESTRICTED_APPLIER = frozenset((
-    "gtid_next", "immediate_server_version", "original_commit_timestamp", "original_server_version",
-    "pseudo_replica_mode"))
-#: MariaDB SET SESSION restrictions (Ma/sql/privilege.h, Ma/sql/sys_vars.cc check_has_super).
-MARIADB_RESTRICTED_SESSION = {
-    "sql_log_bin": "BINLOG ADMIN", "binlog_format": "BINLOG ADMIN", "binlog_row_image": "BINLOG ADMIN",
-    "binlog_annotate_row_events": "BINLOG ADMIN", "binlog_direct_non_transactional_updates": "BINLOG ADMIN",
-    "pseudo_thread_id": "BINLOG REPLAY", "gtid_seq_no": "BINLOG REPLAY", "server_id": "BINLOG REPLAY",
-    "gtid_domain_id": "BINLOG REPLAY", "debug": "SUPER", "debug_dbug": "SUPER", "enforce_storage_engine": "SUPER",
-    "debug_sync": "SUPER", "sql_log_off": "SUPER", "log_disabled_statements": "SUPER",
-    "create_tmp_table_binlog_formats": "BINLOG ADMIN", "wsrep_on": "SUPER",
-}
-#: MariaDB SET GLOBAL of these needs this privilege instead of SUPER
-#: (PRIV_SET_SYSTEM_GLOBAL_VAR_* and PRIV_SET_SYSTEM_VAR_*, Ma/sql/privilege.h:336-650).
-MARIADB_GLOBAL_PRIVILEGE = {}
-for _privilege, _names in (
-        ("BINLOG ADMIN", "binlog_format binlog_direct_non_transactional_updates binlog_annotate_row_events "
-                         "binlog_row_image sql_log_bin binlog_cache_size binlog_file_cache_size "
-                         "binlog_stmt_cache_size binlog_commit_wait_count binlog_commit_wait_usec "
-                         "binlog_row_metadata binlog_gtid_index binlog_gtid_index_page_size "
-                         "binlog_gtid_index_span_min expire_logs_days log_bin_compress log_bin_compress_min_len "
-                         "log_bin_trust_function_creators max_binlog_cache_size max_binlog_stmt_cache_size "
-                         "max_binlog_size sync_binlog binlog_expire_logs_seconds max_binlog_total_size "
-                         "binlog_space_limit slave_connections_needed_for_purge create_tmp_table_binlog_formats "
-                         "binlog_legacy_event_pos binlog_do_db binlog_ignore_db"),
-        ("READ_ONLY ADMIN", "read_only"),
-        ("CONNECTION ADMIN", "connect_timeout disconnect_on_expired_password extra_max_connections init_connect "
-                             "max_connections max_connect_errors max_password_errors proxy_protocol_networks "
-                             "slow_launch_time thread_pool_min_threads thread_pool_mode thread_pool_priority "
-                             "thread_pool_idle_timeout thread_pool_oversubscribe thread_pool_size "
-                             "thread_pool_stall_limit thread_pool_max_threads thread_pool_prio_kickup_timer "
-                             "thread_pool_exact_stats"),
-        ("REPLICATION MASTER ADMIN", "rpl_semi_sync_master_enabled rpl_semi_sync_master_timeout "
-                                     "rpl_semi_sync_master_wait_no_slave rpl_semi_sync_master_trace_level "
-                                     "rpl_semi_sync_master_wait_point master_verify_checksum gtid_binlog_state "
-                                     "server_id gtid_domain_id"),
-        ("REPLICATION SLAVE ADMIN", "replicate_events_marked_for_skip replicate_rewrite_db replicate_do_db "
-                                    "replicate_do_table replicate_ignore_db replicate_ignore_table "
-                                    "replicate_wild_do_table replicate_wild_ignore_table read_binlog_speed_limit "
-                                    "slave_compressed_protocol slave_ddl_exec_mode slave_domain_parallel_threads "
-                                    "slave_exec_mode slave_max_allowed_packet slave_max_statement_time "
-                                    "slave_abort_blocking_timeout slave_net_timeout slave_parallel_max_queued "
-                                    "slave_parallel_mode slave_parallel_threads slave_parallel_workers "
-                                    "slave_run_triggers_for_rbr slave_sql_verify_checksum "
-                                    "slave_transaction_retry_interval slave_type_conversions init_slave "
-                                    "rpl_semi_sync_slave_enabled rpl_semi_sync_slave_trace_level "
-                                    "rpl_semi_sync_slave_delay_master rpl_semi_sync_slave_kill_conn_timeout "
-                                    "relay_log_purge relay_log_recovery sync_master_info sync_relay_log "
-                                    "sync_relay_log_info gtid_cleanup_batch_size gtid_ignore_duplicates "
-                                    "gtid_pos_auto_engines gtid_slave_pos gtid_strict_mode")):
-    for _name in _names.split():
-        MARIADB_GLOBAL_PRIVILEGE[_name] = _privilege
 #: Their constant is SUPER_ACL | BINLOG_ADMIN_ACL: either one is enough on every version.
 MARIADB_GLOBAL_OR_SUPER = frozenset(("binlog_legacy_event_pos", "binlog_do_db", "binlog_ignore_db"))
 #: MariaDB facts for the Parameters view's rows, so the inspector can label
@@ -343,18 +270,22 @@ MARIADB_DYNAMIC = frozenset((
 _BYTE_NAMES = frozenset(n for n, v in MYSQL_VARIABLES.items() if v[1] == "bytes") | frozenset((
     "tmp_memory_table_size", "tmp_disk_table_size", "innodb_buffer_pool_size_max", "key_buffer_size",
     "aria_pagecache_buffer_size", "query_cache_size", "thread_stack", "net_buffer_length",
-    "bulk_insert_buffer_size", "preload_buffer_size", "max_binlog_cache_size", "binlog_stmt_cache_size"))
+    "bulk_insert_buffer_size", "preload_buffer_size", "max_binlog_cache_size", "binlog_stmt_cache_size",
+    "duckdb_memory_limit"))
 
 
 def check_name(name):
     """A system variable name (lower case): letters, digits and underscores,
     with one optional dot for component variables (validate_password.length)."""
-    if not isinstance(name, str) or not 0 < len(name.strip()) <= 64:
+    # Reject Unicode before case folding or stripping can turn it into ASCII.
+    if not isinstance(name, str) or not name.isascii() or not 0 < len(name.strip()) <= 64:
         raise ValueError("Name a system variable, for example max_connections.")
+    if "\n" in name or "\r" in name:
+        raise ValueError("%r is not a system variable name: use letters, digits and underscores." % name)
     text = name.strip().lower().replace("-", "_")
     if text.startswith("@@"):
         text = re.sub(r"^@@(?:global\.|session\.|persist\.|persist_only\.)?", "", text)
-    if not _NAME.match(text):
+    if not _NAME.fullmatch(text):
         raise ValueError("%r is not a system variable name: use letters, digits and underscores." % name)
     return text
 
@@ -365,12 +296,23 @@ def check_mode(mode):
     return mode
 
 
-def _flags(name):
+def _alisql_duckdb_entry(name, flavor):
+    """Return AliSQL source facts only for an AliSQL DuckDB variable."""
+    if flavor != "alisql" or not is_duckdb_variable(name, "alisql"):
+        return None
+    from . import alisql_duckdb_sysvars
+    return alisql_duckdb_sysvars.SYSVARS.get(name)
+
+
+def _flags(name, flavor=None):
+    alisql_entry = _alisql_duckdb_entry(name, flavor)
+    if alisql_entry is not None:
+        return set(alisql_entry[2].split()) if alisql_entry[2] is not None else set()
     entry = MYSQL_VARIABLES.get(name, mysql_sysvars.SYSVARS.get(name))
     return set(entry[2].split()) if entry and entry[2] is not None else set()
 
 
-def static_dynamic(engine, name, version_tuple=None):
+def static_dynamic(engine, name, version_tuple=None, flavor=None):
     """True, False or None (unknown) without reading the server: whether
     *name* can change at runtime. For the Parameters view's labels; the
     sheet reads the server before offering anything. MySQL before 8.0 is
@@ -383,6 +325,10 @@ def static_dynamic(engine, name, version_tuple=None):
         if name in MARIADB_READ_ONLY:
             return False
         return True if name in MARIADB_DYNAMIC else None
+    alisql_entry = _alisql_duckdb_entry(name, flavor)
+    if alisql_entry is not None:
+        flags = alisql_entry[2]
+        return None if flags is None else "ro" not in flags.split()
     entry = MYSQL_VARIABLES.get(name, mysql_sysvars.SYSVARS.get(name)) if engine == "mysql" else None
     if entry is None or entry[2] is None:
         return None
@@ -466,6 +412,55 @@ def _quote_name(name):
     return "'%s'" % name
 
 
+def _quote_ident(name):
+    if not isinstance(name, str) or not _NAME.fullmatch(name):
+        raise ValueError("Invalid variable name.")
+    return ".".join(ident(part) for part in name.split("."))
+
+
+def _is_sensitive(target):
+    """True for inventory secrets or variables marked sensitive by the server."""
+    if isinstance(target, str):
+        return dbops.sensitive(target)
+    if isinstance(target, dict):
+        name = target.get("name") or ""
+        if target.get("sensitive") or target.get("server_sensitive"):
+            return True
+        return bool(name) and dbops.sensitive(name)
+    return False
+
+
+def _mark_sensitive_evidence(conn):
+    if isinstance(conn, dbops.TargetEvidenceConnection):
+        conn._sensitive_variable = True
+
+
+def _evidence_sensitive(conn):
+    return isinstance(conn, dbops.TargetEvidenceConnection) and conn.__dict__.get("_sensitive_variable") is True
+
+
+def _mark_observer_denied(info, name, conn=None):
+    info["server_sensitive"] = True
+    info["sensitive_observer_denied"] = True
+    _mark_sensitive_evidence(conn)
+    info["persisted"] = {"present": None, "value": None, "read": False}
+    note = ("The server marks %s sensitive and withheld its value because this account lacks "
+            "SENSITIVE_VARIABLES_OBSERVER." % name)
+    if note not in info["notes"]:
+        info["notes"].append(note)
+
+
+def _plan_sensitive(obj, expect=None):
+    if isinstance(obj, dict):
+        if _is_sensitive(obj) or _is_sensitive(obj.get("variable")):
+            return True
+        if isinstance(obj.get("expect"), dict) and "value_bindings" in obj["expect"]:
+            return True
+        if isinstance(obj.get("plan"), dict) and _plan_sensitive(obj["plan"]):
+            return True
+    return isinstance(expect, dict) and "value_bindings" in expect
+
+
 @dbops.target_evidence
 def _read(conn, name):
     """Everything known about *name* on this server (not yet the public shape)."""
@@ -510,7 +505,8 @@ def _read(conn, name):
             "in_session": name in session_rows, "global_value": global_rows.get(name),
             "session_value": session_rows.get(name), "persisted_globals_load": global_rows.get("persisted_globals_load"),
             "related": {k: v for k, v in global_rows.items() if k not in ("version", "version_comment", name)},
-            "catalog": None, "info": None, "persisted": None, "metadata": None, "notes": []}
+            "catalog": None, "info": None, "persisted": None, "metadata": None, "notes": [],
+            "server_sensitive": False, "sensitive_observer_denied": False}
     if product["flavor"] == "villagesql":
         info["server_base"] = product.get("base")
     try:
@@ -544,19 +540,46 @@ def _read(conn, name):
             parts = _sections(conn.run(_script(statements), extra_flags=["--comments"]))
             rows = parts.get("info") or []
             if rows:
-                info["info"] = dict(zip(("source", "path", "min", "max", "set_time", "set_user", "set_host"), rows[0]))
+                info_keys = ("source", "path", "min", "max", "set_time", "set_user", "set_host")
+                info["info"] = dict(zip(info_keys, rows[0]))
             rows = parts.get("persisted")
             info["persisted"] = {"present": bool(rows), "value": _decode_value(rows[0]) if rows else None,
                                  "read": rows is not None}
             rows = parts.get("metadata") or []
             if rows:
-                info["metadata"] = dict(zip(("scope", "type", "min", "max", "documentation"), rows[0]))
+                meta_keys = ("scope", "type", "min", "max", "documentation")
+                info["metadata"] = dict(zip(meta_keys, rows[0]))
     except ConnectorError as exc:
         text = str(exc)
         if "ERROR 2002" in text or "ERROR 2003" in text or "ERROR 2013" in text or "timed out" in text:
+            if info["server_sensitive"]:
+                exc.sensitive_variable = True
             raise
-        info["notes"].append("Could not read the variable's details: %s"
-                             % _diagnostic(name, exc, getattr(conn, "password", None)))
+        if dbops.is_sensitive_observer_error(exc):
+            _mark_observer_denied(info, name, conn)
+        else:
+            info["notes"].append("Could not read the variable's details: %s"
+                                 % _diagnostic(name, exc, getattr(conn, "password", None),
+                                               sensitive=info["server_sensitive"]))
+    if (engine == "mysql" and not info["in_global"] and not info["in_session"]
+            and not info["sensitive_observer_denied"] and not _mysql57(info)
+            and (not info["version_tuple"] or info["version_tuple"] >= (8, 0, 29))):
+        # Without SENSITIVE_VARIABLES_OBSERVER, MySQL omits sensitive variables from
+        # SHOW VARIABLES and performance_schema tables (`sql/set_var.cc:1032-1052`),
+        # whereas SELECT @@<name> raises error 1227 naming SENSITIVE_VARIABLES_OBSERVER
+        # (`sql/item_func.cc:8382-8425`). Unknown variables raise 1193 instead.
+        # Backtick-quote each dot-separated component so reserved keywords never
+        # trigger syntax error 1064 (`sql/sql_yacc.yy:15752,16734-16748`).
+        try:
+            conn.run(TAG + ("SELECT @@%s" % _quote_ident(name)), extra_flags=["--comments"])
+        except ConnectorError as exc:
+            text = str(exc)
+            if "ERROR 2002" in text or "ERROR 2003" in text or "ERROR 2013" in text or "timed out" in text:
+                if info["server_sensitive"]:
+                    exc.sensitive_variable = True
+                raise
+            if dbops.is_sensitive_observer_error(exc):
+                _mark_observer_denied(info, name, conn)
     return info
 
 
@@ -581,6 +604,9 @@ def _scope(info):
     if metadata and metadata.get("scope"):
         return {"GLOBAL": "global", "SESSION": "both", "SESSION_ONLY": "session"}.get(metadata["scope"].upper()), \
             "performance_schema.variables_metadata"
+    alisql_entry = _alisql_duckdb_entry(info["name"], info.get("flavor"))
+    if alisql_entry is not None:
+        return alisql_entry[0], "myflames generated AliSQL DuckDB catalog"
     if info["engine"] == "mysql" and info["name"] in MYSQL_VARIABLES:
         return MYSQL_VARIABLES[info["name"]][0], "myflames map (sys_vars.cc)"
     if info["engine"] == "mysql" and info["name"] in mysql_sysvars.SYSVARS:
@@ -595,6 +621,16 @@ def _type(info):
     name = info["name"]
     catalog, metadata = info.get("catalog"), info.get("metadata")
     known = MYSQL_VARIABLES.get(name) or mysql_sysvars.SYSVARS.get(name) if info["engine"] == "mysql" else None
+    alisql_entry = _alisql_duckdb_entry(name, info.get("flavor"))
+    if alisql_entry is not None and not catalog:
+        from . import alisql_duckdb_sysvars
+        kind = alisql_entry[1]
+        if kind == "integer" and _is_bytes(name):
+            kind = "bytes"
+        values = alisql_duckdb_sysvars.VALUES.get(name)
+        return kind, (["OFF", "ON"] if kind == "boolean" else list(values) if values else None)
+    if known is None and alisql_entry is not None:
+        known = alisql_entry
     if name == "optimizer_switch" or (known and known[1] == "flagset"):
         # The live flag names account for version and engine differences
         # (optimizer_switch, optimizer_trace, optimizer_trace_features).
@@ -675,7 +711,7 @@ def _dynamic(info):
     if catalog and catalog.get("read_only"):
         return catalog["read_only"].upper() != "YES"
     if info["engine"] == "mysql":
-        return static_dynamic("mysql", info["name"], info.get("version_tuple"))
+        return static_dynamic("mysql", info["name"], info.get("version_tuple"), info.get("flavor"))
     return None
 
 
@@ -690,13 +726,13 @@ def _set_by(info):
 
 def _flag_values(text, allow_default=False):
     """Parse the server's complete flag set without guessing flag names."""
-    if not isinstance(text, str) or not text:
+    if not isinstance(text, str) or not text or "\n" in text or "\r" in text:
         return None
     flags = {}
     allowed = ("on", "off", "default") if allow_default else ("on", "off")
     for item in text.split(","):
         pair = item.strip().lower().split("=")
-        if len(pair) != 2 or not _NAME.match(pair[0]) or pair[1] not in allowed or pair[0] in flags:
+        if len(pair) != 2 or not _NAME.fullmatch(pair[0]) or pair[1] not in allowed or pair[0] in flags:
             return None
         flags[pair[0]] = pair[1]
     return flags
@@ -738,6 +774,8 @@ def startup_option(info):
     catalog = info.get("catalog")
     if catalog is not None and "command_line_argument" in catalog:
         return catalog["command_line_argument"] is not None
+    if _alisql_duckdb_entry(name, info.get("flavor")) is not None and "nc" in _flags(name, info.get("flavor")):
+        return False
     if info["engine"] == "mysql" and name not in MYSQL_VARIABLES and "nc" in _flags(name):
         return False
     return None
@@ -759,21 +797,36 @@ def _value_binding(v, field, value):
     return hmac.new(_VALUE_BINDING_KEY, encoded, hashlib.sha256).hexdigest()
 
 
+def is_duckdb_variable(name, route):
+    """True when *name* belongs to DuckDB on *route* (mariadb-plugin or alisql)."""
+    if not route:
+        return False
+    low = str(name or "").lower()
+    return low.startswith("duckdb_") or (route == "alisql" and low == "force_innodb_to_duckdb")
+
+
 def describe(info):
     """The public ``variable-1.0`` shape of a :func:`_read` result."""
     scope, scope_source = _scope(info)
     kind, values = _type(info)
     low, high, block = _range(info, kind)
     raw_source, set_by = _set_by(info)
-    exists = bool(info["in_global"] or info["in_session"] or info.get("catalog"))
+    observer_denied = bool(info.get("sensitive_observer_denied"))
+    is_sensitive = _is_sensitive(info)
+    exists = bool(info["in_global"] or info["in_session"] or info.get("catalog") or observer_denied)
     persisted = info.get("persisted") if info["engine"] == "mysql" else None
     load = info.get("persisted_globals_load")
-    flags = _flags(info["name"]) if info["engine"] == "mysql" else set()
+    flags = _flags(info["name"], info.get("flavor")) if info["engine"] == "mysql" else set()
     description = None
     if info.get("catalog"):
         description = info["catalog"].get("comment")
     elif info.get("metadata"):
         description = info["metadata"].get("documentation")
+    if not description:
+        alisql_entry = _alisql_duckdb_entry(info["name"], info.get("flavor"))
+        if alisql_entry is not None:
+            from . import alisql_duckdb_sysvars
+            description = alisql_duckdb_sysvars.DESCRIPTIONS.get(info["name"])
     global_value = info["global_value"] if info["in_global"] else (
         info["catalog"].get("global_value") if info.get("catalog") else None)
     # SHOW SESSION VARIABLES also lists global-only variables (with the global value).
@@ -781,7 +834,7 @@ def describe(info):
     default = _default(info)
     persisted_state = _persisted_state(persisted, _persist_supported(info))
     value_bindings = None
-    if dbops.sensitive(info["name"]):
+    if is_sensitive:
         private_values = (global_value, session_value,
                           persisted_state["value"] if persisted_state["present"] else None, persisted_state)
         value_bindings = {key: _value_binding(info, key, value)
@@ -798,12 +851,13 @@ def describe(info):
     out = {
         "schema_version": READ_SCHEMA, "engine": info["engine"], "flavor": info.get("flavor"),
         "server_product": info.get("server_product"), "server_version": info["server_version"],
-        "vendor": ("villagesql" if villagesql_variable(info["name"], info.get("flavor")) else
+        "vendor": ("duckdb" if is_duckdb_variable(info["name"], duckdb_route(info)) else
+                   "villagesql" if villagesql_variable(info["name"], info.get("flavor")) else
                    "percona" if percona_variable(info["name"], info.get("flavor"), info.get("version_tuple"),
                                                  info.get("server_base")) else None),
         "server_identity": info.get("server_identity"), "platform": info.get("platform"),
         "read_at": info.get("read_at"), "nullable": info["name"] == "character_set_results",
-        "name": info["name"], "sensitive": dbops.sensitive(info["name"]),
+        "name": info["name"], "sensitive": is_sensitive,
         "exists": exists, "scope": scope, "scope_source": scope_source,
         "dynamic": _dynamic(info), "type": kind, "values": values, "min": low, "max": high, "block_size": block,
         "global_value": global_value,
@@ -824,23 +878,24 @@ def describe(info):
         out["value_bindings"] = value_bindings
     if info.get("flavor") == "villagesql":
         out["server_base"] = info.get("server_base")
-    if out["vendor"] == "villagesql":
+    if out["vendor"] in ("villagesql", "duckdb"):
         from .parameters import documentation
         out["documentation"] = documentation(info["engine"], info.get("version_tuple"), info["name"],
                                                info.get("flavor"))
     if (info["engine"] == "mysql" and info["name"] not in MYSQL_VARIABLES
-            and info["name"] not in mysql_sysvars.SYSVARS and exists):
+            and info["name"] not in mysql_sysvars.SYSVARS
+            and _alisql_duckdb_entry(info["name"], info.get("flavor")) is None and exists):
         out["notes"].append("myflames has no source-verified record of whether %s can change while the server runs; "
                             "the server decides (error 1238 when it cannot)." % info["name"])
     if info["name"] == "innodb_buffer_pool_size":
         out["related"] = {k: v for k, v in info.get("related", {}).items() if k.startswith("innodb_buffer_pool")}
-    out["modes"] = _modes(out)
+    out["modes"] = _modes(out, observer_denied=observer_denied)
     return out
 
 
-def _diagnostic(name, exc, password=None):
+def _diagnostic(name, exc, password=None, sensitive=False):
     """A sensitive-variable diagnostic may itself contain an unknown secret."""
-    if not dbops.sensitive(name):
+    if not sensitive and not dbops.sensitive(name) and not dbops.is_sensitive_observer_error(exc):
         return dbops.redact(reason(exc), password)
     code = dbops.error_code(str(exc))
     return ("ERROR %s; " % code if code is not None else "") + "details hidden for a sensitive variable"
@@ -853,6 +908,7 @@ def _private_read_error(exc):
     safe = error("Could not read or plan the sensitive variable%s; diagnostic details are hidden." %
                  (" (ERROR %s)" % code if code is not None else ""))
     safe.guarded_unknown = dbops.may_have_run(exc)
+    safe.sensitive_variable = True
     if getattr(exc, "identity_outcome", None):
         safe.identity_outcome = exc.identity_outcome
     return safe
@@ -861,15 +917,18 @@ def _private_read_error(exc):
 def read_variable(conn, name):
     """The ``variable-1.0`` description of one variable. Reads only."""
     name = check_name(name)
+    evidence = conn if isinstance(conn, dbops.TargetEvidenceConnection) else dbops.TargetEvidenceConnection(conn)
     try:
-        return describe(_read(conn, name))
+        return describe(_read(evidence, name))
     except (ValueError, ConnectorError) as exc:
-        if not dbops.sensitive(name):
+        if (not dbops.sensitive(name) and not dbops.is_sensitive_observer_error(exc)
+                and not getattr(exc, "sensitive_variable", False)
+                and not _evidence_sensitive(evidence)):
             raise
         raise _private_read_error(exc) from None
 
 
-def _modes(v):
+def _modes(v, observer_denied=False):
     """Which modes this variable allows on this server, with the reason when not."""
     mysql = v["engine"] == "mysql"
     name = v["name"]
@@ -880,6 +939,11 @@ def _modes(v):
     if not v["exists"]:
         for key in MODES:
             mode(key, False, "This server has no variable named %s." % name)
+        return out
+    if observer_denied:
+        why = "This account needs SENSITIVE_VARIABLES_OBSERVER to read or change sensitive variable %s." % name
+        for key in MODES:
+            mode(key, False, why)
         return out
     read_only = v["dynamic"] is False
     session_only = v["scope"] == "session"
@@ -928,7 +992,7 @@ def _problem(code, message):
 def _text_literal(text):
     """A quoted SQL string: plain text as '...', anything else as a hex literal
     (perf_common.literal), so no escaping rule or sql_mode can change it."""
-    if _PLAIN_TEXT.match(text):
+    if _PLAIN_TEXT.fullmatch(text):
         return "'%s'" % text
     return literal(text)
 
@@ -947,8 +1011,9 @@ def normalize_value(v, raw):
     ``literal`` is the SQL text after ``=``; ``value`` is the canonical text
     the server should show afterwards."""
     if raw is None:
-        return {"literal": "NULL", "value": None, "number": None, "display": "SQL NULL", "sql_null": True,
-                "default": False, "problems": [] if v.get("nullable") else [
+        nullable = bool(v.get("nullable"))
+        return {"literal": "NULL" if nullable else None, "value": None, "number": None, "display": "SQL NULL",
+                "sql_null": True, "default": False, "problems": [] if nullable else [
                     _problem("invalid_value", "%s does not accept SQL NULL." % v["name"])]}
     if isinstance(raw, bool):
         raw = "ON" if raw else "OFF"
@@ -956,8 +1021,6 @@ def normalize_value(v, raw):
         raw = repr(raw) if isinstance(raw, float) else str(raw)
     if not isinstance(raw, str):
         raise ValueError("Pass the new value as text.")
-    if len(raw) > MAX_VALUE_LENGTH:
-        raise ValueError("The value is limited to %d characters." % MAX_VALUE_LENGTH)
     kind = v.get("type")
     text = raw if kind == "string" else raw.strip()
     name = v["name"]
@@ -967,16 +1030,21 @@ def normalize_value(v, raw):
     def fail(code, message):
         out["problems"].append(_problem(code, message))
         return out
+    if len(raw) > MAX_VALUE_LENGTH:
+        out.update(value=None, display=None)
+        return fail("value_too_long", "The value is limited to %d characters." % MAX_VALUE_LENGTH)
+    if "\x00" in text:
+        return fail("invalid_value", "%s cannot contain NUL characters." % name)
     if text.upper() == "DEFAULT":
         out.update(literal="DEFAULT", value=None, display="DEFAULT (the server's default)", default=True)
         return out
     if kind in ("bytes", "integer"):
         number = None
         try:
-            if _INT.match(text):
+            if _INT.fullmatch(text):
                 number = int(text)
             elif kind == "bytes":
-                m = _SIZE.match(text)
+                m = _SIZE.fullmatch(text)
                 if m:
                     with localcontext() as context:
                         context.prec = len(text) + 32
@@ -998,7 +1066,7 @@ def normalize_value(v, raw):
         out.update(literal=str(number), value=str(number), number=number, display=_display_number(kind, number))
         return out
     if kind == "double":
-        if not _DECIMAL.match(text):
+        if not _DECIMAL.fullmatch(text):
             return fail("invalid_value", "%s takes a number, not %r." % (name, text))
         try:
             exact = Decimal(text)
@@ -1069,7 +1137,7 @@ def normalize_value(v, raw):
         return out
     # Unknown type (a MySQL variable outside the map, before 9.0): a number,
     # ON/OFF, or text; the server checks the rest.
-    if _INT.match(text) or _DECIMAL.match(text):
+    if _INT.fullmatch(text) or _DECIMAL.fullmatch(text):
         out.update(literal=text, value=text)
     elif text.upper() in ("ON", "OFF"):
         out.update(literal=text.upper(), value=text.upper())
@@ -1083,8 +1151,10 @@ def statement_for(name, mode, literal_text=None):
     check_mode(mode)
     if mode == "reset_persist":
         return "RESET PERSIST %s" % name
+    if literal_text is None:
+        raise ValueError("A SQL literal is required for %s." % mode)
     keyword = {"global": "GLOBAL", "persist": "PERSIST", "persist_only": "PERSIST_ONLY", "session": "SESSION"}[mode]
-    return "SET %s %s = %s" % (keyword, name, literal_text if literal_text is not None else "0")
+    return "SET %s %s = %s" % (keyword, name, literal_text)
 
 
 def config_line(name, value):
@@ -1097,17 +1167,20 @@ def config_line(name, value):
     return "%s = %s" % (name, text)
 
 
-def _undo(v, mode):
+def _undo(v, mode, caveats=None):
     name = v["name"]
-    if dbops.sensitive(name):
+    if _is_sensitive(v):
         return []
     out = []
     current = v["global_value"] if mode != "session" else v["session_value"]
     persisted = v["persisted"]
     if mode in ("global", "persist", "session") and (current is not None or v.get("nullable")):
-        literal_text = normalize_value(v, current).get("literal")
-        if literal_text:
+        normalized = normalize_value(v, current)
+        literal_text = normalized.get("literal")
+        if literal_text and not normalized["problems"]:
             out.append(statement_for(name, "global" if mode != "session" else "session", literal_text) + ";")
+        elif caveats is not None:
+            caveats.append("Undo cannot restore the previous running value automatically; note it before applying.")
     if mode in ("persist", "persist_only") and persisted.get("read"):
         if persisted["present"]:
             normalized = normalize_value(v, persisted["value"])
@@ -1238,6 +1311,19 @@ def _caveats(v, mode, normalized):
     if mode in ("persist", "persist_only"):
         out.append("At startup the server applies mysqld-auto.cnf after the option files, so this value wins over "
                    "my.cnf until RESET PERSIST %s." % name)
+        if _is_sensitive(v):
+            # SET PERSIST writes to mysqld-auto.cnf; the server encrypts the
+            # value only when it marks the variable SENSITIVE and a keyring
+            # component is loaded, otherwise storing plain text (for a
+            # SENSITIVE variable it then warns 4098 or refuses when
+            # persist_sensitive_variables_in_plaintext is OFF;
+            # M/sql/persisted_variable.cc:494-507, 529-545, 741-800,
+            # M/share/messages_to_clients.txt:9762-9763;
+            # villagesql-server mysql-test/suite/villagesql/extension/vsql-sys-vars/r/sys_var_sensitive.result:80-85).
+            out.append("SET PERSIST writes the value to mysqld-auto.cnf. The server encrypts it there only "
+                       "when it marks the variable SENSITIVE and a keyring component is loaded; otherwise it "
+                       "is stored in plain text (for a SENSITIVE variable the server then warns, or refuses "
+                       "when persist_sensitive_variables_in_plaintext is OFF).")
     if name == "innodb_buffer_pool_size" and mode in ("global", "persist"):
         if engine == "mysql":
             related = v.get("related") or {}
@@ -1329,14 +1415,25 @@ def build_plan(v, value, mode, grants=None):
                        "source_metadata": _source_metadata(v), "read_at": v.get("read_at")},
             "undo": [], "effect": None, "caveats": [], "privileges": None, "classification": None,
             "expect": None, "variable": v, "alternative": None}
-    if dbops.sensitive(name) and isinstance(value, str) and dbops.REDACTED in value:
+
+    is_sensitive = _is_sensitive(v)
+
+    def finish():
+        # The Change sheet still needs the requested value and full variable.
+        # Only problem messages cross this privacy boundary during planning.
+        if is_sensitive:
+            for problem in problems:
+                problem["message"] = _sensitive_problem(problem)["message"]
+        return plan
+
+    if is_sensitive and isinstance(value, str) and dbops.REDACTED in value:
         # The display marker is never an instruction to replace a credential,
         # including when it is embedded in an otherwise plausible value.
         plan["requested"] = value
         plan["status"] = "refused"
         problems.append(_problem("redacted_value", "Enter a new sensitive value; the hidden-value marker "
                                  "cannot be used as a replacement. Nothing was sent."))
-        return plan
+        return finish()
     if mode == "reset_persist":
         normalized = {"literal": None, "value": None, "number": None, "display": None, "problems": []}
     else:
@@ -1367,14 +1464,21 @@ def build_plan(v, value, mode, grants=None):
     if v["exists"] and mode != "reset_persist" and not normalized["problems"]:
         line = plan["config_line"] = config_line(name, normalized.get("value"))
     plan["alternative"] = _alternative(v, mode, line) if not available["available"] else None
+    statement = None
+    if not problems:
+        statement = statement_for(name, mode, normalized["literal"])
+        # UTF-8 hex literals can outgrow the apply/decline request bound even
+        # when the raw value fits. Never offer a review that cannot be used.
+        if len(statement) > MAX_VALUE_LENGTH * 3:
+            problems.append(_problem("value_too_long", "The encoded statement is limited to %d characters; "
+                                     "use a shorter value." % (MAX_VALUE_LENGTH * 3)))
     if problems:
         plan["status"] = "refused"
-        return plan
-    statement = statement_for(name, mode, normalized["literal"])
+        return finish()
     plan["statement"] = statement
-    plan["undo"] = _undo(v, mode)
     plan["effect"] = _effect(v, mode)
     plan["caveats"] = _caveats(v, mode, normalized)
+    plan["undo"] = _undo(v, mode, plan["caveats"])
     if mode in ("global", "session") and v["dynamic"] is None and v["engine"] == "mysql":
         plan["caveats"].append("myflames does not know whether %s can change while the server runs; the server "
                                "refuses with error 1238 when it cannot (try SET PERSIST_ONLY then)." % name)
@@ -1388,25 +1492,29 @@ def build_plan(v, value, mode, grants=None):
                       "source_metadata": plan["before"]["source_metadata"],
                       "engine": v["engine"], "server_version": v["server_version"],
                       "server_identity": v.get("server_identity")}
-    if dbops.sensitive(name):
+    if is_sensitive:
         plan["expect"]["value_bindings"] = dict(v.get("value_bindings") or {})
     try:
-        plan["session_guard"] = dbops.target_session_guard(v["engine"], v.get("server_identity"))
+        plan["session_guard"] = dbops.session_guard_for_statements(
+            dbops.target_session_guard(v["engine"], v.get("server_identity")), [statement])
     except ValueError as exc:
         plan["session_guard"] = []
         plan["problems"].append(_problem("identity_unavailable", str(exc)))
         plan["status"] = "refused"
-    return plan
+    return finish()
 
 
 def plan_change(conn, name, value, mode, grants=True):
     """Read the variable (and the account's grants unless *grants* is False)
     and return the ``variable-plan-1.0``. Reads only."""
     name = check_name(name)
+    evidence = conn if isinstance(conn, dbops.TargetEvidenceConnection) else dbops.TargetEvidenceConnection(conn)
     try:
-        return _plan_change(conn, name, value, mode, grants)
+        return _plan_change(evidence, name, value, mode, grants)
     except (ValueError, ConnectorError) as exc:
-        if not dbops.sensitive(name):
+        if (not dbops.sensitive(name) and not dbops.is_sensitive_observer_error(exc)
+                and not getattr(exc, "sensitive_variable", False)
+                and not _evidence_sensitive(evidence)):
             raise
         # The evidence decorator can raise its original sticky diagnostic
         # after an inner reader sanitizes it. Redact outside that boundary.
@@ -1425,7 +1533,8 @@ def _plan_change(conn, name, value, mode, grants):
                      if row and row[0]]
         except ConnectorError as exc:
             v["notes"].append("Could not read the account's grants (%s); the server decides." %
-                              _diagnostic(v["name"], exc, getattr(conn, "password", None)))
+                              _diagnostic(v["name"], exc, getattr(conn, "password", None),
+                                          sensitive=_is_sensitive(v)))
     return build_plan(v, value, mode, lines)
 
 # ---- applying one change ------------------------------------------------------------------
@@ -1472,7 +1581,7 @@ def check_expect(expect, name, mode):
             raise ValueError("expect.%s is missing. Review a new plan before applying it." % key)
     if expect.get("engine") not in ("mysql", "mariadb") or not isinstance(expect.get("server_version"), str):
         raise ValueError("The confirmed server identity is missing. Review a new plan before applying it.")
-    if dbops.sensitive(name):
+    if dbops.sensitive(name) or expect.get("value_bindings") is not None:
         bindings = expect.get("value_bindings")
         if not isinstance(bindings, dict) or any(
                 not isinstance(bindings.get(key), str) or not re.fullmatch(r"[0-9a-f]{64}", bindings[key])
@@ -1492,21 +1601,25 @@ def typed_statement(name, mode, value):
     before the server was read (its types unknown): never sent."""
     if mode == "reset_persist":
         return statement_for(name, mode)
-    text = "NULL" if value is None else str(value).strip()
-    return statement_for(name, mode, text if re.match(r"^[A-Za-z0-9_.+-]+$", text) else _text_literal(text))
+    text = "NULL" if value is None else str(value)
+    return statement_for(name, mode, text if re.fullmatch(r"[A-Za-z0-9_.+-]+", text, re.ASCII) else _text_literal(text))
 
 
-def unsent_result(name, mode, value, status, message):
+def unsent_result(name, mode, value, status, message, outcome=None, sensitive=False):
     """A variable-change-1.0 result for a change myflames did not send."""
-    return _result({"name": name, "mode": mode, "requested": value}, status, message)
+    extra = {"outcome": outcome} if outcome is not None else {}
+    return _result({"name": name, "mode": mode, "requested": value, "sensitive": bool(sensitive)},
+                   status, message, **extra)
 
 
 def _same(a, b):
     return same_reviewed_value(a, b)
 
 
-def _after(conn, name, mode, session_text=None):
+def _after(conn, name, mode, session_text=None, _state=None):
     info = _read(conn, name)
+    if _state is not None and _is_sensitive(info):
+        _state["sensitive"] = True
     out = {"global": info["global_value"] if info["in_global"] else None,
            "persisted": (info.get("persisted") or {}).get("value") if info["engine"] == "mysql" else None,
            "persisted_state": _persisted_state(info.get("persisted"), info["engine"] == "mysql"),
@@ -1591,7 +1704,7 @@ def _persisted_matches_running(v, after):
 
 def _shown(v, text):
     """A value as the server returned it, readable: sizes in KiB, MiB, GiB."""
-    if text is not None and dbops.sensitive(v["name"]):
+    if text is not None and _is_sensitive(v):
         return dbops.REDACTED
     if text is None:
         return "SQL NULL" if v.get("nullable") else "(none)"
@@ -1605,7 +1718,7 @@ def _shown(v, text):
 
 def _same_reviewed_value(v, field, actual, public_before):
     """Compare a readback without treating the redaction marker as a value."""
-    if not dbops.sensitive(v["name"]):
+    if not _is_sensitive(v):
         return _same(actual, public_before)
     binding = (v.get("value_bindings") or {}).get(field)
     return isinstance(binding, str) and hmac.compare_digest(binding, _value_binding(v, field, actual))
@@ -1613,8 +1726,9 @@ def _same_reviewed_value(v, field, actual, public_before):
 
 def _change_message(v, plan, after, matched):
     name, mode = v["name"], plan["mode"]
+    is_sensitive = _is_sensitive(v) or _is_sensitive(plan)
     if mode == "reset_persist":
-        running = (dbops.REDACTED if dbops.sensitive(name) and after.get("global") is not None
+        running = (dbops.REDACTED if is_sensitive and after.get("global") is not None
                    else after.get("global"))
         return ("Removed %s from mysqld-auto.cnf. The running value stays %s." % (name, _shown(v, running))
                 if matched else "Sent RESET PERSIST %s, but mysqld-auto.cnf still has a value for it." % name)
@@ -1628,16 +1742,16 @@ def _change_message(v, plan, after, matched):
         field = "persisted_value" if mode == "persist_only" else "session_value" if mode == "session" else "global_value"
         if _same_reviewed_value(v, field, got, before):
             return ("The server kept %s at %s: it did not take %s. It may have refused with only a warning%s." % (
-                name, _shown(v, got), dbops.REDACTED if dbops.sensitive(name) else plan["display"],
+                name, _shown(v, got), dbops.REDACTED if is_sensitive else plan["display"],
                 " (innodb_buffer_pool_size under 1 GiB with several instances, or a resize already running)"
                 if name == "innodb_buffer_pool_size" else ""))
         got_text, want_text = _shown(v, got), _shown(v, plan["value"])
-        if not dbops.sensitive(name) and got_text == want_text and _number(got) is not None and _number(plan["value"]) is not None:
+        if not is_sensitive and got_text == want_text and _number(got) is not None and _number(plan["value"]) is not None:
             got_text, want_text = "{:,}".format(_number(got)), "{:,}".format(_number(plan["value"]))
         return "Set %s %s; the server made it %s instead of %s." % (name, target, got_text, want_text)
     text = "Set %s %s: %s -> %s." % (name, target, _shown(v, before),
                                       _shown(v, got) if got is not None else
-                                      dbops.REDACTED if dbops.sensitive(name) else plan["display"])
+                                      dbops.REDACTED if is_sensitive else plan["display"])
     if mode == "session":
         text += " That session has ended; run the statement in your own session to use it."
     if name == "innodb_buffer_pool_size" and after.get("resize_status"):
@@ -1645,12 +1759,18 @@ def _change_message(v, plan, after, matched):
     return text
 
 
-def _public_result(result):
+def _public_result(result, expect=None, sensitive=False):
     """Copy-only privacy boundary, including nested plans and unsent attempts."""
-    if not dbops.sensitive(result.get("name") or ""):
+    if not (sensitive or _plan_sensitive(result, expect)):
         return result
     out = _SensitiveAudit._safe(result)
     status = result.get("status")
+    if status == "declined" and result.get("outcome") == "declined_stale":
+        # The old review may already have sent a change. This fixed warning
+        # contains no value and must not become a claim that nothing was sent.
+        out["message"] = ("Cancelled. This review had already been used or had expired, "
+                          "so check the change's result before retrying.")
+        return out
     summary = {
         "changed": "Changed the variable", "unchanged": "The variable is unchanged",
         "applied_unverified": "Sent the change, but could not verify its complete effect; read the variable before retrying",
@@ -1668,11 +1788,17 @@ def _public_result(result):
             summary = "The requested value was already set; the variable is unchanged"
         elif result.get("value_matched") is False:
             summary = "The server kept the previous value and did not take the requested change"
+    problems = (out.get("plan") or {}).get("problems") or []
+    if status == "refused" and problems:
+        details = " ".join(p["message"] for p in problems if isinstance(p, dict) and p.get("message"))
+        if details:
+            out["message"] = "%s: %s Values: %s." % (summary, details, dbops.REDACTED)
+            return out
     out["message"] = "%s. Values: %s." % (summary, dbops.REDACTED)
     return out
 
 
-def _result(plan, status, message, **extra):
+def _result(plan, status, message, expect=None, sensitive=False, **extra):
     out = {"schema_version": CHANGE_SCHEMA, "engine": plan.get("engine"), "server_version": plan.get("server_version"),
            "name": plan.get("name"), "mode": plan.get("mode"), "statement": None, "status": status,
            "message": message, "requested": plan.get("requested"), "value": plan.get("value"),
@@ -1680,14 +1806,18 @@ def _result(plan, status, message, **extra):
            "verified": [], "plan": plan}
     out.update(sent=[], session_guard=list(plan.get("session_guard") or []))
     out.update(extra)
-    return _public_result(out)
+    return _public_result(out, expect=expect, sensitive=sensitive)
 
 
-def _unsent(plan, audit, status, outcome, message, expect, verified=None):
-    result = _result(plan, status, message, outcome=outcome, verified=list(verified or []))
+def _unsent(plan, audit, status, outcome, message, expect, verified=None, sensitive=False):
+    is_sensitive = bool(sensitive) or _plan_sensitive(plan, expect)
+    result = _result(plan, status, message, expect=expect, sensitive=is_sensitive,
+                     outcome=outcome, verified=list(verified or []))
     if audit is not None:
-        if dbops.sensitive(plan.get("name") or "") and not isinstance(audit, _SensitiveAudit):
+        if is_sensitive and not isinstance(audit, _SensitiveAudit):
             audit = _SensitiveAudit(audit)
+        if isinstance(audit, _SensitiveAudit):
+            audit._remember_problems(plan)
         # A fresh plan can name a different target or statement. An unsent
         # refusal records the reviewed SQL, never that plan's session guard.
         if "statement" in (expect or {}):
@@ -1701,66 +1831,6 @@ def _unsent(plan, audit, status, outcome, message, expect, verified=None):
                                            status if status in ("declined", "refused") else "refused",
                                            outcome=outcome, message=message, target=expect, verified=verified)
     return result
-
-
-class _SensitiveAudit(object):
-    """Redact secret-variable values at persistence and in public result copies.
-
-    Connection passwords are covered by AuditTrail. A variable can contain
-    an unrelated credential, including a numeric password, so redact by its
-    explicit variable policy instead of trying to recognize secret text.
-    """
-    _VALUES = frozenset(('statement', 'requested', 'value', 'default', 'global_value', 'session_value',
-                         'persisted_value', 'global', 'session', 'persisted', 'display', 'literal',
-                         'config_line', 'sent', 'statements', 'undo', 'message', 'error', 'text',
-                         'description', 'notes', 'caveats', 'reasons', 'reason', 'note', 'values'))
-
-    def __init__(self, audit):
-        self.audit = audit
-
-    def __getattr__(self, name):
-        return getattr(self.audit, name)
-
-    def __setattr__(self, name, value):
-        if name == 'audit':
-            object.__setattr__(self, name, value)
-        else:
-            setattr(self.audit, name, value)
-
-    @classmethod
-    def _safe(cls, value, field=None):
-        if isinstance(value, dict):
-            return {key: cls._safe(item, key) for key, item in value.items()}
-        if isinstance(value, list):
-            return [cls._safe(item, field) for item in value]
-        return dbops.REDACTED if value is not None and field in cls._VALUES else value
-
-    def attempt(self, statements, target=None, verified=None):
-        return self.audit.attempt([dbops.REDACTED for _ in statements],
-                                  target=self._safe(target), verified=self._safe(verified))
-
-    def complete(self, status, outcome=None, error=None, message=None, **kwargs):
-        if 'after' in kwargs:
-            kwargs['after'] = self._safe(kwargs['after'])
-        code = dbops.error_code(str(error)) if error is not None else None
-        return self.audit.complete(status, outcome=outcome, error=code,
-                                   message='Sensitive variable change: values are redacted.', **kwargs)
-
-    def complete_unsent(self, status, statements, outcome=None, message=None, error=None):
-        code = dbops.error_code(str(error)) if error is not None else None
-        return self.audit.complete_unsent(status, [dbops.REDACTED for _ in statements], outcome=outcome,
-            message='Sensitive variable change: values are redacted.', error=code)
-
-    def outcome(self, statements, status, outcome=None, message=None, error=None, target=None, verified=None):
-        code = dbops.error_code(str(error)) if error is not None else None
-        return self.audit.outcome([dbops.REDACTED for _ in statements], status, outcome=outcome,
-            message='Sensitive variable change: values are redacted.', error=code,
-            target=self._safe(target), verified=self._safe(verified))
-
-    def fail(self, exc, statements=()):
-        # Reuse the outcome classification while keeping every persistence
-        # call on this wrapper, including exceptions before apply_change.
-        return dbops.AuditTrail.fail(self, exc, statements)
 
 
 def apply_change(conn, plan, expect, decision=None, confirmed=False, audit=None, before_send=None):
@@ -1778,12 +1848,13 @@ def apply_change(conn, plan, expect, decision=None, confirmed=False, audit=None,
     ``interrupted``, ``failed``); a lost connection raises ValueError. *audit*
     (:class:`dbops.AuditTrail`) records every attempt.
     """
-    sensitive = (isinstance(plan, dict) and isinstance(plan.get("name"), str)
-                 and dbops.sensitive(check_name(plan["name"])))
+    state = {"sensitive": _plan_sensitive(plan, expect)}
     try:
-        return _public_result(_apply_change(conn, plan, expect, decision, confirmed, audit, before_send))
+        result = _apply_change(conn, plan, expect, decision, confirmed, audit, before_send, _state=state)
+        return _public_result(result, expect=expect, sensitive=state["sensitive"])
     except (ValueError, ConnectorError) as exc:
-        if not sensitive:
+        if not (state["sensitive"] or dbops.is_sensitive_observer_error(exc)
+                or getattr(exc, "sensitive_variable", False)):
             raise
         # Client/server diagnostics can quote arbitrary values without naming
         # the variable. Preserve the public exception family and error code,
@@ -1800,46 +1871,82 @@ def apply_change(conn, plan, expect, decision=None, confirmed=False, audit=None,
             if unknown else "Review the variable before retrying."))
         safe.guarded_unknown = unknown
         safe.variable_write_unknown = bool(getattr(exc, "variable_write_unknown", False))
+        safe.sensitive_variable = True
         raise safe from None
 
 
-def _apply_change(conn, plan, expect, decision=None, confirmed=False, audit=None, before_send=None):
+def _apply_change(conn, plan, expect, decision=None, confirmed=False, audit=None, before_send=None, _state=None):
     """Internal execution and verification; public copies are redacted last."""
     if not isinstance(plan, dict):
         raise ValueError("Send the change to make (name, mode and value).")
     name, mode = check_name(plan.get("name")), check_mode(plan.get("mode"))
-    if audit is not None:
-        from .param_compare import sensitive
-        if sensitive(name) and not isinstance(audit, _SensitiveAudit):
-            audit = _SensitiveAudit(audit)
+    is_sensitive = _plan_sensitive(plan, expect) or bool((_state or {}).get("sensitive"))
+    if _state is not None:
+        _state["sensitive"] = is_sensitive
+    if audit is not None and is_sensitive and not isinstance(audit, _SensitiveAudit):
+        audit = _SensitiveAudit(audit)
     requested = plan.get("requested") if mode != "reset_persist" else None
     expect = check_expect(expect, name, mode)
     stub = {"engine": None, "server_version": None, "name": name, "mode": mode, "requested": requested,
-            "statement": expect["statement"], "before": None}
+            "statement": expect["statement"], "before": None, "sensitive": is_sensitive}
     if decision is None:
         decision = dbops.decide(dbops.classify(representative_statement(name, mode)))
     blocked = dbops.gate(decision, confirmed)
     if blocked:
         return _unsent(stub, audit, "refused" if blocked[0] == "refused" else "needs_confirmation",
-                       "read_only" if blocked[0] == "refused" else "needs_confirmation", blocked[1], expect)
+                       "read_only" if blocked[0] == "refused" else "needs_confirmation", blocked[1], expect,
+                       sensitive=is_sensitive)
+    evidence = dbops.TargetEvidenceConnection(conn)
     try:
-        v = read_variable(conn, name)
+        v = read_variable(evidence, name)
     except ConnectorError as exc:
+        from .reviewed_writes import failed_read_login
+        # Sensitive-variable reads replace public errors to hide their text.
+        # Recover the binder's sticky error for private classification only.
+        identity_error = exc
+        try:
+            evidence.check()
+        except ConnectorError as error:
+            identity_error = error
+        if (getattr(exc, "sensitive_variable", False) or _evidence_sensitive(evidence)
+                or dbops.is_sensitive_observer_error(exc) or dbops.is_sensitive_observer_error(identity_error)):
+            is_sensitive = True
+            stub["sensitive"] = True
+            if _state is not None:
+                _state["sensitive"] = True
+            if audit is not None and not isinstance(audit, _SensitiveAudit):
+                audit = _SensitiveAudit(audit)
+        # Only an original login failure before any validated packet keeps
+        # its login outcome. A statement error keeps the identity refusal.
+        read_failure = getattr(identity_error, "read_failure", None)
+        if (getattr(exc, "identity_outcome", None) == "identity_unavailable" and
+                read_failure is not None and failed_read_login(read_failure) and evidence.variables is None):
+            raise
         if getattr(exc, "identity_outcome", None):
-            return _unsent(stub, audit, "refused", exc.identity_outcome, str(exc), expect)
+            return _unsent(stub, audit, "refused", exc.identity_outcome, str(exc), expect,
+                           sensitive=is_sensitive)
         raise
     if audit is not None:
         audit.server(v["engine"], v["server_version"])
+    is_sensitive = is_sensitive or _is_sensitive(v)
+    if _state is not None:
+        _state["sensitive"] = is_sensitive
+    if audit is not None and is_sensitive and not isinstance(audit, _SensitiveAudit):
+        audit = _SensitiveAudit(audit)
     fresh = build_plan(v, requested, mode)
     if fresh["status"] != "ready":
         return _unsent(fresh, audit, "refused", "invalid", "Nothing was sent: %s" % " ".join(
-            p["message"] for p in fresh["problems"]), expect)
+            p["message"] for p in fresh["problems"]), expect, sensitive=is_sensitive)
     verified = []
     problem = None
     drift_outcome = "changed_variable"
     if fresh["statement"] != expect["statement"]:
-        problem = ("The statement myflames would send now (%s) differs from the one you confirmed (%s), so nothing "
-                   "was sent. Review it again." % (fresh["statement"], expect["statement"]))
+        if is_sensitive:
+            problem = ("The statement myflames would send now differs from the one you confirmed (%s), so nothing "
+                       "was sent. Review it again." % dbops.REDACTED)
+        else:
+            problem = ("The statement myflames would send now (%s) differs from the one you confirmed (%s), so nothing "
+                       "was sent. Review it again." % (fresh["statement"], expect["statement"]))
     else:
         verified.append("statement")
     checks = [("engine", v["engine"], "engine"), ("server_version", v["server_version"], "server version"),
@@ -1855,9 +1962,12 @@ def _apply_change(conn, plan, expect, decision=None, confirmed=False, audit=None
         if problem:
             break
         same = _same(now, expect.get(key))
-        if dbops.sensitive(name) and key in _BOUND_VALUES:
+        if is_sensitive and key in _BOUND_VALUES:
             binding = (v.get("value_bindings") or {}).get(key)
-            same = isinstance(binding, str) and hmac.compare_digest(binding, expect["value_bindings"][key])
+            expected_bindings = expect.get("value_bindings") if isinstance(expect.get("value_bindings"), dict) else None
+            expected_binding = expected_bindings.get(key) if expected_bindings else None
+            same = (isinstance(binding, str) and isinstance(expected_binding, str)
+                    and hmac.compare_digest(binding, expected_binding))
         if not same:
             if key == "server_identity":
                 drift_outcome = "identity_mismatch"
@@ -1866,16 +1976,17 @@ def _apply_change(conn, plan, expect, decision=None, confirmed=False, audit=None
             problem = ("The %s of %s changed since you reviewed it (%s, now %s), so nothing was sent. Review it "
                        "again." % (label, name, expect.get(key) if expect.get(key) is not None else "none",
                                    now if now is not None else "none"))
-            if dbops.sensitive(name):
+            if is_sensitive:
                 problem = ("The %s of %s changed since you reviewed it (%s). Nothing was sent. Review it again."
                            % (label, name, dbops.REDACTED))
         else:
             verified.append(label)
     if problem:
-        return _unsent(fresh, audit, "refused", drift_outcome, problem, expect, verified)
+        return _unsent(fresh, audit, "refused", drift_outcome, problem, expect, verified, sensitive=is_sensitive)
     statement = expect["statement"]
     try:
-        guard = dbops.target_session_guard(expect["engine"], expect["server_identity"])
+        guard = dbops.session_guard_for_statements(
+            dbops.target_session_guard(expect["engine"], expect["server_identity"]), [statement])
         body = TAG + statement
         if mode == "session":
             # The readback must stay with this SET, in its guarded packet.
@@ -1884,13 +1995,15 @@ def _apply_change(conn, plan, expect, decision=None, confirmed=False, audit=None
                             "SHOW SESSION VARIABLES WHERE Variable_name = %s" % _quote_name(name)])
         script, packet_lines = dbops.target_guarded_script(guard, [body])
     except ValueError as exc:
-        return _unsent(fresh, audit, "refused", "identity_unavailable", str(exc), expect, verified)
+        return _unsent(fresh, audit, "refused", "identity_unavailable", str(exc), expect, verified,
+                       sensitive=is_sensitive)
     if before_send is not None:
         try:
             before_send()
         except ValueError as exc:
-            return _unsent(fresh, audit, "refused", "review_changed", str(exc), expect, verified)
-    result = _result(fresh, None, None, statement=statement, verified=verified)
+            return _unsent(fresh, audit, "refused", "review_changed", str(exc), expect, verified,
+                           sensitive=is_sensitive)
+    result = _result(fresh, None, None, expect=expect, sensitive=is_sensitive, statement=statement, verified=verified)
     if audit is not None:
         try:
             result["audit_id"] = audit.attempt(guard + [TAG + statement], target=expect, verified=verified)
@@ -1926,8 +2039,10 @@ def _apply_change(conn, plan, expect, decision=None, confirmed=False, audit=None
         exc = dbops.redact_target_error(dbops.shift_guard_error(exc, packet_lines),
                                        getattr(conn, "password", None) or getattr(audit, "password", None))
         code = dbops.error_code(str(exc))
-        if code is None or code >= 2000 or dbops.may_have_run(exc):
-            # A client error (connection refused or lost, a time limit): no server answer to map.
+        if code is None or client_error(code) or dbops.may_have_run(exc):
+            # A client error (2000 to 2999: connection refused or lost, a time
+            # limit): no server answer to map. Server errors at 3000 and up
+            # still map to a status through error_status.
             unknown = dbops.may_have_run(exc)
             message = "Could not change %s: %s.%s" % (name, reason(exc), " The statement may have reached the "
                                                       "server, so the outcome is unknown; read the variable again."
@@ -1946,9 +2061,17 @@ def _apply_change(conn, plan, expect, decision=None, confirmed=False, audit=None
         return result
     result["sent"] = [statement]
     try:
-        after = _after(conn, name, mode, session_text)
-    except (ConnectorError, ValueError):
+        after = _after(conn, name, mode, session_text, _state=_state)
+    except (ConnectorError, ValueError) as exc:
+        if _state is not None and (dbops.is_sensitive_observer_error(exc)
+                                   or getattr(exc, "sensitive_variable", False)):
+            _state["sensitive"] = True
         after = None
+    if _state and _state.get("sensitive") and not is_sensitive:
+        is_sensitive = True
+        if audit is not None and not isinstance(audit, _SensitiveAudit):
+            audit = _SensitiveAudit(audit)
+            audit.scrub_pending(guard + [TAG + statement], target=expect, verified=verified)
     result["after"] = after
     normalized = normalize_value(v, requested) if mode != "reset_persist" else {}
     matched = _matches(v, mode, normalized, after) if after else None
@@ -1973,7 +2096,7 @@ def _apply_change(conn, plan, expect, decision=None, confirmed=False, audit=None
         mode == "persist" and not _persisted_matches_running(v, after)) or (
         mode == "persist_only" and matched is not True)
     already_matched = matched is True and _matches(v, mode, normalized, fresh["before"]) is True
-    if dbops.sensitive(name) and matched is True and mode != "reset_persist":
+    if is_sensitive and matched is True and mode != "reset_persist":
         fields = {"global": ("global",), "session": ("session",),
                   "persist": ("global", "persisted"), "persist_only": ("persisted",)}[mode]
         already_matched = all(_same_reviewed_value(v, key + "_value", after.get(key), fresh["before"][key])
@@ -1986,7 +2109,7 @@ def _apply_change(conn, plan, expect, decision=None, confirmed=False, audit=None
         result["status"] = "unchanged"
     elif after and matched is False and mode != "reset_persist" and _same_reviewed_value(
             v, "persisted_value" if mode == "persist_only" else "session_value" if mode == "session" else "global_value",
-            got, before) and (dbops.sensitive(name) or not _same(before, normalized.get("value"))):
+            got, before) and (is_sensitive or not _same(before, normalized.get("value"))):
         result["status"] = "unchanged"
     else:
         result["status"] = "changed"
@@ -2002,113 +2125,5 @@ def _apply_change(conn, plan, expect, decision=None, confirmed=False, audit=None
                        message=result["message"], after=after)
     return result
 
-# ---- text output for the CLI ----------------------------------------------------------------
+# ---- text output ------------------------------------------------------------
 
-
-def describe_plan(plan, policy_text=None):
-    """Lines that describe a planned change before confirming it (stderr)."""
-    v = plan["variable"]
-    operation = {"global": "SET GLOBAL", "persist": "SET PERSIST", "persist_only": "SET PERSIST_ONLY",
-                 "session": "SET SESSION", "reset_persist": "RESET PERSIST"}[plan["mode"]]
-    lines = ["%s on %s" % (operation, server_label(plan)),
-             "  %s;" % plan["statement"]]
-    if plan["mode"] != "reset_persist":
-        lines.append("  %s: %s -> %s" % (plan["name"], _before_text(plan), plan["display"]))
-    else:
-        lines.append("  persisted value: %s" % _persisted_text(v, plan["before"]["persisted_state"]))
-    lines.append("  Effect: %s" % plan["effect"]["text"])
-    hint = plan.get("privileges") or {}
-    if hint.get("need"):
-        state = {True: "your grants include %s" % hint.get("via"), False: "your grants do not seem to include it",
-                 None: "not checked"}.get(hint.get("allowed"), "not checked")
-        lines.append("  Needs %s (%s)." % (hint["need"], state))
-    for caveat in plan.get("caveats") or []:
-        lines.append("  Caveat: %s" % caveat)
-    if plan.get("undo"):
-        lines.append("  Undo: %s" % " ".join(plan["undo"]))
-    if plan.get("config_line") and plan["engine"] == "mariadb":
-        lines.append("  To keep it after a restart, add under [mysqld]: %s" % plan["config_line"])
-    if policy_text:
-        lines.append("  " + policy_text)
-    for note in v.get("notes") or []:
-        lines.append("  Note: %s" % note)
-    return lines
-
-
-def _before_text(plan):
-    before = plan["before"]
-    if plan["mode"] == "persist_only":
-        return _persisted_text(plan["variable"], before["persisted_state"])
-    if plan["mode"] == "session":
-        return _shown(plan["variable"], before["session"])
-    return _shown(plan["variable"], before["global"])
-
-
-def _persisted_text(v, state):
-    if not state.get("read"):
-        return "(unreadable)"
-    if not state.get("present"):
-        return "(not persisted)"
-    return "SQL NULL" if state.get("value") is None else _shown(v, state["value"])
-
-
-def format_change(result):
-    """Human text for a variable-change-1.0 result."""
-    lines = [result["message"] or result["status"]]
-    plan = result.get("plan") or {}
-    alternative = plan.get("alternative") if result["status"] == "refused" else None
-    if alternative:
-        lines.append(alternative["text"])
-        flag = {"global": "", "session": " --session", "persist_only": " --persist-only"}.get(alternative.get("mode"))
-        if flag is not None:
-            lines.append("Run: myflames config set %s %s%s" % (result["name"], plan.get("value") or "VALUE", flag))
-        if alternative.get("config_line"):
-            lines.append("Option file line: %s" % alternative["config_line"])
-    after = result.get("after") or {}
-    if after.get("persisted_state", {}).get("present") and result["mode"] in ("persist", "persist_only"):
-        lines.append("mysqld-auto.cnf: %s = %s" % (
-            result["name"], _persisted_text(plan.get("variable") or {}, after["persisted_state"])))
-    return "\n".join(lines) + "\n"
-
-
-def change_cli(conn, name, value, mode, assume_yes=False, quiet=False, stdin=None, stderr=None, audit=None,
-               decision=None):
-    """``myflames config set`` / ``reset-persist``: plan, describe, confirm, apply.
-
-    Returns ``(exit code, variable-change-1.0 result)``: 0 changed or already set, 1
-    declined, refused (by myflames or the server), denied, not applied or
-    ``applied_unverified`` (sent, but the full effect could not be verified).
-    Do not automatically retry an unverified write. Bad
-    input and connection failures raise; the caller maps them to exit 2.
-    Without a terminal it refuses unless *assume_yes*. A Development
-    connection confirms only risky changes (*decision* from dbops.decide).
-    """
-    import sys
-    stdin = stdin if stdin is not None else sys.stdin
-    stderr = stderr if stderr is not None else sys.stderr
-    plan = plan_change(conn, name, value, mode)
-    if audit is not None:
-        audit.server(plan["engine"], plan["server_version"])
-    decision = decision or dbops.decide(dbops.classify(representative_statement(plan["name"], mode)))
-    target = {"name": plan["name"], "mode": mode, "requested": plan["requested"]}
-    blocked = dbops.gate(decision, confirmed=assume_yes)
-    if blocked and blocked[0] == "refused":
-        return 1, _unsent(plan, audit, "refused", "read_only", blocked[1], target)
-    if plan["status"] != "ready":
-        message = "Nothing was sent: %s" % " ".join(p["message"] for p in plan["problems"])
-        return 1, _unsent(plan, audit, "refused", "invalid", message, target)
-    lines = describe_plan(plan, decision["text"])
-    if mode == "session":
-        lines.insert(0, "SET SESSION applies only to the one-off connection myflames opens; "
-                        "use it to test a value.")
-    # CLI automation opts in even when Development policy permits the write.
-    problem = dbops.cli_confirm(
-        "\n".join(lines), "%s? [y/N] " % ("Remove it" if mode == "reset_persist" else "Change it"),
-        assume_yes=assume_yes, quiet=quiet, stdin=stdin, stderr=stderr,
-        ask=decision["action"] == "confirm", passwords=(audit.password,) if audit is not None else ())
-    if problem:
-        return 1, _unsent(plan, audit, problem[0], problem[1], problem[2], plan["expect"])
-    result = apply_change(conn, plan, plan["expect"], decision=decision, confirmed=True, audit=audit)
-    successful = result["status"] == "changed" or (
-        result["status"] == "unchanged" and result.get("value_matched") is True)
-    return (0 if successful else 1), result

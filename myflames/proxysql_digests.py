@@ -90,7 +90,7 @@ RULE_LIMIT = 500
 FACET_LIMIT = 200
 FILTER_MAX = 200
 HOSTGROUP_MAX = 2147483647
-_DIGEST_HASH = re.compile(r"^0x[0-9A-Fa-f]{1,16}$")
+_DIGEST_HASH = re.compile(r"\A0x[0-9A-Fa-f]{1,16}\Z")
 #: Admin variables the evaluation depends on (runtime_global_variables).
 VARIABLES = ("mysql-query_processor_regex", "mysql-query_processor_iterations", "mysql-query_digests",
              "mysql-query_digests_track_hostname", "mysql-select_version_forwarding")
@@ -119,6 +119,27 @@ def digest_key(row):
     return "dg" + json.dumps([row.get(k) for k in
                              ("hostgroup", "schemaname", "username", "client_address", "digest")],
                             ensure_ascii=False, separators=(",", ":"))
+
+
+def project_digest_text(items):
+    """Project each item's ``digest_text`` through budgeted redaction after
+    routing read the raw text: a statement setting a secret with a value
+    the digest kept (a bare identifier, or a literal ProxySQL did not turn
+    into ?) shows [redacted], a lone ? stays, and ``digest_text_redacted``
+    says the text was changed (the budget's placeholder included)."""
+    from .dbops import RedactBudget
+    from .discover import _restore_digest_placeholders
+    budget = RedactBudget()
+    budget.prime([item.get("digest_text") for item in items])
+    for item in items:
+        raw = item.get("digest_text") or ""
+        text, changed, omitted = budget.redact(raw)
+        if changed and not omitted:
+            text = _restore_digest_placeholders(raw, text)
+            changed = text != raw
+        item["digest_text"] = text
+        item["digest_text_redacted"] = bool(changed)
+    return items
 
 
 def digest_row(r):
@@ -996,7 +1017,7 @@ def read_digests(conn, order=None, limit=None, hostgroup=None, schema=None, user
         out["more"] = len(shown) > filters["limit"] or len(rows) >= RULE_SCAN
     else:
         out["more"] = len(shown) > filters["limit"]
-    out["digests"] = shown[:filters["limit"]]
+    out["digests"] = project_digest_text(shown[:filters["limit"]])
     if not unverified:
         # Publish only the UUID that bracketed every evidence batch, including
         # the final digest query, so other reports can verify the same instance.
@@ -1019,6 +1040,7 @@ def cross_check(digests, rules, routing):
             applies.setdefault(rid, []).append(d["key"])
         for rid in d["routing"]["possible"]:
             possible.setdefault(rid, []).append(d["key"])
+    project_digest_text(digests)
     evaluated = routing.readable and not routing.limited
     for rule in rules:
         keys = applies.get(rule["rule_id"], [])

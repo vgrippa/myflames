@@ -9,7 +9,7 @@ import { createPortal } from "react-dom";
 import { api, download, type Connection } from "./api";
 import { connectionLabel } from "./binding";
 import { copyFeedback, copyToClipboardResult } from "./clipboard";
-import { actionOpener, ActionStatus, Segmented, useAction, useFocusScope } from "./kit";
+import { actionOpener, ActionStatus, DialogCloseButton, Segmented, useAction, useFocusScope } from "./kit";
 import "./table-structure.css";
 
 export type TableStructureColumn = {
@@ -68,7 +68,7 @@ export const readTableStructure = (connection: Connection, schema: string, table
 
 /** A modal sheet for reading and taking away text (Table structure, Export
  * as SQL): a title, a body that scrolls, then one row of actions that never
- * leaves the window, Close first. Escape and Close return focus to the opener. */
+ * leaves the window. Escape and Close return focus to the opener. */
 export function TextSheet({ eyebrow, title, lead, className = "", status, actions, onClose, children }: {
   eyebrow: string;
   title: ReactNode;
@@ -96,6 +96,7 @@ export function TextSheet({ eyebrow, title, lead, className = "", status, action
           <div className="eyebrow">{eyebrow}</div>
           <h2 id={titleId}>{title}</h2>
         </div>
+        <DialogCloseButton ref={close} onClick={onClose} />
       </div>
       <div className="sheet-body">
         {lead && <p id={leadId} className="sheet-lead">{lead}</p>}
@@ -103,10 +104,7 @@ export function TextSheet({ eyebrow, title, lead, className = "", status, action
       </div>
       <div className="dialog-actions sheet-actions text-sheet-actions">
         <span className="text-sheet-status" role="status" aria-live="polite">{status}</span>
-        <div className="sheet-buttons">
-          <button ref={close} type="button" className="button" onClick={onClose}>Close</button>
-          {actions}
-        </div>
+        {actions && <div className="sheet-buttons">{actions}</div>}
       </div>
     </dialog>,
     document.body,

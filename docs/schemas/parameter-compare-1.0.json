@@ -55,7 +55,13 @@
                 }
               ]
             },
-            "server_base": {"enum": ["mysql", "percona", null]},
+            "server_base": {
+              "enum": [
+                "mysql",
+                "percona",
+                null
+              ]
+            },
             "server_product": {
               "oneOf": [
                 {
@@ -170,7 +176,13 @@
                 }
               ]
             },
-            "server_base": {"enum": ["mysql", "percona", null]},
+            "server_base": {
+              "enum": [
+                "mysql",
+                "percona",
+                null
+              ]
+            },
             "server_product": {
               "oneOf": [
                 {
@@ -309,7 +321,9 @@
               "Only in source",
               "Only in target",
               "Identical",
-              "Not compared"
+              "Not compared",
+              "Hidden \u00b7 differs",
+              "Hidden \u00b7 same"
             ]
           },
           "identity": {
@@ -448,6 +462,9 @@
                   },
                   "redacted": {
                     "type": "boolean"
+                  },
+                  "sensitive": {
+                    "type": "boolean"
                   }
                 },
                 "required": [
@@ -585,6 +602,9 @@
                   },
                   "redacted": {
                     "type": "boolean"
+                  },
+                  "sensitive": {
+                    "type": "boolean"
                   }
                 },
                 "required": [
@@ -621,6 +641,15 @@
           },
           "reason": {
             "type": "string"
+          },
+          "hidden": {
+            "type": "boolean"
+          },
+          "hidden_equal": {
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         },
         "required": [
@@ -652,6 +681,9 @@
           }
         ]
       }
+    },
+    "secrets_shown": {
+      "type": "boolean"
     }
   },
   "required": [

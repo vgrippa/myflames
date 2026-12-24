@@ -21,13 +21,13 @@ if (process.argv.includes("--unit")) {
     plugins: [{ name: "config-unit", enforce: "pre", transform(code, id) {
       if (id.endsWith("/src/Config.tsx")) return code + "\nexport { parametersOf, allowedValues, unmodifiable, startValue, draftValue, sourceDetails, applyType, planParameterBatch, applyParameterBatch };";
     }, resolveId(id) { if (id === entry) return entry; }, load(id) {
-      if (id === entry) return `export { openSessionSql, documentationLink, oneLine, parametersOf, allowedValues, unmodifiable, startValue, draftValue, sourceDetails, applyType, planParameterBatch, applyParameterBatch } from ${JSON.stringify(path.join(workspace, "src/Config.tsx"))}; export { connectionKey } from ${JSON.stringify(path.join(workspace, "src/binding.ts"))};`;
+      if (id === entry) return `export { openSessionSql, documentationLink, oneLine, shortEngineLabel, relativeReadTime, shortPrivilegeText, sameVariableValue, isNoChangePlan, recommendationSummary, parametersOf, allowedValues, unmodifiable, startValue, draftValue, sourceDetails, applyType, planParameterBatch, applyParameterBatch } from ${JSON.stringify(path.join(workspace, "src/Config.tsx"))}; export { connectionKey } from ${JSON.stringify(path.join(workspace, "src/binding.ts"))};`;
     } }], build: { ssr: true, write: false, rollupOptions: { input: entry, output: { inlineDynamicImports: true } } } });
   const temporary = await fs.mkdtemp(path.join(workspace, ".config-unit-"));
   try {
     const module = path.join(temporary, "unit.mjs");
     await fs.writeFile(module, compiled.output.find(f => f.type === "chunk").code);
-    const { openSessionSql, documentationLink, oneLine, parametersOf, allowedValues, unmodifiable, startValue, draftValue, sourceDetails, applyType, planParameterBatch, applyParameterBatch, connectionKey } = await import(pathToFileURL(module));
+    const { openSessionSql, documentationLink, oneLine, shortEngineLabel, relativeReadTime, shortPrivilegeText, sameVariableValue, isNoChangePlan, recommendationSummary, parametersOf, allowedValues, unmodifiable, startValue, draftValue, sourceDetails, applyType, planParameterBatch, applyParameterBatch, connectionKey } = await import(pathToFileURL(module));
     globalThis.fetch = () => { throw new Error("A handoff must never call an API"); };
     const opened = [], callback = sql => opened.push(sql);
     for (const statement of ["SET SESSION character_set_results = NULL", "SET SESSION character_set_results = 'NULL'", "SET SESSION sql_mode = 'STRICT_TRANS_TABLES';"]) {
@@ -91,6 +91,38 @@ if (process.argv.includes("--unit")) {
     assert.equal(oneLine({ ...find("long_query_time"), description: null }, checksOf(find("long_query_time"))), "", "a check about another parameter first is not this parameter's description");
     assert.equal(oneLine({ ...find("max_connections"), description: "Uses 2.5 MiB per thread. Second sentence." }, []), "Uses 2.5 MiB per thread.");
     assert.ok(oneLine({ ...find("max_connections"), description: "x".repeat(600) }, []).length <= 240);
+    // Compact review sheet and recommendation helpers.
+    assert.equal(shortEngineLabel({ engine: "mysql", server_version: "8.4.11" }), "MySQL 8.4.11");
+    assert.equal(shortEngineLabel({ engine: "mariadb", server_version: "11.4.13-MariaDB-ubu2404" }), "MariaDB 11.4.13");
+    assert.equal(shortEngineLabel({ engine: "mysql", server_version: "8.4.11-log" }), "MySQL 8.4.11");
+    const now = Date.parse("2026-10-15T14:30:04Z");
+    assert.equal(relativeReadTime("2026-10-15T14:30:04Z", now), "read just now");
+    assert.equal(relativeReadTime("2026-10-15T14:30:00Z", now), "read 4 s ago");
+    assert.equal(relativeReadTime("2026-10-15T14:27:04Z", now), "read 3 min ago");
+    assert.equal(relativeReadTime("2026-10-15T12:30:04Z", now), "read 2 h ago");
+    assert.equal(relativeReadTime("2026-10-13T14:30:04Z", now), "read 2 d ago");
+    assert.equal(shortPrivilegeText({ need: "no privilege", note: "", checked: true, allowed: true, via: null }), "None needed");
+    assert.equal(shortPrivilegeText({ need: "SYSTEM_VARIABLES_ADMIN or SUPER", note: "", checked: true, allowed: true, via: "SUPER" }), "SUPER ✓");
+    assert.equal(shortPrivilegeText({ need: "SYSTEM_VARIABLES_ADMIN", note: "", checked: true, allowed: true, via: null }), "SYSTEM_VARIABLES_ADMIN ✓");
+    assert.equal(shortPrivilegeText({ need: "SYSTEM_VARIABLES_ADMIN", note: "", checked: true, allowed: false, via: null }), "Missing SYSTEM_VARIABLES_ADMIN");
+    assert.equal(shortPrivilegeText({ need: "SYSTEM_VARIABLES_ADMIN", note: "", checked: false, allowed: null, via: null }), "SYSTEM_VARIABLES_ADMIN (unverified)");
+    assert.equal(sameVariableValue("boolean", "ON", "1"), true);
+    assert.equal(sameVariableValue("double", "10", "10.000000"), true);
+    assert.equal(sameVariableValue("bytes", "50331648", "50331648"), true);
+    assert.equal(sameVariableValue("enum", "FILE", "file"), true);
+    assert.equal(isNoChangePlan({ status: "ready", mode: "global", requested: "151", value: "151", before: { global: "151", session: null, persisted: null }, variable: { type: "integer" } }), true);
+    assert.equal(isNoChangePlan({ status: "ready", mode: "global", requested: "300", value: "300", before: { global: "151", session: null, persisted: null }, variable: { type: "integer" } }), false);
+    assert.equal(isNoChangePlan({ status: "ready", mode: "global", requested: "DEFAULT", value: null, before: { global: "151", session: null, persisted: null }, variable: { type: "integer" } }), false);
+    assert.equal(isNoChangePlan({ status: "ready", mode: "persist", requested: "151", value: "151", before: { global: "151", session: null, persisted: null, persisted_state: { state: "absent", present: false, value: null } }, variable: { type: "integer" } }), false);
+    assert.equal(isNoChangePlan({ status: "ready", mode: "persist", requested: "151", value: "151", before: { global: "151", session: null, persisted: "151", persisted_state: { state: "present", present: true, value: "151" } }, variable: { type: "integer" } }), true);
+    assert.equal(isNoChangePlan({ status: "ready", mode: "session", requested: "151", value: "151", before: { global: "151", session: "151", persisted: null }, variable: { type: "integer" } }), false);
+    assert.equal(isNoChangePlan({ status: "ready", mode: "global", sensitive: true, requested: "x", value: "x", before: { global: "[redacted]", session: null, persisted: null }, variable: { type: "string", sensitive: true } }), false);
+    assert.equal(recommendationSummary({
+      key: "redo",
+      why: "Redo capacity 96.0 MiB; about 58.1 KiB/s of redo on average since startup, so it holds about 28 min at that rate; the checkpoint age is 4.0 MiB now. Rule of thumb: about 1 h.",
+      action: { text: "About an hour of redo at the average rate, rounded up to 256 MiB (256.0 MiB)." },
+    }), "Holds 28 min of redo; target 1 h → 256 MiB");
+    assert.equal(recommendationSummary(mysql.checks.find(c => c.key === "slow_log")), "slow_query_log=OFF: slow statements are not logged.");
     const fallback = parametersOf(old), unique = new Set(old.checks.flatMap(c => c.settings.map(s => s.name)));
     assert.equal(fallback.length, unique.size);
     const pool = fallback.find(p => p.name === "innodb_buffer_pool_size");
@@ -289,7 +321,7 @@ const h = await open("/api/live/config", "parameters", {
     return applyReply ? applyReply(body) : { status: 200, body: { ...variableFixture.change, name: body.name, mode: body.mode, status: "changed", message: "The new value was read back." } };
   },
   "/api/live/report": { status: 200, body: report },
-}, { list: "docked" });
+}, { list: "docked", useConnection: true });
 const { page, state, text, texts } = h;
 state.fallback = { status: 200, body: mysql };
 const view = '.server-view[data-view="config"]';
@@ -306,8 +338,14 @@ const waitFor = async (check, message) => {
   assert.fail(message);
 };
 async function back() {
-  const button = await page.$(`${view} .detail-back`);
-  if (button) { await button.click(); await page.waitForFunction(v => !document.querySelector(`${v} .view-inspector`), {}, view); }
+  const buttons = await page.$$(`${view} .detail-back`);
+  for (const button of buttons) {
+    if (await button.evaluate(e => e.getClientRects().length > 0)) {
+      await button.click();
+      await page.waitForFunction(v => ![...document.querySelectorAll(`${v} .view-inspector`)].some(e => e.getClientRects().length > 0), {}, view);
+      return;
+    }
+  }
 }
 async function search(value, expectedCount) {
   await page.$eval(`${view} input[aria-label="Filter parameters"]`, e => { e.focus(); e.select(); });
@@ -467,15 +505,22 @@ try {
   const inspected = await h.inspector();
   assert.deepEqual(await texts(".view-inspector .inspector-block h4"), ["Current value", "Recommendation", "Changed through myflames"]);
   assert.equal((inspected.match(/The slow query log records statements/g) || []).length, 1, "the description appears once");
-  assert.ok(inspected.includes(slow.why) && inspected.includes(slow.caveat), "the reason and the caveat are shown");
+  assert.match(await text(".view-inspector .parameter-finding-summary"), /slow_query_log=OFF: slow statements are not logged\./);
+  assert.equal(await page.$eval(".view-inspector .parameter-finding-why", d => d.open), false, "Why disclosure starts closed");
   assert.doesNotMatch(inspected, /Explanation and recommendations|What it is|Why it is flagged|Apply type|Scope/);
   assert.equal(await page.$$eval(".view-inspector .parameter-finding", es => es.length), 1);
   assert.ok(await page.$(".view-inspector .parameter-finding .perf-sql pre"), "the suggested change is copyable");
+  await page.click(".view-inspector .parameter-finding-why summary");
+  assert.equal(await page.$eval(".view-inspector .parameter-finding-why", d => d.open), true, "Why disclosure opens on click");
+  const whyBody = await text(".view-inspector .parameter-finding-why .disclosure-body");
+  assert.ok(whyBody.includes(slow.why) && whyBody.includes(slow.caveat), "the full evidence and caveat live inside Why");
+  await page.click(".view-inspector .parameter-finding-why summary");
+  assert.equal(await page.$eval(".view-inspector .parameter-finding-why", d => d.open), false);
   const docLink = await page.$eval('.view-inspector a[data-doc-link="slow_query_log"]', a => ({ href: a.href, target: a.target, rel: a.rel, text: a.textContent }));
   assert.equal(docLink.href, mysql.parameters.items.find(p => p.name === "slow_query_log").documentation.url);
   assert.equal(docLink.target, "_blank"); assert.match(docLink.rel, /noreferrer/);
-  assert.match(docLink.text, /^Documentation for slow_query_log, opens in your browser$/);
-  assert.match(inspected, /MySQL 8\.4 Reference Manual/);
+  assert.match(docLink.text, /^MySQL 8\.4 Reference Manual for slow_query_log, opens in your browser$/);
+  assert.equal(await page.$(".view-inspector .parameter-docs .hint"), null, "one documentation link with no duplicate source label");
   assert.match(inspected, /Changes\s*Now/);
   // Current value and Recommendation sit side by side only when both have room:
   // in the 720 px window the recommendation follows the facts, full width.
@@ -490,8 +535,13 @@ try {
   await page.setViewport({ width: 1440, height: 1000 });
   await back();
   // Two checks that do not flag it: one Checked row, no recommendation.
+  // When no local changes exist, Changed through myflames is hidden.
+  objectAuditReply = () => ({ status: 200, body: { schema_version: "audit-1.0", records: [] } });
   await h.select(row("innodb_dedicated_server"));
-  assert.deepEqual(await texts(".view-inspector .inspector-block h4"), ["Current value", "Changed through myflames"]);
+  await assertObjectHistory(page, "parameter", { empty: true });
+  assert.deepEqual(await texts(".view-inspector .inspector-block h4"), ["Current value"]);
+  assert.doesNotMatch(await h.inspector(), /Changed through myflames|No matching changes kept/);
+  objectAuditReply = objectAuditFixture;
   assert.match(await h.inspector(), /Checked.*Buffer pool size.*Dedicated server/s);
   assert.match(await h.inspector(), /Changes\s*After a restart/);
   await back();
@@ -811,16 +861,34 @@ try {
     assert.deepEqual(await texts(`${single} .variable-modes label strong`), ["Now only", "Now and after restart", "After restart only"]);
     assert.equal(await page.$eval(`${single} #variable-value-max_connections`, (e) => e.value), "151");
     await page.waitForFunction(() => /SET GLOBAL max_connections = 151;/.test(document.querySelector("dialog.variable-sheet .variable-statement")?.textContent || ""));
-    assert.match(await text(`${single} .variable-facts`), /Server.*MySQL 8\.4\.11.*Global before151.*Global sourcedefault.*mysqld-auto\.cnfno value.*Read at2026-10-15T14:30:00/s);
+    const initialFacts = await text(`${single} .variable-facts`);
+    assert.match(initialFacts, /ServerMySQL 8\.4\.11Global before151Global sourcedefault.*mysqld-auto\.cnfno valueRead atread /);
+    assert.doesNotMatch(initialFacts, /127\.0\.0\.1:3306/, "address appears once in the banner");
+    assert.equal(await page.$eval(`${single} .variable-facts time`, e => e.title), "2026-10-15T14:30:00+00:00");
+    // When the new value equals the current value: disabled with "No change" and no Undo.
+    assert.equal(await page.$eval(singleConfirm, e => e.disabled), true, "no-change disables Set globally");
+    assert.equal(await h.label(singleConfirm), "No change");
+    assert.doesNotMatch(await text(`${single} .variable-plan`), /Undo/, "no-change omits Undo");
     await setValue("max_connections", "300");
     assert.equal(await page.$eval(singleConfirm, (e) => e.disabled), true, "off until the server checked the new value");
     await page.waitForFunction(() => document.querySelector("dialog.variable-sheet .variable-statement")?.textContent === "SET GLOBAL max_connections = 300;");
     const facts = await text(`${single} .variable-plan`);
     assert.match(facts, /EffectChanges the running value now, until the server restarts\./);
-    assert.match(facts, /PermissionsSYSTEM_VARIABLES_ADMIN or SUPER \(your grants include SYSTEM_VARIABLES_ADMIN\)/);
+    assert.match(facts, /PermissionsSYSTEM_VARIABLES_ADMIN ✓/);
+    assert.match(await page.$eval(`${single} .variable-permissions dd`, e => e.title), /SYSTEM_VARIABLES_ADMIN or SUPER \(your grants include SYSTEM_VARIABLES_ADMIN\)/);
     assert.match(facts, /UndoSET GLOBAL max_connections = 151;/);
     assert.match(facts, /raises the worst-case memory/);
-    assert.match(await text(`${single} .variable-policy`), /Production connection, so myflames asks before every write/);
+    assert.equal(await page.$(`${single} .variable-policy`), null, "Production note lives in (i) info, not the sheet body");
+    assert.equal(await page.$(`${single} .sheet-lead`), null, "re-read sentence lives in (i) info");
+    await page.click(`${single} button[aria-label="About this change"]`);
+    await page.waitForSelector(`${single} .popover[aria-label="About this change"]`);
+    const sheetInfo = await text(`${single} .popover[aria-label="About this change"]`);
+    assert.match(sheetInfo, /reads the variable again and stops if it changed/);
+    assert.match(sheetInfo, /Production connection, so myflames asks before every write/);
+    assert.match(sheetInfo, /SYSTEM_VARIABLES_ADMIN or SUPER \(your grants include SYSTEM_VARIABLES_ADMIN\)/);
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => !document.querySelector('dialog.variable-sheet .popover[aria-label="About this change"]'));
+    assert.ok(await page.$(single), "Escape closes only the (i) info popover");
     assert.equal(await h.label(singleConfirm), "Set globally");
     assert.equal(await page.$eval(singleConfirm, (e) => e.disabled), false);
     assert.match(await page.$eval(singleConfirm, (e) => e.className), /danger-solid/, "SET GLOBAL is confirmed in the danger tone");
@@ -874,7 +942,7 @@ try {
     planReply = null;
 
     await openChange("max_connections");
-    await page.waitForFunction((b) => !document.querySelector(b)?.disabled, {}, singleConfirm);
+    await page.waitForSelector(`${single} .variable-statement`);
     planReply = (body) => ({ status: 200, body: planFor(body), delay: 600 });
     await page.click(`${single} input[value=persist]`);
     await setValue("max_connections", "401");
@@ -884,7 +952,7 @@ try {
       ? { status: 400, body: { error: "Plan read failed" } }
       : { status: 200, body: planFor(body) };
     await openChange("max_connections");
-    await page.waitForFunction((b) => !document.querySelector(b)?.disabled, {}, singleConfirm);
+    await page.waitForSelector(`${single} .variable-statement`);
     await setValue("max_connections", "451");
     await page.waitForFunction(() => /Plan read failed/.test(document.querySelector("dialog.variable-sheet")?.textContent || ""));
     await cancelAndAudit({ requested: "451" });
@@ -911,7 +979,8 @@ try {
     await openChange("max_connections");
     await page.waitForFunction((b) => !document.querySelector(b)?.disabled, {}, singleConfirm);
     const reviewedFacts = await text(`${single} .variable-facts`);
-    assert.match(reviewedFacts, /Global before205.*Global sourceSET GLOBAL \(DYNAMIC\).*Read at2026-10-15T14:31:00/s);
+    assert.match(reviewedFacts, /Global before205.*Global sourceSET GLOBAL \(DYNAMIC\).*Read atread /s);
+    assert.equal(await page.$eval(`${single} .variable-facts time`, e => e.title), "2026-10-15T14:31:00+00:00");
     assert.doesNotMatch(reviewedFacts, /151|default|COMPILED/);
     await page.screenshot({ path: path.join(h.shots, "config-change-reviewed.png") });
     // A fresh plan may report a present SQL NULL. That is different from an
@@ -925,7 +994,8 @@ try {
     };
     await setValue("max_connections", "152");
     await page.waitForFunction((b) => !document.querySelector(b)?.disabled, {}, singleConfirm);
-    assert.match(await text(`${single} .variable-facts`), /mysqld-auto\.cnfSQL NULL.*Read at2026-10-15T14:32:00/s);
+    assert.match(await text(`${single} .variable-facts`), /mysqld-auto\.cnfSQL NULL.*Read atread /s);
+    assert.equal(await page.$eval(`${single} .variable-facts time`, e => e.title), "2026-10-15T14:32:00+00:00");
     planReply = (body) => {
       const p = planFor(body);
       p.before.global = "205";
@@ -968,14 +1038,16 @@ try {
     await h.select(row("innodb_log_file_size"));
     assert.equal(await text('.view-inspector button[data-change="innodb_log_file_size"]'), "Change this parameter…");
     await openChange("innodb_log_file_size");
-    assert.deepEqual(await texts(`${single} .variable-modes label strong`), ["After restart only"]);
+    assert.equal(await page.$(`${single} .variable-modes`), null, "single option is a fact, not a radio group");
+    assert.equal(await text(`${single} .variable-mode-fact`), "Applies at the next restart; the running value stays");
     assert.equal(await text(`${single} .eyebrow`), "SET PERSIST_ONLY");
+    await page.waitForSelector(`${single} .variable-statement`);
+    assert.doesNotMatch(await text(`${single} .variable-field .hint`), /Sends /, "Sends appears only when typed text differs");
     await setValue("innodb_log_file_size", "64M");
     await page.waitForFunction(() => document.querySelector("dialog.variable-sheet .variable-statement")?.textContent === "SET PERSIST_ONLY innodb_log_file_size = 67108864;");
     assert.match(await text(`${single} .variable-field .hint`), /Sends 67,108,864 \(64\.0 MiB\)\./);
     const restart = await text(`${single} .variable-plan`);
-    assert.match(restart, /The running value does not change; the new value applies at the next restart\./);
-    assert.match(restart, /SYSTEM_VARIABLES_ADMIN and PERSIST_RO_VARIABLES_ADMIN/);
+    assert.match(restart, /SYSTEM_VARIABLES_ADMIN and PERSIST_RO_VARIABLES_ADMIN ✓/);
     assert.match(restart, /does not check the value of SET PERSIST_ONLY/);
     assert.equal(await h.label(singleConfirm), "Persist for next restart");
     await cancelAndAudit({ name: "innodb_log_file_size", operation: "set_persist_only", requested: "64M", statements: ["/*myflames:variable*/ SET PERSIST_ONLY innodb_log_file_size = 67108864"], key: "Cancel" });
@@ -985,12 +1057,21 @@ try {
     await refresh(mariadb);
     await h.select(row("max_connections"));
     await openChange("max_connections");
-    assert.deepEqual(await texts(`${single} .variable-modes label strong`), ["Now only"], "no PERSIST modes on MariaDB");
-    assert.match(await text(single), /MariaDB has no SET PERSIST/);
+    assert.equal(await page.$(`${single} .variable-modes`), null, "single MariaDB option is a fact, not a radio group");
+    assert.equal(await text(`${single} .variable-mode-fact`), "Applies now, until the server restarts");
+    assert.equal(await text(`${single} .variable-facts dd`), "MariaDB 11.4.13");
+    assert.equal(await page.$eval(`${single} .variable-facts dd`, e => e.title), "MariaDB 11.4.13-MariaDB-ubu2404");
+    assert.doesNotMatch(await text(single), /has no SET PERSIST/);
+    await page.waitForSelector(`${single} .variable-statement`);
+    assert.equal(await page.$eval(singleConfirm, e => e.disabled), true);
+    assert.equal(await h.label(singleConfirm), "No change");
+    assert.doesNotMatch(await text(`${single} .variable-plan`), /Undo/);
     await setValue("max_connections", "300");
     await page.waitForFunction(() => document.querySelector("dialog.variable-sheet .variable-statement")?.textContent === "SET GLOBAL max_connections = 300;");
+    assert.equal(await text(`${single} .variable-option-file .variable-label`), "Keep after restart: add to the option file");
     assert.equal(await text(`${single} .variable-plan .perf-sql pre`), "max_connections = 300", "the option file line to copy");
-    assert.match(await text(`${single} .variable-plan`), /CONNECTION ADMIN/);
+    assert.match(await text(`${single} .variable-permissions`), /ALL PRIVILEGES ✓/);
+    assert.match(await page.$eval(`${single} .variable-permissions dd`, e => e.title), /CONNECTION ADMIN/);
     await page.screenshot({ path: path.join(h.shots, "config-change-mariadb.png") });
     await page.keyboard.press("Escape");
     await page.waitForFunction(() => !document.querySelector("dialog.variable-sheet"));
@@ -1026,8 +1107,10 @@ try {
     await h.select(row("character_set_results"));
     await openChange("character_set_results");
     await page.waitForFunction(() => document.querySelector("dialog.variable-sheet .variable-statement"));
-    assert.deepEqual(await texts(`${single} .variable-modes label strong`), ["Session"], "a session-only change offers no server-wide modes");
-    assert.match(await text(`${single} .variable-facts`), /Planning session valuelatin1.*Read at2026-10-15T14:30:00/s);
+    assert.equal(await page.$(`${single} .variable-modes`), null, "a session-only change shows a fact, not a radio group");
+    assert.equal(await text(`${single} .variable-mode-fact`), "Applies to the Query editor tab’s session");
+    assert.match(await text(`${single} .variable-facts`), /Planning session valuelatin1.*Read atread /s);
+    assert.equal(await page.$eval(`${single} .variable-facts time`, e => e.title), "2026-10-15T14:30:00+00:00");
     assert.doesNotMatch(await text(`${single} .variable-facts`), /Global before|Global source|utf8mb4/);
     const nullChoice = `${single} .variable-field input[type=checkbox]`;
     assert.equal(await page.$eval(nullChoice, (e) => e.checked), false);
@@ -1166,7 +1249,10 @@ try {
       };
       await openChange("max_connections");
       await page.waitForSelector(`${single} .variable-permissions`);
-      if (mode !== "global") {
+      if (mode === "global") {
+        await setValue("max_connections", "300");
+        await page.waitForFunction((s) => document.querySelector(`${s} .variable-statement`)?.textContent === "SET GLOBAL max_connections = 300;", {}, single);
+      } else {
         await page.click(`${single} input[value=${mode}]`);
         await page.waitForFunction((s, m) => document.querySelector(`${s} .variable-modes input:checked`)?.value === m, {}, single, mode);
         await page.waitForFunction((s, prefix) => document.querySelector(`${s} .variable-statement`)?.textContent.startsWith(prefix), {}, single, mode === "reset_persist" ? "RESET PERSIST" : VERB[mode]);
@@ -1174,7 +1260,7 @@ try {
       await assertPrivilege(page, singleConfirm, wanted, wanted === "denied" ? "SYSTEM_VARIABLES_ADMIN" : undefined, { unverifiedBadge: false });
       assert.equal(await page.$(`${single} button .privilege-unverified`), null, "permission status stays in the dialog body");
       assert.match(await text(`${single} .variable-permissions`), /SYSTEM_VARIABLES_ADMIN/);
-      if (wanted === "unknown") assert.match(await text(`${single} .variable-permissions`), /permission could not be verified/);
+      if (wanted === "unknown") assert.match(await text(`${single} .variable-permissions`), /SYSTEM_VARIABLES_ADMIN \(unverified\)/);
       if (wanted === "unknown") {
         for (const appearance of ["light", "dark"]) for (const width of [1440, 390]) {
           await page.emulateMediaFeatures([{ name: "prefers-color-scheme", value: appearance }]);
@@ -1255,6 +1341,8 @@ try {
           await page.keyboard.press("Escape");
           await page.waitForFunction(() => !document.querySelector("dialog.variable-sheet"));
           await openChange("max_connections");
+          await page.waitForSelector(`${single} .variable-statement`);
+          await setValue("max_connections", "300");
           await page.waitForFunction((s) => document.querySelector(s)?.getAttribute("aria-disabled") === "true", {}, singleConfirm);
           await page.click(`${single} input[value=session]`);
           await page.waitForFunction((s) => document.querySelector(`${s} .variable-modes input:checked`)?.value === "session", {}, single);
@@ -1304,6 +1392,8 @@ try {
         return { status: 200, delay: allow ? 250 : 40, body: p };
       };
       await openChange("max_connections");
+      await page.waitForSelector(`${single} .variable-statement`);
+      await setValue("max_connections", "300");
       await page.waitForFunction((s) => {
         const b = document.querySelector(s);
         return !!b && !b.disabled && b.getAttribute("aria-disabled") === "true";
@@ -1359,7 +1449,7 @@ try {
     };
     await openChange("max_connections");
     await page.waitForSelector(`${single} .variable-permissions`);
-    assert.match(await text(`${single} .variable-permissions`), /SYSTEM_VARIABLES_ADMIN.*your grants do not seem to include it/);
+    assert.match(await text(`${single} .variable-permissions`), /Missing SYSTEM_VARIABLES_ADMIN/);
     assert.equal(await page.$eval(singleConfirm, e => e.disabled), true);
     assert.equal(await page.$(`${single} button .privilege-unverified`), null);
     const writesBeforeRefused = applied.length;
@@ -1441,8 +1531,8 @@ try {
   await page.waitForSelector(`${single} .variable-statement`);
   const originalConnection = structuredClone(planned.at(-1).connection), writesBeforeSwitch = applied.length;
   await page.$eval('.window-toolbar .connection-pill', e => e.click());
-  await page.waitForSelector('.window-toolbar select[aria-label="Connection"]');
-  await page.select('.window-toolbar select[aria-label="Connection"]', readonly);
+  await page.waitForSelector('.window-toolbar .picker-choice[data-profile-id]');
+  await page.$eval(`.window-toolbar .picker-choice[data-profile-id="${readonly}"]`, e => e.click());
   await page.waitForFunction(s => /connection in use changed after this sheet opened/.test(document.querySelector(s)?.textContent || ""), {}, single);
   assert.equal(await page.$eval(singleConfirm, e => e.disabled), true);
   await page.click(singleConfirm);

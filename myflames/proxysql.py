@@ -137,7 +137,7 @@ ROLE_WORD = {"writer_hostgroup": "writer", "backup_writer_hostgroup": "backup wr
 SERVER_SETTINGS = ("gtid_port", "weight", "compression", "max_connections", "max_replication_lag", "use_ssl",
                    "max_latency_ms", "comment")
 #: A host, IPv4 or IPv6 address, or socket path: never a quote or backslash.
-_HOST = re.compile(r"^[A-Za-z0-9._:%/\[\]-]{1,255}$")
+_HOST = re.compile(r"\A[A-Za-z0-9._:%/\[\]-]{1,255}\Z")
 _GLOBAL_METRICS = ("ProxySQL_Uptime", "Active_Transactions", "Client_Connections_aborted",
                    "Client_Connections_connected", "Client_Connections_created", "Server_Connections_aborted",
                    "Server_Connections_connected", "Server_Connections_created", "Questions", "Slow_queries",
@@ -1204,6 +1204,10 @@ def _session_guard(expect):
     NOT NULL constraint. Admin reports this DML error, stopping the batch;
     SELECT runtime errors can be swallowed. Neither outcome changes a row.
     Admin commands cannot use the MySQL server-variable packet guard.
+    K16: no single guarded statement exists. Admin matches LOAD and SAVE as
+    fixed commands (Admin_Handler.cpp is_admin_command_or_alias) and runs one
+    statement per request (SQLite3DB::execute_statement prepares without a
+    tail), so this statement stays right before the reviewed ones in one login.
     """
     identity = (expect or {}).get("server_identity") or {}
     uuid = identity.get("uuid") if isinstance(identity, dict) else None

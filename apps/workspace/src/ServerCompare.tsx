@@ -10,7 +10,7 @@ import { connectionKey, connectionLabel, type Bound } from "./binding";
 import { Icon } from "./components";
 import { ComparisonBadge, ComparisonSetup } from "./compareShared";
 import { ViewOnScreenContext, useOpenRead, useViewOnScreen } from "./viewOnScreen";
-import { copyFeedback, copyToClipboardResult } from "./clipboard";
+import { copyFeedback, copyToClipboardResult, installCopySanitizer } from "./clipboard";
 import { copyNote } from "./sqlPasteSafety";
 import { ActionButton, ActionStatus, Checkbox, ConfirmSheet, DataTable, Disclosure, EmptyState, FormGrid, FormRow,
   Pill, SearchField, Segmented, Select, SummaryLine, ToolbarSelect, ViewLayout, ViewSwitcherContext, useAction, useInspector,
@@ -19,6 +19,7 @@ import { localTime } from "./schemaVersionsApi";
 import { deletedConnectionLabel, refreshSavedConnections, savedConnectionDeleted, seenConnectionName, useSavedConnections } from "./savedConnections";
 import { ParameterVersions, type HistoryRequest } from "./ParameterVersions";
 import type { VersionEngine } from "./paramVersionsApi";
+import { currentUiPreferences, openParameterPrivacySettings, subscribeUiPreferences, useUiPreferences } from "./uiPreferences";
 import { COMPARE_ORDER, accountDifferenceText, address, compareAccounts, compareParameters, comparisonSummary, deleteSnapshot,
   displayValue, exportAccountName, exportGrants, listSnapshots, onlyInSourceForExport, recordText, saveSnapshot, tlsText,
   type AccountDifference, type AccountValue, type CompareRole, type CompareSide, type CompareStatus, type Comparison,
@@ -198,10 +199,33 @@ function ServerCompare({ kind, connection, disabled, controls, onBack, snapshots
   const choiceKey = JSON.stringify([source, target]);
   // A switch of the connection in use drops a comparison on its way; a change
   // of the chosen sides does not (the result then says the sides changed).
-  const comparing = useAction(key);
+  const hideSecrets = useUiPreferences().hide_secret_parameter_values;
+  const comparing = useAction(`${key}:${kind === "parameters" ? hideSecrets : "accounts"}`);
   const exporting = useAction(key);
   const copying = useAction();
   const [result, setResult] = useState<Result | null>(null);
+  const lastPrivacy = useRef(hideSecrets);
+  const inspectorRef = useRef(inspector);
+  inspectorRef.current = inspector;
+  useEffect(() => {
+    if (kind !== "parameters") return;
+    const onPrivacy = (hide: boolean) => {
+      if (lastPrivacy.current !== hide) {
+        lastPrivacy.current = hide;
+        comparing.cancel();
+        setResult(null);
+        setSelected("");
+        inspectorRef.current?.setOpen(false);
+      } else if (hide) {
+        setResult(old => old?.report.secrets_shown ? null : old);
+      }
+    };
+    onPrivacy(currentUiPreferences().hide_secret_parameter_values);
+    return subscribeUiPreferences(next => onPrivacy(next.hide_secret_parameter_values));
+  }, [kind, comparing.cancel]);
+  useEffect(() => {
+    if (kind === "parameters" && !hideSecrets) installCopySanitizer();
+  }, [kind, hideSecrets]);
   const [setupOpen, setSetupOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [showIdentical, setShowIdentical] = useState(false), [showIdentity, setShowIdentity] = useState(false);
@@ -282,6 +306,7 @@ function ServerCompare({ kind, connection, disabled, controls, onBack, snapshots
   async function runCompare() {
     if (!onScreen || disabled || problem || comparing.pending) return;
     const startedKey = key, choices = choiceKey, label = connectionLabel(connection), from = source, to = target;
+    const startedHide = currentUiPreferences().hide_secret_parameter_values;
     const sides: [string, string] = [optionLabel(from), optionLabel(to)];
     const read = await comparing.run(async signal => {
       const pair = { source: await side(from, signal), target: await side(to, signal) };
@@ -289,6 +314,8 @@ function ServerCompare({ kind, connection, disabled, controls, onBack, snapshots
       return { report, pair };
     }, { pending: "Reading and comparing…", done: r => r.report.identical ? "No differences." : "" });
     if (read.ok && current.current === startedKey) {
+      const hideNow = currentUiPreferences().hide_secret_parameter_values;
+      if (kind === "parameters" && (hideNow !== startedHide || (hideNow && read.value.report.secrets_shown))) return;
       setResult({ ...read.value, key: startedKey, label, choices, sides });
       setSetupOpen(false);
       setChosen(new Set()); setChoiceNote(""); setSelected(""); setSql(null); exporting.cancel(); copying.reset(); inspector?.setOpen(false);
@@ -296,7 +323,20 @@ function ServerCompare({ kind, connection, disabled, controls, onBack, snapshots
   }
   const other = result && result.key !== key ? result.label : null;
   const sidesChanged = !!result && result.choices !== choiceKey;
-  const report = result?.report;
+  const cachedReport = result?.report;
+  const needsMask = hideSecrets && kind === "parameters" && !!cachedReport && (
+    !!cachedReport.secrets_shown || cachedReport.items.some(row => {
+      const p = row as ParameterDifference;
+      return (p.source?.sensitive && !p.source.redacted) || (p.target?.sensitive && !p.target.redacted);
+    })
+  );
+  const report = needsMask && cachedReport
+    ? { ...cachedReport, secrets_shown: false, items: cachedReport.items.map(row => {
+      const p = row as ParameterDifference;
+      const mask = (v: ParameterDifference["source"]) => v?.sensitive
+        ? { ...v, value: v.value === null ? null : "[redacted]", default: v.default === null ? null : "[redacted]", redacted: true } : v;
+      return { ...p, source: mask(p.source), target: mask(p.target) };
+    }) } : cachedReport;
   const stale = !!other || sidesChanged;
   const items = report?.items || [];
   const filtered = items.filter(row => (showIdentical || row.status !== "identical") &&
@@ -318,7 +358,12 @@ function ServerCompare({ kind, connection, disabled, controls, onBack, snapshots
   }
   const valueCell = (r: Difference, which: "source" | "target") => {
     const v = (r as ParameterDifference)[which];
-    return v ? rawValue(v.value) : <span className="muted">{r.status === "not_compared" ? "Not read" : "Not present"}</span>;
+    if (!v) return <span className="muted">{r.status === "not_compared" ? "Not read" : "Not present"}</span>;
+    if (v.redacted) return <span className="muted">Hidden</span>;
+    const shown = rawValue(v.value);
+    return v.sensitive && v.value !== null && v.value !== "[redacted]"
+      ? <span data-secret-copy="[redacted]">{shown}</span>
+      : shown;
   };
   const columns: Column<Difference>[] = kind === "parameters" ? [
     { key: "name", label: "Name", primary: true, sort: r => r.name, render: r => <span className="server-compare-name"><code>{r.name}</code>
@@ -360,13 +405,17 @@ function ServerCompare({ kind, connection, disabled, controls, onBack, snapshots
   }
   const sideNotes = report ? report.notes.filter(note => ![report.source.error, report.target.error].some(error => error && note.endsWith(error))) : [];
   const hidden = [hiddenIdentical && `${hiddenIdentical.toLocaleString()} identical`, hiddenIdentity && `${hiddenIdentity.toLocaleString()} server-specific`].filter(Boolean).join(", ");
-  return <ViewLayout id={`${kind}-compare`} title={LABELS[kind]} className="server-compare-view" controls={controls} onBack={onBack}
+  return <ViewLayout id={`${kind}-compare`} title={LABELS[kind]} className="server-compare-view" controls={<>{controls}{kind === "parameters" && !hideSecrets &&
+      <button type="button" className="button small" onClick={openParameterPrivacySettings}>Secrets shown</button>}</>} onBack={onBack}
+    loading={comparing.pending}
+    status={<ActionStatus className="server-compare-status" state={comparing} onStop={() => { comparing.cancel(); comparing.show("done", result ? "Comparison stopped. The differences below are from the last comparison." : "Comparison stopped. Nothing was compared."); }} slowAfter={0}
+      onRetry={() => void runCompare()} onDismiss={comparing.reset} />}
     inspector={detail} inspectorEmpty={<p>Select a difference to see both sides.</p>} detailBackLabel="Back to differences" otherConnection={other}
     otherAction={{ label: "Compare", onClick: () => void runCompare(), disabled: disabled || !!problem || comparing.pending }}
     info={<p>{kind === "parameters"
       ? "Compare the global parameters of two servers, or of a server and a parameter snapshot saved on this computer. The source is the side to match; the target is the other side."
       : "Compare the users and roles of two servers: their grants, roles, default roles and account settings. Passwords are never read or shown."} Compare only reads; nothing is sent to a server to change it.</p>}>
-    <div className="server-compare-content">
+    <div className="server-compare-content" data-current-connection>
       <ComparisonSetup className="server-compare-bar" runClassName="server-compare-run" hasResult={!!report}
         expanded={setupOpen} onExpanded={setSetupOpen}
         source={result && report ? result.sides[0] : optionLabel(source)}
@@ -383,8 +432,6 @@ function ServerCompare({ kind, connection, disabled, controls, onBack, snapshots
       </ComparisonSetup>
       {report && !setupOpen && !stale && [report.source.error, report.target.error].filter(Boolean).map((error, i) =>
         <p className="server-compare-error" key={i} role="alert">{i === 0 && report.source.error ? "Source" : "Target"}: {error}</p>)}
-      <ActionStatus state={comparing} onStop={() => { comparing.cancel(); comparing.show("done", result ? "Comparison stopped. The differences below are from the last comparison." : "Comparison stopped. Nothing was compared."); }} slowAfter={0}
-        onRetry={() => void runCompare()} onDismiss={comparing.reset} />
       <div className="server-compare-tools" hidden={!!report && !setupOpen}>
         {kind === "parameters" && <button type="button" className="text-button" aria-expanded={manage} aria-controls={`${kind}-manage-snapshots`}
           onClick={() => setManage(v => !v)}>Manage snapshots ({snapshots.length.toLocaleString()})</button>}
@@ -415,6 +462,14 @@ function ServerCompare({ kind, connection, disabled, controls, onBack, snapshots
         {hidden && <span className="server-compare-hidden">Hidden: {hidden}</span>}
       </div>
       <DataTable label="Differences" columns={columns} rows={rows} rowKey={rowKey} defaultSort={{ key: "status", dir: "asc" }} selection={{ key: selected, select: (v, open) => { setSelected(v); if (open !== false) inspector?.setOpen(true); } }}
+        copyCellText={kind === "parameters" ? (r, col, text) => {
+          const p = r as ParameterDifference;
+          const side = col?.key === "source" ? p.source : col?.key === "target" ? p.target : null;
+          if (side?.sensitive && (currentUiPreferences().hide_secret_parameter_values || !report?.secrets_shown || side.redacted)) {
+            return "Hidden";
+          }
+          return text;
+        } : undefined}
         empty={<p className="server-compare-empty">{report.identical ? "The source and the target are the same." : items.length ? "No differences match these filters." : "Nothing to compare."}</p>} />
       {kind === "accounts" && <section className="server-compare-export" aria-labelledby={`${kind}-export-title`}>
         <h3 id={`${kind}-export-title`}>Export grants as SQL</h3>
@@ -480,7 +535,10 @@ function ParameterCompareDetail({ row }: { row: ParameterDifference }) {
     <p className="server-compare-lead">{PARAMETER_LEAD[row.status]}{row.identity ? " This setting usually differs from server to server." : ""}</p>
     {row.reason && <p className="server-compare-reason">{row.reason}</p>}
     <SideTable heading="Setting" label={`${row.name} in the source and the target`} rows={[
-      { label: "Raw value", source: cell("source", v => <code>{rawValue(v.value)}</code>), target: cell("target", v => <code>{rawValue(v.value)}</code>), differs: row.status === "different" },
+      { label: "Raw value",
+        source: cell("source", v => <code data-secret-copy={v.sensitive && !v.redacted && v.value !== null && v.value !== "[redacted]" ? "[redacted]" : undefined}>{rawValue(v.value)}</code>),
+        target: cell("target", v => <code data-secret-copy={v.sensitive && !v.redacted && v.value !== null && v.value !== "[redacted]" ? "[redacted]" : undefined}>{rawValue(v.value)}</code>),
+        differs: row.status === "different" },
       { label: "Default", source: cell("source", v => <code>{rawValue(v.default)}</code>), target: cell("target", v => <code>{rawValue(v.default)}</code>) },
       { label: "At default", source: at("source"), target: at("target") },
       { label: "Value source", source: cell("source", v => v.source_label || v.source || "Unknown"), target: cell("target", v => v.source_label || v.source || "Unknown") },

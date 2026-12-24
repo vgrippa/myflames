@@ -4,26 +4,38 @@ Thank you for your interest in contributing to myflames! This guide will help yo
 
 New here? Skim [ROADMAP.md](ROADMAP.md) first for the project's direction, what's already shipped, and the non-goals — it'll tell you whether an idea fits before you build it.
 
+## Working with a coding agent
+
+If you work with a coding agent (Codex, Claude Code, Gemini, or similar), have it read [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md) and [AGENTS.md](AGENTS.md) first. The guide maps each workspace place to its source files, API endpoints, Python modules, and browser suites, explains how to inspect only the relevant section of [docs/DEVELOPER_REFERENCE.md](docs/DEVELOPER_REFERENCE.md), and lists the fast checks and PR checklist (including [.github/pull_request_template.md](.github/pull_request_template.md)).
+
 ## Development setup
 
 ```bash
 git clone https://github.com/vgrippa/myflames.git
 cd myflames
-python3 -m pip install -e .   # editable install
 ```
 
-The Python package itself has zero external dependencies — Python 3.7+ stdlib only. Two **build-time / dev-time** toolchains live in `assets/`:
+There is no install step: the backend runs from the source tree (`python3 -m myflames ui --port 0 --no-browser`, the entry the desktop app starts).
+
+The Python package itself has zero external dependencies: Python 3.14 (the version the desktop app bundles) and the standard library only. Two **build-time / dev-time** toolchains live in `assets/`:
 
 - **The Tier-1 lesson runtime bundle** ([assets/src/runtime.ts](assets/src/runtime.ts) → committed bundle at [myflames/assets/anim-runtime.js](myflames/assets/anim-runtime.js)). Only needed if you edit the TypeScript source — see [Rebuilding the Tier-1 animation bundle](#rebuilding-the-tier-1-animation-bundle).
 - **The headless animation harness** (Puppeteer). Only needed if you edit a `<lesson>.js` file — see [Validating lesson animations](#validating-lesson-animations).
 
-End users (anyone who only runs `pip install myflames`) never touch these.
+End users (the packaged desktop app) never touch these.
 
 ## Running tests
 
 ```bash
 # Full Python suite (1423 tests as of 1.5.0)
 ./run-tests.sh
+
+# Selected tests for local changes
+scripts/check_fast.sh
+
+# Or compute and run affected Python tests directly
+python3 scripts/affected.py --python-out local/selected-tests.txt
+./run-tests.sh --only-from local/selected-tests.txt
 
 # Specific modules
 python3 -m unittest discover -s test -p "test_advisor.py" -v
@@ -34,11 +46,15 @@ python3 -m unittest discover -s test -p "test_teach.py" -v
 
 Every new feature or logic change **must** include tests. The Python suite is the primary correctness gate. **For lesson `.js` changes**, also run the headless animation harness — Python tests cannot catch runtime bugs in the embedded JavaScript.
 
+Every new source file (`myflames/` or `apps/workspace/src/`), `test/test_*.py` module and `scripts/workspace-suites.json` suite must also be assigned to a module in `scripts/modules.json` (checked by `python3 scripts/module_graph.py check`).
+
 ## Project structure
+
+Source files, scripts and tests are grouped in `scripts/modules.json` across five dependency layers (`core`, `platform`, `feature`, `shell` and `tooling`); see [Module map and test selection](docs/DEVELOPER_REFERENCE.md#module-map-and-test-selection).
 
 ```
 myflames/
-  cli.py              # CLI entry point, argument parsing, live-connection
+  backend.py          # Backend entry: ui mode, --version, internal workers
   parser.py           # Single parser for MySQL + MariaDB EXPLAIN JSON
   flamegraph.py       # Flame graph SVG renderer
   output_bargraph.py  # Bar chart SVG renderer
@@ -77,23 +93,19 @@ test/
   test_advisor.py      # Per-rule positive + negative tests
   test_slice1_contracts.py    # Advisor digest goldens, MariaDB invariants,
                        # node_id stability
-  test_compare_sidecar.py     # compare-1.0 round-trip + classification
+  test_compare_sidecar.py     # compare-1.1 round-trip + classification
   test_labels.py       # fit_label() pure-function tests
   test_svg_contract.py # assert_svg_contract() helper + renderer self-tests
   test_teach.py        # Cost-model + lesson HTML content tests
   fixtures/            # 140+ EXPLAIN JSON fixtures (MySQL + MariaDB)
 docs/
-  index.html           # GitHub Pages landing
   schemas/sidecar-v1.json    # Published JSON Schema for the sidecar
   schemas/compare-v1.json    # Published JSON Schema for the diff sidecar
   guide/               # Documentation pages
-  teach/               # Pre-generated lesson HTML + index.html (catalog hub)
-  demos/               # Pre-generated query plan demo files
   screenshots/         # Inline images linked from README
 scripts/
   generate-fixtures.sh          # MySQL 8.4 fixture generation (Docker)
   generate-mariadb-fixtures.sh  # MariaDB 11.4 fixture generation (Docker)
-  regenerate_docs_demos.py      # Rebuild docs/demos from sidecars + live restore
 .github/workflows/
   test.yml             # Python matrix unit tests (every PR)
   fixtures-drift.yml   # Nightly: regen fixtures, fail on drift vs pinned servers
@@ -102,7 +114,7 @@ scripts/
 
 ## Key constraints
 
-- **No external dependencies.** stdlib only. Python 3.7+ compatible (no walrus operator, no `match` statements).
+- **No external dependencies.** Stdlib only. Python 3.14, the version the desktop app bundles; no older-Python compatibility code.
 - **Single parser.** Never parse JSON in output modules — always use `parser.parse_explain()`.
 - **SVG rules.** Always update both `height` AND `viewBox` together.
 - **Preserve input order.** Do not sort `inputs[]` in the JSON — order is semantically significant (outer vs inner table).
@@ -114,8 +126,6 @@ scripts/
 2. **Lesson file** — add `teach/<family>/your_lesson.py` (or a top-level `teach/your_lesson.py` if it does not fit a family yet), following an existing lesson in that family.
 3. **Register** — add the lesson to the `LESSONS` dict in `teach/<family>/__init__.py` (merged into `teach/__init__.py` automatically).
 4. **Tests** — add cost-model unit tests and HTML content assertions to `test/test_teach.py`.
-5. **Generate HTML** — run `python3 -m myflames teach your_lesson -o docs/teach/<family>/your_lesson.html` (the folder is `FAMILY_DIRS` in `teach/__init__.py`).
-6. **Update docs** — add the lesson to `docs/teach/index.html` and the README.
 
 ## Adding a new advisor rule
 
@@ -134,20 +144,6 @@ Fixtures are captured from live MySQL/MariaDB Docker containers:
 ```
 
 These scripts create the test schema, run various query patterns, capture EXPLAIN ANALYZE output, and save it to `test/fixtures/`.
-
-## Regenerating demo files
-
-```bash
-# Full wipe + rebuild of docs/demos (keep a backup tree first — live-* demos restore from it)
-cp -a docs/demos /tmp/demos_bak
-rm -f docs/demos/*
-python3 scripts/regenerate_docs_demos.py /tmp/demos_bak
-
-# Regenerate all teach lessons into their family folders (docs/teach/<family>/;
-# test_teach.py fails while a committed page differs from the renderer)
-python3 -c "from myflames.teach import LESSONS, FAMILY_DIRS; [print(k, FAMILY_DIRS[v['family']]) for k, v in sorted(LESSONS.items())]" |
-  while read lesson dir; do python3 -m myflames teach "$lesson" -q -o "docs/teach/$dir/$lesson.html"; done
-```
 
 ## Editing lesson JavaScript
 

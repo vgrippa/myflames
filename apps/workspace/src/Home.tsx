@@ -3,10 +3,23 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { getInvestigation, listInvestigations, time, type Bundle, type InvestigationSummary, type Plan } from "./api";
 import { Icon } from "./components";
-import { HomeNews } from "./HomeNews";
+import { lazyComponent } from "./lazy";
 
 import { defaultLab, relativeTime, type QueryTab } from "./session";
 import "./home.css";
+
+// The News pane (with newsApi.ts) loads its own chunk when Home mounts: its
+// headlines arrive from the backend after Home paints anyway, and the entry
+// chunk keeps its headroom (docs/DEVELOPER_REFERENCE.md, "Bundle and lazy loading").
+const HomeNews = lazyComponent(() => import("./HomeNews").then((m) => m.HomeNews));
+
+/** Reserve the Connections grid slot through both loading and failure. */
+export function ConnectionsPlaceholder({ children }: { children: ReactNode }) {
+  return <section className="home-pane connections" aria-label="Connections">
+    <div className="pane-head"><h2>Connections</h2></div>
+    {children}
+  </section>;
+}
 
 export function Home({
   busy, plans, connections, onDropFile, onSample,
@@ -86,7 +99,7 @@ export function Home({
           {saved === null && !error && <p className="empty-small" role="status">Loading investigations…</p>}
           {!plans.length && !recent.length && !queries.length && saved !== null && (
             <div className="home-start" aria-label="Get started">
-              <p>No recent work yet. Import a plan from the top bar, or start with the sample.</p>
+              <p>No recent work yet.</p>
               <div className="home-start-actions">
                 <button className="button sample-card" disabled={busy} onClick={onSample}>Explore sample plan</button>
               </div>

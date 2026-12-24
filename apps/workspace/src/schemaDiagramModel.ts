@@ -11,7 +11,7 @@ export type SchemaDiagram = { schema_version: "schema-diagram-1.0"; tables: Diag
   relationships: DiagramRelationship[]; warnings: string[]; incomplete?: boolean;
   layout?: { positions: Record<string, Point> } };
 export type DiagramDocument = { diagram: SchemaDiagram; source: { kind: "server" | "import"; label: string; key?: string; database?: string } };
-export const TABLE_WIDTH = 280, HEADER_HEIGHT = 52, COLUMN_HEIGHT = 26, MAX_IMPORT_BYTES = 2 * 1024 * 1024;
+export const TABLE_WIDTH = 280, HEADER_HEIGHT = 52, COLUMN_HEIGHT = 26, MAX_IMPORT_BYTES = 4 * 1024 * 1024;
 export const tableHeight = (table: DiagramTable) => HEADER_HEIGHT + Math.max(1, table.columns.length) * COLUMN_HEIGHT + 12;
 export const tableLabel = (table: DiagramTable) => table.schema ? `${table.schema}.${table.name}` : table.name;
 export const boundedCoordinate = (n: number) => Math.max(-100000, Math.min(100000, n));

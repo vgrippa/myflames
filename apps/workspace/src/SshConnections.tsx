@@ -30,6 +30,7 @@ import {
   ActionStatus,
   ConfirmSheet,
   ContextMenu,
+  DialogCloseButton,
   // clipboard helpers imported from ./clipboard
   errorText,
   FormGrid,
@@ -115,6 +116,9 @@ export function SshConnectionList(props: {
   }
 
   const empty = !loading && !error && connections.length === 0;
+  // Keep one tab stop in the list: the selected row, or the first row when nothing is selected.
+  const selectedIndex = selectedId ? connections.findIndex((c) => c.id === selectedId) : -1;
+  const focusIndex = selectedIndex >= 0 ? selectedIndex : 0;
   return (
     <nav className="ssh-connections" aria-label="SSH connections">
       <div className="ssh-connections-head">
@@ -125,7 +129,7 @@ export function SshConnectionList(props: {
       {empty && <p className="ssh-connections-empty">None saved yet.</p>}
       {!loading && !error && connections.length > 0 && (
         <ul className="ssh-connection-rows" data-rows>
-          {connections.map((c) => {
+          {connections.map((c, index) => {
             const selected = c.id === selectedId;
             return (
               <li key={c.id}>
@@ -134,7 +138,7 @@ export function SshConnectionList(props: {
                     type="button"
                     className="ssh-connection-main"
                     data-row-key={c.id}
-                    tabIndex={selected ? 0 : -1}
+                    tabIndex={index === focusIndex ? 0 : -1}
                     aria-current={selected ? "page" : undefined}
                     onClick={() => onSelect(c.id)}
                     onContextMenu={(e) => {
@@ -463,6 +467,7 @@ export function SshConnectionSheet(props: {
                 : "New SSH connection"}
           </h2>
         </div>
+        <DialogCloseButton blockedReason={hostKeyTarget ? "available when trust is saved" : del.pending ? "available when deletion finishes" : "available when saving finishes"} aria-disabled={(hostKeyTarget ? hostKey.trust.pending : (save.pending || del.pending)) || undefined} onClick={dismiss} />
       </div>
       {hostKeyTarget ? (
         <>
@@ -473,6 +478,8 @@ export function SshConnectionSheet(props: {
               scanError={hostKey.scanError}
               onRetry={hostKey.scanNow}
               trust={hostKey.trust}
+              warningChecked={hostKey.warningChecked}
+              onWarningChecked={hostKey.setWarningChecked}
             />
           </div>
           <div className="dialog-actions sheet-actions">
@@ -484,7 +491,7 @@ export function SshConnectionSheet(props: {
               className="hostkey-trust-button"
               busy={hostKey.trust.pending}
               busyLabel="Trusting…"
-              disabled={!hostKey.scan}
+              disabled={!hostKey.trustReady}
               onClick={() =>
                 void hostKey.runTrust(() => {
                   setHostKeyTarget(null);
@@ -701,7 +708,6 @@ export function SshConnectionSheet(props: {
             >
               Test connection
             </ActionButton>
-            <button type="button" className="button" disabled={save.pending || del.pending} onClick={dismiss}>Cancel</button>
             <ActionButton
               primary
               className="ssh-save-button"
@@ -751,6 +757,8 @@ function useHostKey(target: SshTarget | null) {
   const [scan, setScan] = useState<HostKeyScan | null>(null);
   const [scanError, setScanError] = useState("");
   const [scanning, setScanning] = useState(true);
+  // A scan with a warning keeps Trust disabled until this box is checked.
+  const [warningChecked, setWarningChecked] = useState(false);
   // Only the latest scan of the current target may answer: a late answer for
   // an earlier target (Back, then another host) never offers its keys here.
   const scanSeq = useRef(0);
@@ -762,6 +770,7 @@ function useHostKey(target: SshTarget | null) {
     setScan(null);
     setScanning(true);
     setScanError("");
+    setWarningChecked(false);
     sshHostKeyScan(target).then(
       (result) => { if (scanSeq.current === seq) setScan(result); },
       (error) => { if (scanSeq.current === seq) setScanError(errorText(error)); },
@@ -775,6 +784,7 @@ function useHostKey(target: SshTarget | null) {
       setScan(null);
       setScanError("");
       setScanning(false);
+      setWarningChecked(false);
       return;
     }
     scanNow();
@@ -784,14 +794,24 @@ function useHostKey(target: SshTarget | null) {
   /** Trust the scanned keys, then run *onTrusted* (a retried test or listing). */
   const runTrust = useCallback(
     async (onTrusted: () => void) => {
-      if (!scan) return;
+      if (!scan || (scan.warning != null && !warningChecked)) return;
       const result = await trust.run(() => sshHostKeyTrust(scan.token), { pending: "Trusting…", write: true, done: "" });
       if (result.ok) onTrusted();
     },
-    [scan, trust],
+    [scan, warningChecked, trust],
   );
 
-  return { scan, scanError, scanning, scanNow, trust, runTrust };
+  /** A warning blocks Trust until its box is checked; without one, a scan is enough. */
+  const trustReady = !!scan && (scan.warning == null || warningChecked);
+
+  return { scan, scanError, scanning, scanNow, trust, runTrust, warningChecked, setWarningChecked, trustReady };
+}
+
+/** "[host]:port" (the known_hosts spelling of a non-default port) as
+ * "host:port" for the confirmation line; a bare host name stays as it is. */
+function scanHostLabel(host: string): string {
+  const match = /^\[(.+)]:(\d+)$/.exec(host);
+  return match ? `${match[1]}:${match[2]}` : host;
 }
 
 /** What both host-key prompts show: the scan progress, the scan error with
@@ -802,8 +822,10 @@ export function HostKeyReview(props: {
   scanError: string;
   onRetry: () => void;
   trust: ActionState & { pending: boolean };
+  warningChecked: boolean;
+  onWarningChecked: (checked: boolean) => void;
 }): JSX.Element {
-  const { scan, scanning, scanError, onRetry, trust } = props;
+  const { scan, scanning, scanError, onRetry, trust, warningChecked, onWarningChecked } = props;
   const [copied, setCopied] = useState("");
   useEffect(() => setCopied(""), [scan]);
   return (
@@ -827,6 +849,19 @@ export function HostKeyReview(props: {
             This is the first connection to {scan.host} from myflames. Compare the fingerprint with the one your server
             administrator gives you.
           </p>
+          {scan.warning && (
+            <>
+              <Notice variant="note" role="alert" className="notice hostkey-warning">{scan.warning}</Notice>
+              <label className="hostkey-warning-check">
+                <input
+                  type="checkbox"
+                  checked={warningChecked}
+                  onChange={(e) => onWarningChecked(e.target.checked)}
+                />
+                I checked that this key belongs to {scanHostLabel(scan.host)}
+              </label>
+            </>
+          )}
           <ul className="hostkey-list">
             {scan.keys.map((key) => (
               <li key={`${key.type}-${key.fingerprint}`}>
@@ -879,6 +914,7 @@ export function HostKeySheet(props: { target: SshTarget; onTrusted: () => void; 
         <div>
           <h2 id={titleId}>{hostKey.scan ? `Trust ${hostKey.scan.host}?` : "Trust this server?"}</h2>
         </div>
+        <DialogCloseButton blockedReason="available when trust is saved" aria-disabled={hostKey.trust.pending || undefined} onClick={dismiss} />
       </div>
       <div className="sheet-body">
         <HostKeyReview
@@ -887,16 +923,17 @@ export function HostKeySheet(props: { target: SshTarget; onTrusted: () => void; 
           scanError={hostKey.scanError}
           onRetry={hostKey.scanNow}
           trust={hostKey.trust}
+          warningChecked={hostKey.warningChecked}
+          onWarningChecked={hostKey.setWarningChecked}
         />
       </div>
       <div className="dialog-actions sheet-actions">
-        <button type="button" className="button" disabled={hostKey.trust.pending} onClick={dismiss}>Cancel</button>
         <ActionButton
           primary
           className="hostkey-trust-button"
           busy={hostKey.trust.pending}
           busyLabel="Trusting…"
-          disabled={!hostKey.scan}
+          disabled={!hostKey.trustReady}
           onClick={() => void hostKey.runTrust(onTrusted)}
         >
           Trust and connect

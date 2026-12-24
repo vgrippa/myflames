@@ -11,6 +11,9 @@
 //
 //   npm run build && npm run docs:screenshots        (writes docs/screenshots)
 //   node test/readme-screenshots.mjs --out DIR       (writes DIR instead)
+//   npm run store:screenshots                        (Microsoft Store listing:
+//     the same views as Windows shows them, Ctrl shortcuts, plus the flame
+//     graph, in apps/desktop/store/screenshots)
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs/promises";
@@ -23,6 +26,9 @@ const root = fileURLToPath(new URL("../../../", import.meta.url));
 const outFlag = process.argv.indexOf("--out");
 const out = path.resolve(outFlag > 0 ? process.argv[outFlag + 1] : path.join(root, "docs/screenshots"));
 const SIZE = { width: 1440, height: 900 };
+// The Store listing shows the app as Windows users see it: platform.ts names
+// shortcuts from navigator.platform, so the page reports a Windows platform.
+const WINDOWS = process.argv.includes("--windows");
 // The frozen page clock: just after the Health fixture's sample (taken_at
 // 16:25:51 UTC), so "Refreshed" and "window at" read as one moment.
 const CLOCK = "2026-10-14T16:26:00Z";
@@ -95,6 +101,11 @@ for name, host, kind in (("Dev MySQL", "dev.example", "development"), ("Prod MyS
 print(json.dumps(ids))`;
 
 async function fixPage(page) {
+  if (WINDOWS) {
+    await page.evaluateOnNewDocument(() => {
+      Object.defineProperty(Navigator.prototype, "platform", { get: () => "Win32", configurable: true });
+    });
+  }
   // A frozen clock: every "now" in the page is CLOCK; dates passed in are kept.
   await page.evaluateOnNewDocument((fixed) => {
     const Real = Date;
@@ -173,6 +184,13 @@ try {
   await page.waitForFunction(() => document.querySelector(".plan-heading h1")?.textContent === "sample-plan.json");
   await page.waitForSelector(".plan-screen svg", { visible: true });
   await shoot("plan-visual-explain.png");
+  if (WINDOWS) {
+    // The same plan as a flame graph (Store listing only).
+    await clickButton("Flame graph", ".plan-screen");
+    await page.waitForSelector(".plan-screen svg", { visible: true });
+    await shoot("plan-flame-graph.png");
+    await clickButton("Visual Explain", ".plan-screen");
+  }
 
   // Query editor on the Development connection, after running a SELECT.
   await clickButton("Query editor", ".main-nav");

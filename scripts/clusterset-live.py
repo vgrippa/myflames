@@ -28,6 +28,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import subprocess
 import sys
 import tempfile
@@ -282,11 +283,14 @@ def host(args):
     log_dir.mkdir(parents=True, exist_ok=True)
     if not os.environ.get("MF_ADMIN_PASSWORD"):
         raise RuntimeError("Missing MF_ADMIN_PASSWORD in the environment.")
+    runner_image = os.environ.get("RUNNER_IMAGE") or "mf-cs-runner"
+    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._/:-]*\Z", runner_image):
+        raise RuntimeError("Invalid RUNNER_IMAGE %r: use letters, digits, '.', '_', '-', '/' and ':' only, with no leading '-'." % runner_image)
     name = "mf-cs-runner-%d" % os.getpid()
     command = ["docker", "run", "--rm", "--name", name, "--network", "mf-cs-net",
                "--mount", "type=bind,source=%s,target=/work,readonly" % root,
                "-e", "MF_ADMIN_PASSWORD", "-e", "MF_ADMIN_USER", "-e", "PYTHONDONTWRITEBYTECODE=1",
-               "--entrypoint", "python3", "mf-cs-runner", "/work/scripts/clusterset-live.py",
+               "--entrypoint", "python3", runner_image, "/work/scripts/clusterset-live.py",
                "--inside", "--step", args.step]
     if args.source:
         command.extend(["--source", args.source])

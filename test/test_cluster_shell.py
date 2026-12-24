@@ -192,6 +192,7 @@ class TestClusterSetRead(unittest.TestCase):
         self.assertEqual(report._clusterset_groups, {row[1]: row[3] for row in rows})
         self.assertEqual(set(report._clusterset_groups), {'mfcluster', 'drcluster'})
         self.assertNotIn('_clusterset_groups', json.dumps(report))
+        self.assertNotIn('_clusterset_guideline_hashes', json.dumps(report))
         plan = m.plan_action(clusterset_reads(report), 'set_primary_cluster:drcluster', local(report)['key'], CHECKS)
         self.assertEqual(plan['expect']['server_identity']['adminapi'],
                          {'kind': 'clusterset', 'name': 'mfcs', 'groups': report._clusterset_groups,
@@ -200,7 +201,10 @@ class TestClusterSetRead(unittest.TestCase):
                           'invalidated': {'mfcluster': False, 'drcluster': False},
                           'primary_cluster': 'mfcluster',
                           'metadata_addresses': ['mf-dr-1:3306', 'mf-dr-2:3306', 'mf-dr-3:3306',
-                                                 'mf-ic-1:3306', 'mf-ic-2:3306', 'mf-ic-3:3306']})
+                                                 'mf-ic-1:3306', 'mf-ic-2:3306', 'mf-ic-3:3306'],
+                          'routing': {'clusterset_id': 'cs-1', 'cluster_ids': ['cid-1', 'cid-2'],
+                                      'defaults': {}, 'clusters': {'cid-1': {}, 'cid-2': {}},
+                                      'routers': [], 'guidelines': {}, 'guideline_attributes': None}})
 
     def test_replica_cluster_reads_its_channel_on_its_primary(self):
         report = F.report('ic-8.4-clusterset-replica')
@@ -1365,8 +1369,8 @@ class Writes(object):
         self.conn = conn
         self.host, self.port, self.user, self.password = '127.0.0.1', 34101, 'mf_admin', 'pw-secret'
 
-    def run(self, sql, extra_flags=None, timeout=None):
-        return self.conn.run(sql, extra_flags)
+    def run(self, sql, extra_flags=None, timeout=None, **kwargs):
+        return self.conn.run(sql, extra_flags, timeout=timeout, **kwargs)
 
     def run_write(self, sql, extra_flags=None, timeout=None):
         raise AssertionError('sent through the mysql client: ' + sql)
@@ -1439,7 +1443,7 @@ class Endpoints(Home):
             def __exit__(self, *exc):
                 pass
 
-            def run(self, sql, extra_flags=None, timeout=None):
+            def run(self, sql, extra_flags=None, timeout=None, **kwargs):
                 guard = getattr(self, '_login_guard', None)
                 if guard:
                     guard()
@@ -1567,7 +1571,7 @@ class Endpoints(Home):
         self.assertEqual(result['status'], 'refused')
         self.assertEqual(shell.scripts, [])
 
-    def test_shell_refusal_with_nothing_changed_is_failed(self):
+    def test_shell_error_with_no_visible_change_stays_unknown(self):
         report = action_report('ic-8.4-member-offline')
         target = missing(report)
         conn = Writes(F.conn('ic-8.4-member-offline'))
@@ -1575,20 +1579,22 @@ class Endpoints(Home):
         shell = FakeShell(ConnectorError("mysqlsh exited 1: ERROR 51153 at line 1: Cluster.rejoinInstance: The "
                                          "instance has errant transactions (MYSQLSH 51153)"))
         result = self.send(conn, plan, typed=target['name'], shell=shell)
-        self.assertEqual(result['status'], 'failed', result)
-        self.assertEqual(result['message'],
-                         'MySQL Shell refused %s: %s. No change is visible here; check dba.get_cluster().status() '
-                         'in MySQL Shell\'s Python mode (\\py) before you try again.' % (plan['statements'][0], result['error']))
+        self.assertEqual(result['status'], 'unknown', result)
+        self.assertEqual(result['states'], ['unknown'])
+        self.assertEqual(result['not_sent'], [])
+        self.assertIn(result['error'], result['message'])
+        self.assertIn('unknown', result['message'])
         (record,) = dbops.audit_report(self.workspace.store)['records']
         self.assertEqual(record['message'], result['message'])
+        self.assertEqual((record['status'], record['outcome']), ('unknown', 'error'))
 
-    def test_clusterset_numeric_errors_do_not_certify_internal_preconditions(self):
-        cases = (('ic-8.4-clusterset-primary', 'set_primary_cluster:drcluster', 'local', 'ClusterSet'),
-                 ('ic-8.4-clusterset-replica', 'force_primary_cluster', 'local', 'ClusterSet'),
-                 ('ic-8.4-clusterset-invalidated', 'rejoin_cluster:drcluster', 'local', 'ClusterSet'),
-                 ('ic-8.4-clusterset-replica', 'switchover', 'secondary', 'ClusterSet'),
-                 ('ic-8.4-healthy', 'switch_to_multi_primary', 'local', 'Cluster'))
-        for scenario, action, who, status in cases:
+    def test_shell_numeric_errors_do_not_certify_internal_preconditions(self):
+        cases = (('ic-8.4-clusterset-primary', 'set_primary_cluster:drcluster', 'local'),
+                 ('ic-8.4-clusterset-replica', 'force_primary_cluster', 'local'),
+                 ('ic-8.4-clusterset-invalidated', 'rejoin_cluster:drcluster', 'local'),
+                 ('ic-8.4-clusterset-replica', 'switchover', 'secondary'),
+                 ('ic-8.4-healthy', 'switch_to_multi_primary', 'local'))
+        for scenario, action, who in cases:
             with self.subTest(action=action):
                 report = action_report(scenario)
                 target = (local(report) if who == 'local' else
@@ -1597,20 +1603,18 @@ class Endpoints(Home):
                 plan = self.plan(conn, action, target['key'])
                 shell = FakeShell(ConnectorError('mysqlsh exited 1: ERROR 51615 at line 1: operation refused'))
                 result = self.send(conn, plan, typed=plan['typed_guard'], shell=shell)
+                self.assertEqual((result['status'], result['effect']), ('unknown', None), result)
                 if action.startswith(('set_primary_cluster', 'rejoin_cluster', 'force_primary_cluster')):
                     # A numeric error does not establish either provenance
                     # or the internal mutation stage, even on failover.
-                    self.assertEqual((result['status'], result['effect']), ('unknown', None), result)
                     self.assertEqual(result['outcome_class'], 'unknown or partial')
                     self.assertIn('MySQL Shell reported an error', result['message'])
                     self.assertTrue(result['verification']['facts'])
                 else:
-                    self.assertEqual((result['status'], result['effect']), ('failed', None), result)
-                    self.assertEqual(result['message'],
-                                     'MySQL Shell refused %s: operation refused. No change is visible here; check '
-                                     'dba.get%s().status() in MySQL Shell\'s Python mode (\\py) before you try again.'
-                                     % (plan['statements'][0], {'ClusterSet': '_cluster_set',
-                                                               'Cluster': '_cluster'}[status]))
+                    self.assertEqual(result['states'], ['unknown'])
+                    self.assertEqual(result['not_sent'], [])
+                    self.assertIn('operation refused', result['message'])
+                    self.assertIn('unknown', result['message'])
                 record = next(r for r in dbops.audit_report(self.workspace.store)['records']
                               if r['id'] == result['audit_id'])
                 self.assertEqual(record['message'], result['message'])
@@ -2000,7 +2004,7 @@ class TestShellWriter(unittest.TestCase):
             self.writer().run_write(self.guarded('FAIL'), timeout=30)
         self.assertEqual((reviewed_writes.error_number(str(caught.exception)),
                           reviewed_writes.failed_line(str(caught.exception))), (51153, 2))
-        self.assertFalse(getattr(caught.exception, 'guarded_unknown', False))
+        self.assertTrue(getattr(caught.exception, 'guarded_unknown', False))
         with self.assertRaises(ConnectorError) as caught:
             self.writer().run_write(self.guarded('NOCONNECT'), timeout=30)
         self.assertEqual((reviewed_writes.error_number(str(caught.exception)),
@@ -2449,6 +2453,400 @@ sys.exit(exit_code)
                 spawn.assert_not_called()
                 after.assert_not_called()
                 self.assertFalse(os.path.exists(self.out))
+
+    def _execute_clusterset_routing_guard(self, identity, status, statement, cs_rows, router_rows,
+                                          cluster_rows=(), guideline_rows=(), guideline_error=None,
+                                          guideline_instance_rows=(), guideline_router_rows=()):
+        from myflames import reviewed_writes
+        config = {
+            'uuid': identity['server_uuid'],
+            'status': status,
+            'view_rows': [[identity['adminapi']['name'], identity['adminapi']['view_id']]],
+            'cs_rows': cs_rows,
+            'router_rows': router_rows,
+            'cluster_rows': list(cluster_rows),
+            'guideline_rows': list(guideline_rows),
+            'guideline_error': guideline_error,
+            'guideline_instance_rows': list(guideline_instance_rows),
+            'guideline_router_rows': list(guideline_router_rows),
+        }
+        harness = r"""
+import json, sys, traceback
+fixture = json.loads(CONFIG)
+calls, queries, printed, events = [], [], [], []
+class LegacyDict(object):
+    def __init__(self, data):
+        self._d = {k: LegacyDict(v) if isinstance(v, dict) else v for k, v in data.items()}
+    def items(self): return self._d.items()
+    def keys(self): return self._d.keys()
+    def get(self, k, default=None): return self._d.get(k, default)
+    def __contains__(self, k): return k in self._d
+    def __getitem__(self, k): return self._d[k]
+class Result(object):
+    def __init__(self, one=None, rows=None): self._one, self._rows = one, rows
+    def fetch_one(self): return self._one
+    def fetch_all(self): return self._rows
+class Session(object):
+    def run_sql(self, sql, *params):
+        queries.append([sql, list(params)])
+        if params:
+            raise RuntimeError("unexpected SQL parameters")
+        if sql == "SELECT @@global.server_uuid":
+            events.append("uuid")
+            return Result(one=[fixture["uuid"]])
+        if sql == "SELECT domain_name, CAST(view_id AS CHAR) FROM mysql_innodb_cluster_metadata.v2_cs_clustersets":
+            events.append("view")
+            return Result(rows=fixture["view_rows"])
+        if sql == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ":
+            events.append("iso")
+            return Result(rows=[])
+        if sql == "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY":
+            events.append("begin")
+            return Result(rows=[])
+        if sql == "COMMIT":
+            events.append("commit")
+            return Result(rows=[])
+        if sql == ("SELECT clusterset_id, domain_name, CAST(view_id AS CHAR), router_options "
+                   "FROM mysql_innodb_cluster_metadata.v2_cs_clustersets"):
+            events.append("cs")
+            return Result(rows=fixture["cs_rows"])
+        if sql == ("SELECT r.router_id, r.clusterset_id, r.cluster_id, r.router_name, r.address, r.options "
+                   "FROM mysql_innodb_cluster_metadata.v2_routers AS r"):
+            events.append("routers")
+            return Result(rows=fixture["router_rows"])
+        if sql == "SELECT cluster_id, router_options FROM mysql_innodb_cluster_metadata.v2_clusters":
+            events.append("clusters")
+            return Result(rows=fixture["cluster_rows"])
+        if sql == "SELECT guideline_id, guideline FROM mysql_innodb_cluster_metadata.routing_guidelines":
+            events.append("guidelines")
+            if fixture["guideline_error"]:
+                raise RuntimeError(fixture["guideline_error"])
+            return Result(rows=fixture["guideline_rows"])
+        if sql == ("SELECT instance_id, cluster_id, mysql_server_uuid, label, endpoint, "
+                   "attributes->'$.tags', attributes->'$.instance_type' "
+                   "FROM mysql_innodb_cluster_metadata.v2_instances"):
+            events.append("guideline_instances")
+            return Result(rows=fixture["guideline_instance_rows"])
+        if sql == ("SELECT r.router_id, r.clusterset_id, r.cluster_id, "
+                   "r.attributes->'$.ROEndpoint', r.attributes->'$.RWEndpoint', "
+                   "r.attributes->'$.RWSplitEndpoint', r.attributes->'$.ROXEndpoint', "
+                   "r.attributes->'$.RWXEndpoint', r.attributes->'$.LocalCluster' "
+                   "FROM mysql_innodb_cluster_metadata.v2_routers AS r"):
+            events.append("guideline_routers")
+            return Result(rows=fixture["guideline_router_rows"])
+        raise RuntimeError("unexpected SQL: " + sql)
+class ClusterSetObj(object):
+    def status(self, options=None):
+        events.append("status")
+        return LegacyDict(fixture["status"])
+    def set_primary_cluster(self, *args):
+        events.append("action")
+        calls.append(["set_primary_cluster", list(args)])
+class Dba(object):
+    def get_cluster_set(self):
+        events.append("object")
+        return ClusterSetObj()
+code = sys.stdin.read()
+exit_code = 0
+try:
+    exec(compile(code, "<string>", "exec"),
+         {"session": Session(), "dba": Dba(), "print": lambda value, **kw: printed.append(value)})
+except Exception as err:
+    traceback.print_exception(type(err), err, err.__traceback__.tb_next, file=sys.stderr)
+    exit_code = 1
+sys.stdout.write(json.dumps({"calls": calls, "queries": queries, "printed": printed, "events": events}))
+sys.exit(exit_code)
+""".replace('CONFIG', repr(json.dumps(config)))
+        observed = []
+
+        def run_python(argv, timeout, **options):
+            proc = subprocess.run([sys.executable, '-c', harness], input=options['input'],
+                                  env=options['env'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+            trace = json.loads(proc.stdout.decode('utf-8'))
+            observed.append(trace)
+            return subprocess.CompletedProcess(argv, proc.returncode,
+                                               '\n'.join(trace['printed']).encode('utf-8'), proc.stderr)
+
+        plan = {'action': 'set_primary_cluster:replica', 'via': 'mysqlsh', 'statements': [statement],
+                'expect': {'engine': 'mysql', 'server_identity': identity}}
+        writer = self.writer()
+        writer._shell.update(version_tuple=[9, 7, 1])
+        after = mock.Mock()
+        with mock.patch('myflames.connector._run_bounded', side_effect=run_python):
+            result = reviewed_writes.execute(writer, plan, lambda: copy.deepcopy(plan), 'test', read_after=after)
+        return result, observed[0], after
+
+    def test_clusterset_guard_rechecks_routing_options_and_guideline_hash_in_session(self):
+        doc_a = '{"version":"1.0","name":"rg-1","destinations":[{"name":"p","match":"true"}],"routes":[{"name":"r","match":"true","enabled":true,"destinations":[{"classes":["p"],"strategy":"first-available","priority":0}]}]}'
+        doc_a_reordered = '{ "routes" : [ { "destinations" : [ { "priority" : 0, "strategy" : "first-available", "classes" : ["p"] } ], "enabled" : true, "match" : "true", "name" : "r" } ], "destinations" : [ { "match" : "true", "name" : "p" } ], "name" : "rg-1", "version" : "1.0" }'
+        doc_b = doc_a.replace('"match":"true"', '"match":"false"', 1)
+        doc_type_drift = doc_a.replace('"enabled":true', '"enabled":1')
+        hash_a = m._guideline_content_hash(doc_a)
+
+        def base_case():
+            identity, status = self._clusterset_guard_fixture()
+            identity['adminapi']['routing'] = {
+                'clusterset_id': 'cs-1',
+                'cluster_ids': ['cid-1', 'cid-2'],
+                'defaults': {'target_cluster': 'primary', 'tags': {'active': False}, 'guideline': 'guid-1'},
+                'clusters': {
+                    'cid-1': {'unreachable_quorum_allowed_traffic': 'none'},
+                    'cid-2': {},
+                },
+                'routers': [
+                    {'id': 1, 'name': 'r1::rw', 'clusterset_id': 'cs-1', 'cluster_id': 'cid-1',
+                     'options': {'read_only_targets': 'all', 'tags': {'x': True}}},
+                    {'id': 2, 'name': 'r2::', 'clusterset_id': 'cs-1', 'cluster_id': None, 'options': {}},
+                ],
+                'guidelines': {'guid-1': hash_a},
+                'guideline_attributes': {
+                    'instances': [
+                        {'id': 10, 'cluster_id': 'cid-1', 'server_uuid': '11111111-1111-4111-8111-111111111111',
+                         'label': 'n1:3306', 'endpoint': 'n1:3306',
+                         'tags': '{"_hidden":false,"region":"us"}', 'instance_type': '"group-member"'},
+                    ],
+                    'routers': [
+                        {'id': 1, 'clusterset_id': 'cs-1', 'cluster_id': 'cid-1',
+                         'attributes': {'ROEndpoint': '"6447"', 'RWEndpoint': '"6446"', 'RWSplitEndpoint': None,
+                                        'ROXEndpoint': None, 'RWXEndpoint': None, 'LocalCluster': '"main"'}},
+                        {'id': 2, 'clusterset_id': 'cs-1', 'cluster_id': None,
+                         'attributes': {'ROEndpoint': None, 'RWEndpoint': None, 'RWSplitEndpoint': None,
+                                        'ROXEndpoint': None, 'RWXEndpoint': None, 'LocalCluster': None}},
+                    ],
+                },
+            }
+            cs_rows = [['cs-1', identity['adminapi']['name'], identity['adminapi']['view_id'],
+                        json.dumps({'guideline': 'guid-1', 'tags': {'active': False},
+                                    'target_cluster': 'primary', 'Configuration': {'ignored': True}})]]
+            cluster_rows = [
+                ['cid-1', json.dumps({'unreachable_quorum_allowed_traffic': 'none'})],
+                ['cid-2', None],
+                ['other-cid', json.dumps({'guideline': 'other-guid'})],
+            ]
+            router_rows = [
+                [2, 'cs-1', None, '', 'r2', None],
+                [1, 'cs-1', 'cid-1', 'rw', 'r1', json.dumps({'tags': {'x': True}, 'read_only_targets': 'all'})],
+                [99, 'other-cs', 'other-cid', 'ignored', 'other', '{"target_cluster":"other"}'],
+            ]
+            guideline_rows = [['guid-1', doc_a_reordered], ['other-guid', '{}']]
+            guideline_instance_rows = [
+                [10, 'cid-1', '11111111-1111-4111-8111-111111111111', 'n1:3306', 'n1:3306',
+                 '{"region": "us", "_hidden": false}', '"group-member"'],
+                [99, 'other-cid', '99999999-9999-4999-8999-999999999999', 'x:3306', 'x:3306', '{}', '"group-member"'],
+            ]
+            guideline_router_rows = [
+                [2, 'cs-1', None, None, None, None, None, None, None],
+                [1, 'cs-1', 'cid-1', '"6447"', '"6446"', None, None, None, '"main"'],
+                [99, 'other-cs', 'other-cid', '"9999"', None, None, None, None, '"other"'],
+            ]
+            return identity, status, cs_rows, router_rows, cluster_rows, guideline_rows, guideline_instance_rows, guideline_router_rows
+
+        statement = m._shell_set_primary_cluster('replica', {}, [9, 7, 1]) + SHELL_TAG
+        # Matching routing options, cluster options, guideline JSON and attributes pass and COMMIT before action.
+        identity, status, cs_rows, router_rows, cluster_rows, guideline_rows, gi_rows, gr_rows = base_case()
+        result, trace, after = self._execute_clusterset_routing_guard(
+            identity, status, statement, cs_rows, router_rows, cluster_rows, guideline_rows,
+            guideline_instance_rows=gi_rows, guideline_router_rows=gr_rows)
+        self.assertEqual(result['status'], 'done', result)
+        self.assertEqual(trace['calls'], [['set_primary_cluster', ['replica']]])
+        self.assertIn('clusters', trace['events'])
+        self.assertIn('guidelines', trace['events'])
+        self.assertIn('guideline_instances', trace['events'])
+        self.assertIn('guideline_routers', trace['events'])
+        self.assertLess(trace['events'].index('commit'), trace['events'].index('action'))
+        after.assert_called_once()
+
+        # Cluster-level guideline only (no ClusterSet/Router guideline) also hashes and checks attributes.
+        identity, status, cs_rows, router_rows, cluster_rows, guideline_rows, gi_rows, gr_rows = base_case()
+        identity['adminapi']['routing']['defaults'].pop('guideline')
+        identity['adminapi']['routing']['clusters']['cid-1']['guideline'] = 'guid-1'
+        cs_rows[0][3] = json.dumps({'tags': {'active': False}, 'target_cluster': 'primary'})
+        cluster_rows[0][1] = json.dumps({'unreachable_quorum_allowed_traffic': 'none', 'guideline': 'guid-1'})
+        result, trace, after = self._execute_clusterset_routing_guard(
+            identity, status, statement, cs_rows, router_rows, cluster_rows, guideline_rows,
+            guideline_instance_rows=gi_rows, guideline_router_rows=gr_rows)
+        self.assertEqual(result['status'], 'done', result)
+        guideline_rows_changed = [['guid-1', doc_b]]
+        result, trace, after = self._execute_clusterset_routing_guard(
+            identity, status, statement, cs_rows, router_rows, cluster_rows, guideline_rows_changed,
+            guideline_instance_rows=gi_rows, guideline_router_rows=gr_rows)
+        self.assertEqual((result['status'], result['outcome']), ('refused', 'identity_mismatch'), result)
+        self.assertEqual(trace['calls'], [])
+
+        # Every drift and abuse case must refuse on line 1 with nothing sent and COMMIT the read-only tx.
+        mismatches = (
+            'default_option_changed', 'default_bool_vs_int', 'default_unreachable_quorum_added',
+            'router_option_changed', 'router_bool_vs_int', 'router_unreachable_quorum_added',
+            'router_added', 'router_removed',
+            'router_cluster_id_changed', 'router_clusterset_id_changed',
+            'member_router_moved_between_clusters', 'member_router_moved_to_clusterset',
+            'cluster_option_changed', 'cluster_unreachable_quorum_changed',
+            'member_cluster_router_options_changed',
+            'cluster_row_missing', 'cluster_row_duplicate',
+            'guideline_body_changed_same_id', 'guideline_type_drift_same_id',
+            'guideline_missing_row', 'guideline_duplicate_row', 'guideline_null_body',
+            'guideline_invalid_json', 'guideline_non_object_json', 'guideline_sql_error',
+            'unexpected_new_guideline_id', 'clusterset_id_changed',
+            'guideline_instance_tags_changed', 'guideline_instance_hidden_type_drift',
+            'guideline_instance_type_changed', 'guideline_router_local_cluster_changed',
+            'guideline_router_endpoint_changed',
+        )
+        for kind in mismatches:
+            with self.subTest(mismatch=kind):
+                identity, status, cs_rows, router_rows, cluster_rows, guideline_rows, gi_rows, gr_rows = base_case()
+                g_err = None
+                if kind == 'default_option_changed':
+                    cs_rows[0][3] = json.dumps({'guideline': 'guid-1', 'tags': {'active': False},
+                                                'target_cluster': 'replica'})
+                elif kind == 'default_bool_vs_int':
+                    cs_rows[0][3] = json.dumps({'guideline': 'guid-1', 'tags': {'active': 0},
+                                                'target_cluster': 'primary'})
+                elif kind == 'default_unreachable_quorum_added':
+                    cs_rows[0][3] = json.dumps({'guideline': 'guid-1', 'tags': {'active': False},
+                                                'target_cluster': 'primary',
+                                                'unreachable_quorum_allowed_traffic': 'all'})
+                elif kind == 'router_option_changed':
+                    router_rows[1][5] = json.dumps({'tags': {'x': True}, 'read_only_targets': 'secondaries'})
+                elif kind == 'router_bool_vs_int':
+                    router_rows[1][5] = json.dumps({'tags': {'x': 1}, 'read_only_targets': 'all'})
+                elif kind == 'router_unreachable_quorum_added':
+                    router_rows[0][5] = json.dumps({'unreachable_quorum_allowed_traffic': 'all'})
+                elif kind == 'router_added':
+                    router_rows.append([3, 'cs-1', None, 'ro', 'r3', '{}'])
+                elif kind == 'router_removed':
+                    router_rows = [router_rows[1]]
+                elif kind == 'router_cluster_id_changed':
+                    router_rows[1][2] = 'cid-2'
+                elif kind == 'router_clusterset_id_changed':
+                    router_rows[1][1] = None
+                elif kind == 'member_router_moved_between_clusters':
+                    identity['adminapi']['routing']['routers'][1].update(clusterset_id=None, cluster_id='cid-2')
+                    identity['adminapi']['routing']['guideline_attributes']['routers'][1].update(
+                        clusterset_id=None, cluster_id='cid-2')
+                    gr_rows[0][1], gr_rows[0][2] = None, 'cid-2'
+                    router_rows[0] = [2, None, 'cid-1', '', 'r2', None]
+                elif kind == 'member_router_moved_to_clusterset':
+                    identity['adminapi']['routing']['routers'][1].update(clusterset_id=None, cluster_id='cid-2')
+                    identity['adminapi']['routing']['guideline_attributes']['routers'][1].update(
+                        clusterset_id=None, cluster_id='cid-2')
+                    gr_rows[0][1], gr_rows[0][2] = None, 'cid-2'
+                    router_rows[0] = [2, 'cs-1', None, '', 'r2', None]
+                elif kind == 'cluster_option_changed':
+                    cluster_rows[1][1] = json.dumps({'read_only_targets': 'all'})
+                elif kind == 'cluster_unreachable_quorum_changed':
+                    cluster_rows[0][1] = json.dumps({'unreachable_quorum_allowed_traffic': 'all'})
+                elif kind == 'member_cluster_router_options_changed':
+                    identity['adminapi']['routing']['routers'][1].update(clusterset_id=None, cluster_id='cid-2')
+                    identity['adminapi']['routing']['guideline_attributes']['routers'][1].update(
+                        clusterset_id=None, cluster_id='cid-2')
+                    router_rows[0] = [2, None, 'cid-2', '', 'r2', None]
+                    gr_rows[0][1], gr_rows[0][2] = None, 'cid-2'
+                    cluster_rows[1][1] = json.dumps({'guideline': 'guid-9', 'read_only_targets': 'all'})
+                elif kind == 'cluster_row_missing':
+                    cluster_rows = [cluster_rows[0]]
+                elif kind == 'cluster_row_duplicate':
+                    cluster_rows.append(['cid-1', json.dumps({'unreachable_quorum_allowed_traffic': 'none'})])
+                elif kind == 'guideline_body_changed_same_id':
+                    guideline_rows = [['guid-1', doc_b]]
+                elif kind == 'guideline_type_drift_same_id':
+                    guideline_rows = [['guid-1', doc_type_drift]]
+                elif kind == 'guideline_missing_row':
+                    guideline_rows = []
+                elif kind == 'guideline_duplicate_row':
+                    guideline_rows = [['guid-1', doc_a], ['guid-1', doc_a]]
+                elif kind == 'guideline_null_body':
+                    guideline_rows = [['guid-1', None]]
+                elif kind == 'guideline_invalid_json':
+                    guideline_rows = [['guid-1', '{bad json']]
+                elif kind == 'guideline_non_object_json':
+                    guideline_rows = [['guid-1', '["not-an-object"]']]
+                elif kind == 'guideline_sql_error':
+                    g_err = 'ERROR 1142: SELECT command denied'
+                elif kind == 'unexpected_new_guideline_id':
+                    router_rows[0][5] = json.dumps({'guideline': 'guid-2'})
+                    guideline_rows.append(['guid-2', doc_a])
+                elif kind == 'clusterset_id_changed':
+                    cs_rows[0][0] = 'cs-other'
+                elif kind == 'guideline_instance_tags_changed':
+                    gi_rows[0][5] = '{"_hidden": true, "region": "us"}'
+                elif kind == 'guideline_instance_hidden_type_drift':
+                    gi_rows[0][5] = '{"_hidden": 0, "region": "us"}'
+                elif kind == 'guideline_instance_type_changed':
+                    gi_rows[0][6] = '"read-replica"'
+                elif kind == 'guideline_router_local_cluster_changed':
+                    gr_rows[1][8] = '"dr"'
+                elif kind == 'guideline_router_endpoint_changed':
+                    gr_rows[1][4] = '"6450"'
+                result, trace, after = self._execute_clusterset_routing_guard(
+                    identity, status, statement, cs_rows, router_rows, cluster_rows, guideline_rows,
+                    guideline_error=g_err, guideline_instance_rows=gi_rows, guideline_router_rows=gr_rows)
+                self.assertEqual((result['status'], result['outcome']), ('refused', 'identity_mismatch'), result)
+                self.assertEqual((result['sent'], result['not_sent']), ([], [statement]))
+                self.assertEqual(trace['calls'], [])
+                self.assertIn('commit', trace['events'])
+                after.assert_not_called()
+
+    def test_invalid_clusterset_routing_identity_refuses_before_credentials_or_spawn(self):
+        from myflames import lifecycle, reviewed_writes
+        valid_hash = m._guideline_content_hash('{"version":"1.0","destinations":[],"routes":[]}')
+        variants = ('missing_guideline_hash', 'extra_guideline_hash', 'bad_guideline_hash',
+                    'empty_clusterset_id', 'empty_cluster_ids', 'unknown_default_key', 'bool_router_id',
+                    'missing_clusters', 'unknown_cluster_key', 'bad_router_scope',
+                    'missing_guideline_attributes', 'unexpected_guideline_attributes', 'bad_guideline_attr_json')
+        for variant in variants:
+            with self.subTest(variant=variant):
+                identity, _ = self._clusterset_guard_fixture()
+                routing = {
+                    'clusterset_id': 'cs-1',
+                    'cluster_ids': ['cid-1'],
+                    'defaults': {'guideline': 'guid-1'},
+                    'clusters': {'cid-1': {}},
+                    'routers': [{'id': 1, 'name': 'r1::rw', 'clusterset_id': 'cs-1', 'cluster_id': None, 'options': {}}],
+                    'guidelines': {'guid-1': valid_hash},
+                    'guideline_attributes': {'instances': [], 'routers': []},
+                }
+                if variant == 'missing_guideline_hash':
+                    routing['guidelines'] = {}
+                elif variant == 'extra_guideline_hash':
+                    routing['guidelines']['guid-2'] = valid_hash
+                elif variant == 'bad_guideline_hash':
+                    routing['guidelines']['guid-1'] = 'not-a-sha256'
+                elif variant == 'empty_clusterset_id':
+                    routing['clusterset_id'] = ''
+                elif variant == 'empty_cluster_ids':
+                    routing['cluster_ids'] = []
+                elif variant == 'unknown_default_key':
+                    routing['defaults']['Configuration'] = {}
+                elif variant == 'bool_router_id':
+                    routing['routers'][0]['id'] = True
+                elif variant == 'missing_clusters':
+                    routing['clusters'] = {}
+                elif variant == 'unknown_cluster_key':
+                    routing['clusters']['cid-1']['Configuration'] = {}
+                elif variant == 'bad_router_scope':
+                    routing['routers'][0]['clusterset_id'] = 'other-cs'
+                elif variant == 'missing_guideline_attributes':
+                    routing['guideline_attributes'] = None
+                elif variant == 'unexpected_guideline_attributes':
+                    routing['defaults'] = {}
+                    routing['guidelines'] = {}
+                elif variant == 'bad_guideline_attr_json':
+                    routing['guideline_attributes']['instances'] = [{
+                        'id': 1, 'cluster_id': 'cid-1', 'server_uuid': None, 'label': None,
+                        'endpoint': None, 'tags': '{bad', 'instance_type': None,
+                    }]
+                identity['adminapi']['routing'] = routing
+                statement = m._shell_set_primary_cluster('replica', {}, [9, 7, 1]) + SHELL_TAG
+                plan = {'action': 'set_primary_cluster:replica', 'via': 'mysqlsh', 'statements': [statement],
+                        'expect': {'engine': 'mysql', 'server_identity': identity}}
+                writer = self.writer()
+                writer._shell.update(version_tuple=[9, 7, 1])
+                with mock.patch.object(lifecycle, '_credentials') as credentials, \
+                        mock.patch('myflames.connector._run_bounded') as spawn:
+                    result = reviewed_writes.execute(writer, plan, lambda: copy.deepcopy(plan), 'test')
+                self.assertEqual((result['status'], result['outcome']), ('refused', 'identity_unavailable'), result)
+                credentials.assert_not_called()
+                spawn.assert_not_called()
 
     def test_clusterset_altered_guard_refuses_before_credentials_or_spawn(self):
         from myflames import lifecycle, reviewed_writes
@@ -3121,8 +3519,9 @@ sys.exit(exit_code)
         self.assertEqual((result['status'], result['states']), ('unknown', ['unknown']))
         self.assertEqual(audit.complete.call_args[0], ('unknown',))
 
-    def test_multiple_traceback_blocks_after_guard_give_unknown_with_one_verification_read(self):
+    def test_coded_and_ambiguous_errors_after_guard_use_one_verification_read(self):
         from myflames import reviewed_writes
+        from myflames.workspace_store import WorkspaceStore
         uuid = '11111111-2222-3333-4444-555555555555'
         plan = {'action': 'switch_to_multi_primary', 'via': 'mysqlsh',
                 'statements': ['myflames_cluster.switch_to_multi_primary_mode()' + SHELL_TAG],
@@ -3145,29 +3544,121 @@ sys.exit(exit_code)
             '  File "<string>", line 2, in <module>\n'
             'RuntimeError: Cluster.rejoin_instance: unexpected error\n'
         ).encode('utf-8')
-        for label, stderr, expected_status, expected_outcome in (
-                ('two_blocks', two_blocks, 'unknown', 'no_reply'),
-                ('single_coded', single_coded, 'failed', 'refused_by_server'),
-                ('single_uncoded', single_uncoded, 'unknown', 'no_reply')):
+        single_db_coded = (b'Traceback (most recent call last):\n'
+                           b'  File "<string>", line 2, in <module>\n'
+                           b'mysqlsh.DBError: MySQL Error (1290): Server is read only\n')
+        single_client_coded = (b'Traceback (most recent call last):\n'
+                               b'  File "<string>", line 2, in <module>\n'
+                               b'mysqlsh.DBError: MySQL Error (2013): Lost connection to MySQL server\n')
+        coded_timeout = single_coded.replace(b'errant transactions', b'operation timed out')
+        for label, stderr, outcome in (('two_blocks', two_blocks, 'no_reply'),
+                                       ('single_coded', single_coded, 'error'),
+                                       ('single_db_coded', single_db_coded, 'error'),
+                                       ('single_client_coded', single_client_coded, 'no_reply'),
+                                       ('single_uncoded', single_uncoded, 'no_reply'),
+                                       ('no_error', b'', 'no_reply'),
+                                       ('timeout', b'', 'timeout'),
+                                       ('coded_timeout', coded_timeout, 'timeout')):
             with self.subTest(case=label):
                 def run(argv, timeout, **options):
                     options['on_spawn']()
                     token = options['env'][cluster_shell.GUARD_OK_ENV].encode('ascii')
+                    if label == 'timeout':
+                        raise subprocess.TimeoutExpired(argv, timeout, output=token + b'\n', stderr=stderr)
                     return subprocess.CompletedProcess(argv, 1, stdout=token + b'\n', stderr=stderr)
 
                 reads = []
-                audit = mock.Mock(password=None)
-                with mock.patch('myflames.connector._run_bounded', side_effect=run):
+                store = WorkspaceStore(os.path.join(self.tmp, 'audit-%s.sqlite3' % label))
+                audit = dbops.AuditTrail(store, 'cluster_action', 'ui')
+                with mock.patch('myflames.connector._run_bounded', side_effect=run) as sent:
                     result = reviewed_writes.execute(
                         self.writer(), copy.deepcopy(plan), lambda: copy.deepcopy(plan), 'test',
                         audit=audit, verify_on_error=True,
                         read_after=lambda: reads.append(1) or {'changed': False},
-                        effect=lambda p, after: None,
-                        refused_text=lambda stmt, err: 'MySQL Shell refused %s: %s. No change is visible here.'
-                        % (stmt, err))
-                self.assertEqual(result['status'], expected_status, result)
+                        effect=lambda p, after: None)
+                self.assertEqual(result['status'], 'unknown', result)
+                self.assertEqual(result['states'], ['unknown'])
+                self.assertEqual(result['not_sent'], [])
+                self.assertEqual(result['after'], {'changed': False})
                 self.assertEqual(len(reads), 1)
-                self.assertEqual(audit.complete.call_args[1]['outcome'], expected_outcome)
+                sent.assert_called_once()
+                (record,) = dbops.audit_report(store)['records']
+                self.assertEqual((record['status'], record['outcome']), ('unknown', outcome))
+                self.assertEqual(record['message'], result['message'])
+
+    def test_single_coded_db_error_after_guard_is_unknown_or_partial_from_one_read(self):
+        from myflames import reviewed_writes
+        plan = {'action': 'switch_to_multi_primary', 'via': 'mysqlsh',
+                'statements': ['myflames_cluster.switch_to_multi_primary_mode()' + SHELL_TAG],
+                'expect': {'server_identity': {'server_uuid': '11111111-2222-3333-4444-555555555555'}}}
+        password = 'coded-error-secret'
+        stderr = ('Traceback (most recent call last):\n'
+                  '  File "<string>", line 2, in <module>\n'
+                  'mysqlsh.DBError: MySQL Error (1290): Server is read only for %s\n' % password).encode('utf-8')
+
+        def run(argv, timeout, **options):
+            options['on_spawn']()
+            token = options['env'][cluster_shell.GUARD_OK_ENV].encode('ascii')
+            return subprocess.CompletedProcess(argv, 1, stdout=token + b'\n', stderr=stderr)
+
+        for observed in ('unchanged', 'changed', 'unreadable'):
+            with self.subTest(observed=observed):
+                writer, audit = self.writer(password=password), mock.Mock(password=password)
+                audit.attempt.return_value = 'coded-error-audit'
+                after = mock.Mock(return_value={'changed': observed == 'changed'})
+                if observed == 'unreadable':
+                    after.side_effect = ConnectorError('Verification could not connect')
+                changes = [['Mode', 'single', 'multi']]
+                with mock.patch('myflames.connector._run_bounded', side_effect=run) as sent:
+                    result = reviewed_writes.execute(
+                        writer, copy.deepcopy(plan), lambda: copy.deepcopy(plan), 'test',
+                        audit=audit, verify_on_error=True, read_after=after,
+                        effect=lambda fresh, current: changes if current['changed'] else [])
+                expected = 'partial' if observed == 'changed' else 'unknown'
+                self.assertEqual(result['status'], expected, result)
+                self.assertEqual(result['states'], ['unknown'])
+                self.assertEqual(result['not_sent'], [])
+                self.assertEqual(result['effect'], changes if observed == 'changed' else
+                                 [] if observed == 'unchanged' else None)
+                sent.assert_called_once()
+                after.assert_called_once_with()
+                self.assertIn('mysqlsh.DBError: MySQL Error (1290): Server is read only', result['message'])
+                self.assertIn('mysqlsh.DBError: MySQL Error (1290): Server is read only', writer.stderr)
+                self.assertIn('[redacted]', writer.stderr)
+                self.assertNotIn(password, writer.stderr)
+                self.assertNotIn(password, json.dumps(result))
+                self.assertNotIn(password, str(audit.complete.call_args))
+                self.assertEqual(audit.complete.call_args[0], ('error' if expected == 'partial' else 'unknown',))
+                self.assertEqual(audit.complete.call_args[1]['outcome'],
+                                 'partial' if expected == 'partial' else 'error')
+
+    def test_single_coded_db_error_before_guard_refuses_without_verification(self):
+        from myflames import reviewed_writes
+        plan = {'action': 'switch_to_multi_primary', 'via': 'mysqlsh',
+                'statements': ['myflames_cluster.switch_to_multi_primary_mode()' + SHELL_TAG],
+                'expect': {'server_identity': {'server_uuid': '11111111-2222-3333-4444-555555555555'}}}
+        stderr = (b'Traceback (most recent call last):\n'
+                  b'  File "<string>", line 1, in <module>\n'
+                  b'mysqlsh.DBError: MySQL Error (1290): Guard could not run\n')
+
+        def run(argv, timeout, **options):
+            options['on_spawn']()
+            return subprocess.CompletedProcess(argv, 1, stdout=b'', stderr=stderr)
+
+        writer, audit, after = self.writer(), mock.Mock(password=None), mock.Mock()
+        with mock.patch('myflames.connector._run_bounded', side_effect=run) as sent:
+            result = reviewed_writes.execute(writer, copy.deepcopy(plan), lambda: copy.deepcopy(plan),
+                                             'test', audit=audit, verify_on_error=True, read_after=after)
+        self.assertEqual((result['status'], result['outcome']), ('refused', 'identity_unavailable'), result)
+        self.assertEqual(result['sent'], [])
+        self.assertEqual(result['not_sent'], plan['statements'])
+        self.assertEqual(result['states'], ['not_sent'])
+        self.assertIn('Nothing was sent', result['message'])
+        sent.assert_called_once()
+        after.assert_not_called()
+        audit.complete.assert_called_once()
+        self.assertEqual(audit.complete.call_args[0], ('refused',))
+        audit.complete_unsent.assert_not_called()
 
     def test_live_progress_redacts_multiline_password_fragments_and_escaped_forms(self):
         from myflames import reviewed_writes

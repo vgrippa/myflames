@@ -1,8 +1,10 @@
 {
  "schema_version": "replication-1.0",
  "engine": "mariadb",
+ "flavor": "mariadb",
+ "server_product": "MariaDB",
  "server_version": "11.8.9-MariaDB-ubu2404-log",
- "captured_at": "2026-10-20T14:26:28.699573+00:00",
+ "captured_at": "2026-12-06T17:32:58.996392+00:00",
  "uptime_s": 155,
  "available": true,
  "message": null,
@@ -30,7 +32,14 @@
  },
  "settings": {
   "read_only": "OFF",
-  "parallel_threads": 0
+  "parallel_threads": 0,
+  "server_identity": {
+   "server_id": "1",
+   "hostname": "fixture-db",
+   "port": "3306",
+   "version": "11.8.9-MariaDB-ubu2404-log",
+   "server_uid": "AQEBAQEBAQEBAQEBAQEBAQEBAQE="
+  }
  },
  "global_skip_counter": 0,
  "channels": [
@@ -103,6 +112,8 @@
     "version": "11.8.9-MariaDB-ubu2404-log",
     "version_comment": null,
     "engine": "mariadb",
+    "flavor": "mariadb",
+    "product": "MariaDB",
     "provenance": "relay_log",
     "label": "as recorded in the relay log",
     "profile_id": null,
@@ -115,9 +126,12 @@
     "attempts": []
    },
    "status": "ok",
-   "status_why": []
+   "status_why": [],
+   "failure": null
   }
  ],
+ "group_replication_channels": [],
+ "cluster_hint": null,
  "capabilities": {
   "status": true,
   "performance_schema": false,
@@ -137,5 +151,12 @@
   "unknown": 0,
   "failed": 0,
   "lag_max_s": 0
+ },
+ "connection_group": {
+  "name": "",
+  "read": [],
+  "suggestions": [],
+  "join": [],
+  "suggested_name": "127.0.0.1 replication"
  }
 }

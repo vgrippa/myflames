@@ -182,6 +182,27 @@ class TestConnectionImport(unittest.TestCase):
             self.assertTrue(ci._DIALOG_LOCK.acquire(blocking=False))
             ci._DIALOG_LOCK.release()
 
+    def test_windows_chooser_gets_the_real_profile_only_from_a_local_drive_path(self):
+        # The desktop backend's USERPROFILE is its isolated home; the dialog
+        # needs the real one (MYFLAMES_USER_PROFILE), never a share or device path.
+        with tempfile.TemporaryDirectory() as isolated:
+            cases = (('C:\\Users\\name', 'C:\\Users\\name'), (None, isolated), ('relative\\name', isolated),
+                     ('\\\\attacker\\share', isolated), ('\\\\?\\C:\\x', isolated), ('C:\\Users\\na\x07me', isolated))
+            for value, expected in cases:
+                with self.subTest(value=value), mock.patch.dict(os.environ, {'HOME': isolated, 'USERPROFILE': isolated}):
+                    os.environ.pop('MYFLAMES_USER_PROFILE', None)
+                    if value is not None:
+                        os.environ['MYFLAMES_USER_PROFILE'] = value
+                    backend = dict(os.environ)
+                    with mock.patch.object(ci.sys, 'platform', 'win32'), \
+                            mock.patch('myflames.folder_picker._run_dialog', return_value=None) as run:
+                        self.assertIsNone(ci.choose_file())
+                    env = run.call_args[1]['env']
+                    self.assertEqual(env['USERPROFILE'], expected)
+                    self.assertEqual(env['HOME'], isolated)
+                    self.assertEqual(env, dict(backend, USERPROFILE=expected))
+                    self.assertEqual(os.environ['USERPROFILE'], isolated)
+
     def test_unknown_tools_arbitrary_paths_and_bad_flags_are_refused(self):
         for request in ({'tool': 'unknown'}, {'tool': []}, {'tool': 'workbench', 'path': '/etc/passwd'},
                         {'tool': 'workbench', 'choose': 'yes'}):

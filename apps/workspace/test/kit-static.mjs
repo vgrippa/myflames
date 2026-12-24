@@ -74,16 +74,21 @@ try {
   assert.match(rowMenu, /aria-disabled="true" title="This connection is read-only"/);
   assert.ok(rowMenu.indexOf('Kill query…') < rowMenu.indexOf('Copy cell'), 'copy follows the custom action');
   assert.doesNotMatch(rowMenu, / disabled=""/, 'explained disabled actions remain keyboard focusable');
-  const appBundle = await build({ stdin: { contents: 'export * from "./Connections"; export * from "./Home"; export { normalizeLab } from "./session";',
+  const appBundle = await build({ stdin: { contents: 'export * from "./Connections"; export { Connections } from "./ConnectionsView"; export * from "./Home"; export { normalizeLab } from "./session";',
       resolveDir: path.join(here, '../src'), loader: 'tsx' }, bundle: true, platform: 'node', format: 'cjs', write: false,
     loader: { '.css': 'empty' }, external: ['react', 'react-dom'], jsx: 'automatic' });
   const appOutput = path.join(directory, 'home.cjs');
   await writeFile(appOutput, appBundle.outputFiles[0].text);
+  // The Connections pane opens on its Map; the static markup below is the List view.
+  globalThis.localStorage.setItem('myflames.connections.view', 'list');
   const home = require(appOutput);
   const connectionFields = { name: 'Local MySQL', host: '127.0.0.1', port: 3306, user: '', database: '', ssl_mode: 'PREFERRED', ssl_ca: '', read_only: false };
   const connectionProps = { profiles: [], active: { id: '', fields: connectionFields, password: '' }, secretStore: null, busy: false,
     refresh: async () => [], onUse() {}, onActiveDeleted() {} };
   const renderConnections = props => renderToStaticMarkup(React.createElement(home.Connections, { ...connectionProps, ...props }));
+  // The List lives in a lazily loaded chunk: the first render starts the load, the second draws it.
+  renderConnections({});
+  await new Promise(resolve => setTimeout(resolve, 100));
   const local = renderConnections({});
   assert.match(local, /id="connections-table" tabindex="-1"/);
   assert.match(local, /aria-label="Select Local MySQL"|Select Local MySQL/);
@@ -402,6 +407,7 @@ try {
       configurable: true,
       value: {
         activeElement: null,
+        querySelectorAll: () => [],
         addEventListener(type, fn) { listeners.set(type, [...(listeners.get(type) || []), fn]); },
         removeEventListener(type, fn) { listeners.set(type, (listeners.get(type) || []).filter((f) => f !== fn)); },
       },
@@ -496,7 +502,9 @@ try {
       plugins: [{
         name: 'fail-clipboard-import',
         setup(b) {
-          b.onResolve({ filter: /^\.\/clipboard$/ }, () => ({ path: missingClip, external: true }));
+          b.onResolve({ filter: /^\.\/clipboard$/ }, (args) => (
+            args.kind === 'dynamic-import' ? { path: missingClip, external: true } : undefined
+          ));
         },
       }],
     });
@@ -551,6 +559,7 @@ try {
       activeElement: null,
       body: { appendChild(node) { statusNodes.add(node); if (node.id === 'myflames-copy-notice') appendedNotices++; } },
       createElement(tag) { return new StatusElement(tag); },
+      querySelectorAll() { return []; },
       addEventListener() {},
       removeEventListener() {},
       execCommand() { return false; },
@@ -685,6 +694,7 @@ try {
       const fakeDialog = {
         appendChild(node) { dialogNodes.add(node); statusNodes.add(node); },
       };
+      const previousQuerySelectorAll = statusDocument.querySelectorAll;
       statusDocument.querySelectorAll = (selector) => (selector === 'dialog[open]' ? [fakeDialog] : []);
       try {
         assert.equal(await clip.copyToClipboard('SELECT 1 \\G'), true);
@@ -695,7 +705,7 @@ try {
         expireNotices();
         assert.equal(visibleNotices().length, 0, 'R3-3: the notice still expires inside the dialog');
       } finally {
-        delete statusDocument.querySelectorAll;
+        statusDocument.querySelectorAll = previousQuerySelectorAll;
       }
       assert.equal(await clip.copyToClipboard('SELECT 1 \\G'), true);
       assert.equal(visibleNotices().length, 1, 'R3-3: without an open dialog the notice mounts in the page');

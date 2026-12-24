@@ -14,6 +14,11 @@ export type SqlOpenOptions = {
   indexOrigin?: SuggestedIndexOrigin;
   /** The place that opened this SQL owns its destination, including a group member. */
   from?: string;
+  /** Said in the Query editor status when the SQL opens (for example, that it holds [redacted]). */
+  notice?: string;
+  /** Preserve server-prepared SQL byte for byte in the new tab. */
+  exact?: boolean;
+  database?: string;
 };
 const measured = (n: unknown): number | null =>
   typeof n === "number" && Number.isFinite(n) && n >= 0 ? n : null;

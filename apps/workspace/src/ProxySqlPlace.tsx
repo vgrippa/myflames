@@ -28,10 +28,31 @@ import { connectionKey, connectionLabel, useConnectionReads, type Bound } from "
 import { useWritePolicy } from "./Connections";
 import { ConnectionGroupBar } from "./ConnectionGroupBar";
 import {
-  DataTable, EmptyState, Fields, InfoPopover, InspectorContext, InspectorSection, MetricTile, Pill, PrerequisiteGate,
-  SearchField, Segmented, StatusPill, SummaryLine, TileGrid, ToolbarButton, ToolbarSelect, ViewLayout, ViewStatus, useWindowStatus,
-  type Column, type InspectorContent, type InspectorShared, type Selection, type Tone,
+  DataTable,
+  EmptyState,
+  Fields,
+  InfoPopover,
+  InspectorContext,
+  InspectorSection,
+  Pill,
+  PrerequisiteGate,
+  SearchField,
+  Segmented,
+  StatusPill,
+  SummaryLine,
+  ToolbarButton,
+  ToolbarSelect,
+  ViewLayout,
+  ViewStatus,
+  useWindowStatus,
+  type Column,
+  type InspectorContent,
+  type InspectorShared,
+  type Selection,
+  type TableContextAction,
+  type Tone,
 } from "./kit";
+import { MetricTile, TileGrid } from "./tiles";
 import { useOpenRead, useViewOnScreen } from "./viewOnScreen";
 import { bytes, CompactNumber, CopySql, count, ms } from "./PerfShared";
 import { plural } from "./OpsShared";
@@ -91,6 +112,10 @@ function statusWord(s: ProxySqlServer): string {
 }
 function roleText(role: string | null, monitor: string | null) {
   return role && monitor ? `${MONITOR_WORD[monitor] || monitor} ${role}` : "";
+}
+function menuFacts(lines: (string | false | null | undefined)[]): ReactNode {
+  const [name, ...rest] = lines;
+  return <>{name && <strong><bdi>{name}</bdi></strong>}{rest.filter(Boolean).map((l, i) => <span key={i}><bdi>{l as string}</bdi></span>)}</>;
 }
 function hostgroupTone(h: ProxySqlHostgroup): Tone {
   return !h.servers && h.tone === "ok" ? "unknown" : (h.tone as Tone);
@@ -260,6 +285,8 @@ function ProxySqlView({ connection, disabled, report: bound, onReport, failure, 
     : stale ? (other ? `This report was read on ${other}. Refresh to read the connection in use.` : "The last read failed. Refresh first.")
       : disabled ? "Reads are paused." : policy?.blocked ? policy.blocked
         : connection.read_only ? "This connection is read-only in myflames, so changes are refused." : report?.message || "";
+  const configReadBlocked = !report?.config_readable ? "Configuration tables are not readable with this account." : "";
+  const adminMenuBlock = configReadBlocked || changeBlock || (actions.busy ? "Another change is in progress." : "");
   function start(action: ProxySqlAction, target: ProxySqlTarget, subject: string) {
     if (changeBlock || actions.busy) return;
     if (action.value) {
@@ -444,11 +471,78 @@ function ProxySqlView({ connection, disabled, report: bound, onReport, failure, 
             </>
           ) : tab === "servers" ? (
             <DataTable key="proxysql.servers" id="proxysql.servers" label="ProxySQL servers" columns={serverColumns} rows={servers} rowKey={(s) => s.key} selection={selection}
+              rowContextMenuHeader={(s) => menuFacts([addr(s), `Hostgroup ${s.hostgroup_id}${s.role ? ` (${s.role})` : ""}`, statusWord(s)])}
+              rowContextMenu={(s, { copy, close }): TableContextAction[] => {
+                const target = s.config_key ? { config: s.config_key } : null;
+                const adminActions: TableContextAction[] = report?.config_readable
+                  ? (s.actions || []).map((a) => {
+                      const why = adminMenuBlock || (!target ? (s.config_note || "No configuration row.") : "");
+                      return {
+                        label: a.label,
+                        danger: a.danger,
+                        disabled: !!why,
+                        hint: why || undefined,
+                        onClick: () => {
+                          if (why || !target) return;
+                          close();
+                          start(a, target, addr(s));
+                        },
+                      };
+                    })
+                  : [];
+                return [
+                  ...adminActions,
+                  ...(adminActions.length ? [{ divider: true as const }] : []),
+                  { label: "Copy address", icon: "copy", onClick: () => void copy(addr(s), "Address copied") },
+                ];
+              }}
               empty={<EmptyState icon="proxy" title="No backends">mysql_servers is empty and nothing runs in runtime.</EmptyState>} />
           ) : tab === "hostgroups" ? (
             <DataTable key="proxysql.hostgroups" id="proxysql.hostgroups" label="ProxySQL hostgroups" columns={groupColumns} rows={hostgroups} rowKey={(h) => `hg:${h.id}`} selection={selection} />
           ) : tab === "rules" ? (
             <DataTable key="proxysql.rules" id="proxysql.rules" label="ProxySQL query rules" columns={ruleColumns} rows={rules} rowKey={(r) => `rule:${r.rule_id}`} selection={selection}
+              rowContextMenuHeader={(r) => menuFacts([`Query rule ${r.rule_id}`, r.active ? "Active" : "Not active",
+                r.destination_hostgroup !== null ? `Hostgroup ${r.destination_hostgroup}` : "No destination",
+                r.hits !== null ? `${r.hits.toLocaleString()} hits` : undefined])}
+              rowContextMenu={(r, { copy, close }): TableContextAction[] => {
+                const evaluated = r.digests !== null && r.digests !== undefined;
+                const digestsDisabled = r.runtime_active === false
+                  ? "Not active in runtime, so it applies to no query."
+                  : !evaluated
+                    ? (report?.routing?.note || "Runtime rules were not evaluated.")
+                    : "";
+                const pattern = r.match_pattern ?? r.match_digest ?? "";
+                const adminActions: TableContextAction[] = report?.config_readable
+                  ? (r.actions || []).map((a) => ({
+                      label: a.label,
+                      danger: a.danger,
+                      disabled: !!adminMenuBlock,
+                      hint: adminMenuBlock || undefined,
+                      onClick: () => {
+                        if (adminMenuBlock) return;
+                        close();
+                        start(a, { rule_id: r.rule_id }, `rule ${r.rule_id}`);
+                      },
+                    }))
+                  : [];
+                return [
+                  {
+                    label: "Show its digests",
+                    icon: "search",
+                    disabled: !!digestsDisabled,
+                    hint: digestsDisabled || undefined,
+                    onClick: () => { if (!digestsDisabled) { close(); go.ruleDigests(r.rule_id); } },
+                  },
+                  {
+                    label: "Copy pattern",
+                    icon: "copy",
+                    disabled: !pattern,
+                    hint: pattern ? undefined : "No pattern or match_digest set.",
+                    onClick: () => { if (pattern) void copy(pattern, "Pattern copied"); },
+                  },
+                  ...(adminActions.length ? [{ divider: true as const }, ...adminActions] : []),
+                ];
+              }}
               empty={<EmptyState icon="proxy" title="No query rules">Every query goes to its user's default hostgroup.</EmptyState>} />
           ) : <>
             <DigestTools filters={filters} onFilters={onFilters} report={digestsReport || null} proxy={report!} disabled={stale || disabled}
@@ -462,6 +556,42 @@ function ProxySqlView({ connection, disabled, report: bound, onReport, failure, 
               <DataTable key={`proxysql.digests.${filters.order}`} id="proxysql.digests" label="ProxySQL query digests" columns={digestColumns} rows={digests}
                 rowKey={(d) => d.key} selection={selection} defaultSort={{ key: order.column, dir: "desc" }}
                 rowClass={(d) => (d.routing.verdict === "mismatch" ? "proxysql-mismatch" : "")}
+                rowContextMenuHeader={(d) => menuFacts([d.digest || "Query digest", d.hostgroup !== null ? `Hostgroup ${d.hostgroup}` : undefined,
+                  sameInstance ? routeWord(d.routing) : "Not verified against one ProxySQL instance"])}
+                rowContextMenu={(d, { copy, close }): TableContextAction[] => {
+                  const unverified = !sameInstance;
+                  const unverifiedReason = digestsReport?.message ? unverifiedDetail(digestsReport.message) : INSTANCE_CONTEXT_REASON;
+                  const ruleId = d.routing.decisive ?? d.routing.rules[0] ?? d.routing.possible[0] ?? null;
+                  const ruleDisabled = unverified
+                    ? unverifiedReason
+                    : ruleId === null
+                      ? "No active rule matches this digest."
+                      : "";
+                  return [
+                    {
+                      label: "Open matching rule",
+                      icon: "search",
+                      disabled: !!ruleDisabled,
+                      hint: ruleDisabled || undefined,
+                      onClick: () => { if (!ruleDisabled && ruleId !== null) { close(); go.rule(ruleId); } },
+                    },
+                    { divider: true },
+                    {
+                      label: "Copy digest",
+                      icon: "copy",
+                      disabled: !d.digest_text,
+                      hint: d.digest_text ? undefined : "No digest text.",
+                      onClick: () => { if (d.digest_text) void copy(d.digest_text, "Digest copied"); },
+                    },
+                    {
+                      label: "Copy digest hash",
+                      icon: "copy",
+                      disabled: !d.digest,
+                      hint: d.digest ? undefined : "No digest hash.",
+                      onClick: () => { if (d.digest) void copy(d.digest, "Digest hash copied"); },
+                    },
+                  ];
+                }}
                 empty={digestReads.loading ? <p className="hint">Reading query digests…</p> : filtered(filters)
                   ? <EmptyState icon="proxy" title="No digest matches">Clear a filter to see more digests.</EmptyState>
                   : <EmptyState icon="proxy" title="No digests">stats_mysql_query_digest is empty: no traffic since it was last reset, or query digests are off (mysql-query_digests).</EmptyState>} />

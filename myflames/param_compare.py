@@ -1,6 +1,5 @@
 """Credential-free parameter snapshots and read-only source/target comparison."""
 import copy
-import datetime
 import json
 import re
 import time
@@ -8,15 +7,26 @@ from decimal import Decimal, InvalidOperation
 
 from . import dbops
 from .connector import ConnectorError
+from .param_snapshot import (
+    MAX_FILE_BYTES,
+    MAX_ITEMS,
+    MAX_VALUE_CHARS,
+    SNAPSHOT_SCHEMA,
+    _CONFIG_NOTE_PREFIXES,
+    _CREDENTIAL_PAIR,
+    _CREDENTIAL_URL,
+    _ITEM_FIELDS,
+    _SERVER_FIELDS,
+    _redact_parameter_value,
+    sensitive,
+    source_key,
+    validate_snapshot,
+)
 from .perf_common import now
 from .server_info import galera_enabled
 
-SNAPSHOT_SCHEMA = 'parameter-snapshot-1.0'
 COMPARE_SCHEMA = 'parameter-compare-1.0'
 READ_SECONDS = 120
-MAX_ITEMS = 10000
-MAX_FILE_BYTES = 8 * 1024 * 1024
-MAX_VALUE_CHARS = 65536
 STATUS_TEXT = {'different': 'Different', 'only_in_source': 'Only in source',
                'only_in_target': 'Only in target', 'identical': 'Identical', 'not_compared': 'Not compared'}
 # One inventory for folding server identity and installation-specific locations.
@@ -27,10 +37,6 @@ IDENTITY_NAMES = frozenset(('server_id', 'server_uuid', 'hostname', 'port', 'ext
     'general_log_file', 'slow_query_log_file', 'ssl_ca', 'ssl_capath', 'ssl_cert', 'ssl_key', 'ssl_crl', 'ssl_crlpath', 'secure_file_priv', 'plugin_dir', 'lc_messages_dir',
     'innodb_data_home_dir', 'innodb_log_group_home_dir', 'innodb_undo_directory', 'wsrep_node_name',
     'wsrep_node_address', 'wsrep_cluster_address', 'wsrep_data_home_dir'))
-_ITEM_FIELDS = ('name', 'value', 'default', 'type', 'values', 'apply_type', 'dynamic', 'source',
-                'source_label', 'scope', 'modifiable', 'group', 'truncated', 'redacted')
-_SERVER_FIELDS = ('host', 'port', 'engine', 'flavor', 'server_product', 'server_version', 'server_base',
-                  'profile_id', 'profile_name')
 
 
 class BoundedConnection(object):
@@ -57,31 +63,6 @@ class BoundedConnection(object):
 
 # Compatibility exports: audit/history and parameter comparison share policy.
 _SECRET_VARIABLES = dbops._SECRET_VARIABLES
-sensitive = dbops.sensitive
-# Use the same linear authority scan as SQL/audit redaction, including URLs
-# with arbitrarily long passwords or empty usernames. A server value has
-# no SQL literal delimiters, so quotes in its userinfo do not end the scan.
-def _CREDENTIAL_URL(value):
-    return dbops._URL_SECRET(value, quoted=False)
-
-
-_CREDENTIAL_PAIR = re.compile(r'[^\s:/\\;=@]+:[^\s:/\\;]+')
-
-# Earlier snapshots inherited these config-review explanations. Remove the
-# known boilerplate on import as well as fixing capture's note provenance.
-_CONFIG_NOTE_PREFIXES = ('Counters run from server start.', 'Statuses are rules of thumb,',
-                         'The server started ', 'innodb_log_file_size is set explicitly;')
-
-
-def _redact_parameter_value(value):
-    if not isinstance(value, str):
-        return value
-    # Bare host:port and Windows paths are not evidence of credentials. Secret
-    # variables still redact numeric passwords through the explicit inventory.
-    pair = _CREDENTIAL_PAIR.fullmatch(value.strip())
-    if next(_CREDENTIAL_URL(value), None) is not None or pair and not pair.group().split(':', 1)[1].isdigit():
-        return dbops.REDACTED
-    return dbops.redact(dbops.strip_credentials(value))
 
 
 def normalize(value, kind=None):
@@ -112,104 +93,12 @@ def normalize(value, kind=None):
     return ('text', text)
 
 
-def validate_snapshot(value):
-    """Validate and project untrusted files and stored values through a secret-free allowlist."""
-    if not isinstance(value, dict) or value.get('schema_version') != SNAPSHOT_SCHEMA:
-        raise ValueError('Expected a parameter-snapshot-1.0 object.')
-    server, items = value.get('server'), value.get('items')
-    if not isinstance(server, dict) or not isinstance(server.get('host'), str) or type(server.get('port')) is not int:
-        raise ValueError('A parameter snapshot needs a server host and port.')
-    if not 1 <= server['port'] <= 65535 or server.get('engine') not in ('mysql', 'mariadb'):
-        raise ValueError('Invalid parameter snapshot server.')
-    if not isinstance(items, list) or len(items) > MAX_ITEMS:
-        raise ValueError('A parameter snapshot needs at most %d items.' % MAX_ITEMS)
-    clean = {'schema_version': SNAPSHOT_SCHEMA, 'server': {k: server[k] for k in _SERVER_FIELDS if k in server},
-             'captured_at': value.get('captured_at') or now(), 'label': value.get('label') or '',
-             'complete': value.get('complete') is True, 'notes': list(value.get('notes') or []), 'items': []}
-    if not isinstance(clean['label'], str) or len(clean['label']) > 200:
-        raise ValueError('Use a snapshot label of at most 200 characters.')
-    if not isinstance(clean['captured_at'], str) or not isinstance(clean['notes'], list) or not all(isinstance(n, str) for n in clean['notes']):
-        raise ValueError('Invalid snapshot timestamp or notes.')
-    for key, item in clean['server'].items():
-        if key != 'port' and item is not None and not isinstance(item, str):
-            raise ValueError('Invalid server metadata.')
-    if clean['server'].get('server_base') not in ('mysql', 'percona', None):
-        raise ValueError('Invalid server base in the parameter snapshot.')
-    if not isinstance(value.get('notes', []), list) or type(value.get('complete')) is not bool:
-        raise ValueError('Invalid snapshot notes or completeness.')
-    clean['notes'] = [n for n in clean['notes'] if not n.startswith(_CONFIG_NOTE_PREFIXES)]
-    try:
-        captured = datetime.datetime.fromisoformat(clean['captured_at'].replace('Z', '+00:00'))
-        if captured.tzinfo is None:
-            raise ValueError()
-        clean['captured_at'] = captured.astimezone(datetime.timezone.utc).isoformat()
-    except (ValueError, TypeError):
-        raise ValueError('Use an ISO 8601 snapshot timestamp with a time zone.') from None
-    names = set()
-    for item in items:
-        if (not isinstance(item, dict) or not isinstance(item.get('name'), str) or
-                len(item['name']) > MAX_VALUE_CHARS or not re.fullmatch(r'[a-zA-Z0-9_.]+', item['name'])):
-            raise ValueError('Invalid parameter name.')
-        name = item['name'].lower()
-        if name in names:
-            raise ValueError('Duplicate parameter name.')
-        names.add(name)
-        row = {k: copy.deepcopy(item[k]) for k in _ITEM_FIELDS if k in item}
-        row['name'] = name
-        if 'value' not in row:
-            raise ValueError('Every parameter needs a raw value; use null for SQL NULL.')
-        row.setdefault('default', None)
-        for key in ('type', 'apply_type', 'source', 'source_label', 'scope', 'modifiable', 'group'):
-            if row.get(key) is not None and not isinstance(row[key], str):
-                raise ValueError('Invalid parameter metadata.')
-        if row.get('values') is not None and (not isinstance(row['values'], list) or
-                not all(isinstance(v, str) for v in row['values'])):
-            raise ValueError('Invalid parameter allowed values.')
-        for key in ('dynamic', 'truncated', 'redacted'):
-            if row.get(key) is not None and type(row[key]) is not bool:
-                raise ValueError('Invalid parameter state.')
-        for key in ('value', 'default'):
-            if row.get(key) is not None and not isinstance(row[key], (str, int, float, bool)):
-                raise ValueError('Parameter values must be scalar.')
-
-        # Server metadata, including VARIABLE_SOURCE / GLOBAL_VALUE_ORIGIN,
-        # reaches the final recursive redaction too. Bound every retained
-        # string before any redaction, and never compare an incomplete row.
-        # Names were bounded above: dropping their identity would be invalid.
-        oversized = {key for key, raw in row.items()
-                     if isinstance(raw, str) and len(raw) > MAX_VALUE_CHARS}
-        for key in oversized:
-            row[key], row['truncated'] = None, True
-        if row.get('values') is not None and any(len(v) > MAX_VALUE_CHARS for v in row['values']):
-            row['values'], row['truncated'] = None, True
-        if 'dynamic' not in row and row.get('apply_type') in ('dynamic', 'static'):
-            row['dynamic'] = row['apply_type'] == 'dynamic'
-        if sensitive(name):
-            row['values'] = None
-        for key in ('value', 'default'):
-            if key in oversized:
-                continue
-            if sensitive(name):
-                row[key], row['redacted'] = '[redacted]', True
-            elif isinstance(row.get(key), str):
-                row[key] = _redact_parameter_value(row[key])
-                if row[key] != item.get(key):
-                    row['redacted'] = True
-        if row.get('values') is not None:
-            if any(_redact_parameter_value(v) != v for v in row['values']):
-                row['values'], row['redacted'] = None, True
-        clean['items'].append(row)
-    # Reject excessive or non-JSON data before persistence or comparison.
-    if len(json.dumps(clean, allow_nan=False).encode('utf-8')) > MAX_FILE_BYTES:
-        raise ValueError('The parameter snapshot exceeds 8 MiB.')
-    return dbops.redact_value(clean)
-
-
-def capture(conn, server=None, label='', full_provider_options=False):
+def capture(conn, server=None, label='', full_provider_options=False, secret_values=None):
     from .config_review import config_report
     from .perf_common import Reader
     conn = BoundedConnection(conn)
-    report = config_report(conn, parameters=True)
+    private = {'secret_values': secret_values} if secret_values is not None else {}
+    report = config_report(conn, parameters=True, **private)
     identity = {k: (server or {}).get(k) for k in ('host', 'port')}
     identity.update(host=identity['host'] or getattr(conn, 'host', 'localhost'),
                     port=identity['port'] or getattr(conn, 'port', 3306))
@@ -245,10 +134,6 @@ def capture(conn, server=None, label='', full_provider_options=False):
                               'notes': notes, 'items': items})
 
 
-def source_key(snapshot):
-    return json.dumps([snapshot['server']['host'], snapshot['server']['port']], separators=(',', ':'))
-
-
 def failed_side(error):
     return {'error': str(error), 'complete': False, 'items': [], 'notes': []}
 
@@ -256,6 +141,18 @@ def failed_side(error):
 def side_metadata(side, meta=None):
     out = dict(meta or {})
     out.update({k: copy.deepcopy(side[k]) for k in ('server', 'captured_at', 'label', 'complete', 'error') if k in side})
+    return out
+
+
+def _redact_sensitive_item(item):
+    """Apply sensitive-variable redaction when any side marks the variable sensitive."""
+    if item is None:
+        return None
+    out = dict(item, sensitive=True, redacted=True, values=None)
+    if not (out.get('truncated') and out.get('value') is None):
+        out['value'] = dbops.REDACTED
+    if not (out.get('truncated') and out.get('default') is None):
+        out['default'] = dbops.REDACTED
     return out
 
 
@@ -269,9 +166,16 @@ def compare(source, target, source_meta=None, target_meta=None):
     if all(s.get('server') for s in sides) and sides[0]['server']['engine'] != sides[1]['server']['engine']:
         notes.append('Source and target use different engines (MySQL and MariaDB); matching names may have different meanings.')
     indexed = [{i['name']: i for i in s.get('items', [])} for s in sides]
+    sensitive_names = {
+        name for side in indexed for name, item in side.items()
+        if sensitive(name) or bool(item.get('sensitive'))
+    }
     rows = []
     for name in sorted(set(indexed[0]) | set(indexed[1])):
         a, b = (i.get(name) for i in indexed)
+        if name in sensitive_names:
+            a = _redact_sensitive_item(a)
+            b = _redact_sensitive_item(b)
         reason = None
         if any(s.get('error') for s in sides):
             reason = 'A comparison side could not be read.'
@@ -297,6 +201,45 @@ def compare(source, target, source_meta=None, target_meta=None):
             'complete': all(s.get('complete') and not s.get('error') for s in sides)}
 
 
+class ScreenSnapshot(dict):
+    """A redacted snapshot with private live evidence outside its JSON fields."""
+
+    def __init__(self, snapshot, secret_values):
+        super().__init__(snapshot)
+        self.secret_values = secret_values
+
+
+def compare_screen(source, target, hide_secrets=True, source_meta=None, target_meta=None):
+    """Screen-only projection. Stored/file snapshots never supply live secrets.
+
+    Equality is exact, with no hash or value length sent to the renderer.
+    Missing, masked and truncated evidence remains Not compared.
+    """
+    hide_secrets = hide_secrets is not False
+    report = compare(source, target, source_meta, target_meta)
+    private = [getattr(side, 'secret_values', {}) for side in (source, target)]
+    for row in report['items']:
+        name = row['name']
+        if not any(row[side] and row[side].get('sensitive') for side in ('source', 'target')):
+            continue
+        known = all(name in values for values in private) and not any(
+            side.get('error') for side in (source, target))
+        row['hidden'] = hide_secrets
+        row['hidden_equal'] = private[0][name] == private[1][name] if known else None
+        if known:
+            row['status'] = 'identical' if row['hidden_equal'] else 'different'
+            row['status_text'] = ('Hidden · same' if row['hidden_equal'] else 'Hidden · differs') if hide_secrets else STATUS_TEXT[row['status']]
+            row.pop('reason', None)
+        if not hide_secrets:
+            for label, values in zip(('source', 'target'), private):
+                if row[label] is not None and name in values:
+                    row[label] = dict(row[label], value=values[name], redacted=False)
+    report['counts'] = {s: sum(row['status'] == s for row in report['items']) for s in STATUS_TEXT}
+    report['identical'] = report['complete'] and all(row['status'] == 'identical' for row in report['items'])
+    report['secrets_shown'] = not hide_secrets
+    return report
+
+
 def _many_snapshots(snapshots):
     """Validate the complete inventories admitted to a group comparison.
 
@@ -306,7 +249,7 @@ def _many_snapshots(snapshots):
     """
     if not isinstance(snapshots, dict) or any(
             not isinstance(pid, str) or not pid for pid in snapshots):
-        raise ValueError('Group snapshots must be keyed by saved connection ID.')
+        raise ValueError('Topology snapshots must be keyed by saved connection ID.')
     for side in snapshots.values():
         if (not isinstance(side, dict) or side.get('complete') is not True or
                 side.get('error') or not isinstance(side.get('items'), list)):
@@ -378,6 +321,13 @@ def compare_many(snapshots, role_settings=None, active_clusters=None):
     Persisted mode settings alone cannot establish either fact.
     """
     profile_ids = _many_snapshots(snapshots)
+    sensitive_names = set()
+    for pid in profile_ids:
+        for item in snapshots[pid]['items']:
+            if isinstance(item, dict) and isinstance(item.get('name'), str):
+                lname = item['name'].lower()
+                if sensitive(lname) or bool(item.get('sensitive')):
+                    sensitive_names.add(lname)
     indexed = {}
     for pid in profile_ids:
         items = {}
@@ -394,13 +344,17 @@ def compare_many(snapshots, role_settings=None, active_clusters=None):
             # Reapply the capture projection at this pure-function boundary.
             # Do not trust a caller to have removed a secret already.
             oversized = isinstance(raw, str) and len(raw) > MAX_VALUE_CHARS
-            value = (None if oversized else '[redacted]' if sensitive(name) else
+            item_sensitive = name in sensitive_names
+            value = (None if oversized else '[redacted]' if item_sensitive else
                      _redact_parameter_value(raw))
             json.dumps(value, allow_nan=False)
+            extra = {'sensitive': True, 'values': None} if item_sensitive else {}
+            if item_sensitive and 'default' in item and item['default'] is not None:
+                extra['default'] = '[redacted]'
             items[name] = dict(item, value=value, redacted=bool(
-                item.get('redacted') or sensitive(name) or not oversized and value != raw),
+                item.get('redacted') or item_sensitive or not oversized and value != raw),
                 truncated=bool(item.get('truncated') or oversized),
-                unavailable='value' not in item)
+                unavailable='value' not in item, **extra)
         indexed[pid] = items
     per_server = set(IDENTITY_NAMES) | {'group_replication_local_address', 'group_replication_group_seeds',
         'gtid_binlog_state', 'gtid_owned', 'bind_address', 'admin_address',

@@ -1,6 +1,5 @@
 """Export as SQL (myflames/schema_export.py): the script that recreates a
-schema version, its CLI form (``myflames schema export VERSION --sql``) and
-its workspace endpoint (/api/schema-versions/export-sql).
+schema version and its workspace endpoint (/api/schema-versions/export-sql).
 
 Synthetic snapshots check each rule (foreign key order, cycles, view order,
 DELIMITER blocks, definers, every object kind, session settings). The
@@ -12,8 +11,6 @@ with Schema versions. ``capture-mysql-5.7.json`` replays capture's client
 calls on 5.7.44 (its privileges read is patched out: privileges.py owns it).
 No server is contacted here.
 """
-import contextlib
-import io
 import json
 import os
 import re
@@ -26,7 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _schema_replay as replay  # noqa: E402
 from test_vsql_fix2_fx8a import SchemaReplayConnection as ReplayConn  # noqa: E402
 
-from myflames import schema_export, schema_versions, schema_versions_api, schema_versions_cli  # noqa: E402
+from myflames import schema_export, schema_versions, schema_versions_api  # noqa: E402
 from myflames.workspace_store import WorkspaceStore  # noqa: E402
 
 FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'fixtures', 'schema_export')
@@ -477,7 +474,7 @@ class TestDatabaseAndScript(unittest.TestCase):
         self.assertIn('Definitions use the database name shop_copy where the source says shop.', out['notes'])
         self.assertIn('A routine, trigger or event body names shop without backquotes: those references are not changed.',
                       out['notes'])
-        self.assertTrue(out['script'].startswith('-- myflames schema export\n-- Recreates shop as read from shop on '
+        self.assertTrue(out['script'].startswith('-- Schema export by myflames\n-- Recreates shop as read from shop on '
                                                  '127.0.0.1:3306 · MySQL 8.4.11, read 2026-10-31 12:00:00 UTC.\n'))
         self.assertIn('-- It creates the database shop_copy and its objects and drops nothing.', out['script'])
         self.assertEqual(out['filename'], 'schema-shop.sql')
@@ -630,67 +627,6 @@ class Isolated(unittest.TestCase):
         os.environ.pop('MYFLAMES_VAULT_PASSPHRASE', None)
         self.store = WorkspaceStore()
         self.snapshot = schema_versions.validate_snapshot(fixture('xp_src-mysql-8.4'))
-
-
-class TestCli(Isolated):
-    def run_cli(self, argv):
-        out, err = io.StringIO(), io.StringIO()
-        code = 0
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            try:
-                schema_versions_cli.cmd_schema(argv)
-            except SystemExit as exc:
-                code = exc.code
-        return code, out.getvalue(), err.getvalue()
-
-    def test_export_sql_from_a_saved_version_and_a_file(self):
-        self.store.schema_version_save(self.snapshot, 'v', '')
-        code, out, err = self.run_cli(['export', 'latest', '--sql', '--create-database', '--keep-definers'])
-        self.assertEqual(code, 0, err)
-        self.assertTrue(out.startswith('-- myflames schema export\n'))
-        self.assertIn('version 1 "v"', out.split('\n')[1])
-        self.assertIn('CREATE DATABASE `xp_src`', out)
-        self.assertIn('DEFINER=`root`@`%`', out)
-        self.assertRegex(err, r'note: \d+ statements for xp_src: 11 tables, 3 views, .* myflames never runs it\.')
-        path = os.path.join(self.temp.name, 'snap.json')
-        with open(path, 'w', encoding='utf-8') as handle:
-            json.dump(self.snapshot, handle)
-        target = os.path.join(self.temp.name, 'out.sql')
-        code, out, err = self.run_cli(['export', 'file:' + path, '--sql', '--target-database', 'copy', '-o', target, '-q'])
-        self.assertEqual((code, out, err), (0, '', ''))
-        with open(target, encoding='utf-8') as handle:
-            text = handle.read()
-        self.assertIn('USE `copy`;', text)
-        self.assertNotIn('CREATE DATABASE', text)
-        self.assertNotIn('DEFINER=`root`', text)
-
-    def test_export_without_sql_keeps_the_snapshot_file(self):
-        self.store.schema_version_save(self.snapshot, '', '')
-        code, out, err = self.run_cli(['export', 'latest'])
-        self.assertEqual(code, 0, err)
-        self.assertEqual(json.loads(out)['schema_version'], 'schema-snapshot-1.0')
-
-    def test_sql_options_and_live_sides_need_sql(self):
-        self.store.schema_version_save(self.snapshot, '', '')
-        for argv, message in ((['export', 'latest', '--keep-definers'], '--keep-definers needs --sql'),
-                              (['export', 'latest', '--target-database', 'x'], '--target-database needs --sql'),
-                              (['export', 'live'], 'a live side needs --sql'),
-                              (['export', 'profile:prod/shop'], 'a live side needs --sql'),
-                              (['export', 'latest', '-h', 'db1'], 'a connection option needs --sql')):
-            with self.subTest(argv=argv):
-                code, out, err = self.run_cli(argv)
-                self.assertEqual((code, out), (2, ''))
-                self.assertIn(message, err)
-
-    def test_export_sql_of_a_live_database(self):
-        conn = ReplayConn(fixture('capture-mysql-5.7'))
-        conn.query_timeout = 120
-        with mock.patch.object(schema_versions_cli, 'MySQLConnection', return_value=conn), \
-                mock.patch.object(schema_versions, 'coverage', return_value=COMPLETE):
-            code, out, err = self.run_cli(['export', 'live', '--sql', '-h', '127.0.0.1', '-u', 'root', '-D', 'xp_src'])
-        self.assertEqual(code, 0, err)
-        self.assertIn('MySQL 5.7.44', out.split('\n')[1])
-        self.assertIn('CREATE TABLE `customers`', out)
 
 
 class TestApi(Isolated):

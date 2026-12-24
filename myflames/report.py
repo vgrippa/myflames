@@ -1,8 +1,8 @@
 """Full analysis: one read-only report over every Server view, with ranked
 findings, per-area sections, and the statements behind the numbers.
 
-:func:`analysis_report` returns the ``report-1.0`` envelope shared by
-``myflames report`` and ``POST /api/live/report``. It runs the existing
+:func:`analysis_report` returns the ``report-1.0`` envelope behind
+``POST /api/live/report``. It runs the existing
 views once on one connection (each statement is its own short client call):
 Health, Waits and I/O first (they sample over a window, so the total time is
 the longest window, not the sum), then Parameters, InnoDB, Sessions,
@@ -70,17 +70,19 @@ from 8.0.22, setup_instruments PROPERTIES) and degrades with a note.
 """
 import concurrent.futures
 import copy
+import datetime
 import hashlib
 import hmac
 import html
 import json
+import math
 import os
 import re
 import textwrap
 import threading
 import time
 
-from . import __version__
+from . import __version__, dbops
 from .connector import ConnectorError, terminal_text
 from .server_info import product_name, server_label
 from .perf_common import (ALL_SCHEMAS_TABLE_LIMIT, Reader, _bytes_text, _count_text, _duration_text,
@@ -148,7 +150,8 @@ COVERED = (
     ("observability", "Performance Schema coverage, slow query log and dated version support"),
 )
 NOT_CHECKED = (
-    {"label": "OS memory, swap, CPU and disk", "reason": "Not readable over SQL."},
+    {"label": "OS memory, swap, CPU and disk",
+     "reason": "Not readable over SQL. Link SSH host to check OS memory, swap, CPU and disk."},
     {"label": "Lock tables (who blocks whom)", "reason": ("Locks reads the data_locks table, which holds "
                                                           "the lock-system latch on some versions; open Locks when "
                                                           "Sessions or InnoDB show lock waits.")},
@@ -157,9 +160,48 @@ NOT_CHECKED = (
 # ---- running the views ------------------------------------------------------------------------
 
 
+def _config_secret_pattern(names):
+    ordered = sorted({n for n in names if isinstance(n, str) and n}, key=len, reverse=True)
+    if not ordered:
+        return None
+    alternatives = "|".join(
+        r"[-_]".join(re.escape(part) for part in re.split(r"[-_]", name))
+        for name in ordered
+    )
+    # Redact the entire value RHS on matching option lines so secrets containing '#'
+    # (quoted or unquoted) never leak after '#', and match '-'/'_' interchangeably
+    # per MySQL option-file rules (mysys/my_getopt.cc). Strip stacked special
+    # prefixes (skip, disable, enable, maximum, loose; mysql-server
+    # mysys/my_getopt.cc:86-88,415-451; plus autoset in MariaDB my_getopt.c:48-49
+    # and persisted) and use horizontal whitespace around '=' so an empty value
+    # never matches across the newline onto the following option line.
+    return re.compile(
+        r"(?im)^([ \t]*(?:--)?(?:(?:loose|maximum|persisted|skip|disable|enable|autoset)[-_])*(?:"
+        + alternatives
+        + r")[ \t]*=[ \t]*)[^\r\n]*"
+    )
+
+
+_CONFIG_SECRET_LINE = _config_secret_pattern(dbops._SECRET_VARIABLES)
+
+
+def _redact_config(text, extra_names=None):
+    # Option files are line-based: a value never continues on the next line,
+    # so each line is redacted on its own. SQL redaction reads a line break as
+    # white space and would take the next option's name as an empty value.
+    redacted = "".join(dbops.redact(line) for line in str(text).splitlines(True))
+    if _CONFIG_SECRET_LINE is not None:
+        redacted = _CONFIG_SECRET_LINE.sub(r"\1[redacted]", redacted)
+    if extra_names:
+        extra_re = _config_secret_pattern(extra_names)
+        if extra_re is not None:
+            redacted = extra_re.sub(r"\1[redacted]", redacted)
+    return redacted
+
+
 def _redact(text, password):
     text = " ".join(str(text).split())
-    return text.replace(password, "[redacted]") if password else text
+    return dbops.redact(text, password)
 
 
 def _timed(key, fn, conn, password):
@@ -249,14 +291,16 @@ def _plan(server, interval, schemas, schema_gate, sleep, clock):
 
 
 def analysis_report(conn, interval=DEFAULT_INTERVAL, schemas=None, require_choice_above=ALL_SCHEMAS_TABLE_LIMIT,
-                    workers=MAX_WORKERS, sleep=None, clock=None, cancel=None):
+                    workers=MAX_WORKERS, sleep=None, clock=None, cancel=None, host=None):
     """Return the ``report-1.0`` report. Read-only; see the module docstring.
 
     *interval* (2 to 60 s) is the window of Health, Waits and I/O. *schemas*
     limits Indexes and Tables; without it every user schema is read. If the
     selected scope holds more than *require_choice_above* tables (None: no
     limit), those two views are skipped with a note. *sleep* and *clock*
-    default to the time module's; *cancel* is a threading.Event.
+    default to the time module's; *cancel* is a threading.Event. *host* is
+    the collected host input (see compose_report), or a callable taking the
+    view runs and returning it, called once after the views.
     """
     interval = check_window(interval, MIN_INTERVAL, MAX_INTERVAL)
     schemas = check_schemas(schemas)
@@ -286,7 +330,12 @@ def analysis_report(conn, interval=DEFAULT_INTERVAL, schemas=None, require_choic
     runs = _run_all(conn, _plan(server, interval, schemas, schema_gate, sleep, clock),
                     workers, cancel, password)
     attribution = _attribution(conn, server, runs, workers, cancel, password)
+    if callable(host):
+        # The caller's host reader closes its window after the views ran
+        # (ui._report_host); it returns the family or a no_session stub.
+        host = host(runs)
     return compose_report(server, runs, attribution, interval=interval, schemas=schemas, schema_gate=schema_gate,
+                          host=host,
                           started_at=started_at, elapsed_s=round(time.monotonic() - t0, 3))
 
 # ---- workload attribution ---------------------------------------------------------------------
@@ -404,9 +453,58 @@ def _attribution(conn, server, runs, workers, cancel, password):
 # ---- composing -------------------------------------------------------------------------------
 
 
+# Option-file prefixes that MySQL and MariaDB strip before matching an option
+# name (mysql-server mysys/my_getopt.cc, MariaDB mysys/my_getopt.c; same list
+# as _config_secret_pattern).
+_OPTION_PREFIXES = re.compile(r"^(?:(?:loose|maximum|persisted|skip|disable|enable|autoset)_)*")
+
+
+def _secret_setting_name(text):
+    """Whether *text* names a secret variable, read as an option file reads it:
+    '-' equals '_', and surrounding spaces, a leading '--' and the prefixes
+    above are ignored."""
+    key = text.strip().lstrip("-").replace("-", "_").lower()
+    return bool(key) and (dbops.sensitive(key) or dbops.sensitive(_OPTION_PREFIXES.sub("", key)))
+
+
+def _redact_setting(setting):
+    if not isinstance(setting, dict):
+        return setting
+    name = setting.get("name")
+    alias = setting.get("alias")
+    # A name that is present but not text (a damaged saved recording, even a
+    # falsy 0, false, [] or {}) cannot be judged: hide its value rather than
+    # show it or fail the report. A missing name or alias is not malformed.
+    malformed = ((name is not None and not isinstance(name, str))
+                 or (alias is not None and not isinstance(alias, str)))
+    if not (setting.get("sensitive") or malformed
+            or (isinstance(name, str) and _secret_setting_name(name))
+            or (isinstance(alias, str) and _secret_setting_name(alias))):
+        return setting
+    out = dict(setting, sensitive=True)
+    for key in ("value", "display", "default"):
+        if out.get(key) is not None:
+            out[key] = dbops.REDACTED
+    return out
+
+
+def _sensitive_setting_names(settings):
+    names = []
+    for setting in settings or ():
+        if not isinstance(setting, dict) or not setting.get("sensitive"):
+            continue
+        for key in ("name", "alias"):
+            val = setting.get(key)
+            if isinstance(val, str) and val:
+                names.append(val)
+    return names
+
+
 def _finding(fid, family, status, title, headline="", verdict="", why="", rule=None, caveat=None, action=None,
              numbers=(), settings=(), links=(), source=None, learn=None, impact=None, attribution=None):
-    verdict = verdict or ""
+    verdict = str(verdict) if verdict is not None else ""
+    if rule is not None and not isinstance(rule, str):
+        rule = str(rule)
     if rule:
         # The views end their observation with the rule; the finding keeps
         # the rule in its own field.
@@ -417,9 +515,31 @@ def _finding(fid, family, status, title, headline="", verdict="", why="", rule=N
     for link in links:
         if link and link not in unique:
             unique.append(link)
-    return {"id": fid, "family": family, "status": status if status in STATUS_RANK else "unknown", "title": title,
-            "headline": headline or "", "verdict": verdict, "why": why or "", "rule": rule, "caveat": caveat,
-            "action": action, "numbers": [n for n in numbers if n], "settings": [s for s in settings if s],
+    redacted_settings = [_redact_setting(s) for s in settings if s]
+    extra_secret_names = _sensitive_setting_names(redacted_settings)
+    if isinstance(action, dict):
+        action = dict(action)
+        if isinstance(action.get("text"), str):
+            # Advice is prose: keep quoted words after a plain "using", still
+            # hide credentials (IDENTIFIED BY, SET PASSWORD, URLs).
+            action["text"] = dbops.redact(action["text"], prose=True)
+        if isinstance(action.get("sql"), str):
+            action["sql"] = dbops.redact(action["sql"])
+        if isinstance(action.get("config"), str):
+            action["config"] = _redact_config(action["config"], extra_names=extra_secret_names)
+    if caveat:
+        redacted_caveat = dbops.redact(caveat)
+    elif caveat is None or isinstance(caveat, str):
+        redacted_caveat = caveat
+    else:
+        redacted_caveat = str(caveat)
+    return {"id": fid, "family": family,
+            "status": status if isinstance(status, str) and status in STATUS_RANK else "unknown", "title": title,
+            "headline": str(headline) if headline is not None else "",
+            "verdict": dbops.redact(verdict) if verdict else "",
+            "why": dbops.redact(why) if why else "", "rule": rule, "caveat": redacted_caveat,
+            "action": action, "numbers": [n for n in numbers if n],
+            "settings": redacted_settings,
             "links": unique, "source": source, "learn": learn,
             "impact": impact if isinstance(impact, (int, float)) and not isinstance(impact, bool) else None,
             "attribution": attribution}
@@ -439,6 +559,144 @@ def _view_link(view, key=None, label=None):
     if key:
         link["key"] = key
     return link
+
+
+def _age_text(taken_at, now=None):
+    """How long ago an ISO 8601 UTC time was, in words, or None."""
+    if not isinstance(taken_at, str):
+        return None
+    try:
+        when = datetime.datetime.fromisoformat(taken_at[:-1] + "+00:00" if taken_at.endswith("Z") else taken_at)
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        return None
+    seconds = (now if now is not None else time.time()) - when.timestamp()
+    if seconds < 0:
+        return None
+    for size, unit in ((86400, "day"), (3600, "hour"), (60, "minute")):
+        if seconds >= size:
+            count = int(seconds // size)
+            return "%d %s%s" % (count, unit, "" if count == 1 else "s")
+    return "less than a minute"
+
+
+_HOST_KEY_RE = re.compile(r"[a-z_]+")
+
+
+def _host_diag_key(raw, fallback):
+    return raw if isinstance(raw, str) and _HOST_KEY_RE.fullmatch(raw) else fallback
+
+
+def _host_str(value, default=""):
+    return str(value) if value is not None else default
+
+
+def _host_numbers(diagnostic):
+    """A Host diagnostic's numbers as report numbers. Saved recordings are
+    read back from disk, so an entry without a label or text is skipped or
+    shown as "?" instead of failing the whole report."""
+    if not isinstance(diagnostic, dict):
+        return []
+    numbers = diagnostic.get("numbers")
+    if not isinstance(numbers, (list, tuple)):
+        return []
+    out = []
+    for n in numbers:
+        if not isinstance(n, dict):
+            continue
+        label = n.get("label") or n.get("key")
+        if not label:
+            continue
+        text = n.get("text")
+        if text is not None:
+            text = str(text)
+        unit = n.get("unit")
+        if unit is not None:
+            unit = str(unit)
+        val = n.get("value")
+        if not (isinstance(val, (int, float)) and not isinstance(val, bool)
+                and (isinstance(val, int) or math.isfinite(val))):
+            val = None
+        out.append(_num(str(label), text, val, unit))
+    return out
+
+
+def _host_diagnostic_finding(fid, key, title, diagnostic, links, view):
+    rec = diagnostic.get("recommendation")
+    if not isinstance(rec, dict):
+        rec = {}
+    rec_text = rec.get("text")
+    if rec_text is not None:
+        rec_text = str(rec_text)
+    caveat = rec.get("caveat")
+    if caveat is not None:
+        caveat = str(caveat)
+    raw_settings = diagnostic.get("settings")
+    settings = [s for s in raw_settings if isinstance(s, dict)] if isinstance(raw_settings, (list, tuple)) else ()
+    return _finding(
+        fid, "host", diagnostic.get("status"), title,
+        _host_str(diagnostic.get("headline")), _host_str(diagnostic.get("verdict")),
+        _host_str(diagnostic.get("why")), rule=diagnostic.get("rule"), caveat=caveat,
+        action={"text": rec_text} if rec_text else None,
+        numbers=_host_numbers(diagnostic), settings=settings, links=links,
+        source={"kind": "diagnostic", "view": view, "key": key},
+    )
+
+
+def _host_findings(host):
+    """Project the already collected Host family and saved recordings."""
+    if not isinstance(host, dict):
+        return []
+    findings = []
+    if host.get("state") == "no_session":
+        reason_text = _host_str(host.get("reason")) or "No open SSH host session is available."
+        findings.append(_finding("host.session", "host", "unknown", "Host unavailable",
+                                 headline="Unknown", verdict=reason_text, why=reason_text,
+                                 links=(_view_link("host", label="Link SSH host"),),
+                                 source={"kind": "diagnostic", "view": "host"}))
+        return findings
+    family = host.get("family")
+    if not isinstance(family, dict):
+        family = {}
+    diagnostics = family.get("diagnostics")
+    if not isinstance(diagnostics, (list, tuple)):
+        diagnostics = ()
+    for diagnostic in diagnostics:
+        if not isinstance(diagnostic, dict):
+            continue
+        key = _host_diag_key(diagnostic.get("key"), "host")
+        title_raw = diagnostic.get("title")
+        title = str(title_raw) if title_raw is not None and title_raw != "" else key
+        findings.append(_host_diagnostic_finding(
+            "host." + key, key, title, diagnostic, (_view_link("host"),), "host",
+        ))
+    recordings = host.get("recordings")
+    if not isinstance(recordings, (list, tuple)):
+        recordings = ()
+    for index, recording in enumerate(recordings):
+        if not isinstance(recording, dict):
+            continue
+        taken = recording.get("taken_at") or recording.get("read_at") or "unknown time"
+        age = recording.get("age") or recording.get("age_text") or _age_text(taken)
+        label = "Recording from %s%s" % (taken, " (" + str(age) + " old)" if age else "")
+        result = recording.get("result")
+        if not isinstance(result, dict):
+            result = {}
+        rec_diags = result.get("diagnostics")
+        if not isinstance(rec_diags, (list, tuple)):
+            continue
+        for diagnostic in rec_diags:
+            if not isinstance(diagnostic, dict):
+                continue
+            key = _host_diag_key(diagnostic.get("key"), "item")
+            title_raw = diagnostic.get("title")
+            diag_title = str(title_raw) if title_raw is not None and title_raw != "" else key
+            findings.append(_host_diagnostic_finding(
+                "host.recording.%d.%s" % (index, key), key, "%s: %s" % (label, diag_title),
+                diagnostic, (_view_link("recordings", label="Open Recordings"),), "recordings",
+            ))
+    return findings
 
 
 _DIAG_FAMILY = {"buffer_pool": "memory", "redo": "redo", "table_cache": "caches", "table_definitions": "caches",
@@ -615,6 +873,13 @@ def _names(entries, limit=5):
     return ["%s.%s" % (e["schema"], e["table"]) for e in entries[:limit]]
 
 
+def _engine_size_text(engine):
+    """An engine's total size; DuckDB reports no table sizes (schema_health sets None)."""
+    if engine.get("bytes") is not None:
+        return _bytes_text(engine["bytes"])
+    return "size not reported by DuckDB" if (engine.get("engine") or "").upper() == "DUCKDB" else "size not reported"
+
+
 def _tables_findings(rep):
     s = rep.get("summary") or {}
     why = {w["key"]: w["text"] for w in rep.get("why") or []}
@@ -694,7 +959,7 @@ def _tables_findings(rep):
         "Converting rebuilds the table and changes locking and crash behavior; test it first." if myisam else None,
         {"text": "Convert MyISAM tables to InnoDB where possible (ALTER TABLE ... ENGINE=InnoDB); each needs the "
                  "db-operations confirmation."} if myisam else None,
-        [_num(e["engine"], "%d table%s, %s" % (e["tables"], "" if e["tables"] == 1 else "s", _bytes_text(e["bytes"])),
+        [_num(e["engine"], "%d table%s, %s" % (e["tables"], "" if e["tables"] == 1 else "s", _engine_size_text(e)),
               e["tables"]) for e in engines], (), [_view_link("tables")],
         {"view": "tables", "kind": "summary", "key": "engines"}))
     return out
@@ -965,7 +1230,7 @@ def look_first(findings):
 
 
 def compose_report(server, runs, attribution, interval=DEFAULT_INTERVAL, schemas=None, schema_gate=None,
-                   started_at=None, elapsed_s=None):
+                   started_at=None, elapsed_s=None, host=None):
     """The ``report-1.0`` report from the views' results. Pure."""
     def rep(key):
         run = runs.get(key) or {}
@@ -1005,6 +1270,8 @@ def compose_report(server, runs, attribution, interval=DEFAULT_INTERVAL, schemas
     instruments = rep("instruments")
     if instruments:
         findings += _instruments_findings(instruments)
+    host_findings = _host_findings(host)
+    findings += host_findings
     findings = rank_findings(findings)
 
     views, failures = [], []
@@ -1029,10 +1296,11 @@ def compose_report(server, runs, attribution, interval=DEFAULT_INTERVAL, schemas
         by_family.setdefault(f["family"], []).append(f)
     view_status = {v["key"]: v["status"] for v in views}
     sections = []
-    for key, title, sources in SECTIONS:
+    section_specs = SECTIONS + (("host", "OS memory, swap, CPU and disk", ("host",)),) if host is not None else SECTIONS
+    for key, title, sources in section_specs:
         items = by_family.get(key, [])
         counts = {s: sum(1 for f in items if f["status"] == s) for s in STATUSES}
-        missing = [VIEW_LABELS[v] for v in sources if view_status.get(v) in ("failed", "skipped")]
+        missing = [VIEW_LABELS.get(v, v.title()) for v in sources if view_status.get(v) in ("failed", "skipped")]
         notes = []
         if missing:
             notes.append("Missing because a view failed or was skipped: %s." % ", ".join(missing))
@@ -1081,6 +1349,10 @@ def compose_report(server, runs, attribution, interval=DEFAULT_INTERVAL, schemas
             len(failures), len(views), "; ".join("%s: %s" % (f["label"], f["error"]) for f in failures)))
     comment = server.var("version_comment")
     village_fields = {"server_base": server.base} if server.flavor == "villagesql" else {}
+    # The OS line leaves "not checked" only when host data was read.
+    host_checked = isinstance(host, dict) and host.get("state") != "no_session"
+    checklist_not_checked = [item for item in NOT_CHECKED
+                             if item["label"] != "OS memory, swap, CPU and disk" or not host_checked]
     return {
         "schema_version": SCHEMA_VERSION,
         "myflames_version": __version__,
@@ -1106,8 +1378,8 @@ def compose_report(server, runs, attribution, interval=DEFAULT_INTERVAL, schemas
         "look_first": first,
         "findings": findings,
         "sections": sections,
-        "attribution": attribution,
-        "checklist": {"covered": [{"key": k, "label": l} for k, l in COVERED], "not_checked": list(NOT_CHECKED)},
+        "attribution": _redact_attribution(attribution),
+        "checklist": {"covered": [{"key": k, "label": l} for k, l in COVERED], "not_checked": checklist_not_checked},
         "health_metrics": health_metrics(health),
         "notes": notes,
     }
@@ -1327,7 +1599,7 @@ def _action_lines(action):
 
 def _statement_text(item, width):
     text = item.get("sample_text") or item.get("digest_text") or ""
-    text = " ".join(text.split())
+    text = dbops.redact(" ".join(text.split()))
     return text if len(text) <= width else text[:width - 1] + "…"
 
 
@@ -1379,7 +1651,7 @@ def _table_rows_state(t):
 
 
 def format_text(report):
-    """The default terminal output (server strings are escaped by the CLI)."""
+    """The default terminal output (server strings are escaped with terminal_text)."""
     wrap = textwrap.TextWrapper(width=_WRAP, initial_indent="    ", subsequent_indent="    ")
     s = report["summary"]
     h = report["header"]
@@ -1495,6 +1767,12 @@ def format_digest(report):
             line += " | %s" % numbers
         if f.get("rule") and f["status"] in ("problem", "watch"):
             line += " | rule: %s" % f["rule"]
+        if f.get("family") == "host":
+            action = f.get("action") or {}
+            if action.get("text"):
+                line += " | suggestion: " + action["text"]
+            if f.get("caveat"):
+                line += " | caveat: " + f["caveat"]
         out.append(" ".join(line.split()))
     out.append("ok: %d; info: %d (not listed)" % (s["ok"], s["info"]))
     a = report.get("attribution") or {}
@@ -1752,6 +2030,52 @@ def format_html(report):
 FORMATS = {"text": format_text, "digest": format_digest, "markdown": format_markdown, "html": format_html}
 
 
+def _redact_attribution(node):
+    if isinstance(node, list):
+        return [_redact_attribution(item) for item in node]
+    if isinstance(node, dict):
+        out = {}
+        for key, val in node.items():
+            if key in ("sample_text", "digest_text") and isinstance(val, str):
+                out[key] = dbops.redact(val)
+            else:
+                out[key] = _redact_attribution(val)
+        return out
+    return node
+
+
+def _sanitize_report(report):
+    out = dict(report)
+    # A Python caller's tuples export as JSON arrays: sanitize them like lists.
+    if isinstance(out.get("findings"), (list, tuple)):
+        cleaned = []
+        for f in out["findings"]:
+            if not isinstance(f, dict):
+                cleaned.append(f)
+                continue
+            item = dict(f)
+            if isinstance(item.get("settings"), (list, tuple)):
+                item["settings"] = [_redact_setting(s) for s in item["settings"]]
+            extra_secret_names = _sensitive_setting_names(item.get("settings"))
+            if isinstance(item.get("action"), dict):
+                act = dict(item["action"])
+                if isinstance(act.get("text"), str):
+                    act["text"] = dbops.redact(act["text"], prose=True)
+                if isinstance(act.get("sql"), str):
+                    act["sql"] = dbops.redact(act["sql"])
+                if isinstance(act.get("config"), str):
+                    act["config"] = _redact_config(act["config"], extra_names=extra_secret_names)
+                item["action"] = act
+            for field in ("verdict", "why", "caveat"):
+                if isinstance(item.get(field), str):
+                    item[field] = dbops.redact(item[field])
+            cleaned.append(item)
+        out["findings"] = cleaned
+    if isinstance(out.get("attribution"), dict):
+        out["attribution"] = _redact_attribution(out["attribution"])
+    return out
+
+
 def export(report, fmt, source=None):
     """*report* (a report-1.0 dict) as text, digest, markdown, html or json.
     *source* names the connection it was read from (normalize_source); it is
@@ -1759,7 +2083,7 @@ def export(report, fmt, source=None):
     if not isinstance(report, dict) or report.get("schema_version") != SCHEMA_VERSION:
         raise ValueError("Expected a report-1.0 report.")
     src = normalize_source(source if source is not None else report.get("source"))
-    report = dict(report)
+    report = _sanitize_report(report)
     report.pop("source", None)
     if src:
         report["source"] = src
@@ -1769,7 +2093,7 @@ def export(report, fmt, source=None):
         raise ValueError("Choose a format: json, %s." % ", ".join(FORMATS))
     # Server strings (statement text, object names, errors) can carry
     # terminal control characters; they print as visible \uXXXX escapes in
-    # every text format, as on the CLI (connector.terminal_text).
+    # every text format (connector.terminal_text).
     return terminal_text(FORMATS[fmt](report))
 
 

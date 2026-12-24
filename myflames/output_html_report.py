@@ -177,8 +177,8 @@ def _chipify(text):
     "Learn →" link with ``data-teach-key`` is emitted after the chip
     (U4). The attribute lets the existing teach bridge route the click;
     as a graceful fallback the ``href`` points at ``./teach/{lesson}.html``
-    for users who unpack myflames outputs next to a ``docs/teach/``
-    mirror.
+    for users who unpack myflames outputs next to a rendered lesson
+    tree.
 
     Tooltip text (``<abbr title>``) is preserved via an inner ``<abbr>``
     nested inside the anchor so zero-JS hover tooltips still work.
@@ -242,10 +242,16 @@ def _sanitize_for_jsonld(payload):
 
     JSON itself is already valid inside ``<script>`` tags except when the
     literal string ``</`` appears (which would terminate the script early).
-    We also escape ``<!--`` and ``-->`` defensively.
+    We also escape ``>``, ``&`` and the U+2028/U+2029 line separators so the
+    serialized payload never carries markup or script-breaking characters,
+    and ``<!--`` / ``-->`` defensively.
     """
     s = json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=False)
-    s = s.replace("<", "\\u003c").replace(">", "\\u003e")
+    s = (s.replace("&", "\\u0026")
+          .replace("<", "\\u003c")
+          .replace(">", "\\u003e")
+          .replace("\u2028", "\\u2028")
+          .replace("\u2029", "\\u2029"))
     return s
 
 
@@ -556,7 +562,7 @@ def _render_teach_templates(sidecar):
         '<button id="teach-dialog-close" type="button" aria-label="Close teach panel">Close</button>'
         '</header>'
         '<div class="teach-dialog-body">'
-        '<iframe id="teach-dialog-frame" title="Teach lesson" sandbox="allow-scripts allow-same-origin"></iframe>'
+        '<iframe id="teach-dialog-frame" title="Teach lesson" sandbox="allow-scripts"></iframe>'
         '</div>'
         '</div>'
         '</dialog>'
@@ -1077,8 +1083,9 @@ def _render_token_savings(sidecar, raw_plan_text):
     try:
         from . import digest as dg
         digest = dg.build_digest(sidecar)
-        raw_prompt = dg.build_raw_prompt(raw_plan_text or "")
-        digest_prompt = dg.build_digest_prompt(digest)
+        engine = (sidecar.get("source") or {}).get("engine")
+        raw_prompt = dg.build_raw_prompt(raw_plan_text or "", engine=engine)
+        digest_prompt = dg.build_digest_prompt(digest, engine=engine)
         c = dg.compare(raw_prompt, digest_prompt)
     except Exception:
         return ""
@@ -1103,8 +1110,7 @@ def _render_token_savings(sidecar, raw_plan_text):
                 sonnet["saved_usd_per_1k_queries"]))
     parts.append('  </dl>')
     parts.append(
-        '  <p class="tok-note">Estimate ({}). Prices as of {} ({} input). '
-        'Generate the digest with <code>myflames digest</code>.</p>'.format(
+        '  <p class="tok-note">Estimate ({}). Prices as of {} ({} input).</p>'.format(
             xml_escape(c["method"]), c["pricing_as_of"], sonnet.get("label", "Sonnet 4.6")))
     parts.append('</section>')
     return "\n".join(parts)
@@ -1115,6 +1121,19 @@ def _render_token_savings(sidecar, raw_plan_text):
 # ---------------------------------------------------------------------------
 
 _DIR = _os.path.dirname(_os.path.abspath(__file__))
+
+#: Content-Security-Policy for the exported report. The file is fully
+#: self-contained (inline scripts, inline styles, inline SVG), so every
+#: fetch, connection, form and base URL is denied and the report works
+#: offline. This is the policy the workspace applies to its preview pages
+#: (apps/workspace/src/api.ts safePreview) with connect-src spelled out.
+#: The srcdoc lesson frame inherits this policy; srcdoc documents are not
+#: fetched, so frame-src needs no exception.
+REPORT_CSP = (
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+    "img-src data:; font-src data:; connect-src 'none'; form-action 'none'; "
+    "base-uri 'none'"
+)
 
 with open(_os.path.join(_DIR, "output_html_report.css"), encoding="utf-8") as _f:
     _CSS = _f.read()
@@ -1174,8 +1193,8 @@ def render_html_report(json_text, view_type="flamegraph", width=1200,
     ----------
     live_artifacts : dict, optional
         When myflames ran in live-connection mode, the caller passes the
-        ``{"schema", "stats", "variables"}`` dict produced by
-        :func:`myflames.cli._run_live_explain`. We run the advisor on it
+        ``{"schema", "stats", "variables"}`` dict produced by the live
+        capture. We run the advisor on it
         so the HTML includes the Collected Environment section and the
         advisor-generated environment warnings / suggestions. When the
         caller doesn't supply it, the report is file-mode only.
@@ -1188,11 +1207,19 @@ def render_html_report(json_text, view_type="flamegraph", width=1200,
     hidden = kwargs.pop("hide_literals", False)
     if hidden:
         from .parser import hide_plan_json_literals
-        from .plan_privacy import hide_literals
+        from .plan_privacy import hide_literals, hide_duckdb_literals
         json_text = hide_plan_json_literals(json_text)
-        query_text = hide_literals(query_text)
-        title = hide_literals(title)
-    root = parse_explain(json_text)
+        root = parse_explain(json_text)
+        is_duckdb = root.get("engine") == "duckdb"
+        if is_duckdb and title == "MySQL Query Plan":
+            title = "DuckDB Query Plan"
+        else:
+            title = hide_duckdb_literals(title) if is_duckdb else hide_literals(title)
+        query_text = hide_duckdb_literals(query_text) if is_duckdb else hide_literals(query_text)
+    else:
+        root = parse_explain(json_text)
+        if root.get("engine") == "duckdb" and title == "MySQL Query Plan":
+            title = "DuckDB Query Plan"
     max_time = root["total_time"]
     use_microseconds = max_time > 0 and max_time < 1
     unit = "\u00b5s" if use_microseconds else "ms"
@@ -1253,9 +1280,9 @@ def render_html_report(json_text, view_type="flamegraph", width=1200,
 
     # Figure out engine metadata so the sidecar's source block is accurate.
     source_type = "live" if live_artifacts else "file"
-    engine = None
+    engine = "duckdb" if root.get("engine") == "duckdb" else None
     engine_version = None
-    if live_artifacts:
+    if live_artifacts and engine != "duckdb":
         version_str = (live_artifacts.get("variables") or {}).get("version") or ""
         if detect_flavor(version_str) == "mariadb":
             engine = "mariadb"
@@ -1347,15 +1374,23 @@ def render_html_report(json_text, view_type="flamegraph", width=1200,
     _src = sidecar.get("source") or {}
     _ps = sidecar.get("plan_summary") or {}
     meta_items = ["Literal values hidden"] if hidden else []
-    if _src.get("engine") and _src.get("engine_version"):
-        meta_items.append("{} {}".format(
-            _src["engine"].capitalize(), _src["engine_version"]))
-    elif _src.get("engine"):
-        meta_items.append(_src["engine"].capitalize())
+    if _src.get("engine"):
+        eng_label = "DuckDB" if _src["engine"] == "duckdb" else _src["engine"].capitalize()
+        if _src.get("engine_version"):
+            meta_items.append("{} {}".format(eng_label, _src["engine_version"]))
+        else:
+            meta_items.append(eng_label)
     if _ps.get("operator_count"):
         meta_items.append("{} operators".format(_ps["operator_count"]))
     if _ps.get("total_time_ms"):
-        meta_items.append("{:.2f} ms total".format(_ps["total_time_ms"]))
+        if _src.get("engine") == "duckdb":
+            wall = root.get("duckdb_wall_ms")
+            timing = "{:.2f} ms CPU time (summed over threads)".format(_ps["total_time_ms"])
+            if wall is not None:
+                timing += ", wall {:.2f} ms".format(wall)
+            meta_items.append(timing)
+        else:
+            meta_items.append("{:.2f} ms total".format(_ps["total_time_ms"]))
     if sidecar.get("generated_at"):
         meta_items.append("generated " + sidecar["generated_at"])
     if meta_items:
@@ -1377,6 +1412,7 @@ def render_html_report(json_text, view_type="flamegraph", width=1200,
         '<head>\n'
         '  <meta charset="utf-8">\n'
         '  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        '  <meta http-equiv="Content-Security-Policy" content="{csp}">\n'
         '  <title>{report_title_esc}</title>\n'
         '  <meta name="description" content="{desc_esc}">\n'
         '{alternate_link}'
@@ -1414,6 +1450,7 @@ def render_html_report(json_text, view_type="flamegraph", width=1200,
         title_esc=xml_escape(title),
         report_title_esc=xml_escape((title + ': ' if title else '') + 'myflames report'),
         desc_esc=xml_escape(description),
+        csp=REPORT_CSP,
         alternate_link=alternate_link,
         header_meta=header_meta,
         jsonld=jsonld,

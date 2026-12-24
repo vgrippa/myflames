@@ -107,7 +107,7 @@ class AccountsPlanTest(ContractCase):
             with self.subTest(engine=engine):
                 conn = FakeConn(engine)
                 with mock.patch.object(privileges, "read_privileges", return_value=actor(engine)):
-                    plan = accounts.plan_lock(conn, "app")
+                    plan = accounts.plan_change(conn, 'lock', "app")
                 self.check_plan("accounts %s" % engine, plan)
                 if isinstance(plan.get("actor_server"), dict):
                     self.check("accounts %s[actor_server]" % engine, plan["actor_server"])

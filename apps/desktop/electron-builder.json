@@ -7,8 +7,9 @@
     "onlyLoadAppFromAsar": true, "enableEmbeddedAsarIntegrityValidation": true,
     "grantFileProtocolExtraPrivileges": false, "resetAdHocDarwinSignature": true
   },
+  "toolsets": { "appimage": "1.0.3" },
   "directories": { "output": "dist" },
-  "files": ["main.cjs", "backend.cjs", "preload.cjs", "updater.cjs", "smoke-timing.cjs", "package.json"],
+  "files": ["main.cjs", "backend.cjs", "preload.cjs", "updater.cjs", "web-contents-guard.cjs", "smoke-timing.cjs", "package.json"],
   "extraResources": [
     { "from": "build/backend/myflames-backend", "to": "backend" },
     { "from": "build/mysql-client", "to": "mysql-client" },
@@ -30,5 +31,40 @@
   "dmg": { "artifactName": "${productName}-${version}-macos-${arch}.${ext}", "writeUpdateInfo": false },
   "win": { "target": [{ "target": "nsis", "arch": ["x64"] }], "icon": "../../docs/brand/myflames-app-icon.png" },
   "nsis": { "artifactName": "${productName}-${version}-windows-${arch}-setup.${ext}", "oneClick": true, "perMachine": false },
-  "linux": { "target": ["dir"], "category": "Development" }
+  "appx": {
+    "identityName": "ViniciusGrippa.myflames", "publisher": "CN=35BCFD17-431E-4B7E-96F0-26EA1AB52B4E",
+    "publisherDisplayName": "Vinicius Grippa", "applicationId": "myflames", "displayName": "myflames",
+    "backgroundColor": "transparent", "languages": ["en-US"], "addAutoLaunchExtension": false,
+    "minVersion": "10.0.17763.0", "maxVersionTested": "10.0.26100.0",
+    "artifactName": "${productName}-${version}-windows-${arch}-store.${ext}"
+  },
+  "linux": {
+    "target": [
+      { "target": "AppImage", "arch": ["x64"] },
+      { "target": "deb", "arch": ["x64"] },
+      { "target": "rpm", "arch": ["x64"] }
+    ],
+    "executableName": "myflames", "category": "Development",
+    "icon": "../../docs/brand/myflames-app-icon.png",
+    "maintainer": "Vinicius Grippa and the myflames contributors",
+    "files": ["install-kind.cjs"],
+    "extraFiles": [{ "from": "build/AppRun", "to": "AppRun" }],
+    "desktop": { "entry": {
+      "Name": "myflames",
+      "Comment": "MySQL and MariaDB performance workspace",
+      "StartupWMClass": "myflames"
+    } },
+    "description": "MySQL and MariaDB performance workspace"
+  },
+  "appImage": { "artifactName": "myflames-${version}-linux-x64.AppImage", "executableArgs": [] },
+  "deb": {
+    "packageName": "myflames",
+    "artifactName": "myflames-${version}-linux-x64.deb",
+    "recommends": ["zenity"]
+  },
+  "rpm": {
+    "packageName": "myflames",
+    "artifactName": "myflames-${version}-linux-x64.rpm",
+    "fpm": ["--rpm-tag", "Recommends: zenity", "--directories", "/opt/myflames"]
+  }
 }

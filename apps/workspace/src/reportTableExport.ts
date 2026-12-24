@@ -1,9 +1,22 @@
 /** Text-only exports. Names and values are untrusted server metadata. */
 export type ExportColumn<T> = { label: string; value: (row: T) => string | number | null | undefined };
+/** A plain number (optional sign, digits, optional decimal part and exponent).
+ * Only a leading minus is part of it: a spreadsheet reads a leading plus as
+ * a formula entry, so +1 always gets the guard. */
+export const PLAIN_NUMBER = /^-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+/**
+ * Spreadsheet programs can evaluate formulas even inside quoted CSV fields.
+ * Prefix with an apostrophe every value that starts with = + - @ (after
+ * leading spaces or control characters), except plain numbers such as -5 or
+ * -1.5e3, and every value starting with a tab, CR or LF.
+ */
+export function formulaGuard(text: string): string {
+  const stripped = text.replace(/^[\s\u0000-\u001f]+/, "");
+  if (/^[\t\r\n]/.test(text) || (/^[=+@-]/.test(stripped) && !PLAIN_NUMBER.test(stripped))) return "'" + text;
+  return text;
+}
 export function csvCell(value: unknown): string {
-  let text = value == null ? "" : String(value);
-  // Spreadsheet programs can evaluate formulas even inside quoted CSV fields.
-  if (/^[\s\u0000-\u001f]*[=+@-]/.test(text) || /^[\t\r\n]/.test(text)) text = "'" + text;
+  const text = formulaGuard(value == null ? "" : String(value));
   return '"' + text.replace(/"/g, '""') + '"';
 }
 export function csvReport<T>(columns: ExportColumn<T>[], rows: T[]): string {
@@ -30,6 +43,11 @@ export function printReport(content: string, onError: (error: string) => void = 
   const frame = document.createElement("iframe");
   frame.title = "Printable report";
   frame.dataset.reportPrint = "true";
+  // Report and plan text is untrusted: the frame gets no script capability.
+  // allow-same-origin keeps the srcdoc document reachable for print() and
+  // afterprint, and allow-modals lets print() open the dialog in a sandboxed
+  // frame (without it the call would fail). allow-scripts is never granted.
+  frame.setAttribute("sandbox", "allow-same-origin allow-modals");
   frame.style.cssText = "position:fixed;left:-10000px;top:0;width:1200px;height:800px;border:0";
   frame.onload = () => {
     const win = frame.contentWindow;

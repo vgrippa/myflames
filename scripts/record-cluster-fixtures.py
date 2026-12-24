@@ -104,9 +104,9 @@ def main():
     calls = []
 
     class Recording(MySQLConnection):
-        def run(self, sql, extra_flags=None, timeout=None):
+        def run(self, sql, extra_flags=None, timeout=None, **kwargs):
             try:
-                text = MySQLConnection.run(self, sql, extra_flags=extra_flags, timeout=timeout)
+                text = MySQLConnection.run(self, sql, extra_flags=extra_flags, timeout=timeout, **kwargs)
             except ConnectorError as exc:
                 calls.append([sql, None, str(exc)])
                 raise

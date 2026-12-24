@@ -15,6 +15,11 @@ import unittest
 _PACKAGE = Path(__file__).resolve().parents[1] / 'myflames'
 _APPROVED = Counter({
     ('ui.py', '_log_unexpected_error', 'request_secrets.values'): 1,
+    # Host and Recordings: the values only redact a refusal or error message
+    # (_remote_trace_response) and join the secrets hidden from host output
+    # (_host_secrets); neither stores, logs or sends them anywhere.
+    ('ui.py', '_remote_trace_response', 'request_secrets.values'): 2,
+    ('ui.py', '_host_secrets', 'request_secrets.values'): 1,
     ('report.py', '_Flight.__init__', 'request_secrets.values'): 1,
     ('report.py', 'run_single_flight', 'registry.values'): 1,
 })
@@ -64,8 +69,7 @@ def _registry_readers(source):
             # Literal getattr is a common way to retain a bound reader.
             if (isinstance(node.func, ast.Name) and node.func.id == 'getattr'
                     and len(node.args) >= 2):
-                # Str exists on 3.7; Constant replaces it on newer Python.
-                member = getattr(node.args[1], 'value', getattr(node.args[1], 's', None))
+                member = getattr(node.args[1], 'value', None)
                 if isinstance(member, str):
                     return kind(ast.Attribute(value=node.args[0], attr=member, ctx=ast.Load()))
         return None

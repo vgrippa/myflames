@@ -114,7 +114,18 @@ try {
     isPosixShellCommandPlan, commandLabel, posixShellCommandNote,
   } = await import(moduleUrl(ts.transpileModule(
     formatter + '\n' + helpers, { compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.ES2020 } }).outputText));
-  const { joinPath } = await import(filesUrl);
+  const { joinPath, parentPath } = await import(filesUrl);
+  // parentPath trims trailing separators, then takes the parent (filesApi.ts).
+  for (const [input, parent] of [
+    ['/var/lib/mysql/', '/var/lib'], ['/var/lib/mysql///', '/var/lib'], ['/var', '/'], ['/', '/'], ['//', '//'],
+    ['C:\\data\\dumps\\', 'C:\\data'], ['C:\\data', 'C:\\'], ['name', 'name'], ['', ''],
+  ]) assert.equal(parentPath(input), parent, `parentPath(${JSON.stringify(input)})`);
+  // A path a host reports can hold a long run of separators that does not end
+  // it: the trim stays linear (a trailing-separator regex was quadratic here).
+  const long = '/' + '/'.repeat(200000) + 'x/';
+  const started = performance.now();
+  assert.equal(parentPath(long), '/'.repeat(200000), 'long separator run');
+  assert.ok(performance.now() - started < 200, `parentPath on 200,000 separators took ${Math.round(performance.now() - started)} ms`);
   assert.equal(joinPath('/backup/', 'myflames-manifest.json'), '/backup/myflames-manifest.json');
   assert.equal(joinPath('C:\\backup', 'myflames-manifest.json'), 'C:\\backup\\myflames-manifest.json');
   const mib = 2 ** 20;
@@ -210,7 +221,7 @@ try {
   assert.deepEqual(dumpOptionsFor(village, []), [], 'no available dump tool invents no option');
   const dumpReason = findNodes(node => ts.isJsxExpression(node) && ts.isBinaryExpression(node.expression)
     && node.expression.right.getText(maintenanceAst).startsWith('<p')
-    && node.expression.right.getText(maintenanceAst).includes('MySQL Shell cannot dump VillageSQL custom data types'));
+    && node.expression.right.getText(maintenanceAst).includes('MySQL Shell cannot dump VillageSQL custom types'));
   assert.equal(dumpReason.length, 1, 'the dump form explains the custom-type incompatibility');
   const reasonCode = ts.transpileModule('const reason = ' + dumpReason[0].expression.getText(maintenanceAst), {
     compilerOptions: { target: ts.ScriptTarget.ES2020, jsx: ts.JsxEmit.React, jsxFactory: 'jsx' },
@@ -218,7 +229,7 @@ try {
   }).outputText;
   const dumpReasonFor = server => new Function('tools', 'jsx', reasonCode + '\nreturn reason;')(
     { server }, (type, props, ...children) => ({ type, props, children }));
-  assert.match(dumpReasonFor(village).children.join(''), /MySQL Shell cannot dump VillageSQL custom data types.*use mysqldump/);
+  assert.match(dumpReasonFor(village).children.join(''), /MySQL Shell cannot dump VillageSQL custom types; use mysqldump\./);
   assert.equal(dumpReasonFor({ engine: 'mysql', flavor: 'mysql' }), false, 'other products get no VillageSQL warning');
   console.log('PASS maintenance dump selector names offered tools and explains VillageSQL custom types');
   console.log('PASS maintenance upgrade targets preserve VillageSQL withholding and other-product choices');

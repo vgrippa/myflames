@@ -136,7 +136,7 @@ try {
   await page.waitForSelector(inspectorExport, { visible: true });
   await page.click(inspectorExport);
   await page.waitForSelector(sheet);
-  await page.waitForFunction((s) => /-- myflames schema export/.test(document.querySelector(`${s} .schema-script`)?.textContent || ""), {}, sheet);
+  await page.waitForFunction((s) => /-- Schema export by myflames/.test(document.querySelector(`${s} .schema-script`)?.textContent || ""), {}, sheet);
   assert.deepEqual(sent("/api/schema-versions/export-sql")[0],
     { id: made.item.id, database: "xp_src", create_database: false, keep_definers: false });
   assert.equal(await page.$eval(`${sheet} h2`, (e) => e.textContent), "xp_src · Version 1 · release");
@@ -144,7 +144,7 @@ try {
     /^\d+ statements for xp_src · 11 tables, 3 views, 1 procedure, 1 function, 3 triggers, 1 event · no warnings$/);
   assert.equal(await page.$eval(`${sheet} #schema-export-name`, (e) => e.value), "xp_src");
   assert.equal(await page.$(`${sheet} #schema-export-source`), null, "a saved version has no database to read");
-  assert.equal(await page.evaluate(() => document.activeElement?.textContent), "Close", "Close is focused first");
+  assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("aria-label")), "Close", "Close is focused first");
   const script = () => page.$eval(`${sheet} .schema-script`, (e) => e.textContent);
   assert.doesNotMatch(await script(), /CREATE DATABASE/);
   assert.match(await script(), /USE `xp_src`;/);
@@ -202,7 +202,7 @@ try {
   const before = sent("/api/schema-versions/export-sql").length;
   await page.click('.schema-versions-view .view-toolbar [data-action="schema-export-sql"]');
   await page.waitForSelector(sheet);
-  await page.waitForFunction((s) => /-- myflames schema export/.test(document.querySelector(`${s} .schema-script`)?.textContent || ""), {}, sheet);
+  await page.waitForFunction((s) => /-- Schema export by myflames/.test(document.querySelector(`${s} .schema-script`)?.textContent || ""), {}, sheet);
   const live = sent("/api/schema-versions/export-sql")[before];
   assert.equal(live.live.database, "xp_src", "the database the connection in use offers first");
   assert.equal(live.live.connection.host, "127.0.0.1", "read through the connection in use");
@@ -218,7 +218,7 @@ try {
   // Open in Query editor: a new tab with the script, nothing runs.
   await page.locator(`${sheet} .sheet-actions button.primary ::-p-text(Open in Query editor)`).click();
   await closed();
-  await page.waitForFunction(() => /-- myflames schema export/.test(document.querySelector(".sql-editor")?.value || ""));
+  await page.waitForFunction(() => /-- Schema export by myflames/.test(document.querySelector(".sql-editor")?.value || ""));
   assert.equal(state.other.filter((r) => r.path.startsWith("/api/editor/run")).length, 0, "nothing runs");
 
   // ---- Table structure (Server > Tables) -----------------------------------

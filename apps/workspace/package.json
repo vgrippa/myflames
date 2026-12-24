@@ -9,7 +9,9 @@
     "build:charts": "tsc --noEmit && vite build -c vite.charts.config.ts",
     "dev": "vite build --watch",
     "docs:screenshots": "node test/readme-screenshots.mjs",
+    "store:screenshots": "node test/readme-screenshots.mjs --windows --out ../desktop/store/screenshots",
     "docs:howtos": "node test/howto-recordings.mjs",
+    "docs:howtos:stale": "node test/howto-recordings.mjs --stale",
     "test:suites": "node ../../scripts/run_workspace_suites.mjs",
     "test:review-auth": "npm run build && node test/review-auth.mjs",
     "test:accounts-all": "npm run build && node test/accounts-all-grants.mjs",
@@ -37,6 +39,8 @@
     "test:tables": "npm run build && node test/tables.mjs",
     "test:percona": "npm run build && node test/percona.mjs",
     "test:villagesql-identity": "node test/villagesql-identity-unit.mjs",
+    "test:decline-review-token": "node test/decline-review-token-unit.mjs",
+    "test:review-revoke": "node test/review-revoke-unit.mjs",
     "test:query-digest-slowlog": "node test/digest-times.mjs && npm run build && node test/query-digest-slowlog.mjs",
     "test:io": "npm run build && node test/io.mjs",
     "test:config": "npm run build && node test/config.mjs",
@@ -80,6 +84,7 @@
     "test:topology-groups": "npm run build && node test/topology-groups.mjs",
     "test:proxysql": "npm run build && node test/proxysql.mjs",
     "test:readyset": "npm run build && node test/readyset.mjs",
+    "test:remote-service": "npm run build && node test/remote-service.mjs",
     "test:reviewed-actions-unit": "node test/reviewed-actions-unit.mjs",
     "test:release-rf3": "node test/release-rf3-regressions.mjs",
     "test:startup-reads": "npm run build && node test/startup-reads.mjs",
@@ -101,6 +106,9 @@
     "test:home-workspace": "npm run build && node test/home-workspace.mjs",
     "test:update-check": "node test/release-notes-unit.mjs && npm run build && node test/update-check.mjs",
     "test:update-install": "npm run build && node test/update-install.mjs",
+    "test:host-recordings": "npm run build && node test/host-recordings.mjs",
+    "test:host-refresh-all": "npm run build && node test/host-refresh-all.mjs",
+    "test:host-fold": "node test/host-fold.mjs",
     "test:client-tools": "npm run build && node test/client-tools.mjs",
     "test:news": "npm run build && node test/news.mjs",
     "test:news-setting": "node test/news-setting.mjs",
@@ -110,6 +118,7 @@
     "test:tuning": "npm run test:tuning-rules && npm run test:tuning-browser",
     "test:accounts": "npm run build && node test/accounts.mjs",
     "test:account-connection-races": "node --test test/account-connection-races-unit.mjs",
+    "test:connection-opened": "node --test test/connection-opened-unit.mjs",
     "test:compare-text": "node test/compare-text.mjs",
     "test:parameter-versions": "node test/parameter-versions.mjs",
     "test:kit-primitives": "npm run build && node test/kit-primitives.mjs",
@@ -130,7 +139,14 @@
     "test:files": "node test/files-connections.mjs && node test/files-browser.mjs",
     "test:files-live": "npm run build && node test/files-live.mjs",
     "test:editor-explain-live": "npm run build && node test/editor-explain-live.mjs",
-    "test:editor-live": "npm run build && node test/editor-live.mjs"
+    "test:editor-live": "npm run build && node test/editor-live.mjs",
+    "test:report-teach-abuse": "node test/report-teach-abuse.mjs",
+    "test:safe-frames": "node test/safe-frames.mjs",
+    "test:csp": "npm run build && node test/csp.mjs",
+    "test:cluster-remote-actions-unit": "node test/cluster-remote-actions-unit.mjs",
+    "test:connections-remote-actions-unit": "node test/connections-remote-actions-unit.mjs",
+    "test:remote-service-actions-unit": "node test/remote-service-actions-unit.mjs",
+    "test:redacted-sample-unit": "node test/redacted-sample-unit.mjs"
   },
   "dependencies": {
     "@codemirror/autocomplete": "6.20.4",
@@ -143,7 +159,7 @@
     "@lezer/common": "1.5.4",
     "@lezer/highlight": "1.2.5",
     "@lezer/lr": "1.4.11",
-    "mermaid": "11.17.2",
+    "mermaid": "12.4.0",
     "react": "18.3.1",
     "react-dom": "18.3.1",
     "sql-formatter": "15.9.0"
@@ -153,6 +169,6 @@
     "@types/react-dom": "18.3.1",
     "puppeteer": "25.18.1",
     "typescript": "5.6.3",
-    "vite": "5.4.21"
+    "vite": "6.4.6"
   }
 }

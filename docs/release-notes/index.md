@@ -1,7 +1,10 @@
 # myflames release notes
 
-What changed in each version of myflames, newest first. Changes that are merged but not released yet are listed in [CHANGELOG.md](../../CHANGELOG.md).
-
+- [myflames 3.8.0 (2026-12-19)](3.8.0.md)
+- [myflames 3.7.2 (2026-12-16)](3.7.2.md)
+- [myflames 3.7.1 (2026-12-09)](3.7.1.md)
+- [myflames 3.7.0 (2026-12-01)](3.7.0.md)
+- [myflames 3.6.0 (2026-11-29)](3.6.0.md)
 - [myflames 3.5.2 (2026-11-25)](3.5.2.md)
 - [myflames 3.5.1 (2026-11-23)](3.5.1.md)
 - [myflames 3.5.0 (2026-11-20)](3.5.0.md)

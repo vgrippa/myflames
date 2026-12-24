@@ -1,27 +1,52 @@
 # Desktop app
 
 The desktop app uses Electron to host the existing React and TypeScript
-workspace, with Python providing the same engine and CLI. Download size is
+workspace, with Python providing the same engine. Download size is
 secondary to consistent rendering and reliable native integration.
 
 The workspace ships as this macOS app (Apple Silicon, signed with a
-Developer ID and notarized by Apple), with a Windows x64 installer as an
-unsigned preview. There is
-no browser version, and `myflames ui` is deprecated; the app uses it
-internally to start its backend. The Python CLI (`pip install myflames`) remains
-for the command-line tools. Linux distribution is deferred. The Windows
-installer is built and smoke-tested in CI and attached to releases unsigned
-([Windows build](../apps/desktop/README.md#build-the-windows-installer-preview)).
+Developer ID and notarized by Apple) and Windows x64, in the
+[Microsoft Store](https://apps.microsoft.com/detail/9NS0NZGL63LF) (Store ID
+`9NS0NZGL63LF`, Windows 10 version 1809 / build 17763 or later, signed by
+Microsoft) and as an unsigned GitHub installer for PCs without the Store. There
+is no browser version; the app starts the backend (`myflames/backend.py`, its
+`ui` mode) internally. Linux x86_64 ships as GPG-signed `.deb`, `.rpm` and
+AppImage packages built and smoke-tested in CI
+([Linux build](../apps/desktop/README.md#build-the-linux-packages)). The Windows installer is
+built and smoke-tested in CI and attached to releases unsigned
+([Windows build](../apps/desktop/README.md#build-the-windows-installer)),
+and the Store `.appx` package is built beside it for Store submission
+([Microsoft Store package](../apps/desktop/README.md#build-the-microsoft-store-package)).
 
 ## Install and first launch
 
-Download `myflames-3.5.2-macos-arm64.dmg` from the GitHub release, open it and
+Download `myflames-3.8.0-macos-arm64.dmg` from the GitHub release, open it and
 drag `myflames.app` to Applications. The app is signed with a Developer ID and
 notarized by Apple, so it opens from Finder like any other downloaded app.
 Releases before 3.3.0 were unsigned zips: Control-click those and choose Open
 the first time. App data lives
-under `~/Library/Application Support/myflames-desktop`, separate from the CLI's
-`~/.myflames`. The minimum window size is 720 by 520 pixels.
+under `~/Library/Application Support/myflames-desktop`, separate from a
+source-checkout backend's `~/.myflames`. The minimum window size is 720 by 520 pixels.
+
+On Linux x86_64 (glibc 2.34 or newer: Ubuntu 22.04+, Debian 12+, RHEL, Rocky
+Linux or AlmaLinux 9+, and current Fedora), download the GPG-signed `.deb`,
+`.rpm` or AppImage from GitHub Releases: install with
+`sudo apt install ./myflames-<version>-linux-x64.deb` or
+`sudo dnf install ./myflames-<version>-linux-x64.rpm`, or make the AppImage
+executable and run it (`chmod +x myflames-<version>-linux-x64.AppImage && ./myflames-<version>-linux-x64.AppImage`).
+An AppImage updates itself in place (verifying the release SHA-256 and replacing
+itself on restart); `.deb` and `.rpm` copies check for new versions and show an
+update notice with a link to the release page. myflames runs only with the
+Chromium sandbox enabled and refuses sandbox-disabling switches: on systems
+where AppArmor restricts unprivileged user namespaces (Ubuntu 24.04 and later),
+the `.deb` and `.rpm` install script adds an AppArmor profile during
+installation, and an AppImage prints the profile commands for an accepted path
+(or asks to move it to a private folder such as `~/Applications`). Configuration
+and workspace data follow XDG under `$XDG_CONFIG_HOME/myflames-desktop` (default
+`~/.config/myflames-desktop`), while updates, downloaded tools and runtime files
+use a trusted absolute `$XDG_DATA_HOME/myflames-desktop`, then a trusted
+`~/.local/share/myflames-desktop`, and finally the app's data folder, unless
+`MYFLAMES_DESKTOP_DATA` overrides the data root.
 
 `apps/desktop` is the development foundation. It opens the real workspace.
 The working workspace now uses this design direction: compact neutral
@@ -37,7 +62,10 @@ tests and platform limitations.
 The installed myflames version appears beside the name at the top of the sidebar.
 Choose it for **Settings > Updates and news**, which holds update status,
 **Check for updates** and **View releases**. With **Check for updates automatically**
-on in that section (the default), the app checks at start and once a day;
+on in that section (the default on macOS and the Windows GitHub installer), the
+app checks at start and once a day; a Microsoft Store copy does not check GitHub
+automatically (Settings shows the switch disabled with the Store reason: "The
+Microsoft Store installs updates for this copy of myflames.").
 **Check for updates** there and in About myflames checks on demand, and the result and its time are kept
 in the app's own workspace store. Update status reads **Not checked yet** before
 the first check. When a newer release is found, a badge beside the logo follows
@@ -46,8 +74,10 @@ and names the state; screen readers announce a new update and when it is ready.
 **Update** downloads the release's update file, verifies it
 against the release's SHA-256 and stages it, and **Restart to update** installs
 it in place (on macOS only while the app sits in an Applications folder; on
-Windows the installer runs silently after the app quits). **Download…** still
-saves the release file in your Downloads folder for you to install by hand. SQL editing and plan analysis share
+Windows, Microsoft Store copies update through the Store with the in-app updater
+and automatic GitHub checks off and without **Download…**, while the GitHub
+installer runs silently after the app quits). On non-Store copies, **Download…**
+still saves the release file in your Downloads folder for you to install by hand. SQL editing and plan analysis share
 the **SQL workspace** navigation group. Home also opens Server and the diagram
 canvas, including Mermaid ER imports. The app mark uses saturated flame colors
 on white, while the interface retains system light and dark appearances.
@@ -114,7 +144,7 @@ are not defined by this development foundation. No payment or entitlement
 checks have been added.
 
 Bundle the Python engine with PyInstaller on the target operating system (macOS,
-and Windows x64 for the preview installer).
+and Windows x64 for the Store package and the GitHub installer).
 The Apple Silicon `.app` bundles Python and opens directly from Finder.
 Releases are signed with a Developer ID under the hardened runtime, notarized
 and stapled, and ship in a DMG that is signed, notarized and stapled too (see
@@ -144,8 +174,8 @@ connects to MySQL servers and to MariaDB accounts that use
 Kerberos, LDAP SASL, OCI or WebAuthn authentication: those need an installed
 client. MariaDB dumps keep using `mariadb-dump`, which is not bundled. On
 Windows, the client's Visual C++ runtime DLLs ship beside it, so it runs without
-the Visual C++ Redistributable. The DMG and the installer grow by the client's
-size; see the [developer reference](DEVELOPER_REFERENCE.md#local-ui) for the
+the Visual C++ Redistributable. The DMG, the installer and the Store package
+grow by the client's size; see the [developer reference](DEVELOPER_REFERENCE.md#local-ui) for the
 build, verification and update steps.
 
 Electron renderer code must stay sandboxed, with context isolation and no Node
@@ -200,4 +230,4 @@ from the account's profile folder whatever HOME and USERPROFILE say. Tunnels
 were checked on Windows 11 (OpenSSH_for_Windows 9.5p2) through the command
 line, not yet through the packaged app. Existing API authentication,
 write policy, privilege checks and audit remain enforced. Desktop development
-uses a separate data directory and must not open the user's CLI workspace.
+uses a separate data directory and must not open the user's own workspace data.

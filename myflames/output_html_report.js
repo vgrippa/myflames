@@ -120,18 +120,37 @@ function exportJSON() {
     var html = tpl.innerHTML || "";
     var payload = {
       controls: hook.controls || {},
-      query_sql: hook.query_sql || "",
       note: hook.note || ""
     };
+    // JSON.stringify does not escape script terminators, U+2028/U+2029 or
+    // "&", any of which can break out of the inline bootstrap below (plan
+    // text like table names reaches note). Escape them as \uXXXX so the
+    // srcdoc parser never sees a script terminator or markup from plan data.
+    var payloadJson = JSON.stringify(payload).replace(/[<>&\u2028\u2029]/g, function(c) {
+      return "\\u" + ("0000" + c.charCodeAt(0).toString(16)).slice(-4);
+    });
     // Bootstrap the lesson's teachRuntime controls.
     var bootstrap = "<script>(function(){"
-      + "var ctx=" + JSON.stringify(payload) + ";"
+      + "var ctx=" + payloadJson + ";"
       + "function run(){"
       + "if(window.teachRuntime&&typeof window.teachRuntime.bootstrapFromObject==='function'){"
       + "window.teachRuntime.bootstrapFromObject(ctx);"
       + "}"
       + "}"
+      // The report page cannot read this frame's DOM (sandboxed without
+      // allow-same-origin), so the lesson measures itself and posts its
+      // height; the parent sizes the iframe from that message. Once on
+      // load, and again a beat later to catch post-load async content
+      // growth (some lessons mount widgets after DOMContentLoaded).
+      + "function sendSize(){"
+      + "try{"
+      + "var h=Math.max(document.documentElement.scrollHeight||0,document.body?document.body.scrollHeight||0:0,640);"
+      + "parent.postMessage({type:'myflames-teach-size',height:h},'*');"
+      + "}catch(_e){}"
+      + "}"
       + "if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',run,{once:true});}else{run();}"
+      + "if(document.readyState==='complete'){sendSize();setTimeout(sendSize,300);}"
+      + "else{window.addEventListener('load',function(){sendSize();setTimeout(sendSize,300);},{once:true});}"
       + "})();<\/script>";
     // Append the Big O complexity section as normal in-page content —
     // after the lesson's main content but BEFORE the lesson's <footer>
@@ -139,39 +158,40 @@ function exportJSON() {
     // last visible element on the page.
     var complexity = complexityFragmentFor(hook);
     if (complexity && /<footer\b/i.test(html)) {
-      html = html.replace(/<footer\b/i, complexity + "<footer");
+      html = html.replace(/<footer\b/i, function () { return complexity + "<footer"; });
     } else if (complexity && /<\/main>/i.test(html)) {
-      html = html.replace(/<\/main>/i, "</main>" + complexity);
+      html = html.replace(/<\/main>/i, function () { return "</main>" + complexity; });
     } else {
       // Last resort — fall back to just before </body>.
       html = /<\/body>/i.test(html)
-        ? html.replace(/<\/body>/i, complexity + "</body>")
+        ? html.replace(/<\/body>/i, function () { return complexity + "</body>"; })
         : html + complexity;
     }
-    // Bootstrap script goes before </body> as before.
+    // Bootstrap script goes before </body> as before. Every insertion above
+    // and below uses a function replacer, so $&, $` and $' are never expanded
+    // if plan text (the note in the bootstrap) ever reaches a replacement.
     if (/<\/body>/i.test(html)) {
-      return html.replace(/<\/body>/i, bootstrap + "</body>");
+      return html.replace(/<\/body>/i, function () { return bootstrap + "</body>"; });
     }
     return html + bootstrap;
   }
-  function resizeFrameToContent() {
-    // Iframe content scrolling inside the dialog made the Big O panel at
-    // the bottom feel "pinned" — the outer dialog didn't scroll, the iframe
-    // did. We auto-size the iframe to its content's scrollHeight so the
-    // whole dialog scrolls as one unit and the panel reads as a page-end
-    // footer. Runs after the lesson's DOM has settled.
-    if (!frame) return;
-    try {
-      var doc = frame.contentDocument;
-      if (!doc || !doc.documentElement) return;
-      var h = Math.max(
-        doc.documentElement.scrollHeight || 0,
-        doc.body ? (doc.body.scrollHeight || 0) : 0,
-        640
-      );
-      frame.style.height = h + "px";
-    } catch (_e) { /* cross-origin; fall back to CSS height */ }
-  }
+  // Iframe content scrolling inside the dialog made the Big O panel at
+  // the bottom feel "pinned": the outer dialog didn't scroll, the iframe
+  // did. The iframe is auto-sized to its content's height so the whole
+  // dialog scrolls as one unit and the panel reads as a page-end footer.
+  // The frame is sandboxed without allow-same-origin, so the parent cannot
+  // read its DOM: the lesson posts its height (see the srcdoc bootstrap)
+  // and only this frame's own messages are accepted (the workspace's
+  // Teach.tsx uses the same event.source check). Until a message arrives
+  // the CSS height (640px) applies.
+  window.addEventListener("message", function(event) {
+    if (!frame || event.source !== frame.contentWindow) return;
+    var data = event.data;
+    if (!data || data.type !== "myflames-teach-size") return;
+    var h = Number(data.height);
+    if (!isFinite(h) || h <= 0) return;
+    frame.style.height = Math.max(h, 640) + "px";
+  });
   function openForIndex(idx) {
     var hook = hookAt(idx);
     if (!hook || !dialog || !frame) return;
@@ -180,14 +200,8 @@ function exportJSON() {
     if (subtitle) {
       subtitle.textContent = (hook.note || "").slice(0, 180) || ("Lesson: " + lesson);
     }
-    // Attach the load handler BEFORE setting srcdoc so we can't race the
-    // load event. Size the iframe once on load, and again a beat later to
-    // catch post-load async content growth (some lessons mount widgets
-    // after DOMContentLoaded).
-    frame.addEventListener("load", function onload() {
-      resizeFrameToContent();
-      setTimeout(resizeFrameToContent, 300);
-    }, { once: true });
+    // The frame announces its content height by postMessage once it loads
+    // (see the srcdoc bootstrap); nothing here needs the load event.
     frame.setAttribute("srcdoc", srcDocForHook(hook));
     if (typeof dialog.showModal === "function") {
       dialog.showModal();

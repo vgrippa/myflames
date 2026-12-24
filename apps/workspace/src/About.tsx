@@ -3,7 +3,7 @@
 // The credit sentence is load-bearing: keep it verbatim, as in README and NOTICE.
 import { useEffect, useId, useRef, type KeyboardEvent, type RefObject } from "react";
 import { appVersion } from "./api";
-import { Fields } from "./kit";
+import { DialogCloseButton, Fields, InfoPopover } from "./kit";
 import { CheckForUpdatesButton, UpdateCheckStatus } from "./UpdateCheck";
 
 const FOCUSABLE =
@@ -80,6 +80,9 @@ export function AboutDialog({
         pressedBackdrop.current = false;
       }}
     >
+      <div className="dialog-heading about-heading">
+        <DialogCloseButton ref={closeButton} onClick={onClose} />
+      </div>
       <div className="about-body">
         <img className="about-mark" src={logo} alt="" width="48" height="48" />
         <h2 id={titleId}>myflames</h2>
@@ -91,10 +94,9 @@ export function AboutDialog({
           ["Databases", "MySQL and MariaDB"],
           ["License", "Apache-2.0"],
         ]} /></div>
-        {/* Privacy in one line: what the app contacts, and only when. It
-            replaces the top bar's former Local badge. */}
         <section className="about-section about-privacy" aria-label="Privacy">
-          <p>myflames contacts only your database servers, official release pages when it checks for updates (at start and once a day while that setting is on, or when you ask), and news feeds when shown and turned on.</p>
+          <span>Local-first</span>
+          <InfoPopover label="About privacy"><p>myflames contacts only your database servers, official release pages when it checks for updates (at start and once a day while that setting is on, or when you ask), and news feeds when shown and turned on.</p></InfoPopover>
         </section>
         <section className="about-section about-credits" aria-labelledby={creditsId}>
           <h3 className="section-label" id={creditsId}>
@@ -134,9 +136,6 @@ export function AboutDialog({
         >
           Report a bug
         </a>
-        <button ref={closeButton} type="button" className="button primary about-close" onClick={onClose}>
-          Close
-        </button>
       </div>
     </dialog>
   );

@@ -4,7 +4,7 @@ Covers the parser's row and loop semantics (MariaDB r_rows / r_loops, MySQL
 actual_rows / actual_loops), set operation and join cardinality, estimated
 plans in the full-scan gate, hash join diagnoses, the sidecar summary and
 its digest, HTML and executive-summary projections, XML escaping, flame
-tooltip enhancement, the CLI engine and stdout contracts, and MariaDB 10.6
+tooltip enhancement, the engine and digest contracts, and MariaDB 10.6
 plans that repeat the "table" key.
 
 Server semantics (verified in the server sources):
@@ -22,12 +22,9 @@ Server semantics (verified in the server sources):
 * A MySQL hash join builds from its second child, heading "Hash"
   (explain_access_path.cc HASH_JOIN; access_path.cc HashJoinIterator).
 """
-import io
 import json
 import os
-import subprocess
 import sys
-import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 from unittest import mock
@@ -37,10 +34,9 @@ REPO_DIR = os.path.dirname(TEST_DIR)
 FIXTURES = os.path.join(TEST_DIR, "fixtures")
 sys.path.insert(0, REPO_DIR)
 
-from myflames import cli, parser as P  # noqa: E402
+from myflames import parser as P  # noqa: E402
 from myflames.chart_data import build_chart_data  # noqa: E402
 from myflames.digest import build_digest  # noqa: E402
-from myflames.findings import evaluate_check  # noqa: E402
 from myflames.glossary import _pick_primary_issue, generate_executive_summary  # noqa: E402
 from myflames.output_sidecar import (  # noqa: E402
     SidecarValidationError, _compute_plan_summary, build_sidecar, validate_sidecar,
@@ -300,23 +296,17 @@ class TestEstimatedFullScanGate(unittest.TestCase):
         self.assertEqual(a["full_scans"][0]["table"], "t1")
         self.assertTrue(a["full_scans"][0]["estimated"])
         self.assertIn("Full table scan: t1 (about 1000000 rows, estimated)", a["warnings"])
-        matched = evaluate_check(_sidecar(root), ["full_scan"])
+        matched = [w for w in _sidecar(root)["warnings"] if w["category"] == "full_scan"]
         self.assertEqual([w["category"] for w in matched], ["full_scan"])
         kind, text = _pick_primary_issue(a)
         self.assertEqual(kind, "full_scan")
         self.assertEqual(text, "full scan of t1 (about 1,000,000 rows, estimated)")
 
-    def test_check_cli_fails_on_estimated_scan(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = os.path.join(tmp, "plan.json")
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(ESTIMATED_SCAN)
-            proc = subprocess.run(
-                [sys.executable, "-m", "myflames", "check", "--fail-on", "full_scan", path],
-                cwd=REPO_DIR, capture_output=True, text=True, encoding="utf-8")
-        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-        self.assertIn("[warn/full_scan] Full table scan: t1 (about 1000000 rows, estimated)",
-                      proc.stdout + proc.stderr)
+    def test_estimated_scan_is_a_full_scan_warning(self):
+        matched = [w for w in _sidecar(parse_explain(ESTIMATED_SCAN))["warnings"] if w["category"] == "full_scan"]
+        self.assertEqual([w["category"] for w in matched], ["full_scan"])
+        self.assertEqual(matched[0]["text"],
+                         "Full table scan: t1 (about 1000000 rows, estimated)")
 
     def test_small_estimated_inner_scan_of_large_join_is_flagged(self):
         """Loops matter for estimates too: a 50-row inner scan run once per
@@ -364,7 +354,7 @@ class TestHashJoinDiagnoses(unittest.TestCase):
         self.assertEqual(a["nonsargable_joins"], [])
         self.assertFalse(any("Non-sargable" in w for w in a["warnings"]))
         self.assertFalse(any("O(outer" in s for s in a["suggestions"]))
-        self.assertEqual(evaluate_check(_sidecar(root), ["error"]), [])
+        self.assertEqual([w for w in _sidecar(root)["warnings"] if w.get("severity") == "error"], [])
 
     def test_hash_join_without_equijoin_condition_still_flagged(self):
         """Inner hash join (no condition) with extra conditions compares
@@ -429,21 +419,13 @@ class TestXmlEscaping(unittest.TestCase):
         self.assertEqual(P.xml_escape("tab\tnl\ncr\r"), "tab\tnl\ncr\r")
 
     def test_every_renderer_stays_well_formed(self):
+        from myflames.render import render_explain
         plan = json.loads(_text(os.path.join(TEST_DIR, "mysql-explain-hash-join.json")))
         plan["operation"] += " \x01ctl"
         plan["condition"] = "x = '\x01\x02\x0b'"
-        with tempfile.TemporaryDirectory() as tmp:
-            src = os.path.join(tmp, "ctl.json")
-            with open(src, "w", encoding="utf-8") as f:
-                json.dump(plan, f)
-            for view in ("flamegraph", "bargraph", "tree", "workbench"):
-                with self.subTest(view=view):
-                    out = os.path.join(tmp, view + ".svg")
-                    proc = subprocess.run([sys.executable, "-m", "myflames", "--type", view,
-                                           src, "-o", out, "--no-sidecar"],
-                                          cwd=REPO_DIR, capture_output=True, text=True, encoding="utf-8")
-                    self.assertEqual(proc.returncode, 0, proc.stderr)
-                    ET.parse(out)
+        for view in ("flamegraph", "bargraph", "tree", "workbench"):
+            with self.subTest(view=view):
+                ET.fromstring(render_explain(json.dumps(plan), view))
 
 
 class TestFlameTooltipEnhancement(unittest.TestCase):
@@ -485,59 +467,25 @@ class TestFlameTooltipEnhancement(unittest.TestCase):
         self.assertEqual(sizes, [1, 1, 1])
 
 
-class TestCliContracts(unittest.TestCase):
-    """Findings 11 and 12."""
+class TestEngineContracts(unittest.TestCase):
+    """Findings 11 and 12: the digest and the sidecar carry the parser's
+    engine, never envelope sniffing."""
 
     def test_digest_uses_the_parser_engine(self):
         path = _fixture("mysql-8.4-v1-intersect.json")
-        self.assertEqual(parse_explain(_text(path))["engine"], "mysql")
-        proc = subprocess.run([sys.executable, "-m", "myflames", "digest", path],
-                              cwd=REPO_DIR, capture_output=True, text=True, encoding="utf-8")
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("engine mysql |", proc.stdout)
+        root = parse_explain(_text(path))
+        self.assertEqual(root["engine"], "mysql")
+        self.assertIn("engine mysql |", build_digest(_sidecar(root)))
 
-    def test_file_sidecar_uses_the_parser_engine(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            out = os.path.join(tmp, "plan.svg")
-            proc = subprocess.run([sys.executable, "-m", "myflames", "--type", "tree",
-                                   _fixture("mysql-8.4-v1-intersect.json"), "-o", out],
-                                  cwd=REPO_DIR, capture_output=True, text=True, encoding="utf-8")
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            with open(os.path.join(tmp, "plan.json"), encoding="utf-8") as f:
-                self.assertEqual(json.load(f)["source"]["engine"], "mysql")
+    def test_sidecar_uses_the_parser_engine(self):
+        root = parse_explain(_text(_fixture("mysql-8.4-v1-intersect.json")))
+        payload = build_sidecar(root, analyze_plan(root), source_type="file",
+                                engine=root["engine"])
+        self.assertEqual(payload["source"]["engine"], "mysql")
 
     def test_mariadb_engine_unchanged(self):
         root = parse_explain(_text(_fixture("mariadb-11.4-025-union-distinct.json")))
         self.assertEqual(root["engine"], "mariadb")
-
-    def test_stdout_failure_exits_2_with_diagnostic(self):
-        class Broken(io.StringIO):
-            def write(self, _):
-                raise BrokenPipeError(32, "Broken pipe")
-        err = io.StringIO()
-        with mock.patch.object(sys, "stdout", Broken()), mock.patch.object(sys, "stderr", err):
-            with self.assertRaises(SystemExit) as ctx:
-                cli._write_output("data", None)
-        self.assertEqual(ctx.exception.code, 2)
-        self.assertIn("Cannot write to standard output: Broken pipe", err.getvalue())
-
-    def test_closed_pipe_has_no_traceback(self):
-        plan = json.loads(_text(os.path.join(TEST_DIR, "mysql-explain-hash-join.json")))
-        big = {"operation": "Append", "access_type": "append", "actual_rows": 1.0,
-               "actual_loops": 1, "actual_last_row_ms": 10.0, "inputs": [plan] * 200}
-        with tempfile.TemporaryDirectory() as tmp:
-            src = os.path.join(tmp, "big.json")
-            with open(src, "w", encoding="utf-8") as f:
-                json.dump(big, f)
-            proc = subprocess.Popen([sys.executable, "-m", "myflames", "--type", "tree", src],
-                                    cwd=REPO_DIR, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            proc.stdout.close()
-            err = proc.stderr.read().decode("utf-8", "replace")
-            proc.stderr.close()
-            code = proc.wait()
-        self.assertEqual(code, 2, err)
-        self.assertNotIn("Traceback", err)
-        self.assertIn("Cannot write to standard output", err)
 
 
 class TestMariaDB106RepeatedTableKeys(unittest.TestCase):
@@ -636,27 +584,27 @@ def _capture(raw, engine="mysql", version="9.7.2", runs=None, variables=None, mo
 
 
 class TestCaptureEngineAndVersion(unittest.TestCase):
-    """The engine comes from the capture's server record, else from
-    parse_explain; never from envelope sniffing."""
+    """The capture's recorded server facts reach the sidecar's source and
+    the digest header; never envelope sniffing."""
 
-    def test_recorded_engine_wins(self):
-        root = parse_explain(_text(_fixture("mysql-8.4-v1-intersect.json")))
-        self.assertEqual(cli._plan_engine(root, {"engine": "mariadb"}), "mariadb")
-        self.assertEqual(cli._plan_engine(root, {"engine": ""}), "mysql")
-        self.assertEqual(cli._plan_engine(root, None), "mysql")
-
-    def test_estimated_mysql_v1_capture_digest(self):
+    def test_capture_engine_and_version_reach_the_digest(self):
+        """A capture's recorded server facts drive the sidecar's source and
+        the digest header, as the /api/analyze path applies them."""
         raw = _text(_fixture("mysql-8.4-v1-intersect.json"))
-        with tempfile.TemporaryDirectory() as tmp:
-            path = os.path.join(tmp, "cap.json")
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(_capture(raw, version="8.0.46", mode="explain"))
-            proc = subprocess.run([sys.executable, "-m", "myflames", "digest", path],
-                                  cwd=REPO_DIR, capture_output=True, text=True, encoding="utf-8")
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("engine mysql 8.0.46 |", proc.stdout)
-        self.assertIn("rows not measured", proc.stdout)
-        self.assertNotIn("rows 0", proc.stdout)
+        root = parse_explain(raw)
+        analysis = analyze_plan(root)
+        from myflames.advisor import advise
+        from myflames.live import normalize_capture
+        capture = normalize_capture(json.loads(_capture(raw, version="8.0.46", mode="explain")))
+        advise(analysis, schema=capture.get("schema"), stats=capture.get("table_stats"),
+               variables=capture.get("variables"), freshness=capture.get("stats_freshness"),
+               capture=capture)
+        payload = build_sidecar(root, analysis, source_type="file", engine="mysql",
+                                engine_version=capture["server_version"])
+        digest = build_digest(payload)
+        self.assertIn("engine mysql 8.0.46 |", digest)
+        self.assertIn("rows not measured", digest)
+        self.assertNotIn("rows 0", digest)
 
 
 GROUP_SORT = json.dumps({

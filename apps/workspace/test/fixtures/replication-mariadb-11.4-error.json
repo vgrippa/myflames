@@ -1,8 +1,10 @@
 {
  "schema_version": "replication-1.0",
  "engine": "mariadb",
+ "flavor": "mariadb",
+ "server_product": "MariaDB",
  "server_version": "11.4.13-MariaDB-ubu2404-log",
- "captured_at": "2026-10-15T18:16:14.818370+00:00",
+ "captured_at": "2026-12-06T17:32:58.626658+00:00",
  "uptime_s": 682,
  "available": true,
  "message": null,
@@ -30,8 +32,16 @@
  },
  "settings": {
   "read_only": "OFF",
-  "parallel_threads": 0
+  "parallel_threads": 0,
+  "server_identity": {
+   "server_id": "1",
+   "hostname": "fixture-db",
+   "port": "3306",
+   "version": "11.4.13-MariaDB-ubu2404-log",
+   "server_uid": "AQEBAQEBAQEBAQEBAQEBAQEBAQE="
+  }
  },
+ "global_skip_counter": 0,
  "channels": [
   {
    "name": "src1",
@@ -111,10 +121,24 @@
      "shop.t"
     ]
    },
+   "source_version": null,
    "status": "problem",
    "status_why": [
-    "The applier (SQL thread) stopped with error 1062: Could not execute Write_rows_v1 event on table shop.t; Duplicate entry '20' for key 'PRIMARY', Error_code: 1062; handler error HA_ERR_FOUND_DUPP_KEY; the event's master log mariadb-bin.000002, end_log_pos 0"
+    "The applier (SQL thread) stopped with error 1062: Duplicate entry '20' for key 'PRIMARY'"
    ],
+   "failure": {
+    "errno": 1062,
+    "message": "Could not execute Write_rows_v1 event on table shop.t; Duplicate entry '20' for key 'PRIMARY', Error_code: 1062; handler error HA_ERR_FOUND_DUPP_KEY; the event's master log mariadb-bin.000002, end_log_pos 0",
+    "timestamp": null,
+    "reason": "Duplicate entry '20' for key 'PRIMARY'",
+    "database": null,
+    "statement": null,
+    "statement_cut": false,
+    "table": "shop.t",
+    "end_log_pos": null,
+    "worker_id": null,
+    "status_message": null
+   },
    "skip_plan": {
     "channel": "src1",
     "engine": "mariadb",
@@ -130,6 +154,13 @@
     "identity": {
      "channel": "src1",
      "method": "skip_counter",
+     "server_identity": {
+      "server_id": "1",
+      "hostname": "fixture-db",
+      "port": "3306",
+      "version": "11.4.13-MariaDB-ubu2404-log",
+      "server_uid": "AQEBAQEBAQEBAQEBAQEBAQEBAQE="
+     },
      "last_sql_errno": 1062,
      "last_sql_error": "Could not execute Write_rows_v1 event on table shop.t; Duplicate entry '20' for key 'PRIMARY', Error_code: 1062; handler error HA_ERR_FOUND_DUPP_KEY; the event's master log mariadb-bin.000002, end_log_pos 0",
      "last_sql_error_timestamp": null,
@@ -143,7 +174,8 @@
      "source": {
       "host": "mf-repl-m-src",
       "port": 3306,
-      "uuid": null
+      "uuid": null,
+      "server_id": 11
      }
     },
     "skip": {
@@ -161,7 +193,14 @@
     "error": {
      "errno": 1062,
      "message": "Could not execute Write_rows_v1 event on table shop.t; Duplicate entry '20' for key 'PRIMARY', Error_code: 1062; handler error HA_ERR_FOUND_DUPP_KEY; the event's master log mariadb-bin.000002, end_log_pos 0",
-     "timestamp": null
+     "timestamp": null,
+     "reason": "Duplicate entry '20' for key 'PRIMARY'",
+     "database": null,
+     "statement": null,
+     "statement_cut": false,
+     "table": "shop.t",
+     "end_log_pos": null,
+     "worker_id": null
     },
     "drift_warning": "A skipped transaction is missing on the replica. Rows it touched now differ from the source, and later transactions on those rows may fail or change different data silently.",
     "after": [
@@ -172,15 +211,21 @@
     "privileges": "SET GLOBAL sql_slave_skip_counter needs SUPER; START SLAVE needs REPLICATION SLAVE ADMIN.",
     "notes": [
      "The counter counts events and finishes the current group; a GTID event opens a group, so 1 skips one transaction. It applies to the connection named by default_master_connection, and the SQL thread must be stopped when it is set (error 1198 otherwise)."
+    ],
+    "session_guard": [
+     "SET @myflames_target = (SELECT 1 FROM (SELECT 1 UNION ALL SELECT 1) AS g WHERE @@global.server_id <> 1 OR @@global.hostname <> 'fixture-db' OR @@global.port <> 3306 OR NOT (BINARY @@global.version <=> BINARY X'31312e342e31332d4d6172696144422d756275323430342d6c6f67') OR NOT (BINARY @@global.server_uid <=> BINARY 'AQEBAQEBAQEBAQEBAQEBAQEBAQE='));"
     ]
    }
   }
  ],
+ "group_replication_channels": [],
+ "cluster_hint": null,
  "capabilities": {
   "status": true,
   "performance_schema": false,
   "worker_timestamps": false,
-  "agat": false
+  "agat": false,
+  "source_version": false
  },
  "notes": [
   "Seconds_Behind_Master compares the original timestamp of the event being applied with the replica's clock, adjusted by the clock difference measured when the receiver connected. A clock change on either server after that skews it, and one long transaction shows as a jump, so it is never the only lag signal."
@@ -194,5 +239,12 @@
   "unknown": 0,
   "failed": 1,
   "lag_max_s": null
+ },
+ "connection_group": {
+  "name": "",
+  "read": [],
+  "suggestions": [],
+  "join": [],
+  "suggested_name": "mf-repl-m-src replication"
  }
 }

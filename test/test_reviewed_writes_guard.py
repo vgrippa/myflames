@@ -270,7 +270,7 @@ class GuardTests(unittest.TestCase):
 
     def test_write_login_consent_refusal_completes_one_pending_audit(self):
         for error in (reviewed_writes.Refusal('Group consent changed. Nothing was sent.', 'changed'),
-                      ProfileReadError('This saved connection is outside the current connection group.')):
+                      ProfileReadError('This saved connection is outside the current topology.')):
             with self.subTest(refusal=type(error).__name__):
                 plan, writer, audit = self.plan(), Writer(), self.audit()
                 after = mock.Mock()
@@ -406,8 +406,13 @@ class GuardTests(unittest.TestCase):
                 self.assertEqual((record['status'], record['outcome']),
                                  ('unknown', 'timeout' if 'timed out' in error else 'no_reply'))
 
-    def test_shell_replyless_errors_report_only_visible_partial_changes(self):
-        for error in ('ERROR 2013 (HY000): Lost connection', 'RuntimeError: AdminAPI operation failed'):
+    def test_shell_errors_report_only_visible_partial_changes(self):
+        for error, outcome in (
+                ('ERROR 2013 (HY000): Lost connection', 'no_reply'),
+                ('RuntimeError: AdminAPI operation failed', 'no_reply'),
+                ('ERROR 1290 at line 2: mysqlsh.DBError: MySQL Error (1290): Server is read only', 'error'),
+                ('ERROR 51153 at line 2: mysqlsh.Error: Shell Error (51153): Errant transactions', 'error'),
+                ('ERROR 1045 at line 2: mysqlsh.DBError: MySQL Error (1045): Member access denied', 'error')):
             for observed in ('changed', 'unchanged', 'unreadable'):
                 with self.subTest(error=error, observed=observed):
                     plan = self.plan()
@@ -423,12 +428,14 @@ class GuardTests(unittest.TestCase):
                                                    verify_on_error=True, progress=progress)
                     expected = 'partial' if observed == 'changed' else 'unknown'
                     self.assertEqual((out['status'], out['states'], out['sent']), (expected, ['unknown'], []))
+                    self.assertEqual(out['not_sent'], [])
+                    self.assertIn(out['error'], out['message'])
                     self.assertEqual(len(writer.writes), 1)
                     after.assert_called_once_with()
                     self.assertEqual(progress.snapshot()['status'], expected)
                     record = next(r for r in self.records() if r['id'] == out['audit_id'])
                     self.assertEqual((record['status'], record['outcome']),
-                                     ('error', 'partial') if expected == 'partial' else ('unknown', 'no_reply'))
+                                     ('error', 'partial') if expected == 'partial' else ('unknown', outcome))
 
     def test_non_mismatch_packet_errors_are_statement_failures(self):
         for code, message in [(1142, "SELECT command denied to user 'monitor' for table 'global_status'"),
@@ -702,7 +709,7 @@ class GuardTests(unittest.TestCase):
                 writer = Writer(MISMATCH)
                 conn.run_stdin = writer.run_stdin
                 with mock.patch.object(privileges, 'read_privileges', return_value=actor(engine)):
-                    plan = accounts.plan_lock(conn, 'app')
+                    plan = accounts.plan_change(conn, 'lock', 'app')
                     out = accounts.apply(conn, plan, plan['expect'], confirmed=True, store=self.store)
                 self.assert_mismatch(out, writer)
                 guard = guarded_packets(writer.writes[0])[0][0]
@@ -715,7 +722,7 @@ class GuardTests(unittest.TestCase):
         writer = Writer('ERROR 1193 (HY000) at line 2: Unknown system variable')
         conn.run_stdin = writer.run_stdin
         with mock.patch.object(privileges, 'read_privileges', return_value=actor()):
-            plan = accounts.plan_lock(conn, 'app')
+            plan = accounts.plan_change(conn, 'lock', 'app')
             out = accounts.apply(conn, plan, plan['expect'], confirmed=True, store=self.store)
         self.assert_packet_error(out, writer, 1193, 'refused_by_server')
 
@@ -733,7 +740,7 @@ class GuardTests(unittest.TestCase):
                     return writer.run_stdin(sql, **kwargs)
                 conn.run_stdin = send
                 with mock.patch.object(privileges, 'read_privileges', return_value=actor(engine)):
-                    plan = accounts.plan_password(conn, 'app', password='new-secret')
+                    plan = accounts.plan_change(conn, 'password', 'app', password='new-secret')
                     out = accounts.apply(conn, plan, plan['expect'], confirmed=True, store=self.store)
                 self.assert_packet_error(out, writer, 1142, 'denied')
                 # Nothing was accepted, so no post-write readback runs.
@@ -755,7 +762,7 @@ class GuardTests(unittest.TestCase):
                     return ''
                 conn.run_stdin = send
                 with mock.patch.object(privileges, 'read_privileges', return_value=actor('mariadb')):
-                    plan = accounts.plan_create(conn, 'app', password='fixture-secret')
+                    plan = accounts.plan_change(conn, 'create', 'app', password='fixture-secret')
                     out = accounts.apply(conn, plan, plan['expect'], confirmed=True, store=self.store)
                 self.assertEqual((out['status'], len(out['sent']), len(writes)), ('partial', 1, 2))
                 if outcome == 'identity_mismatch':
@@ -834,7 +841,7 @@ class GuardTests(unittest.TestCase):
             self.assert_mismatch(out, writer)
             self.assertEqual(guarded_packets(writer.writes[0])[0][0],
                              dbops.target_session_guard(engine, expect['server_identity'])[0])
-            self.assertEqual(locks.format_kill(out).strip(), dbops.TARGET_IDENTITY_MISMATCH)
+            self.assertEqual(out['message'], dbops.TARGET_IDENTITY_MISMATCH)
 
     def test_locks_non_mismatch_packet_error_uses_existing_failure_contract(self):
         from test_locks import KillScenario, bound_kill_expect
@@ -898,8 +905,10 @@ class GuardTests(unittest.TestCase):
         self.assertNotIn('server_id', report['server'])
         self.assertEqual(plan['expect']['server']['server_id'], 1)
         writer = Writer(MISMATCH)
-        with mock.patch.object(cluster, 'read_status', return_value=report):
-            out = cluster.execute_action(writer, plan, audit=self.audit())
+        # A fresh evidence scope is mandatory before reaching the write
+        # guard. Replay the read transport instead of bypassing read_status.
+        writer.run = fixtures.conn('galera-11.8-healthy').run
+        out = cluster.execute_action(writer, plan, audit=self.audit())
         self.assert_mismatch(out, writer)
         line = guarded_packets(writer.writes[0])[0][0]
         self.assertIn("@@global.hostname <> 'mf-galera-1'", line)

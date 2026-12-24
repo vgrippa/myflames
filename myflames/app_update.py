@@ -20,6 +20,7 @@ import socket
 import ssl
 import stat
 import string
+import subprocess
 import sys
 import tempfile
 import threading
@@ -27,6 +28,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 from . import __version__
 from .tls import Watchdog, WatchedHTTPSHandler, https_context
@@ -48,9 +50,12 @@ _WORKER = None  # (thread, outcome, deadline) of the latest check's read
 _STAGING = None  # app-update-stage-1.0, protected by _LOCK
 _STAGE_WORKER = None
 _VERSION_REGEX = r'^(?:v)?([0-9]+)\.([0-9]+)\.([0-9]+)(?:-(.+))?$'
+# The release files an install replaces itself with: the macOS zip, the
+# Windows installer and the Linux AppImage (myflames-X.Y.Z-linux-x64.AppImage).
+# A .deb or .rpm install never updates in place (desktop/updater.cjs).
 _UPDATE_ASSET_REGEX = re.compile(
-    r'myflames-([0-9]+\.[0-9]+\.[0-9]+)-(macos|windows)-'
-    r'(arm64|x64|universal)(-setup)?\.(zip|exe)', re.IGNORECASE)
+    r'myflames-([0-9]+\.[0-9]+\.[0-9]+)-(macos|windows|linux)-'
+    r'(arm64|x64|universal)(-setup)?\.(zip|exe|AppImage)', re.IGNORECASE)
 
 
 def parse_version_tuple(version_str):
@@ -73,7 +78,25 @@ def detect_system_target():
     return platform, machine
 
 
-def match_asset_for_platform(assets, platform, machine):
+def _in_release(asset, tag):
+    """Whether *asset* is served from this checked release's download path."""
+    if tag is None:
+        return True
+    url = asset.get("browser_download_url")
+    if not isinstance(url, str):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        expected = urllib.parse.urlsplit(GITHUB_RELEASES_URL)
+        path = urllib.parse.unquote(parsed.path)
+    except ValueError:
+        return False
+    return (parsed.scheme == expected.scheme and parsed.hostname == expected.hostname
+            and parsed.port == expected.port and not parsed.username and not parsed.password
+            and path == "%s/download/%s/%s" % (expected.path, tag, asset.get("name")))
+
+
+def match_asset_for_platform(assets, platform, machine, tag=None):
     if not isinstance(assets, list):
         return None
     if platform == "darwin":
@@ -81,7 +104,7 @@ def match_asset_for_platform(assets, platform, machine):
         extensions = (".dmg", ".zip", ".tar.gz")
     elif platform.startswith("linux"):
         systems = ("linux",)
-        extensions = (".tar.gz", ".zip")
+        extensions = (".appimage", ".tar.gz", ".zip")
     elif platform in ("win32", "cygwin"):
         systems = ("win", "windows")
         extensions = (".exe", ".zip")
@@ -105,6 +128,8 @@ def match_asset_for_platform(assets, platform, machine):
         for asset in assets:
             if not isinstance(asset, dict) or not isinstance(asset.get("name"), str):
                 continue
+            if not _in_release(asset, tag):
+                continue
             name = asset["name"].lower()
             if named(name, systems) and named(name, architectures) and name.endswith(extension):
                 return asset
@@ -119,31 +144,26 @@ def _valid_update_name(name, version, platform):
     system, extension = match.group(2).lower(), match.group(5).lower()
     return ((platform == "darwin" and system == "macos" and extension == "zip")
             or (platform == "win32" and system == "windows" and extension == "exe"
-                and match.group(4) is not None))
+                and match.group(4) is not None)
+            # Linux: only the x64 AppImage replaces itself; .deb and .rpm never match.
+            or (platform == "linux" and system == "linux" and extension == "appimage"
+                and match.group(3).lower() == "x64" and match.group(4) is None))
 
 
 def _update_asset(assets, platform, machine, version, tag=None):
     """The release file the desktop app installs: named for this version and
     platform, and (with *tag*) served from this release's own download path."""
-    def in_release(asset):
-        if tag is None:
-            return True
-        url = asset.get("browser_download_url")
-        try:
-            path = urllib.parse.unquote(urllib.parse.urlsplit(url).path) if isinstance(url, str) else ""
-        except ValueError:
-            return False
-        return path == "%s/download/%s/%s" % (urllib.parse.urlsplit(GITHUB_RELEASES_URL).path, tag, asset.get("name"))
     candidates = [asset for asset in assets if isinstance(asset, dict)
-                  and _valid_update_name(asset.get("name"), version, platform) and in_release(asset)] if isinstance(assets, list) else []
-    return match_asset_for_platform(candidates, platform, machine)
+                  and _valid_update_name(asset.get("name"), version, platform)
+                  and _in_release(asset, tag)] if isinstance(assets, list) else []
+    return match_asset_for_platform(candidates, platform, machine, tag=tag)
 
 
-def _checksum_url(assets, asset):
+def _checksum_url(assets, asset, tag=None):
     if asset and isinstance(assets, list):
         name = asset["name"] + ".sha256"
         for candidate in assets:
-            if isinstance(candidate, dict) and candidate.get("name") == name:
+            if isinstance(candidate, dict) and candidate.get("name") == name and _in_release(candidate, tag):
                 url = candidate.get("browser_download_url")
                 return url if isinstance(url, str) else None
     return None
@@ -217,11 +237,14 @@ def check_for_updates(force=False):
         if not force and "result" in _CACHE and (now - _CACHE["timestamp"]) < CACHE_TTL:
             return dict(_CACHE["result"])
 
-    test_override = os.environ.get("MYFLAMES_TEST_UPDATE")
+    # Development and tests only: a frozen (packaged) backend never honors
+    # the hook, as in stage_update (security audit SA2, hardening).
+    test_override = os.environ.get("MYFLAMES_TEST_UPDATE") if not getattr(sys, "frozen", False) else None
     if test_override:
         plat, _ = detect_system_target()
         update_name = ("myflames-%s-macos-arm64.zip" % test_override if plat == "darwin" else
-                       "myflames-%s-windows-x64-setup.exe" % test_override if plat == "win32" else None)
+                       "myflames-%s-windows-x64-setup.exe" % test_override if plat == "win32" else
+                       "myflames-%s-linux-x64.AppImage" % test_override if plat == "linux" else None)
         update_url = (GITHUB_RELEASES_URL + "/download/v%s/%s" % (test_override, update_name)
                       if update_name else None)
         simulated = {
@@ -262,11 +285,12 @@ def check_for_updates(force=False):
             exc.close()
         return _failed_result(_failure_reason(exc))
 
-    tag_name = tag.strip().lstrip("v")
+    checked_tag = tag.strip()
+    tag_name = checked_tag.lstrip("v")
     is_newer = is_newer_version(tag_name, __version__)
     plat, mach = detect_system_target()
-    matched = match_asset_for_platform(data.get("assets", []), plat, mach)
-    update = _update_asset(data.get("assets"), plat, mach, tag_name, tag.strip())
+    matched = match_asset_for_platform(data.get("assets", []), plat, mach, tag=checked_tag)
+    update = _update_asset(data.get("assets"), plat, mach, tag_name, checked_tag)
 
     def text(key):
         value = data.get(key)
@@ -290,11 +314,11 @@ def check_for_updates(force=False):
         "asset_name": matched.get("name") if matched else None,
         "asset_url": matched.get("browser_download_url") if matched else None,
         "asset_size": matched.get("size") if matched else None,
-        "asset_checksum_url": _checksum_url(data.get("assets"), matched),
+        "asset_checksum_url": _checksum_url(data.get("assets"), matched, checked_tag),
         "update_asset_name": update.get("name") if update else None,
         "update_asset_url": update.get("browser_download_url") if update else None,
         "update_asset_size": update.get("size") if update else None,
-        "update_checksum_url": _checksum_url(data.get("assets"), update),
+        "update_checksum_url": _checksum_url(data.get("assets"), update, checked_tag),
         "checked_at": _utc_now(),
     }
 
@@ -645,15 +669,23 @@ def _owned_update_file(name):
             or (name.startswith(".myflames-stage-") and name.endswith(".part")))
 
 
-def _open_regular(path):
-    """Open a regular file without following a symlink or blocking on a FIFO."""
+def _open_regular(path, owned=True):
+    """Open a regular file without following a symlink or blocking on a FIFO.
+
+    On macOS and Linux a file this app staged must belong to this user and have
+    no group or world write (the app writes it with mkstemp, mode 0600, under
+    any umask); `owned=False` skips that check for the test-only source file,
+    which the app did not write."""
     if not stat.S_ISREG(os.lstat(str(path)).st_mode):
         raise ValueError("Expected a regular update file.")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(str(path), flags)
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
             raise ValueError("Expected a regular update file.")
+        if owned and hasattr(os, "geteuid") and (info.st_uid != os.geteuid() or info.st_mode & 0o022):
+            raise ValueError("The staged update file is not private to this user.")
         return os.fdopen(fd, "rb")
     except Exception:
         os.close(fd)
@@ -751,7 +783,7 @@ def _stage_into(result, directory, expected_size, test_file):
         if test_file:
             if not os.path.isabs(test_file):
                 raise _DownloadError("The test update must be an absolute regular file.")
-            source = _open_regular(test_file)
+            source = _open_regular(test_file, owned=False)
             expected_size = os.fstat(source.fileno()).st_size
             expected_digest = None
         else:
@@ -849,6 +881,70 @@ def _downloads_directory():
     return Path(os.environ.get("TMPDIR", "/tmp"))
 
 
+def _zone_identifier(source_url):
+    """The Mark of the Web stream content for a file saved from *source_url*:
+    ZoneId=3 (the internet zone) and the address it came from."""
+    return "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=%s\r\n" % source_url
+
+
+def _quarantine_value():
+    """A com.apple.quarantine attribute value as browsers write it:
+    flags;epoch-seconds-in-hex;agent;UUID (0083 marks a download from the
+    internet the operating system should check before it is opened)."""
+    return "%04x;%x;myflames;%s" % (0x0083, int(time.time()), str(uuid.uuid4()).upper())
+
+
+def _mark_downloaded_from_internet(path, source_url, platform=None, runner=None):
+    """Mark a saved download so the operating system's own reputation check
+    still applies to it: the Mark of the Web (a Zone.Identifier stream) on
+    Windows, the com.apple.quarantine attribute on macOS. Best effort: a
+    failure is logged and never fails the download (security audit SA2-2)."""
+    platform = sys.platform if platform is None else platform
+    try:
+        if platform == "win32":
+            with open(str(path) + ":Zone.Identifier", "w", encoding="ascii") as stream:
+                stream.write(_zone_identifier(source_url))
+        elif platform == "darwin":
+            # CPython exposes no setxattr on macOS; the xattr tool by its
+            # fixed path writes the attribute.
+            run = subprocess.run if runner is None else runner
+            run(["/usr/bin/xattr", "-w", "com.apple.quarantine", _quarantine_value(), str(path)],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as exc:
+        sys.stderr.write("myflames: the downloaded update could not be marked for the "
+                         "operating system's checks (%s).\n" % exc)
+
+
+def _desktop_shell_opens_links():
+    """True on Windows and Linux under the desktop app: the packaged (frozen)
+    backend, which ships only inside it, or a development backend the desktop
+    started (MYFLAMES_DESKTOP_PARENT, set by main.cjs for every launch).
+    webbrowser.open would start the browser from this process, so it would
+    inherit the backend's isolated USERPROFILE or HOME; on Linux the backend
+    also has no DISPLAY or WAYLAND_DISPLAY (backend.cjs), so nothing would
+    open. The update dialog shows html_url as a link instead, which the
+    desktop shell opens with the real environment. This holds whatever the
+    real profile is, a network share included."""
+    if sys.platform != "win32" and not sys.platform.startswith("linux"):
+        return False
+    # The marker alone is not enough: the packaged entry
+    # (apps/desktop/scripts/backend-entry.py) pops it before main() runs.
+    return bool(getattr(sys, "frozen", False) or os.environ.get("MYFLAMES_DESKTOP_PARENT"))
+
+
+def _open_release_page(url):
+    """Open *url* in the default browser and answer True, or answer False
+    when the user opens it from the update dialog's link instead."""
+    if _desktop_shell_opens_links():
+        return False
+    import webbrowser
+    try:
+        webbrowser.open(url)
+    except Exception:
+        pass
+    return True
+
+
 def download_binary_update(asset_url=None, release_url=None):
     """Download update asset or return release page url for user."""
     if release_url:
@@ -859,14 +955,15 @@ def download_binary_update(asset_url=None, release_url=None):
     expected_size = _checked_asset(asset_url, checked) if asset_url else None
     target_url = release_url or GITHUB_RELEASES_URL + "/latest"
     if not asset_url:
-        import webbrowser
-        try:
-            webbrowser.open(target_url)
-        except Exception:
-            pass
+        if _open_release_page(target_url):
+            message = "Opened release page: %s" % target_url
+        else:
+            version = checked.get("latest_version") if checked.get("html_url") == target_url else None
+            message = ("Open the release page to download myflames %s." % version if version
+                       else "Open the release page to download the update.")
         return {
             "status": "release_page",
-            "message": "Opened release page: %s" % target_url,
+            "message": message,
             "html_url": target_url,
         }
 
@@ -877,7 +974,7 @@ def download_binary_update(asset_url=None, release_url=None):
     if not filename or len(filename) > 100 or any(c in filename for c in '\\/:*?"<>|'):
         filename = "myflames-update.zip"
 
-    temporary = None
+    temporary, held = None, None
     deadline = time.monotonic() + DOWNLOAD_DEADLINE
     watchdog = Watchdog(deadline)
     try:
@@ -903,6 +1000,21 @@ def download_binary_update(asset_url=None, release_url=None):
                         raise ValueError("Update binary exceeded 200 MiB limit.")
                     out.write(chunk)
                     digest.update(chunk)
+                out.flush()
+                # An AppImage runs only when executable: a copy that matched its
+                # published checksum is saved for this user to start (owner
+                # only). The mode is set on the descriptor written, never
+                # through the path, which another user of a shared folder
+                # could replace with a link. A copy rejected below is removed.
+                if (os.name == "posix" and filename.endswith(".AppImage") and expected_digest is not None
+                        and digest.hexdigest() == expected_digest):
+                    os.fchmod(out.fileno(), 0o700)
+                written = os.fstat(out.fileno())
+                if os.name == "posix":
+                    # Held open until the published name is checked, so the
+                    # verified file's inode cannot be freed and reused by a
+                    # file another user puts in its place.
+                    held = os.dup(out.fileno())
             # A watchdog shutdown may look like a clean EOF without a
             # Content-Length. Never publish a response cut at the deadline.
             if watchdog.expired or time.monotonic() >= deadline:
@@ -926,17 +1038,37 @@ def download_binary_update(asset_url=None, release_url=None):
             raise socket.timeout("The update download took too long.")
         if filename.endswith(".tar.gz"):
             stem, extension = filename[:-7], ".tar.gz"
+        if os.name == "posix":
+            # Publish only the file written above: the temporary name must
+            # still be that plain file, not a link or another file put there.
+            current = os.lstat(temporary)
+            if (not stat.S_ISREG(current.st_mode) or current.st_ino != written.st_ino
+                    or current.st_dev != written.st_dev):
+                raise ValueError("The download changed while it was saved.")
         dest_file = downloads_dir / filename
         index = 0
         while True:
             try:
                 # A hard link publishes the completed file atomically and
                 # refuses existing files, including symlinks and racing writers.
-                os.link(temporary, str(dest_file))
+                # Never follow a link put in its place after the check above.
+                if os.link in os.supports_follow_symlinks:
+                    os.link(temporary, str(dest_file), follow_symlinks=False)
+                else:
+                    os.link(temporary, str(dest_file))
                 break
             except FileExistsError:
                 index += 1
                 dest_file = downloads_dir / ("%s (%d)%s" % (stem, index, extension))
+        if os.name == "posix":
+            # The published name must be the verified file itself: a swap
+            # between the check and the link is taken back, never shown.
+            published = os.lstat(str(dest_file))
+            if (not stat.S_ISREG(published.st_mode) or published.st_ino != written.st_ino
+                    or published.st_dev != written.st_dev):
+                os.unlink(str(dest_file))
+                raise ValueError("The download changed while it was saved.")
+        _mark_downloaded_from_internet(str(dest_file), asset_url)
         return {
             "status": "downloaded",
             "download_path": str(dest_file),
@@ -951,17 +1083,16 @@ def download_binary_update(asset_url=None, release_url=None):
         if watchdog.expired:
             exc = socket.timeout("The update download took too long.")
         watchdog.stop()
-        import webbrowser
-        try:
-            webbrowser.open(target_url)
-        except Exception:
-            pass
+        opened = _open_release_page(target_url)
         return {
             "status": "fallback_browser",
-            "message": "Could not download directly (%s). Opened release page." % exc,
+            "message": "Could not download directly (%s). %s" % (
+                exc, "Opened release page." if opened else "Open the release page to download it."),
             "html_url": target_url,
         }
     finally:
         watchdog.stop()
+        if held is not None:
+            os.close(held)
         if temporary is not None:
             os.unlink(temporary)

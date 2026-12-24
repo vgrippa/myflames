@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
+import sys
 import socket
 import ssl
 import tempfile
@@ -98,7 +100,8 @@ class TestAppUpdate(unittest.TestCase):
         failed = app_update._failed_result('offline')
         self.assertTrue(all(key in failed and failed[key] is None for key in keys))
         for platform, name in (('darwin', 'myflames-99.0.0-macos-arm64.zip'),
-                               ('win32', 'myflames-99.0.0-windows-x64-setup.exe'), ('linux', None)):
+                               ('win32', 'myflames-99.0.0-windows-x64-setup.exe'),
+                               ('linux', 'myflames-99.0.0-linux-x64.AppImage'), ('freebsd', None)):
             with patch.dict(app_update._CACHE, clear=True), \
                     patch.dict(os.environ, {'MYFLAMES_TEST_UPDATE': '99.0.0'}), \
                     patch.object(app_update, 'detect_system_target', return_value=(platform, 'arm64')):
@@ -109,6 +112,75 @@ class TestAppUpdate(unittest.TestCase):
                 url = 'https://github.com/vgrippa/myflames/releases/download/v99.0.0/' + name
                 self.assertEqual(result['update_asset_url'], url)
                 self.assertEqual(result['update_checksum_url'], url + '.sha256')
+
+    def test_linux_update_asset_is_the_x64_appimage_only(self):
+        names = ('myflames-99.0.0-linux-x64.deb', 'myflames-99.0.0-linux-x64.rpm',
+                 'myflames-99.0.0-linux-x64.AppImage', 'myflames-99.0.0-macos-arm64.zip',
+                 'myflames-99.0.0-windows-x64-setup.exe')
+        for machine in ('x86_64', 'amd64', 'x64', 'AMD64'):
+            with self.subTest(machine=machine):
+                assets = []
+                for name in names:
+                    url = app_update.GITHUB_RELEASES_URL + '/download/v99.0.0/' + name
+                    assets.extend([{'name': name, 'browser_download_url': url, 'size': 42},
+                                   {'name': name + '.sha256', 'browser_download_url': url + '.sha256'}])
+                with patch.object(app_update, '_read_release', return_value=json.dumps(
+                        {'tag_name': 'v99.0.0', 'assets': assets}).encode()), \
+                        patch.object(app_update, 'detect_system_target', return_value=('linux', machine)), \
+                        patch.dict(app_update._CACHE, clear=True), \
+                        patch.dict(os.environ, {'MYFLAMES_TEST_UPDATE': ''}):
+                    result = check_for_updates(force=True)
+                self.assertEqual(result['update_asset_name'], 'myflames-99.0.0-linux-x64.AppImage')
+                self.assertEqual(result['update_checksum_url'], result['update_asset_url'] + '.sha256')
+                self.assertEqual(result['asset_name'], 'myflames-99.0.0-linux-x64.AppImage')
+
+    def test_linux_signatures_checksums_and_evidence_are_never_update_assets(self):
+        appimage = {'name': 'myflames-99.0.0-linux-x64.AppImage'}
+        names = (appimage['name'] + '.asc', appimage['name'] + '.sha256',
+                 'myflames-99.0.0-linux-x64-SHA256SUMS',
+                 'myflames-99.0.0-linux-x64-SHA256SUMS.asc',
+                 'linux-install-evidence.json', 'linux-signing-evidence.json')
+        for name in names:
+            with self.subTest(name=name):
+                auxiliary = {'name': name}
+                self.assertFalse(app_update._valid_update_name(name, '99.0.0', 'linux'))
+                self.assertIsNone(match_asset_for_platform([auxiliary], 'linux', 'x64'))
+                self.assertIsNone(app_update._update_asset([auxiliary], 'linux', 'x64', '99.0.0'))
+                self.assertIs(match_asset_for_platform([auxiliary, appimage], 'linux', 'x64'), appimage)
+                self.assertIs(app_update._update_asset([auxiliary, appimage], 'linux', 'x64', '99.0.0'), appimage)
+
+    def test_linux_update_asset_refuses_other_architectures_packages_and_versions(self):
+        appimage = 'myflames-99.0.0-linux-x64.AppImage'
+        self.assertTrue(app_update._valid_update_name(appimage, '99.0.0', 'linux'))
+        self.assertTrue(app_update._valid_update_name('MYFLAMES-99.0.0-LINUX-X64.APPIMAGE', '99.0.0', 'linux'))
+        for name, version, platform in (
+                ('myflames-99.0.0-linux-x64.deb', '99.0.0', 'linux'),
+                ('myflames-99.0.0-linux-x64.rpm', '99.0.0', 'linux'),
+                ('myflames-99.0.0-linux-arm64.AppImage', '99.0.0', 'linux'),
+                ('myflames-99.0.0-linux-universal.AppImage', '99.0.0', 'linux'),
+                ('myflames-99.0.0-linux-x64-setup.AppImage', '99.0.0', 'linux'),
+                ('myflames-99.0.0-linux-x64.zip', '99.0.0', 'linux'),
+                ('myflames-99.0.0-linux-x64.tar.gz', '99.0.0', 'linux'),
+                ('myflames-98.0.0-linux-x64.AppImage', '99.0.0', 'linux'),
+                ('myflames-linux-x64.AppImage', '99.0.0', 'linux'),
+                ('../myflames-99.0.0-linux-x64.AppImage', '99.0.0', 'linux'),
+                ('myflames-99.0.0-macos-arm64.zip', '99.0.0', 'linux'),
+                ('myflames-99.0.0-windows-x64-setup.exe', '99.0.0', 'linux'),
+                (appimage, '99.0.0', 'darwin'),
+                (appimage, '99.0.0', 'win32')):
+            with self.subTest(name=name, platform=platform):
+                self.assertFalse(app_update._valid_update_name(name, version, platform))
+        # An arm64 Linux machine gets no update file: only x64 ships.
+        self.assertIsNone(app_update._update_asset([{'name': appimage}], 'linux', 'arm64', '99.0.0'))
+        self.assertIsNone(app_update._update_asset([{'name': appimage}], 'linux', 'aarch64', '99.0.0'))
+        # A .deb or .rpm is never an in-place update file, and the name is bound to the version.
+        self.assertIsNone(app_update._update_asset(
+            [{'name': 'myflames-99.0.0-linux-x64.deb'}, {'name': 'myflames-99.0.0-linux-x64.rpm'}],
+            'linux', 'x86_64', '99.0.0'))
+        self.assertIsNone(app_update._update_asset([{'name': appimage}], 'linux', 'x86_64', '98.0.0'))
+        self.assertIsNotNone(app_update._update_asset([{'name': appimage}], 'linux', 'x86_64', '99.0.0'))
+        # The staged AppImage is a file the updater owns and cleans up.
+        self.assertTrue(app_update._owned_update_file(appimage))
 
     def test_checksum_line_formats_and_bounds(self):
         name, digest = 'myflames-99.0.0-macos-arm64.zip', 'aBcD' * 16
@@ -155,6 +227,18 @@ class TestAppUpdate(unittest.TestCase):
             self.assertEqual(res["schema_version"], "app-update-1.0")
             self.assertEqual(res["latest_version"], "99.0.0")
             self.assertTrue(res["update_available"])
+
+    def test_check_for_updates_test_hook_is_ignored_by_a_frozen_backend(self):
+        # Security audit SA2 hardening: a packaged backend never simulates a
+        # release, whatever MYFLAMES_TEST_UPDATE says.
+        release = json.dumps({'tag_name': 'v98.0.0', 'assets': []}).encode()
+        with patch.dict("os.environ", {"MYFLAMES_TEST_UPDATE": "99.0.0"}), \
+                patch.dict("myflames.app_update._CACHE", clear=True), \
+                patch.object(app_update.sys, 'frozen', True, create=True), \
+                patch.object(app_update, '_read_release', return_value=release):
+            res = check_for_updates(force=True)
+        self.assertEqual(res["latest_version"], "98.0.0")
+        self.assertNotIn("Simulated", res["release_title"])
 
     def test_download_binary_update_without_asset(self):
         with patch("webbrowser.open") as mock_open:
@@ -300,6 +384,83 @@ class TestUpdateDownloadRegression(unittest.TestCase):
                 self.assertEqual(result['html_url'], expected)
                 self.browser.assert_called_once_with(expected)
                 self.assertEqual(list(self.downloads.iterdir()), [])
+
+    def release_pages(self, platform, profile, parent=None, frozen=False):
+        """(release_page answer, fallback_browser answer) on *platform* with
+        MYFLAMES_USER_PROFILE set to *profile* and MYFLAMES_DESKTOP_PARENT to
+        *parent* (None: unset), in a frozen (packaged) backend or not."""
+        release = app_update.GITHUB_RELEASES_URL + '/tag/v3.1.0'
+        self.browser.reset_mock()
+        with patch.dict(os.environ, {}):
+            for key, value in (('MYFLAMES_USER_PROFILE', profile), ('MYFLAMES_DESKTOP_PARENT', parent)):
+                os.environ.pop(key, None)
+                if value is not None:
+                    os.environ[key] = value
+            frozen_patch = (patch.object(app_update.sys, 'frozen', True, create=True) if frozen
+                            else patch.object(app_update.sys, 'frozen', False, create=True))
+            with patch.object(app_update.sys, 'platform', platform), frozen_patch:
+                page = download_binary_update(None, release_url=release)
+                self.response([b'partial', OSError('connection lost')])
+                failed = download_binary_update(self.URL, release_url=release)
+        for answer in (page, failed):
+            self.assertEqual(answer['html_url'], release)
+        self.assertEqual((page['status'], failed['status']), ('release_page', 'fallback_browser'))
+        return page, failed
+
+    def test_linux_desktop_leaves_the_release_page_to_the_dialog_link(self):
+        # Security review secr1: the Linux desktop backend has no DISPLAY or
+        # WAYLAND_DISPLAY and an isolated HOME, so webbrowser.open either
+        # opens nothing (and the page was reported as opened) or starts a
+        # browser with the isolated HOME. The desktop shell opens the link.
+        for kwargs in ({'parent': '4242'}, {'frozen': True}):
+            with self.subTest(**kwargs):
+                page, failed = self.release_pages('linux', None, **kwargs)
+                self.browser.assert_not_called()
+                self.assertEqual(page['message'], 'Open the release page to download the update.')
+                self.assertTrue(failed['message'].endswith('). Open the release page to download it.'), failed['message'])
+        # A Linux backend outside the desktop app still opens the browser itself.
+        page, _ = self.release_pages('linux', None)
+        self.assertEqual(page['message'], 'Opened release page: ' + app_update.GITHUB_RELEASES_URL + '/tag/v3.1.0')
+        self.assertTrue(self.browser.called)
+
+    def test_windows_desktop_leaves_the_release_page_to_the_dialog_link(self):
+        # A browser started from the backend (os.startfile) would inherit its
+        # isolated USERPROFILE; the dialog's link opens through the desktop
+        # shell with the real environment.
+        page, failed = self.release_pages('win32', 'C:\\Users\\name', parent='4242')
+        self.browser.assert_not_called()
+        self.assertEqual(page['message'], 'Open the release page to download the update.')
+        self.assertTrue(failed['message'].startswith('Could not download directly ('), failed['message'])
+        self.assertTrue(failed['message'].endswith('). Open the release page to download it.'), failed['message'])
+        # A checked release names its version.
+        release = app_update.GITHUB_RELEASES_URL + '/tag/v3.1.0'
+        with patch.dict(app_update._CACHE, {'result': {'html_url': release, 'latest_version': '3.1.0'}}):
+            page, _ = self.release_pages('win32', 'C:\\Users\\name', parent='4242')
+        self.browser.assert_not_called()
+        self.assertEqual(page['message'], 'Open the release page to download myflames 3.1.0.')
+        # The packaged backend: backend-entry.py pops the marker before main(),
+        # and sys.frozen still names the desktop app.
+        self.release_pages('win32', 'C:\\Users\\name', frozen=True)
+        self.browser.assert_not_called()
+        # A desktop copy whose real profile is a network share (which the
+        # chooser rule refuses) still leaves the link to the desktop shell.
+        for parent, frozen in (('4242', False), (None, True)):
+            with self.subTest(parent=parent, frozen=frozen):
+                self.release_pages('win32', '\\\\attacker\\share', parent=parent, frozen=frozen)
+                self.browser.assert_not_called()
+
+    def test_release_page_opens_in_the_browser_outside_the_desktop_app(self):
+        # macOS (even with the desktop marker or a frozen backend), Linux and
+        # the Windows CLI (no marker, not frozen, whatever the profile).
+        for platform, profile, parent, frozen in (
+                ('darwin', 'C:\\Users\\name', '4242', True), ('linux', None, None, False), ('linux', None, '', False),
+                ('win32', None, None, False), ('win32', 'C:\\Users\\name', None, False),
+                ('win32', '\\\\attacker\\share', None, False), ('win32', 'C:\\Users\\name', '', False)):
+            with self.subTest(platform=platform, profile=profile, parent=parent, frozen=frozen):
+                page, failed = self.release_pages(platform, profile, parent=parent, frozen=frozen)
+                self.assertEqual(self.browser.call_count, 2)
+                self.assertTrue(page['message'].startswith('Opened release page: '))
+                self.assertTrue(failed['message'].endswith('Opened release page.'))
 
     def test_download_cut_at_eof_is_not_published(self):
         response = self.response([])
@@ -1291,6 +1452,46 @@ class TestUpdateStaging(unittest.TestCase):
         self.assertEqual([p.name for p in documents.iterdir()], ['notes.txt'])
         self.opener.open.assert_not_called()
 
+    @unittest.skipUnless(hasattr(os, 'geteuid'), 'POSIX owner and mode checks')
+    def test_staged_files_must_belong_to_this_user_and_not_be_group_or_world_writable(self):
+        # A planted manifest or binary owned by another uid, or writable by
+        # others, is never reported as staged, whatever the folder mode says.
+        self.replies(declared=len(self.BODY))
+        self.assertEqual(self.finish()['state'], 'done')
+        self.assertIsNotNone(app_update.staged_update())
+        real_fstat = os.fstat
+        for name in ('staged-update.json', self.NAME):
+            planted = os.stat(str(self.updates / name)).st_ino
+
+            def foreign(fd, planted=planted):
+                info = real_fstat(fd)
+                if info.st_ino != planted:
+                    return info
+                fields = list(info)
+                fields[4] = info.st_uid + 1  # st_uid
+                return os.stat_result(fields)
+            with self.subTest(name=name, case='other owner'), patch.object(app_update.os, 'fstat', foreign):
+                self.assertIsNone(app_update.staged_update())
+            path = self.updates / name
+            for mode in (0o664, 0o602):
+                with self.subTest(name=name, case=oct(mode)):
+                    os.chmod(str(path), mode)
+                    self.assertIsNone(app_update.staged_update())
+                    os.chmod(str(path), 0o600)
+            self.assertIsNotNone(app_update.staged_update())
+
+    @unittest.skipUnless(hasattr(os, 'geteuid'), 'POSIX owner and mode checks')
+    def test_staged_files_the_app_writes_pass_under_a_group_writable_umask(self):
+        self.replies(declared=len(self.BODY))
+        previous = os.umask(0o002)
+        try:
+            self.assertEqual(self.finish()['state'], 'done')
+        finally:
+            os.umask(previous)
+        for name in ('staged-update.json', self.NAME):
+            self.assertEqual(os.stat(str(self.updates / name)).st_mode & 0o777, 0o600, name)
+        self.assertEqual(app_update.staged_update()['file'], self.NAME)
+
     def test_test_hook_is_ignored_by_the_packaged_backend(self):
         local = self.root / 'next.zip'
         local.write_bytes(self.BODY)
@@ -1428,6 +1629,190 @@ class TestUpdateStaging(unittest.TestCase):
                     self.browser.assert_called_once_with(app_update.GITHUB_RELEASES_URL + '/latest')
                 self.assertEqual(list(self.downloads.iterdir()), [])
 
+    @unittest.skipUnless(os.name == 'posix', 'POSIX descriptors')
+    def test_verified_download_stays_open_until_its_name_is_checked(self):
+        # Security re-review secr1: once the written descriptor closed, another
+        # user of a shared Downloads folder could remove the file and create a
+        # new one that reuses its inode, which both identity checks accept.
+        # A duplicate descriptor keeps the verified inode alive through the
+        # link and the check of the published name, and is closed afterwards.
+        name = 'myflames-99.0.0-linux-x64.AppImage'
+        url = 'https://github.com/vgrippa/myflames/releases/download/v99.0.0/' + name
+        digest = hashlib.sha256(self.BODY).hexdigest()
+        real_dup, real_link = os.dup, os.link
+        held = []
+
+        def recording_dup(fd):
+            copy = real_dup(fd)
+            held.append(copy)
+            return copy
+
+        def checking_link(source, target, **kwargs):
+            self.assertEqual(len(held), 1)
+            self.assertEqual(os.fstat(held[0]).st_ino, os.lstat(source).st_ino, 'the verified inode is held')
+            return real_link(source, target, **kwargs)
+
+        for broken in (False, True):
+            with self.subTest(broken=broken):
+                del held[:]
+                self.checked.update(asset_name=name, asset_url=url, asset_checksum_url=url + '.sha256')
+                body = self.BODY + (b'!' if broken else b'')
+                self.opener.open.side_effect = [self.Response((digest + '  ' + name + '\n').encode(), url + '.sha256'),
+                                                self.Response(body, url)]
+                with patch.object(app_update.sys, 'platform', 'linux'), \
+                        patch.object(app_update.os, 'dup', recording_dup), \
+                        patch.object(app_update.os, 'link', checking_link):
+                    result = download_binary_update(url)
+                self.assertEqual(result['status'], 'fallback_browser' if broken else 'downloaded', result)
+                self.assertEqual(len(held), 1)
+                with self.assertRaises(OSError, msg='the held descriptor is closed'):
+                    os.fstat(held[0])
+                for item in self.downloads.iterdir():
+                    item.unlink()
+                self.browser.reset_mock()
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX file modes')
+    def test_manual_appimage_download_is_executable_only_after_its_checksum(self):
+        # PR #157 review R1: a saved AppImage could not be started (0600).
+        # It is made executable for its owner only when it matched the
+        # published checksum; without a checksum it stays 0600.
+        name = 'myflames-99.0.0-linux-x64.AppImage'
+        url = 'https://github.com/vgrippa/myflames/releases/download/v99.0.0/' + name
+        digest = hashlib.sha256(self.BODY).hexdigest()
+        for checksum_url, mode in ((url + '.sha256', 0o700), (None, 0o600)):
+            with self.subTest(checksum=bool(checksum_url)):
+                self.checked.update(asset_name=name, asset_url=url, asset_checksum_url=checksum_url)
+                responses = [self.Response(self.BODY, url)]
+                if checksum_url:
+                    responses.insert(0, self.Response((digest + '  ' + name + '\n').encode(), checksum_url))
+                self.opener.open.side_effect = responses
+                with patch.object(app_update.sys, 'platform', 'linux'):
+                    result = download_binary_update(url)
+                self.assertEqual(result['status'], 'downloaded', result)
+                path = Path(result['download_path'])
+                self.assertEqual(path.name, name)
+                self.assertEqual(path.read_bytes(), self.BODY)
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode)
+                path.unlink()
+                self.assertEqual(list(self.downloads.iterdir()), [])
+        # Security review secr1: another user of a shared Downloads folder
+        # replaces the temporary name with a link to one of this user's files
+        # while the body is read. The mode is set on the written descriptor
+        # (never through the path), and the swapped name is never published.
+        victim = self.root / 'victim.txt'
+        victim.write_bytes(b'mine')
+        os.chmod(str(victim), 0o644)
+        downloads = self.downloads
+
+        class Swapping(self.Response):
+            def read(self, size=-1):
+                data = super().read(size)
+                if not data:
+                    for part in downloads.glob('.myflames-update-*.part'):
+                        part.rename(part.with_name(part.name + '.moved'))
+                        part.symlink_to(victim)
+                return data
+
+        self.checked.update(asset_name=name, asset_url=url, asset_checksum_url=url + '.sha256')
+        self.opener.open.side_effect = [self.Response((digest + '  ' + name + '\n').encode(), url + '.sha256'),
+                                        Swapping(self.BODY, url)]
+        with patch.object(app_update.sys, 'platform', 'linux'):
+            result = download_binary_update(url)
+        self.assertEqual(result['status'], 'fallback_browser', result)
+        self.assertIn('The download changed while it was saved.', result['message'])
+        self.assertEqual(stat.S_IMODE(victim.stat().st_mode), 0o644, 'the victim file keeps its mode')
+        self.assertEqual(victim.read_bytes(), b'mine')
+        self.assertFalse((self.downloads / name).exists(), 'nothing is published under the release name')
+        moved = list(self.downloads.glob('.myflames-update-*.part.moved'))
+        self.assertEqual(len(moved), 1)
+        moved[0].unlink()
+        self.browser.reset_mock()
+        # The same swap between the identity check and the link: the link
+        # never follows it (where the platform can say so), and a published
+        # name that is not the verified file is taken back.
+        real_link = os.link
+
+        def racing_link(source, target, **kwargs):
+            os.rename(source, source + '.moved')
+            os.symlink(str(victim), source)
+            return real_link(source, target, **kwargs)
+
+        for follow_aware in (True, False):
+            with self.subTest(follow_aware=follow_aware):
+                supported = set(os.supports_follow_symlinks) | ({racing_link} if follow_aware else set())
+                self.opener.open.side_effect = [self.Response((digest + '  ' + name + '\n').encode(), url + '.sha256'),
+                                                self.Response(self.BODY, url)]
+                with patch.object(app_update.sys, 'platform', 'linux'), \
+                        patch.object(app_update.os, 'link', racing_link), \
+                        patch.object(app_update.os, 'supports_follow_symlinks', supported):
+                    result = download_binary_update(url)
+                self.assertEqual(result['status'], 'fallback_browser', result)
+                self.assertIn('The download changed while it was saved.', result['message'])
+                self.assertEqual(stat.S_IMODE(victim.stat().st_mode), 0o644)
+                self.assertEqual(victim.read_bytes(), b'mine')
+                self.assertFalse(os.path.lexists(str(self.downloads / name)), 'the published name is taken back')
+                for moved in self.downloads.glob('.myflames-update-*.part.moved'):
+                    moved.unlink()
+                self.assertEqual(list(self.downloads.iterdir()), [])
+                self.browser.reset_mock()
+        # Other files keep 0600 even with a checksum.
+        self.checked.update(asset_name=self.NAME, asset_url=self.URL, asset_checksum_url=self.URL + '.sha256')
+        self.replies()
+        with patch.object(app_update.subprocess, 'run'):
+            result = download_binary_update(self.URL)
+        self.assertEqual(stat.S_IMODE(Path(result['download_path']).stat().st_mode), 0o600)
+        Path(result['download_path']).unlink()
+
+    def test_manual_download_marks_the_saved_file_for_the_operating_system(self):
+        # Security audit SA2-2: the saved file gets the macOS quarantine
+        # attribute (this class patches sys.platform to darwin); a marking
+        # failure is logged and never fails the download.
+        self.replies()
+        with patch.object(app_update.subprocess, 'run') as runner:
+            result = download_binary_update(self.URL)
+        self.assertEqual(result['status'], 'downloaded')
+        runner.assert_called_once()
+        command = runner.call_args[0][0]
+        self.assertEqual(command[:3], ['/usr/bin/xattr', '-w', 'com.apple.quarantine'])
+        self.assertRegex(command[3], r'^0083;[0-9a-f]+;myflames;[0-9A-F-]{36}$')
+        self.assertEqual(command[4], result['download_path'])
+        Path(result['download_path']).unlink()
+        self.assertEqual(list(self.downloads.iterdir()), [])
+        self.replies()
+        with patch.object(app_update.subprocess, 'run', side_effect=OSError('read-only volume')), \
+                patch('sys.stderr', new_callable=io.StringIO) as err:
+            result = download_binary_update(self.URL)
+        self.assertEqual(result['status'], 'downloaded', 'a marking failure never fails the download')
+        self.assertIn('could not be marked', err.getvalue())
+        Path(result['download_path']).unlink()
+        self.assertEqual(list(self.downloads.iterdir()), [])
+
+    def test_mark_of_the_web_stream_on_windows_and_quarantine_on_macos(self):
+        target = self.downloads / 'myflames-99.0.0-windows-x64-setup.exe'
+        target.write_bytes(self.BODY)
+        app_update._mark_downloaded_from_internet(str(target), self.URL, platform='win32')
+        stream = Path(str(target) + ':Zone.Identifier')
+        content = stream.read_text()
+        self.assertIn('[ZoneTransfer]', content)
+        self.assertIn('ZoneId=3', content)
+        self.assertIn('HostUrl=' + self.URL, content)
+        stream.unlink()
+        # A write that fails (no such folder) is logged, never raised.
+        with patch('sys.stderr', new_callable=io.StringIO) as err:
+            app_update._mark_downloaded_from_internet(
+                str(self.downloads / 'absent' / 'update.exe'), self.URL, platform='win32')
+        self.assertIn('could not be marked', err.getvalue())
+        # Other platforms are left alone.
+        app_update._mark_downloaded_from_internet(str(target), self.URL, platform='linux')
+        self.assertEqual([p.name for p in self.downloads.iterdir()], [target.name])
+        if hasattr(os, 'uname') and os.uname().sysname == 'Darwin':
+            # The real attribute on a real file: macOS accepts the value. (This
+            # class patches sys.platform, so ask the kernel.)
+            app_update._mark_downloaded_from_internet(str(target), self.URL, platform='darwin')
+            value = subprocess.check_output(
+                ['/usr/bin/xattr', '-p', 'com.apple.quarantine', str(target)]).decode('ascii')
+            self.assertRegex(value.strip(), r'^0083;[0-9a-f]+;myflames;[0-9A-F-]{36}$')
+
     def test_checksum_transport_rejects_oversize_wrong_name_and_unsafe_urls(self):
         for checksum in (b'x' * 1025, ('0' * 64 + '  other.zip\n').encode()):
             with self.subTest(checksum=checksum[:80]):
@@ -1543,6 +1928,52 @@ class TestUpdateStaging(unittest.TestCase):
             self.assertEqual(app_update.staged_update()['file'], name)
         manifest = json.loads((self.updates / 'staged-update.json').read_text())
         self.assertEqual(manifest['platform'], 'win32')
+
+    def test_cross_tag_checksum_and_manual_asset_urls_are_ignored(self):
+        """Security abuse case (#4): a .sha256 or manual download asset pointing
+        to another release tag must be ignored by check_for_updates, _checksum_url,
+        and match_asset_for_platform."""
+        name = 'myflames-99.0.0-linux-x64.AppImage'
+        here = app_update.GITHUB_RELEASES_URL + '/download/v99.0.0/' + name
+        other_tag = app_update.GITHUB_RELEASES_URL + '/download/v98.0.0/' + name
+        assets_cross_checksum = [
+            {'name': name, 'browser_download_url': here, 'size': 42},
+            {'name': name + '.sha256', 'browser_download_url': other_tag + '.sha256'},
+        ]
+        with patch.object(app_update, '_read_release', return_value=json.dumps(
+                {'tag_name': 'v99.0.0', 'assets': assets_cross_checksum}).encode()), \
+                patch.object(app_update, 'detect_system_target', return_value=('linux', 'x86_64')), \
+                patch.dict(app_update._CACHE, clear=True), \
+                patch.dict(os.environ, {'MYFLAMES_TEST_UPDATE': ''}):
+            result = check_for_updates(force=True)
+        self.assertEqual(result['asset_name'], name)
+        self.assertEqual(result['update_asset_name'], name)
+        self.assertIsNone(result['asset_checksum_url'])
+        self.assertIsNone(result['update_checksum_url'])
+        # Cross-tag manual asset itself is also ignored.
+        assets_cross_binary = [
+            {'name': name, 'browser_download_url': other_tag, 'size': 42},
+            {'name': name + '.sha256', 'browser_download_url': here + '.sha256'},
+        ]
+        with patch.object(app_update, '_read_release', return_value=json.dumps(
+                {'tag_name': 'v99.0.0', 'assets': assets_cross_binary}).encode()), \
+                patch.object(app_update, 'detect_system_target', return_value=('linux', 'x86_64')), \
+                patch.dict(app_update._CACHE, clear=True), \
+                patch.dict(os.environ, {'MYFLAMES_TEST_UPDATE': ''}):
+            result = check_for_updates(force=True)
+        self.assertIsNone(result['asset_name'])
+        self.assertIsNone(result['asset_url'])
+        self.assertIsNone(result['asset_checksum_url'])
+        self.assertIsNone(result['update_asset_name'])
+        self.assertIsNone(result['update_checksum_url'])
+        # Direct helper calls enforce the tag when supplied, and prefer a matching entry over a cross-tag decoy.
+        self.assertIsNone(app_update._checksum_url(assets_cross_checksum, assets_cross_checksum[0], 'v99.0.0'))
+        self.assertIsNone(match_asset_for_platform(assets_cross_binary, 'linux', 'x64', tag='v99.0.0'))
+        mixed = [
+            {'name': name + '.sha256', 'browser_download_url': other_tag + '.sha256'},
+            {'name': name + '.sha256', 'browser_download_url': here + '.sha256'},
+        ]
+        self.assertEqual(app_update._checksum_url(mixed, {'name': name}, 'v99.0.0'), here + '.sha256')
 
 
 if __name__ == "__main__":

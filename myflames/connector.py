@@ -38,8 +38,10 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 
-from .server_info import detect_flavor, product_identity, server_version_tuple
+from .server_info import detect_flavor, duckdb_facet_from, duckdb_route, product_identity
+from .text_format import _TERMINAL_CONTROLS, terminal_text
 
 # Bound both pipes independently: stderr can be large even for a tiny result.
 MAX_STDOUT_BYTES = 64 * 1024 * 1024
@@ -130,11 +132,20 @@ def _option_value(value):
 
 
 def _client_text(data):
-    """Decode client stdout. On Windows the mysql/mariadb client writes in text
-    mode, so every newline arrives as CRLF; turn those back into LF there. On
-    other systems a CRLF can only come from the data itself, so it is kept."""
+    """Decode client stdout.
+
+    On Windows, MySQL's client writes stdout in text mode (every LF becomes
+    CRLF), while MariaDB 10.9.2+ sets stdout to binary mode (MDEV-27142, so
+    structural newlines are bare LF and any CRLF comes from the data). Undo
+    text-mode translation on Windows only when the text contains no bare LF
+    (a text-mode client never writes one; a binary-mode client's output has
+    bare LF line ends, such as after the XML declaration). On other systems
+    a CRLF can only come from the data itself, so it is kept.
+    """
     text = (data or b"").decode("utf-8", errors="replace")
-    return text.replace("\r\n", "\n") if os.name == "nt" else text
+    if os.name == "nt" and "\r\n" in text and text.count("\n") == text.count("\r\n"):
+        return text.replace("\r\n", "\n")
+    return text
 
 
 def _run_bounded(argv, timeout, input=None, env=None, tail_timeout=None, on_tail_start=None,
@@ -396,26 +407,6 @@ _EXPIRED_PASSWORD_HINT = ("Please use --connect-expired-password option or invok
 EXPIRED_PASSWORD_MESSAGE = ("ERROR 1862 (HY000): Your password has expired. To log in "
                             "you must change it using a client that supports expired passwords.")
 
-# C0 controls except tab and newline, DEL, and C1 controls (U+0080-U+009F).
-_TERMINAL_CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
-
-
-def terminal_text(text):
-    """Return *text* safe to print on a terminal.
-
-    Text from a server (another session's SQL, SHOW ENGINE INNODB STATUS,
-    error messages) can carry ESC, BEL, a carriage return or the 8-bit CSI
-    and OSC characters, which a terminal runs as commands: move the cursor,
-    rewrite a confirmation prompt, or set the clipboard (OSC 52). Each such
-    character becomes a visible ``\\uXXXX`` escape; newline and tab stay.
-    JSON from ``json.dumps`` keeps its meaning: it already escapes C0
-    characters, and ``\\u007f`` and ``\\u0080``-``\\u009f`` are JSON escapes
-    for the same characters, so a JSON parser reads the original values.
-    """
-    if not text:
-        return text
-    return _TERMINAL_CONTROLS.sub(lambda m: "\\u%04x" % ord(m.group()), text)
-
 
 class ConnectorError(RuntimeError):
     """Raised when the CLI binary returns a non-zero exit code or malformed
@@ -545,9 +536,181 @@ _SHELL_TRUST_LOCK = threading.Lock()
 _SHELL_TRUST_CACHE_SECONDS = 5.0
 # Tests substitute a private tree; never change the machine's global config.
 MYSQLSH_SYSTEM_CONFIG_DIR = '/etc/mysql'
+# Fixed at import so tests that stand in a Windows-shaped os module keep
+# logical paths; extended_path and logical_path take nt= to force a form.
+_NT_HOST = os.name == 'nt'
+_EXTENDED_PREFIX = '\\\\?\\'
+_EXTENDED_UNC_PREFIX = '\\\\?\\UNC\\'
 
 
-def _check_client_trust(path, _lstat=None):
+def extended_path(path, nt=None):
+    """Spell a path the way an OS call inside a MySQL Shell tree must get it.
+
+    Windows refuses most paths of 260 or more characters unless the machine
+    sets LongPathsEnabled; an installed Shell holds files up to about 310
+    characters deep under a Microsoft Store copy's tools folder. On Windows
+    this returns the extended-length form (\\\\?\\C:\\... or
+    \\\\?\\UNC\\server\\share\\...), which this process may use up to 32,767
+    characters. abspath first applies the normalization Windows applies to an
+    ordinary path, so both spellings name the same file. Elsewhere, and for a
+    path that is already extended, the path is returned unchanged.
+
+    Only OS calls get this form. Guards, comparisons (commonpath refuses to
+    mix the two forms), messages, records and returned values keep the
+    logical path. nt=None means this host.
+    """
+    if nt is None:
+        nt = _NT_HOST
+    path = os.fspath(path)
+    if not nt or not isinstance(path, str) or path.startswith((_EXTENDED_PREFIX, '\\\\.\\')):
+        return path
+    full = ntpath.normpath(ntpath.abspath(path))
+    if full.startswith((_EXTENDED_PREFIX, '\\\\.\\')):
+        return full  # Already a device path (CON becomes \\.\CON); keep it.
+    if full.startswith('\\\\'):
+        return _EXTENDED_UNC_PREFIX + full[2:]
+    if not re.match(r'[A-Za-z]:\\', full):
+        return path  # Not a full local path: leave it to fail as it would.
+    return _EXTENDED_PREFIX + full
+
+
+def logical_path(path, nt=None):
+    """Undo extended_path for a comparison: \\\\?\\C:\\x is C:\\x, \\\\?\\UNC\\s\\x is \\\\s\\x.
+
+    Any other extended form (a volume GUID path) stays as it is, so the
+    callers' "must be local" checks still refuse it.
+    """
+    if nt is None:
+        nt = _NT_HOST
+    if not nt or not isinstance(path, str):
+        return path
+    if path.startswith(_EXTENDED_UNC_PREFIX):
+        return '\\\\' + path[len(_EXTENDED_UNC_PREFIX):]
+    if re.match(r'\\\\\?\\[A-Za-z]:(?:\\|$)', path):
+        return path[len(_EXTENDED_PREFIX):]
+    return path
+
+
+def _private_group(gid, _read=None):
+    """Return whether gid is the current user's Linux user-private group."""
+    limit = 4 * 1024 * 1024
+    try:
+        egid = os.getegid()
+        euid = os.geteuid()
+        if not isinstance(gid, int) or isinstance(gid, bool) or gid != egid:
+            return False
+        import pwd
+        username = pwd.getpwuid(euid).pw_name
+    except (ImportError, KeyError, OSError, AttributeError, OverflowError, TypeError, ValueError):
+        return False
+    if not isinstance(username, str) or not username:
+        return False
+
+    def read_bounded(path):
+        with open(path, 'rb') as handle:
+            raw = handle.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError('System user or group file exceeds 4 MiB.')
+        return raw.decode('utf-8')
+
+    def load(path):
+        data = (_read or read_bounded)(path)
+        if isinstance(data, bytes):
+            if len(data) > limit:
+                raise ValueError('System user or group file exceeds 4 MiB.')
+            text = data.decode('utf-8')
+        elif isinstance(data, str):
+            if len(data) > limit or len(data.encode('utf-8')) > limit:
+                raise ValueError('System user or group file exceeds 4 MiB.')
+            text = data
+        else:
+            raise TypeError('System user or group reader must return str or bytes.')
+        if '\0' in text:
+            raise ValueError('System user or group file contains a NUL byte.')
+        return text
+
+    try:
+        group_text = load('/etc/group')
+        passwd_text = load('/etc/passwd')
+    except (OSError, UnicodeError, ValueError, TypeError):
+        return False
+
+    found_group = False
+    for line in group_text.split('\n'):
+        if not line or line.startswith('#'):
+            continue
+        if line.startswith(('+', '-')):
+            return False
+        fields = line.split(':')
+        if len(fields) != 4:
+            return False
+        group_name, _pw, gid_text, members_text = fields
+        if not re.fullmatch(r'[0-9]{1,10}', gid_text):
+            return False
+        if int(gid_text) != gid:
+            continue
+        if not group_name or group_name != username:
+            return False
+        if members_text not in ('', username):
+            return False
+        found_group = True
+    if not found_group:
+        return False
+
+    found_user = False
+    for line in passwd_text.split('\n'):
+        if not line or line.startswith('#'):
+            continue
+        if line.startswith(('+', '-')):
+            return False
+        fields = line.split(':')
+        if len(fields) != 7:
+            return False
+        pw_name, _pw_pass, uid_text, gid_text, _gecos, _home, _shell = fields
+        if not (re.fullmatch(r'[0-9]{1,10}', uid_text) and re.fullmatch(r'[0-9]{1,10}', gid_text)):
+            return False
+        if int(gid_text) != gid:
+            continue
+        if found_user or not pw_name or pw_name != username or int(uid_text) != euid:
+            return False
+        found_user = True
+    return found_user
+
+
+_MAX_SYMLINK_HOPS = 40
+_NO_ACL_ERRNOS = frozenset(
+    code for code in (
+        getattr(errno, 'ENODATA', None),
+        getattr(errno, 'ENOTSUP', None),
+        getattr(errno, 'EOPNOTSUPP', None),
+    ) if code is not None
+)
+
+
+def _has_no_acl(path, getxattr):
+    """Return whether a Linux element carries no POSIX or NFSv4 ACL."""
+    if getxattr is None:
+        return False
+    for attr in ('system.posix_acl_access', 'system.nfs4_acl'):
+        try:
+            getxattr(path, attr, follow_symlinks=False)
+        except OSError as exc:
+            if exc.errno not in _NO_ACL_ERRNOS:
+                return False
+        else:
+            return False
+    return True
+
+
+def _split_posix_components(value):
+    """Split a POSIX path into components, preserving trailing directory checks."""
+    parts = value.split('/')
+    if value != '/' and value.endswith('/'):
+        parts.append('.')
+    return parts
+
+
+def _check_client_trust(path, _lstat=None, _read=None, _readlink=None, _getxattr=None):
     """Refuse chosen clients whose file or containing folders are untrusted."""
     message = "The database client or a folder above it can be changed by other users."
     if os.name == 'nt':
@@ -584,31 +747,92 @@ def _check_client_trust(path, _lstat=None):
                 continue  # Different drive letters cannot share a root.
         raise ValueError("Choose a database client in Program Files or your user profile.")
 
-    seen = set()
-    if not os.path.lexists(path):
+    if isinstance(path, os.PathLike):
+        path = os.fspath(path)
+    if not isinstance(path, str) or not path:
         raise ValueError("The database client must be an existing regular file.")
-    try:
-        for current in (path, os.path.realpath(path)):
-            while current and current not in seen:
-                seen.add(current)
-                info = (_lstat or os.lstat)(current)
-                if info.st_uid not in (0, os.geteuid()):
+
+    euid = os.geteuid()
+    lstat = _lstat or os.lstat
+    readlink = _readlink or os.readlink
+    checked = {}
+    private_groups = {}
+    hops = 0
+
+    def check_element(element):
+        if element in checked:
+            return checked[element]
+        info = lstat(element)
+        if info.st_uid not in (0, euid):
+            raise ValueError(message)
+        # Symlink modes do not govern replacement; their owner and parent do.
+        if not stat.S_ISLNK(info.st_mode) and info.st_mode & 0o022:
+            # macOS: the admin group (gid 80) can already act as root, and
+            # Homebrew (/opt/homebrew/bin) and /Applications give it write
+            # access; any write for others is still refused.
+            admin_only = (sys.platform == 'darwin' and info.st_gid == _MACOS_ADMIN_GID and
+                          not info.st_mode & 0o002)
+            root_sticky = (stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and
+                           info.st_mode & stat.S_ISVTX)
+            if not admin_only and not root_sticky:
+                private_only = False
+                if sys.platform.startswith('linux') and not info.st_mode & 0o002:
+                    gid = info.st_gid
+                    if gid not in private_groups:
+                        private_groups[gid] = (_private_group(gid) if _read is None
+                                               else _private_group(gid, _read=_read))
+                    if private_groups[gid]:
+                        getxattr = _getxattr if _getxattr is not None else getattr(os, 'getxattr', None)
+                        private_only = _has_no_acl(element, getxattr)
+                if not private_only:
                     raise ValueError(message)
-                # Symlink modes do not govern replacement; their owner and
-                # parent do. Check the resolved file and its parents as well.
-                if not stat.S_ISLNK(info.st_mode) and info.st_mode & 0o022:
-                    # macOS: the admin group (gid 80) can already act as root,
-                    # and Homebrew (/opt/homebrew/bin) and /Applications give it
-                    # write access; any write for others is still refused.
-                    admin_only = (sys.platform == 'darwin' and info.st_gid == _MACOS_ADMIN_GID and
-                                  not info.st_mode & 0o002)
-                    if not admin_only and not (stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and
-                                               info.st_mode & stat.S_ISVTX):
-                        raise ValueError(message)
-                parent = os.path.dirname(current)
-                if parent == current:
-                    break
-                current = parent
+        if not stat.S_ISLNK(info.st_mode):
+            checked[element] = info
+        return info
+
+    try:
+        pending = collections.deque()
+        if not path.startswith('/'):
+            pending.extend(os.getcwd().split('/'))
+        pending.extend(_split_posix_components(path))
+
+        current = '/'
+        current_info = check_element(current)
+
+        while pending:
+            part = pending.popleft()
+            if not part or part == '.':
+                if part == '.' and not stat.S_ISDIR(current_info.st_mode):
+                    raise ValueError("The database client must be an existing regular file."
+                                     if hops == 0 else message)
+                continue
+            if not stat.S_ISDIR(current_info.st_mode):
+                raise ValueError("The database client must be an existing regular file."
+                                 if hops == 0 else message)
+            if part == '..':
+                current = current.rsplit('/', 1)[0] or '/'
+                current_info = check_element(current)
+                continue
+            candidate = ('/' + part) if current == '/' else (current + '/' + part)
+            info = check_element(candidate)
+            if stat.S_ISLNK(info.st_mode):
+                hops += 1
+                if hops > _MAX_SYMLINK_HOPS:
+                    raise ValueError(message)
+                target = readlink(candidate)
+                if not isinstance(target, str) or not target or '\0' in target:
+                    raise ValueError(message)
+                if target.startswith('/'):
+                    current = '/'
+                    current_info = check_element(current)
+                pending.extendleft(reversed(_split_posix_components(target)))
+            else:
+                current = candidate
+                current_info = info
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        if hops == 0:
+            raise ValueError("The database client must be an existing regular file.") from exc
+        raise ValueError(message) from exc
     except OSError as exc:
         raise ValueError(message) from exc
 
@@ -649,12 +873,35 @@ def _check_shell_tree_trust(real):
     message = 'MySQL Shell or a folder it loads can be changed by other users.'
     remaining = [MAX_SHELL_TRUST_ENTRIES]
 
+    # Paths stay logical in this walk; only the OS calls get extended_path,
+    # because a Store copy's Shell holds files past the Windows path limit.
     def lstat(path):
         if remaining[0] <= 0:
             raise ValueError('MySQL Shell has too many files to check safely (limit %d).' %
                              MAX_SHELL_TRUST_ENTRIES)
         remaining[0] -= 1
-        return os.lstat(path)
+        return os.lstat(extended_path(path))
+
+    def resolve(path):
+        # realpath keeps the prefix it was given. Drop it only when the logical
+        # spelling names the same path again: Windows strips trailing periods
+        # and spaces from an ordinary path, so a final path ending in "foo."
+        # would otherwise be read as its twin "foo". A path that does not
+        # round-trip keeps its prefix, and the "must be local" check refuses it.
+        final = os.path.realpath(extended_path(path))
+        logical = logical_path(final)
+        if logical != final and (ntpath.normcase(extended_path(logical, nt=True)) !=
+                                 ntpath.normcase(final)):
+            return final
+        return logical
+
+    def trailing_alias(name):
+        # Windows drops trailing periods and spaces from an ordinary path, so
+        # an entry "foo." (creatable only through \\?\) would be checked as
+        # its twin "foo". POSIX names are literal.
+        if os.name == 'nt' and name.endswith(('.', ' ')):
+            raise ValueError('A MySQL Shell file name ends in a period or a space, '
+                             'which Windows cannot check safely.')
 
     windows_root = None
     if os.name == 'nt':
@@ -689,7 +936,8 @@ def _check_shell_tree_trust(real):
             # allowed root, even if another allowed root would accept it.
             if path.replace('/', '\\').startswith('\\\\'):
                 raise ValueError('MySQL Shell folders must be local.')
-            resolved = os.path.realpath(path)
+            # Compare the logical form: \\?\UNC\ still reads as \\server.
+            resolved = resolve(path)
             if resolved.replace('/', '\\').startswith('\\\\'):
                 raise ValueError('MySQL Shell folders must be local.')
             resolved = ntpath.normcase(ntpath.normpath(resolved))
@@ -703,7 +951,7 @@ def _check_shell_tree_trust(real):
             if info.st_uid not in (0, os.geteuid()):
                 raise ValueError(message)
             if stat.S_ISLNK(info.st_mode):
-                target = os.path.realpath(path)
+                target = resolve(path)
                 _check_client_trust(target, _lstat=lstat)
                 # Sticky directories are allowed only as ancestors, never
                 # as a directory from which Shell itself loads code.
@@ -729,20 +977,24 @@ def _check_shell_tree_trust(real):
             # DirEntry.is_symlink misses Windows junctions. Resolve both kinds
             # of link, validate the target, and walk it, including at the root.
             if stat.S_ISLNK(info.st_mode) or (getattr(info, 'st_file_attributes', 0) or 0) & 0x400:
-                current = os.path.realpath(current)
+                current = resolve(current)
                 info = check_node(current)
             if not stat.S_ISDIR(info.st_mode):
                 continue
-            identity = os.path.normcase(os.path.realpath(current))
+            identity = os.path.normcase(resolve(current))
             if identity in visited:
                 continue  # Safe sibling cycles and shared targets are walked once.
             visited.add(identity)
-            with os.scandir(current) as entries:
+            # An extended scandir root gives extended entry.path values on
+            # Windows; build each child from the logical folder instead.
+            with os.scandir(extended_path(current)) as entries:
                 for entry in entries:
-                    child = check_node(entry.path)
+                    trailing_alias(entry.name)
+                    path = os.path.join(current, entry.name)
+                    child = check_node(path)
                     if (stat.S_ISDIR(child.st_mode) or stat.S_ISLNK(child.st_mode) or
                             (getattr(child, 'st_file_attributes', 0) or 0) & 0x400):
-                        pending.append((entry.path, child))
+                        pending.append((path, child))
 
     visited = set()
     bin_dir = os.path.dirname(real)
@@ -760,11 +1012,13 @@ def _check_shell_tree_trust(real):
             for relative in (('share', 'mysqlsh'), ('lib', 'mysqlsh'),
                              ('lib', 'mysql'), ('libexec', 'mysqlsh')):
                 walk(os.path.join(prefix, *relative))
-            if os.name == 'nt' and os.path.isdir(os.path.join(prefix, 'lib')):
-                with os.scandir(os.path.join(prefix, 'lib')) as entries:
+            lib = os.path.join(prefix, 'lib')
+            if os.name == 'nt' and os.path.isdir(extended_path(lib)):
+                with os.scandir(extended_path(lib)) as entries:
                     for entry in entries:
+                        trailing_alias(entry.name)
                         if entry.name.lower().startswith('python'):
-                            walk(entry.path)
+                            walk(os.path.join(lib, entry.name))
         if os.name != 'nt':
             check_node(MYSQLSH_SYSTEM_CONFIG_DIR, optional=True)
             config = os.path.join(MYSQLSH_SYSTEM_CONFIG_DIR, 'mysqlsh')
@@ -869,6 +1123,51 @@ def client_tls_options(options, engine, public_key=False):
     return lines
 
 
+#: MariaDB clients, and MySQL clients before 8.0.28, read one option-file
+#: line into a fixed 4,096-byte buffer (mariadb-server mysys/my_default.c:602,
+#: :670): a longer line is split, and the rest is parsed as another option,
+#: which the client names in its "unknown option" error. Keep encoded lines
+#: under 4,000 bytes so no password tail is ever parsed or printed. MySQL
+#: 8.0.28 and later grows the line buffer (mysql-server
+#: mysys/my_default.cc:1279-1315) and has no practical limit.
+OPTION_LINE_BYTES = 4000
+
+
+def option_line_bytes_limit(engine, version_tuple):
+    """The option-file line budget for this client family, or None without one."""
+    if engine == 'mariadb':
+        return OPTION_LINE_BYTES
+    if engine == 'mysql' and (version_tuple is None or tuple(version_tuple) < (8, 0, 28)):
+        # An unprobed MySQL-family client gets the safe budget too: when the
+        # version check cannot run, the client cannot run either.
+        return OPTION_LINE_BYTES
+    return None
+
+
+def check_option_lines(content, engine, version_tuple):
+    """Refuse, before any file exists, a defaults file a client would split.
+
+    *version_tuple* may be a callable: the client's version is looked up only
+    when a line is over the budget, so ordinary calls never probe the client.
+    """
+    sizes = [len(line.encode('utf-8')) for line in content.splitlines()]
+    if not sizes or max(sizes) <= OPTION_LINE_BYTES:
+        return
+    if callable(version_tuple):
+        version_tuple = version_tuple()
+    limit = option_line_bytes_limit(engine, version_tuple)
+    if limit is None:
+        return
+    for size in sizes:
+        if size > limit:
+            raise ConnectorError(
+                "This client reads at most %d bytes per option-file line (every MariaDB "
+                "client, and MySQL clients before 8.0.28); one of this connection's option "
+                "lines is %d bytes, and the client would split it and print the tail of the "
+                "password in its error. Use a shorter password or a MySQL 8.0.28+ client; "
+                "nothing was written." % (limit, size))
+
+
 def probe_client(path, check_trust=True, chosen=None):
     """Validate one absolute client path and return its bounded version banner.
 
@@ -963,6 +1262,351 @@ class _InvocationDefaults(str):
         return value
 
 
+_NON_BATCH_RUN_FLAGS = frozenset({
+    "--xml", "-X", "--html", "-H", "--table", "-t", "--vertical", "-E", "--column-names",
+})
+
+
+def _run_flags_strip_safe(extra_flags):
+    """True when mysql/mariadb stdout is plain batch lines safe for stripping a
+    private post-guard SELECT '<marker>' acknowledgement."""
+    for flag in extra_flags or ():
+        if flag in _NON_BATCH_RUN_FLAGS or flag.startswith(("--xml=", "--html=", "--table=", "--vertical=")):
+            return False
+    return True
+
+
+def _packet_has_charset_guard(body):
+    """True when a single COM_QUERY packet body is ASCII or already executes
+    our ASCII @@SESSION.character_set_client guard before any non-ASCII SQL."""
+    if not body or body.isascii():
+        return True
+    from . import dbops
+    lines = body.replace("\r\n", "\n").split("\n")
+    idx = next((i for i, line in enumerate(lines) if line.strip()), None)
+    if idx is not None and all(line.isascii() for line in lines[:idx]):
+        first_line = lines[idx]
+        if dbops.CHARSET_CLIENT_CLAUSE in first_line and re.match(
+                r"^(?:/\*myflames:[^*\r\n]*\*/ )?SET @myflames_target = \(SELECT 1 FROM ", first_line):
+            clause_end = first_line.find(");", first_line.find(dbops.CHARSET_CLIENT_CLAUSE))
+            if clause_end != -1 and first_line[:clause_end + 2].isascii():
+                return True
+    guard_stmt = dbops.charset_session_guard()[0]
+    guard_pos = body.find(guard_stmt)
+    marker_pos = body.find("SELECT 'myflames_evidence_")
+    if 0 <= guard_pos < marker_pos and body[:marker_pos].isascii():
+        return True
+    return False
+
+
+def _parse_delimiter_script(sql):
+    """Parse a DELIMITER script into directives and COM_QUERY packets, or
+    return None when packet boundaries are malformed or ambiguous."""
+    if not sql:
+        return []
+    from . import dbops
+    lines = sql.split("\n")
+    if sql.endswith("\n"):
+        lines = lines[:-1]
+    delim = ";"
+    segments = []
+    buf = []
+    semi_buf = []
+
+    def flush_semi():
+        if not semi_buf:
+            return True
+        chunk = "\n".join(semi_buf)
+        semi_buf.clear()
+        units = dbops.split_statements(chunk)
+        if any(u.get("unclosed") or u.get("issues") or u.get("delimiter") != ";" for u in units):
+            return False
+        if chunk.isascii():
+            segments.append(("semi_ascii", chunk))
+            return True
+        for unit in units:
+            segments.append(("semi", unit["text"]))
+        return True
+
+    for line in lines:
+        line_no_cr = line[:-1] if line.endswith("\r") else line
+        if not buf:
+            stripped = line.strip()
+            if not stripped:
+                if semi_buf:
+                    semi_buf.append(line)
+                else:
+                    segments.append(("raw", line_no_cr))
+                continue
+            if re.match(r"^[ \t]*DELIMITER\b", line_no_cr, re.I):
+                match = re.match(r"^[ \t]*DELIMITER[ \t]+(\S+)[ \t]*$", line_no_cr, re.I)
+                if not match:
+                    return None
+                if not flush_semi():
+                    return None
+                delim = match.group(1)
+                segments.append(("raw", line_no_cr))
+                continue
+            if delim == ";":
+                semi_buf.append(line)
+                continue
+        if line.strip() == delim:
+            body = "\n".join(buf)
+            if not body.isascii() and delim in body:
+                return None
+            segments.append(("packet", body, delim, True))
+            buf = []
+        elif line_no_cr.endswith(delim):
+            prefix = line_no_cr[:-len(delim)]
+            if prefix:
+                buf.append(prefix)
+            body = "\n".join(buf)
+            if not body.isascii() and delim in body:
+                return None
+            segments.append(("packet", body, delim, True))
+            buf = []
+        else:
+            buf.append(line)
+    if not flush_semi():
+        return None
+    if buf:
+        body = "\n".join(buf)
+        if not body.isascii() and delim in body:
+            return None
+        segments.append(("packet", body, delim, False))
+    return segments
+
+
+def _has_in_packet_charset_guard(sql):
+    """True when *sql* is a well-formed DELIMITER-framed script in which every
+    non-ASCII COM_QUERY packet carries our ASCII @@SESSION.character_set_client
+    guard before any non-ASCII body."""
+    if not sql or not re.match(r"^[ \t]*DELIMITER[ \t]+", sql, re.I):
+        return False
+    segments = _parse_delimiter_script(sql)
+    if not segments:
+        return False
+    saw_packet = False
+    for seg in segments:
+        kind = seg[0]
+        if kind == "packet":
+            saw_packet = True
+            if not _packet_has_charset_guard(seg[1]):
+                return False
+        elif kind == "semi_ascii":
+            saw_packet = True
+        elif kind == "semi":
+            saw_packet = True
+            if not seg[1].isascii():
+                return False
+    return saw_packet
+
+
+def _wrap_non_ascii_packets(sql, emit_marker=True):
+    """Guard every unguarded non-ASCII COM_QUERY packet in *sql* with our ASCII
+    @@SESSION.character_set_client assertion (and optional post-guard marker).
+
+    Returns ``(wire_sql, guard_meta)`` where ``guard_meta`` is ``None`` when no
+    packet needed wrapping, or ``{"lines": (...), "markers": (...)}``.
+    """
+    if not sql or sql.isascii() or _has_in_packet_charset_guard(sql):
+        return sql, None
+    from . import dbops
+    guard = dbops.charset_session_guard()[0]
+    nonce = uuid.uuid4().hex
+    if not re.match(r"^[ \t]*DELIMITER[ \t]+", sql, re.I):
+        delimiter = dbops.choose_packet_delimiter((guard, sql))
+        if emit_marker:
+            marker = "myflames_guard_ok_%s_0" % nonce
+            wrapped = "DELIMITER %s\n%s SELECT '%s'; %s\n%s\n" % (delimiter, guard, marker, sql, delimiter)
+            return wrapped, {"lines": (2,), "markers": (marker,)}
+        wrapped = "DELIMITER %s\n%s\n%s\n%s\n" % (delimiter, guard, sql, delimiter)
+        return wrapped, {"lines": (2,), "markers": ()}
+    segments = _parse_delimiter_script(sql)
+    if segments is None:
+        raise ConnectorError("Refused non-ASCII SQL with uncertain DELIMITER packet boundaries.")
+    parts = []
+    guarded_lines = []
+    guarded_markers = []
+    wire_line = 1
+    for seg in segments:
+        kind = seg[0]
+        if kind == "raw":
+            block = seg[1] + "\n"
+            parts.append(block)
+            wire_line += 1
+        elif kind == "semi_ascii":
+            block = seg[1] + "\n"
+            parts.append(block)
+            wire_line += block.count("\n")
+        elif kind == "semi":
+            unit_text = seg[1]
+            if unit_text.isascii():
+                # Put the terminator on its own line so a trailing -- or #
+                # comment cannot swallow ';' and break a following DELIMITER.
+                block = unit_text + "\n;\n"
+                parts.append(block)
+                wire_line += block.count("\n")
+            else:
+                safe_delim = dbops.choose_packet_delimiter((guard, unit_text))
+                if emit_marker:
+                    marker = "myflames_guard_ok_%s_%d" % (nonce, len(guarded_lines))
+                    block = ("DELIMITER %s\n%s SELECT '%s'; %s\n%s\nDELIMITER ;\n"
+                             % (safe_delim, guard, marker, unit_text, safe_delim))
+                    guarded_markers.append(marker)
+                else:
+                    block = ("DELIMITER %s\n%s\n%s\n%s\nDELIMITER ;\n"
+                             % (safe_delim, guard, unit_text, safe_delim))
+                guarded_lines.append(wire_line + 1)
+                parts.append(block)
+                wire_line += block.count("\n")
+        elif kind == "packet":
+            body, delim, terminated = seg[1], seg[2], seg[3]
+            if _packet_has_charset_guard(body):
+                block = body + ("\n" + delim + "\n" if terminated else "\n")
+                parts.append(block)
+                wire_line += block.count("\n")
+            else:
+                if emit_marker:
+                    marker = "myflames_guard_ok_%s_%d" % (nonce, len(guarded_lines))
+                    prefix = "%s SELECT '%s'; " % (guard, marker)
+                else:
+                    marker = None
+                    prefix = guard + "\n"
+                if terminated and delim not in prefix:
+                    block = prefix + body + "\n" + delim + "\n"
+                    guarded_lines.append(wire_line)
+                else:
+                    safe_delim = dbops.choose_packet_delimiter((prefix, body))
+                    block = ("DELIMITER %s\n%s%s\n%s\nDELIMITER %s\n"
+                             % (safe_delim, prefix, body, safe_delim, delim))
+                    guarded_lines.append(wire_line + 1)
+                if marker is not None:
+                    guarded_markers.append(marker)
+                parts.append(block)
+                wire_line += block.count("\n")
+    if not guarded_lines:
+        raise ConnectorError("Refused non-ASCII SQL with uncertain DELIMITER packet boundaries.")
+    return "".join(parts), {"lines": tuple(guarded_lines), "markers": tuple(guarded_markers)}
+
+
+def _wrap_non_ascii_run(sql, extra_flags=None):
+    """Wrap unguarded non-ASCII one-shot SQL packets in DELIMITER-framed
+    COM_QUERY packets prefixed by @@SESSION.character_set_client (plus a
+    private post-guard marker on strip-safe batch output formats)."""
+    return _wrap_non_ascii_packets(sql, emit_marker=_run_flags_strip_safe(extra_flags))
+
+
+def _charset_guard_run_failed(stderr, stdout_bytes, guard_meta=None):
+    """True when an auto-guarded one-shot run failed at a guarded packet line
+    with ERROR 1242 before its post-guard acknowledgement marker (or, when no
+    marker was emitted, before producing any stdout)."""
+    from . import dbops
+    match = dbops._target_error_match(stderr or "")
+    if not match or int(match.group(1)) != 1242:
+        return False
+    err_line = int(match.group(2))
+    if guard_meta is None:
+        return not stdout_bytes and err_line == 2
+    lines = guard_meta.get("lines") or ()
+    if err_line not in lines:
+        return False
+    markers = guard_meta.get("markers") or ()
+    if markers:
+        idx = lines.index(err_line)
+        acked = set(dbops.target_guard_markers(_client_text(stdout_bytes or b"")))
+        return markers[idx] not in acked
+    return not stdout_bytes
+
+
+def _wrap_non_ascii_script(sql):
+    """Wrap every non-ASCII statement in a --force stdin script in its own
+    single-packet DELIMITER block with @@SESSION.character_set_client check and
+    private acknowledgement marker."""
+    if not sql or sql.isascii():
+        return sql, None
+    from . import dbops
+    units = dbops.split_statements(sql)
+    if any(u.get("unclosed") or u.get("issues") or u.get("delimiter") != ";" for u in units):
+        raise ConnectorError("Refused non-ASCII script with uncertain statement boundaries.")
+    guard = dbops.charset_session_guard()[0]
+    delimiter = dbops.choose_packet_delimiter((guard, sql))
+    nonce = uuid.uuid4().hex
+    parts = []
+    line_map = {}
+    guarded = []
+    wire_line = 1
+    for idx, unit in enumerate(units):
+        text = unit["text"]
+        orig_line = sql.count("\n", 0, unit["start"]) + 1
+        if text.isascii():
+            # Put the terminator on its own line so a trailing -- or # comment
+            # cannot swallow ';' and break the following DELIMITER directive.
+            block = text + "\n;\n"
+            text_lines = text.count("\n") + 1
+            for offset in range(text_lines):
+                line_map[wire_line + offset] = orig_line + offset
+            line_map[wire_line + text_lines] = orig_line + text_lines - 1
+            parts.append(block)
+            wire_line += text_lines + 1
+        else:
+            marker = "myflames_guard_ok_%s_%d" % (nonce, idx)
+            packet_start = wire_line + 1
+            block = ("DELIMITER %s\n%s SELECT '%s'; %s\n%s\nDELIMITER ;\n"
+                     % (delimiter, guard, marker, text, delimiter))
+            guarded.append((packet_start, marker, orig_line))
+            span = block.count("\n")
+            for offset in range(span):
+                line_map[wire_line + offset] = orig_line
+            parts.append(block)
+            wire_line += span
+    return "".join(parts), {"line_map": line_map, "guarded": guarded}
+
+
+def _finish_non_ascii_script(stdout_text, stderr_text, meta):
+    """Verify every guarded non-ASCII script packet acknowledged its charset
+    guard, strip private markers, and remap error line numbers back to the
+    caller's original script lines."""
+    from . import dbops
+    markers = tuple(marker for _line, marker, _orig in meta["guarded"])
+    acked = set(m for m in dbops.target_guard_markers(stdout_text) if m in markers)
+    errors_by_line = {}
+    for match in re.finditer(r"^ERROR (\d+)(?: \([^)]*\))? at line (\d+):", stderr_text, re.M):
+        errors_by_line.setdefault(int(match.group(2)), int(match.group(1)))
+    for packet_start, marker, _orig in meta["guarded"]:
+        if marker in acked:
+            continue
+        if packet_start not in errors_by_line:
+            raise ConnectorError(
+                "Could not confirm the server's client character set check for a non-ASCII script statement."
+            )
+        code = errors_by_line[packet_start]
+        if not (2000 <= code <= 2999):
+            raise ConnectorError(dbops.CHARSET_GUARD_REFUSAL)
+    cleaned_stdout = dbops.strip_target_guard_markers(stdout_text, markers)
+    line_map = meta["line_map"]
+    def _remap(match):
+        wire = int(match.group(2))
+        orig = line_map.get(wire, wire)
+        return "%s%d:" % (match.group(1), orig)
+    cleaned_stderr = re.sub(r"^(ERROR \d+(?: \([^)]*\))? at line )(\d+):", _remap, stderr_text, flags=re.M)
+    return cleaned_stdout, cleaned_stderr
+
+
+def _wrap_non_ascii_write(sql):
+    """Wrap every unguarded non-ASCII write packet in a DELIMITER-framed packet
+    with @@SESSION.character_set_client check and private acknowledgement marker."""
+    wrapped, guard_meta = _wrap_non_ascii_packets(sql, emit_marker=True)
+    if guard_meta is None:
+        return wrapped, None
+    from . import dbops
+    lines = guard_meta["lines"]
+    markers = guard_meta["markers"]
+    count = len(lines)
+    packet_lines = dbops.TargetPacketLines(lines, markers, tuple(range(count)), (1,) * count)
+    return wrapped, packet_lines
+
+
 class MySQLConnection:
     """A thin wrapper around the ``mysql`` / ``mariadb`` CLI binary.
 
@@ -992,6 +1636,7 @@ class MySQLConnection:
         ssh_host=None,
         ssh_user=None,
         ssh_port=None,
+        client_selection_hint=None,
     ):
         self.host = host
         self.port = int(port) if port is not None else 3306
@@ -1023,10 +1668,21 @@ class MySQLConnection:
         self._binary_candidate = None
         self._binary_identity = None
         self._defaults_file_path = None
+        self._defaults_file_home = None
         self._version_cache = None
         self._version_comment_cache = None
         self._villagesql_version_cache = None
+        self._duckdb_facet_cache = None
         self._is_mariadb_cache = None
+        # Server-built, request-local selection advice for bounded peer reads.
+        # It never enters endpoint facts and cannot establish server identity.
+        self._client_selection_hint = None
+        if client_selection_hint is not None:
+            from . import client_tools
+            self._client_selection_hint = (client_tools._server(client_selection_hint)
+                                           if isinstance(client_selection_hint, dict) else None)
+            if self._client_selection_hint is None:
+                raise ValueError('A client selection hint requires a valid engine and version.')
 
     # ---- binary + defaults-file plumbing --------------------------------
 
@@ -1068,7 +1724,8 @@ class MySQLConnection:
     def _unidentified_auth_retry(self, client_engine):
         """Resolve one read's alternate without caching it for the endpoint."""
         from . import client_tools, read_cancel
-        if (self._binary_override or client_engine not in ('mysql', 'mariadb') or
+        if (self._binary_override or self._client_selection_hint is not None or
+                client_engine not in ('mysql', 'mariadb') or
                 not client_tools.first_contact_unidentified(self._endpoint_key())):
             return None
         while True:
@@ -1143,7 +1800,16 @@ class MySQLConnection:
             for attempt in range(2):
                 try:
                     binary = self._checked_client(used, keys)
-                    text = self._run_with_binary('SELECT @@version, @@version_comment', binary, used=used)
+                    try:
+                        text = self._run_with_binary('SELECT @@version, @@version_comment', binary, used=used)
+                    except ConnectorError as exc:
+                        if 'ERROR 1047' in str(exc) and 'WSREP has not yet prepared node for application use' in str(exc):
+                            text = self._run_with_binary(
+                                "SELECT @@version, @@version_comment "
+                                "FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = 'information_schema'",
+                                binary, used=used)
+                        else:
+                            raise
                     break
                 except ClientAuthPluginError:
                     if attempt:
@@ -1199,7 +1865,8 @@ class MySQLConnection:
         from . import client_tools
         endpoint = self._endpoint_key()
         return (generation, os.environ.get('PATH'), bundled_client_dir(), endpoint,
-                client_tools.server_facts(endpoint), client_tools.first_contact_unidentified(endpoint),
+                client_tools.server_facts(endpoint) or self._client_selection_hint,
+                client_tools.first_contact_unidentified(endpoint),
                 tuple(sorted(client_choices().items())), os.getcwd())
 
     def _resolve_automatic_binary(self):
@@ -1266,7 +1933,7 @@ class MySQLConnection:
                 with _CLIENT_CHOICES_LOCK:
                     if generation != _CLIENT_CHOICES_GENERATION:
                         continue
-                facts = client_tools.server_facts(self._endpoint_key())
+                facts = client_tools.server_facts(self._endpoint_key()) or self._client_selection_hint
                 if facts and errors[facts['engine']]:
                     raise ClientMissingError(errors[facts['engine']])
                 if facts is None and any(errors.values()) and not any(keys.values()):
@@ -1333,9 +2000,10 @@ class MySQLConnection:
                 self._binary_candidate = checked_candidate
                 self._binary_identity = identity
                 self._client_use = used
-                # Share only endpoints retained by the facts LRU, including
-                # answered but unidentified endpoints; empty replies retry.
-                if cacheable and (resolved_context[4] is not None or resolved_context[5]):
+                # Hints are request-local. Share only actual endpoint facts,
+                # including answered but unidentified endpoints.
+                if (cacheable and self._client_selection_hint is None
+                        and (resolved_context[4] is not None or resolved_context[5])):
                     cache_key = (resolved_context[:4] +
                                  (tuple(sorted(facts.items())) if facts else None,) + resolved_context[5:])
                     _CLIENT_RESOLUTIONS[cache_key] = (
@@ -1385,6 +2053,22 @@ class MySQLConnection:
             lines.append("connect-timeout=" + str(int(self.connect_timeout)))
         return "\n".join(lines) + "\n"
 
+    def _drop_legacy_file(self):
+        """Remove the legacy helper's option file and its private folder."""
+        path, self._defaults_file_path = self._defaults_file_path, None
+        if path:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        home = getattr(self, "_defaults_file_home", None)
+        self._defaults_file_home = None
+        if home is not None:
+            try:
+                home.cleanup()
+            except OSError:
+                pass
+
     def _ensure_defaults_file(self):
         """Legacy option-file helper; callers own it until :meth:`close`.
 
@@ -1397,50 +2081,76 @@ class MySQLConnection:
             # program's: never connect there again. A new tunnel, a new file.
             self._legacy_lease = None
             lease.release()
-            if self._defaults_file_path:
-                try:
-                    os.unlink(self._defaults_file_path)
-                except OSError:
-                    pass
-                self._defaults_file_path = None
+            self._drop_legacy_file()
         if self._defaults_file_path and os.path.exists(self._defaults_file_path):
             return self._defaults_file_path
         if getattr(self, "ssh_host", None):
             # The tunnel stays held until close(), like the file.
             if getattr(self, "_legacy_lease", None) is None:
                 self._legacy_lease = self._acquire_tunnel()
-            self._defaults_file_path = self._create_defaults_file(("127.0.0.1", self._legacy_lease.port))
+            endpoint = ("127.0.0.1", self._legacy_lease.port)
         else:
-            self._defaults_file_path = self._create_defaults_file()
+            endpoint = None
+        # The folder object stays on the connection: its cleanup (or, at the
+        # latest, its interpreter-exit finalizer) removes file and folder.
+        home = tempfile.TemporaryDirectory(prefix="myflames-cnf-")
+        try:
+            os.chmod(home.name, 0o700)
+            self._defaults_file_path = self._create_defaults_file(
+                endpoint, directory=home.name,
+                client_version=((lambda: self._client_version_tuple(self._binary_cached))
+                                if self._binary_cached else None))
+        except BaseException:
+            home.cleanup()
+            raise
+        self._defaults_file_home = home
         return self._defaults_file_path
 
-    def _create_defaults_file(self, endpoint=None, client_engine=None):
-        """Write a fresh, private option file without storing shared state."""
+    def _create_defaults_file(self, endpoint=None, client_engine=None, directory=None,
+                              client_version=None):
+        """Write a fresh, private option file without storing shared state.
+
+        The file lives in a private mode-0700 folder (*directory* when the
+        caller owns one, a new one otherwise) so an interrupted process leaves
+        no password file in the shared temp folder."""
         self._check_login_consent()
         # mkstemp creates the file with mode 0600 on POSIX. Windows has no
-        # os.fchmod and ignores the mode; the file sits in the user's own
-        # %TEMP% directory, whose ACL keeps other accounts out.
+        # os.fchmod and ignores the mode; the file sits in a private folder of
+        # the user's own %TEMP% directory, whose ACL keeps other accounts out.
         if client_engine is None and self._binary_cached:
             client_engine = self._defaults_engine(self._binary_cached)
-        fd, path = tempfile.mkstemp(prefix="myflames-", suffix=".cnf")
+        if client_engine is not None:
+            content = self._build_defaults_file_content(endpoint, client_engine=client_engine)
+        else:
+            content = (self._build_defaults_file_content() if endpoint is None
+                       else self._build_defaults_file_content(endpoint))
+        check_option_lines(content, client_engine, client_version)
+        owned = directory is None
+        if owned:
+            directory = tempfile.mkdtemp(prefix="myflames-cnf-")
+            os.chmod(directory, 0o700)
         try:
-            with os.fdopen(fd, "wb") as handle:
-                if hasattr(os, "fchmod"):
-                    os.fchmod(handle.fileno(), 0o600)
-                if client_engine is not None:
-                    content = self._build_defaults_file_content(endpoint, client_engine=client_engine)
-                else:
-                    content = (self._build_defaults_file_content() if endpoint is None
-                               else self._build_defaults_file_content(endpoint))
-                handle.write(content.encode("utf-8"))
-        except BaseException:
-            # Never leave a file that may hold the password behind.
+            fd, path = tempfile.mkstemp(prefix="myflames-", suffix=".cnf", dir=directory)
             try:
-                os.unlink(path)
-            except OSError:
-                pass
+                with os.fdopen(fd, "wb") as handle:
+                    if hasattr(os, "fchmod"):
+                        os.fchmod(handle.fileno(), 0o600)
+                    handle.write(content.encode("utf-8"))
+            except BaseException:
+                # Never leave a file that may hold the password behind.
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+                raise
+            return path
+        except BaseException:
+            if owned:
+                try:
+                    os.rmdir(directory)
+                except OSError:
+                    pass
             raise
-        return path
 
     def _acquire_tunnel(self):
         """A lease on this connection's SSH tunnel (ssh_tunnel.TUNNELS)."""
@@ -1473,6 +2183,22 @@ class MySQLConnection:
         """The actual binary's family, independent of its filename or server."""
         return self._client_engine_facts(binary, used)[1]
 
+    def _client_version_tuple(self, binary, used=None):
+        """The selected client's probed version, when a probe knows it."""
+        if not binary:
+            return None
+        used = used or getattr(self, '_client_use', None)
+        if used and os.path.realpath(used['path']) == os.path.realpath(binary):
+            fields = used
+        else:
+            # Probe the program like _client_engine_facts; never infer the
+            # version from the filename or the server's version.
+            from . import client_tools
+            name = os.path.splitext(os.path.basename(binary))[0]
+            fields = client_tools.probe(name, binary) if os.path.isfile(binary) else {}
+        version = fields.get('version_tuple')
+        return tuple(version) if version else None
+
     def _defaults_engine(self, binary, used=None):
         return self._client_engine_facts(binary, used)[0]
 
@@ -1481,7 +2207,9 @@ class MySQLConnection:
         """Keep credentials local to one invocation, including spawn failures.
 
         Through SSH the option file names the tunnel's local end, and the
-        invocation holds the tunnel until it ends."""
+        invocation holds the tunnel until it ends. The option file lives in a
+        private TemporaryDirectory: its interpreter-exit finalizer removes the
+        password file even when a daemon request thread never runs again."""
         self._check_login_consent()
         binary = binary or self._resolve_binary()
         used = used or getattr(self, '_client_use', None)
@@ -1489,15 +2217,19 @@ class MySQLConnection:
         engine, client_engine = self._client_engine_facts(binary, used)
         lease = self._acquire_tunnel() if getattr(self, "ssh_host", None) else None
         try:
-            path = self._create_defaults_file(None if lease is None else ("127.0.0.1", lease.port),
-                                              client_engine=engine)
-            try:
-                yield _InvocationDefaults(path, binary, client_engine, used)
-            finally:
+            with tempfile.TemporaryDirectory(prefix="myflames-cnf-") as home:
+                os.chmod(home, 0o700)
+                path = self._create_defaults_file(
+                    None if lease is None else ("127.0.0.1", lease.port),
+                    client_engine=engine, directory=home,
+                    client_version=lambda: self._client_version_tuple(binary, used))
                 try:
-                    os.unlink(path)
-                except FileNotFoundError:
-                    pass
+                    yield _InvocationDefaults(path, binary, client_engine, used)
+                finally:
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
         finally:
             if lease is not None:
                 lease.release()
@@ -1519,12 +2251,7 @@ class MySQLConnection:
     def close(self):
         """Delete only the legacy helper's file. Idempotent; calls own theirs.
         Releases the SSH tunnel this object held (legacy file, editor session)."""
-        if self._defaults_file_path and os.path.exists(self._defaults_file_path):
-            try:
-                os.unlink(self._defaults_file_path)
-            except OSError:
-                pass
-        self._defaults_file_path = None
+        self._drop_legacy_file()
         for name in ("_legacy_lease", "_held_lease"):
             lease = getattr(self, name, None)
             if lease is not None:
@@ -1560,8 +2287,8 @@ class MySQLConnection:
         Note: ``--raw`` is deliberately NOT used. Without ``--raw`` the
         client escapes embedded newlines/tabs as ``\\n`` / ``\\t`` so each
         row stays on one physical line — which is what :meth:`query_rows`
-        expects. Callers that want raw bytes (like :meth:`explain_analyze`)
-        use :meth:`run` directly and unescape there if needed.
+        expects. Callers that want raw bytes (like the Run analysis capture
+        in live.py) pass ``--raw`` themselves.
 
         Pass an invocation-owned ``defaults_path`` when starting a client.
         Omitting it retains the legacy helper's close()-managed lifetime.
@@ -1644,13 +2371,15 @@ class MySQLConnection:
         return _run_bounded(argv, **options)
 
     def run(self, sql, extra_flags=None, timeout=None, tail_timeout=None, on_tail_start=None,
-            retain_partial_stdout=False):
+            retain_partial_stdout=False, charset_guard=True):
         """Run SQL through the resolved client and return its decoded stdout."""
         return self._run_with_binary(sql, None, extra_flags, timeout, tail_timeout, on_tail_start,
-                                     retain_partial_stdout=retain_partial_stdout)
+                                     retain_partial_stdout=retain_partial_stdout,
+                                     charset_guard=charset_guard)
 
     def _run_with_binary(self, sql, binary, extra_flags=None, timeout=None, tail_timeout=None,
-                         on_tail_start=None, used=None, retain_partial_stdout=False):
+                         on_tail_start=None, used=None, retain_partial_stdout=False,
+                         charset_guard=True):
         """Run *sql* and return the raw stdout as a ``str``.
 
         Raises :class:`ConnectorError` with stderr attached on failure.
@@ -1666,27 +2395,33 @@ class MySQLConnection:
         """
         automatic = binary is None and not self._binary_override
         started = time.monotonic()
+        wire_sql, guard_meta = _wrap_non_ascii_run(sql, extra_flags=extra_flags) if charset_guard else (sql, None)
         try:
             binary = binary or self._resolve_binary()
             with self._invocation_defaults(binary, used) as defaults_path, client_environment() as env:
                 flags = list(extra_flags or [])
+                if guard_meta and '--skip-reconnect' not in flags:
+                    flags.append('--skip-reconnect')
                 options = {}
                 if tail_timeout is not None:
                     flags.append('--unbuffered')
                     options['tail_timeout'] = tail_timeout
                     if on_tail_start is not None:
                         options['on_tail_start'] = on_tail_start
-                argv = self._build_argv(sql, extra_flags=flags, defaults_path=defaults_path, binary=binary)
+                argv = self._build_argv(wire_sql, extra_flags=flags, defaults_path=defaults_path, binary=binary)
                 proc = self._run_client(argv, timeout=timeout or self.query_timeout, env=env, **options)
         except subprocess.TimeoutExpired as exc:
-            from .dbops import redact
+            from .dbops import redact, strip_target_guard_markers
             message = (
                 "Query timed out after {}s: {}".format(
                     exc.timeout, redact(sql or "", self.password)[:120]
                 )
             )
             if tail_timeout is not None:
-                raise PartialReadError(message, _client_text(exc.output)) from None
+                out_text = _client_text(exc.output)
+                if guard_meta and guard_meta["markers"]:
+                    out_text = strip_target_guard_markers(out_text, guard_meta["markers"])
+                raise PartialReadError(message, out_text) from None
             raise ConnectorError(message) from None
         except FileNotFoundError as e:
             raise ConnectorError(
@@ -1705,10 +2440,14 @@ class MySQLConnection:
                 if retry is not None:
                     return self._run_with_binary(
                         sql, retry[0], extra_flags, timeout, tail_timeout, on_tail_start,
-                        used=retry[1], retain_partial_stdout=retain_partial_stdout)
+                        used=retry[1], retain_partial_stdout=retain_partial_stdout,
+                        charset_guard=charset_guard)
                 raise auth
             if not stderr and _EXPIRED_PASSWORD_HINT in _client_text(proc.stdout):
                 raise ConnectorError(EXPIRED_PASSWORD_MESSAGE + self._tunnel_note(started))
+            if guard_meta and _charset_guard_run_failed(stderr, proc.stdout, guard_meta):
+                from .dbops import CHARSET_GUARD_REFUSAL
+                raise ConnectorError(CHARSET_GUARD_REFUSAL + self._tunnel_note(started))
             message = (
                 "mysql client exited {}: {}".format(proc.returncode, stderr or "no stderr")
                 + self._tunnel_note(started)
@@ -1718,11 +2457,19 @@ class MySQLConnection:
             # keeps it only for a server diagnostic, so a client or transport
             # error never authorizes a read fallback.
             if tail_timeout is not None or (retain_partial_stdout and _server_read_error(stderr)):
-                raise PartialReadError(message, _client_text(proc.stdout))
+                out_text = _client_text(proc.stdout)
+                if guard_meta and guard_meta["markers"]:
+                    from .dbops import strip_target_guard_markers
+                    out_text = strip_target_guard_markers(out_text, guard_meta["markers"])
+                raise PartialReadError(message, out_text)
             raise ConnectorError(message)
-        return _client_text(proc.stdout)
+        out_text = _client_text(proc.stdout)
+        if guard_meta and guard_meta["markers"]:
+            from .dbops import strip_target_guard_markers
+            out_text = strip_target_guard_markers(out_text, guard_meta["markers"])
+        return out_text
 
-    def run_script(self, sql, extra_flags=None, timeout=None):
+    def run_script(self, sql, extra_flags=None, timeout=None, charset_guard=True):
         """Run read-only *sql* sent on standard input with ``--force`` and
         return ``(stdout, stderr)`` as text.
 
@@ -1734,9 +2481,11 @@ class MySQLConnection:
         such a line (a refused login) raises. ``--skip-reconnect`` keeps the
         session settings made at the start of the script from vanishing.
         """
-        return self._run_script_with_binary(sql, extra_flags, timeout)
+        return self._run_script_with_binary(sql, extra_flags, timeout, charset_guard=charset_guard)
 
-    def _run_script_with_binary(self, sql, extra_flags, timeout, binary=None, used=None):
+    def _run_script_with_binary(self, sql, extra_flags, timeout, binary=None, used=None,
+                                charset_guard=True):
+        wire_sql, guard_meta = _wrap_non_ascii_script(sql) if charset_guard else (sql, None)
         try:
             with self._invocation_defaults(binary, used) as defaults_path:
                 argv = [getattr(defaults_path, "binary", None) or self._resolve_binary(), "--defaults-file=" + defaults_path,
@@ -1749,7 +2498,7 @@ class MySQLConnection:
                 if extra_flags:
                     argv += list(extra_flags)
                 with client_environment() as env:
-                    proc = self._run_client(argv, input=(sql or "").encode("utf-8"),
+                    proc = self._run_client(argv, input=(wire_sql or "").encode("utf-8"),
                                         timeout=timeout or self.query_timeout, env=env)
         except subprocess.TimeoutExpired:
             raise ConnectorError("Query timed out after {}s.".format(timeout or self.query_timeout)) from None
@@ -1763,21 +2512,25 @@ class MySQLConnection:
                 retry = (self._unidentified_auth_retry(getattr(defaults_path, 'client_engine', None))
                          if binary is None else None)
                 if retry is not None:
-                    return self._run_script_with_binary(sql, extra_flags, timeout, retry[0], retry[1])
+                    return self._run_script_with_binary(sql, extra_flags, timeout, retry[0], retry[1],
+                                                        charset_guard=charset_guard)
                 raise auth
         if proc.returncode != 0 and not _STATEMENT_ERROR.search(stderr):
             if not stderr.strip() and _EXPIRED_PASSWORD_HINT in _client_text(proc.stdout):
                 raise ConnectorError(EXPIRED_PASSWORD_MESSAGE)
             raise ConnectorError(
                 "mysql client exited {}: {}".format(proc.returncode, stderr.strip() or "no stderr"))
-        return _client_text(proc.stdout), stderr
+        stdout_text = _client_text(proc.stdout)
+        if guard_meta is not None:
+            return _finish_non_ascii_script(stdout_text, stderr, guard_meta)
+        return stdout_text, stderr
 
     # Compatibility for callers that inspect the write environment allowlist.
     _STDIN_ENV = _CLIENT_ENV
 
-    def run_stdin(self, sql, extra_flags=None, timeout=None):
+    def run_stdin(self, sql, extra_flags=None, timeout=None, charset_guard=True):
         """Compatibility name for :meth:`run_write` (SQL never on argv)."""
-        return self.run_write(sql, extra_flags=extra_flags, timeout=timeout)
+        return self.run_write(sql, extra_flags=extra_flags, timeout=timeout, charset_guard=charset_guard)
 
     @staticmethod
     def _write_guard_markers(sql):
@@ -1791,7 +2544,7 @@ class MySQLConnection:
         untagged = re.sub(r"^/\*myflames:editor:[0-9a-f]{32}\*/ ", "", sql or "", flags=re.M)
         return target_script_markers(untagged)
 
-    def run_write(self, sql, extra_flags=None, timeout=None):
+    def run_write(self, sql, extra_flags=None, timeout=None, charset_guard=True):
         """Run *sql* sent on the client's standard input and return stdout.
 
         For any statement that carries a secret (a password in CREATE USER,
@@ -1805,20 +2558,27 @@ class MySQLConnection:
         error. Errors redact the connection password and SQL credential
         clauses before they leave the connector.
         """
-        from .dbops import redact, strip_target_guard_markers, target_error_text
+        from .dbops import (CHARSET_GUARD_REFUSAL, redact, strip_target_guard_markers,
+                            target_error_text, target_guard_failed)
+        wire_sql, auto_packet_lines = _wrap_non_ascii_write(sql) if charset_guard else (sql, None)
         try:
-            return strip_target_guard_markers(self._run_write(sql, extra_flags, timeout), self._write_guard_markers(sql))
+            return strip_target_guard_markers(self._run_write(wire_sql, extra_flags, timeout),
+                                              self._write_guard_markers(wire_sql))
         except subprocess.TimeoutExpired as exc:
             from .dbops import target_guard_markers
             error = ConnectorError("Query timed out after {}s; the outcome is unknown.".format(
                 timeout or self.query_timeout))
-            private = set(self._write_guard_markers(sql))
+            private = set(self._write_guard_markers(wire_sql))
             error.guard_markers = tuple(m for m in target_guard_markers(_client_text(exc.output)) if m in private)
             raise error from None
         except ClientAuthPluginError:
             raise
         except (ConnectorError, OSError) as exc:
-            text = target_error_text(exc) if (sql or "").startswith("DELIMITER ") else str(exc)
+            if auto_packet_lines is not None and isinstance(exc, ConnectorError):
+                failure = target_guard_failed(exc, auto_packet_lines)
+                if failure is not None and failure.get("outcome") == "identity_mismatch":
+                    raise ConnectorError(CHARSET_GUARD_REFUSAL) from None
+            text = target_error_text(exc) if (wire_sql or "").startswith("DELIMITER ") else str(exc)
             error = ConnectorError(redact(text, self.password))
             # Preserve only private guard acknowledgements, never arbitrary
             # result rows (CREATE USER can return a generated password).
@@ -1862,7 +2622,7 @@ class MySQLConnection:
             raise error
         return _client_text(proc.stdout)
 
-    def query_rows(self, sql):
+    def query_rows(self, sql, timeout=None):
         """Run *sql* and return a list of list-of-strings (one per row).
 
         Empty rows are skipped. Values are un-escaped (``\\n`` → newline,
@@ -1870,7 +2630,7 @@ class MySQLConnection:
         TABLE output directly. No type coercion is done — callers convert
         to int/float as needed.
         """
-        text = self.run(sql)
+        text = self.run(sql, timeout=timeout) if timeout else self.run(sql)
         rows = []
         # Batch mode escapes only \0, \t, \n and \\ inside values, so a raw
         # \r (a CRLF statement) or other line-break characters can appear in
@@ -1912,7 +2672,14 @@ class MySQLConnection:
     def server_version(self):
         """Return ``@@version`` string; cached after the first call."""
         if self._version_cache is None:
-            rows = self.query_rows("SELECT @@version")
+            try:
+                rows = self.query_rows("SELECT @@version")
+            except ConnectorError as exc:
+                if 'ERROR 1047' in str(exc) and 'WSREP has not yet prepared node for application use' in str(exc):
+                    rows = self.query_rows(
+                        "SELECT @@version FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = 'information_schema'")
+                else:
+                    raise
             self._version_cache = rows[0][0] if rows and rows[0] else ""
         from . import client_tools
         client_tools.remember_server(self._endpoint_key(), detect_flavor(
@@ -1922,7 +2689,14 @@ class MySQLConnection:
     def server_version_comment(self):
         """Return ``@@version_comment``; cached independently of the version."""
         if self._version_comment_cache is None:
-            rows = self.query_rows("SELECT @@version_comment")
+            try:
+                rows = self.query_rows("SELECT @@version_comment")
+            except ConnectorError as exc:
+                if 'ERROR 1047' in str(exc) and 'WSREP has not yet prepared node for application use' in str(exc):
+                    rows = self.query_rows(
+                        "SELECT @@version_comment FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = 'information_schema'")
+                else:
+                    raise
             self._version_comment_cache = rows[0][0] if rows and rows[0] else ""
         return self._version_comment_cache
 
@@ -1948,6 +2722,38 @@ class MySQLConnection:
                 self._villagesql_version_cache = ""
         return self._villagesql_version_cache or None
 
+    def duckdb_facet(self, version=None, version_comment=None, timeout=None):
+        """``{"route", "enabled", "duckdb_version"}`` or None; cached even when unavailable.
+
+        The product is identified first: MySQL-family servers other than
+        AliSQL return None and send no query. MariaDB reads the
+        ``Duckdb_version`` status row (the ha_duckdb plugin); AliSQL reads
+        ``duckdb_mode``. A read that fails or times out (*timeout* seconds,
+        the connection's query timeout by default) leaves ``enabled`` None.
+        The cache is kept per route and server version, so a changed
+        identity reads again.
+        """
+        version = self.server_version() if version is None else version
+        if version_comment is None:
+            try:
+                version_comment = self.server_version_comment()
+            except ConnectorError:
+                version_comment = ""
+        route = duckdb_route(product_identity(version, version_comment))
+        if route is None:
+            return None
+        key = (route, version)
+        if self._duckdb_facet_cache is None or self._duckdb_facet_cache[0] != key:
+            statement = ("SHOW GLOBAL STATUS LIKE 'Duckdb_version'" if route == "mariadb-plugin"
+                         else "SHOW GLOBAL VARIABLES LIKE 'duckdb_mode'")
+            try:
+                rows = self.query_rows(statement, timeout=timeout) if timeout else self.query_rows(statement)
+                facet = duckdb_facet_from(route, rows)
+            except ConnectorError:
+                facet = {"route": route, "enabled": None, "duckdb_version": None}
+            self._duckdb_facet_cache = (key, facet)
+        return dict(self._duckdb_facet_cache[1])
+
     def is_mariadb(self):
         """Return True if the server is MariaDB (cached)."""
         if self._is_mariadb_cache is None:
@@ -1959,55 +2765,6 @@ class MySQLConnection:
             from . import client_tools
             client_tools.remember_server(self._endpoint_key(), detect_flavor(ver, comment), ver)
         return self._is_mariadb_cache
-
-    def explain_analyze(self, sql):
-        """Run an EXPLAIN ANALYZE FORMAT=JSON against *sql* and return the
-        raw JSON text (already stripped of MySQL CLI decorations because we
-        use --batch --raw --skip-column-names).
-
-        - MySQL: prefixes ``SET explain_json_format_version=2`` on 8.3+
-          (where the variable was introduced), then runs ``EXPLAIN ANALYZE
-          FORMAT=JSON``.
-        - MariaDB: runs ``ANALYZE FORMAT=JSON``.
-
-        EXPLAIN ANALYZE runs the statement, so it runs inside the same
-        read-only transaction as capture (live.LiveJob.run): ``SET SESSION
-        TRANSACTION READ ONLY; START TRANSACTION READ ONLY; ...; ROLLBACK``.
-        The client stops at the first failing statement (no ``--force``), so
-        a failed wrapper never lets the query run outside the transaction; on
-        any error the session ends with the client and its transaction rolls
-        back. The newline before ``;`` ends a trailing ``--`` comment.
-        Callers validate *sql* first (``live.bind_query``: one SELECT, no
-        backslash commands or DELIMITER lines, every comment closed); it is
-        sent with ``-e`` and without ``--binary-mode``.
-        """
-        maria = self.is_mariadb()
-        version = self.server_version()
-        from .live import analyze_unsupported
-        refused = analyze_unsupported(version, maria)
-        if refused:
-            # MySQL before 8.3 refuses EXPLAIN ANALYZE FORMAT=JSON: send nothing.
-            raise ConnectorError(refused)
-        if maria:
-            stmt = "ANALYZE FORMAT=JSON " + sql
-            prefix = ""
-        else:
-            stmt = "EXPLAIN ANALYZE FORMAT=JSON " + sql
-            prefix = ("SET explain_json_format_version=2; "
-                      if server_version_tuple(version) >= (8, 3, 0) else "")
-        script = (prefix + "SET SESSION TRANSACTION READ ONLY; START TRANSACTION READ ONLY; "
-                  + stmt + "\n;\nROLLBACK")
-        try:
-            return self.run(script, extra_flags=["--raw"])
-        except ConnectorError as exc:
-            from .live import client_error_text
-            message = client_error_text(str(exc), mode="analyze", version=version, maria=maria)
-            if message == str(exc):
-                raise
-            error = ConnectorError(message)
-            if hasattr(exc, "server_error_code"):
-                error.server_error_code = exc.server_error_code
-            raise error from None
 
 
 #: Module-level name for the batch-mode unescape, so modules that import it

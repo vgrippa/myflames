@@ -18,7 +18,7 @@
    "version_comment": "mysql",
    "hostname": "recipient",
    "server_id": "2",
-   "server_uuid": "recipient",
+   "server_uuid": "f0a21f52-239c-5f2e-9350-ee842089e12d",
    "port": "3306",
    "datadir": "/server/data/",
    "socket": "/server/mysql.sock",
@@ -35,7 +35,7 @@
    "gtid_executed": "a:1-2"
   },
   "identity": {
-   "server_uuid": "recipient",
+   "server_uuid": "f0a21f52-239c-5f2e-9350-ee842089e12d",
    "server_id": "2",
    "hostname": "recipient",
    "port": "3306",
@@ -46,9 +46,9 @@
  },
  "connection_key": "[\"\",\"127.0.0.1\",3306,\"operator\",\"\",\"\"]",
  "tool": {
-  "available": true,
-  "deprecated": false,
+  "name": "mysql",
   "path": "/Users/dba/maintenance/bin/mysql",
+  "realpath": "/Users/dba/maintenance/bin/mysql",
   "version": "mysql Ver 8.4.3",
   "version_tuple": [
    8,
@@ -56,15 +56,13 @@
    3
   ],
   "engine": "mysql",
-  "download_url": "https://dev.mysql.com/downloads/mysql/",
-  "update": {
-   "status": "not_checked",
-   "latest_version": null,
-   "checked_at": null,
-   "source_url": "https://dev.mysql.com/downloads/mysql/",
-   "message": "Update check not requested."
-  },
-  "name": "mysql"
+  "installation": "mysql:/Users/dba/maintenance/bin",
+  "origin": "path",
+  "origin_label": "On PATH",
+  "reason": null,
+  "warning": null,
+  "available": true,
+  "deprecated": false
  },
  "target": "127.0.0.1:3306",
  "commands": [
@@ -168,7 +166,7 @@
   "After it, the recipient has the donor's accounts and passwords (the mysql schema is cloned): connect to it with an account from the donor."
  ],
  "ready": true,
- "binding": "61555a098c2b492351b2e114ce1f4b1026d78f70bbd0668dea74a7f7374a58bb",
+ "binding": "7e295aa2ca59bf0cc410b0095c6efa14d52344309b09ddb56fb027eb608b8729",
  "donor": {
   "engine": "mysql",
   "flavor": "mysql",
@@ -179,7 +177,7 @@
    "version_comment": "mysql",
    "hostname": "donor",
    "server_id": "1",
-   "server_uuid": "donor",
+   "server_uuid": "9cddbfbc-9158-56d8-a2c5-b3eaa8d0d642",
    "port": "3306",
    "datadir": "/server/data/",
    "socket": "/server/mysql.sock",
@@ -196,7 +194,7 @@
    "gtid_executed": "a:1-2"
   },
   "identity": {
-   "server_uuid": "donor",
+   "server_uuid": "9cddbfbc-9158-56d8-a2c5-b3eaa8d0d642",
    "server_id": "1",
    "hostname": "donor",
    "port": "3306",

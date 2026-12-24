@@ -1,4 +1,4 @@
-import { connectionAction, connectionRow } from "./connection-helpers.mjs";
+import { connectionAction, connectionRow, listView } from "./connection-helpers.mjs";
 import { chooseView, killReviewed, openConnectionPicker } from "./chrome-helpers.mjs";
 // Remembered connection passwords, managed in Home's Connections section,
 // and each connection's write safety: Type (Production by default,
@@ -226,6 +226,7 @@ try {
   });
   browser = await puppeteer.launch({ headless: "shell" });
   const page = await browser.newPage();
+  await listView(page);
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e)));
   await page.setRequestInterception(true);
@@ -628,7 +629,7 @@ try {
   const setButton = ".window-toolbar .picker-password-set";
   assert.match(
     await text(".window-toolbar .picker-panel .field .hint"),
-    /Set, Enter or leaving the field applies it for this window\. It is never saved\./,
+    /For this window only\. Never saved\./,
   );
   assert.equal(await page.$eval(setButton, (e) => e.disabled), true, "Set waits for a change");
   await page.locator(".window-toolbar .picker-password").fill("session-secret");

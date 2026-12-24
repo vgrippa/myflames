@@ -16,7 +16,6 @@ from pathlib import Path
 from unittest import mock
 from xml.sax.saxutils import escape as xml_escape
 
-from _perf_replay import run_cli
 from myflames import dbops, readyset, reviewed_writes, topology_links, ui
 from myflames.connector import ConnectorError, MySQLConnection
 
@@ -25,12 +24,13 @@ SCHEMA = json.loads((ROOT / "docs" / "schemas" / "readyset-1.0.json").read_text(
 
 
 def _budget(seconds):
-    """Scale absolute timing bounds for older, slower CI interpreters.
+    """Return the absolute timing bound unchanged.
 
-    Older interpreters on CI runners are several times slower; quadratic paths
-    still exceed the scaled budget by a wide margin.
+    Python 3.14 is the only supported interpreter, so no scaling for older,
+    slower interpreters is needed; quadratic paths still exceed the budget by
+    a wide margin.
     """
-    return seconds * (3 if sys.version_info < (3, 11) else 1)
+    return seconds
 
 
 def xml_rows(rows):
@@ -1590,15 +1590,31 @@ class TestExplainAndExportCaches(ReadysetBase):
                     self.assertEqual(readyset._split_export_use(conn.definition),
                                      (None, conn.definition))
                     result = readyset.export_caches(conn)
-                    # XML normalizes CR to LF before the exporter sees it.
-                    received = "\n" if control == "\r" else control
-                    visible = ("\\u%04x" if ord(received) <= 0xffff else "\\U%08x") % ord(received)
+                    visible = ("\\u%04x" if ord(control) <= 0xffff else "\\U%08x") % ord(control)
                     for text in (result["sql"], result["caches"][0]["statement"]):
                         self.assertIn(visible, text)
                         self.assertNotIn(control, text.replace("\n", ""))
                         self.assertTrue(all(line.startswith("-- ") for line in text.splitlines()))
                     self.assertFalse(readyset._has_ctl_or_fmt(result["caches"][0]["statement"]))
                     self.assertEqual(conn.writes, [])
+
+    def test_export_hides_a_password_a_stray_quote_moved_into_code(self):
+        # B18: an unbalanced quote shifts the literal boundaries, so the
+        # password written as a literal lands in code, where identifiers
+        # equal to the password are kept by design; such a definition is hidden.
+        pw = 'S3cr3tPw'
+        text, changed = readyset._redact_export_sql(
+            "CREATE CACHE c FROM SELECT * FROM t WHERE b = 'x AND a = 'S3cr3tPw'", password=pw)
+        self.assertNotIn(pw, text)
+        self.assertTrue(changed)
+        # A password still inside a literal before the stray quote keeps the
+        # precise redaction; a stray quote without the password changes nothing.
+        text, _ = readyset._redact_export_sql(
+            "CREATE CACHE c FROM SELECT * FROM t WHERE a = 'S3cr3tPw' AND b = 'x", password=pw)
+        self.assertIn("'[redacted]'", text)
+        text, changed = readyset._redact_export_sql(
+            "CREATE CACHE c FROM SELECT * FROM t WHERE b = 'x AND c = 'y'", password=pw)
+        self.assertFalse(changed)
 
     def test_export_redacts_password_in_every_token_kind(self):
         # Bare words, identifiers and executable SQL tokens equal to the
@@ -2506,7 +2522,8 @@ assert elapsed < 1.0, '1 MB URL identifier scan took %.3f s' % elapsed
 
     def test_export_redaction_200kb_credential_definitions_stay_linear(self):
         # Ordinary 200 KB credential definitions and 200 KB backslash-plus-
-        # credential definitions must both stay linear (under 3 s).
+        # credential definitions must both stay linear (under 3 s of CPU time:
+        # wall-clock time on a busy CI runner counts other jobs too).
         ordinary_unit = "SELECT 1 FROM t WHERE c = 'mysql://u:pw@h/db' AND d IDENTIFIED BY 'x'; "
         backslash_unit = "SELECT `col` FROM t WHERE c = 'a\\b' AND u = 'mysql://u:pw@h/db' AND d IDENTIFIED BY 'x'; "
         escaped_quote_unit = (
@@ -2522,9 +2539,9 @@ assert elapsed < 1.0, '1 MB URL identifier scan took %.3f s' % elapsed
             sql = unit * repeats
             self.assertGreaterEqual(len(sql), 204800)
             with self.subTest(label=label, size=len(sql)):
-                started = time.monotonic()
+                started = time.process_time()
                 output, changed = readyset._redact_export_sql(sql)
-                elapsed = time.monotonic() - started
+                elapsed = time.process_time() - started
                 self.assertLess(elapsed, _budget(3.0), "%s (%d B) took %.3f s" % (label, len(sql), elapsed))
                 self.assertTrue(changed)
                 self.assertNotIn("pw@h", output)
@@ -2534,9 +2551,9 @@ assert elapsed < 1.0, '1 MB URL identifier scan took %.3f s' % elapsed
         # passes all match across 200 KB with escaped quotes.
         combined_sql = escaped_quote_unit * ((204800 // len(escaped_quote_unit)) + 1)
         with self.subTest(label="escaped_quote_backslash_literal_pw_200kb", size=len(combined_sql)):
-            started = time.monotonic()
+            started = time.process_time()
             output, changed = readyset._redact_export_sql(combined_sql, "o'reilly")
-            elapsed = time.monotonic() - started
+            elapsed = time.process_time() - started
             self.assertLess(elapsed, _budget(3.0), "combined 200 KB took %.3f s" % elapsed)
             self.assertTrue(changed)
             self.assertNotIn("reilly", output)
@@ -2691,6 +2708,59 @@ assert elapsed < 1.0, '1 MB URL identifier scan took %.3f s' % elapsed
                             label, small, large, ratio),
                     )
 
+    def test_export_redaction_skips_inert_second_backslash_reading(self):
+        # Counts lexer work instead of wall time, so CI load cannot flake it.
+        # Backslashes in even runs before non-quotes lex identically under
+        # both backslash_escapes readings (lex_sql's server pass escapes only
+        # inside string bodies), so the export redactor must scan once; a
+        # second full pass over large definitions made redaction superlinear
+        # in wall time on slow runners.
+        self.assertTrue(readyset._export_backslash_inert("'a\\\\b'"))
+        self.assertTrue(readyset._export_backslash_inert("'a\\\\'"))
+        self.assertFalse(readyset._export_backslash_inert("'a\\'b'"))
+        self.assertFalse(readyset._export_backslash_inert("'a\\\\\\'b'"))
+
+        header = "CREATE CACHE FROM SELECT * FROM t WHERE "
+        unit = ("`col` = 1 AND `mysql://u:id@h` = 2 AND d = 'a\\\\b' AND "
+                "u = 'mysql://u:pw@h/db' AND ")
+        sql = header + unit * ((512 * 1024) // len(unit)) + "1 = 1"
+
+        real_lex = dbops.lex_sql
+        calls = []
+
+        def counting_lex(*args, **kwargs):
+            calls.append(kwargs.get("backslash_escapes", True))
+            return real_lex(*args, **kwargs)
+
+        with mock.patch.object(dbops, "lex_sql", counting_lex):
+            output, changed = readyset._redact_export_sql(sql, "PW")
+        self.assertTrue(changed)
+        self.assertNotEqual(output, readyset._EXPORT_AMBIGUOUS_COMMENT)
+        self.assertNotIn("pw@h", output)
+        self.assertEqual(calls, [True])
+
+        # An odd backslash run before a quote can move the quote boundary, so
+        # both readings must still be scanned (fail-closed contract intact).
+        active = header + "d = 'a\\\\\\'b' AND u = 'mysql://u:pw@h/db'"
+        del calls[:]
+        with mock.patch.object(dbops, "lex_sql", counting_lex):
+            output2, changed2 = readyset._redact_export_sql(active, "PW")
+        self.assertEqual(calls, [True, False])
+        self.assertTrue(changed2)
+        self.assertNotIn("pw@h", output2)
+
+    def test_export_backslash_inertness_check_is_linear_on_long_runs(self):
+        # A long backslash run that ends in no quote must be scanned once,
+        # not retried from every position inside it (quadratic: 80,000
+        # backslashes took 20 s before the lookbehind).
+        sql = "CREATE CACHE FROM SELECT * FROM t WHERE d = '" + "\\" * (2 * 1024 * 1024) + "x'"
+        started = time.perf_counter()
+        self.assertTrue(readyset._export_backslash_inert(sql))
+        self.assertLess(time.perf_counter() - started, 2.0)
+        # A run's parity is still judged from its first backslash.
+        self.assertFalse(readyset._export_backslash_inert("'" + "\\" * 5 + "'b'"))
+        self.assertTrue(readyset._export_backslash_inert("'" + "\\" * 4 + "'"))
+
     def test_export_redaction_password_matches_redaction_marker(self):
         # An existing marker counts as a credential only in a credential form
         # when the connection password is unrelated; when the connection
@@ -2825,9 +2895,7 @@ assert elapsed < 1.0, '1 MB URL identifier scan took %.3f s' % elapsed
                 conn.definition = line_break.join((
                     "CREATE SHALLOW CACHE c FROM", "SELECT PASSWORD('rs-secret-pw')", "FROM orders;"))
                 result = readyset.export_caches(conn)
-                # XML has already normalized CR and CRLF to LF.
-                received_break = "\n" if "\r" in line_break else line_break
-                visible_break = "".join("\\u%04x" % ord(ch) for ch in received_break)
+                visible_break = "".join("\\u%04x" % ord(ch) for ch in line_break)
                 expected = "-- " + visible_break.join((
                     "CREATE SHALLOW CACHE c FROM", "SELECT PASSWORD('[redacted]')", "FROM orders;"))
                 self.assertEqual(result["caches"][0]["statement"], expected)
@@ -3080,6 +3148,59 @@ class TestActionsAndAbuseCases(ReadysetBase):
                     self.assertEqual(len(records), audit_before + 1)
                     self.assertEqual(records[0]["status"], "refused")
                     self.assertEqual(records[0]["outcome"], "changed")
+
+    def test_target_changed_between_review_and_send_is_refused_before_any_write(self):
+        # K15 abuse case: the status re-read that precedes the send sees a
+        # different Readyset (version, status or replication state).
+        cases = (
+            ("version", "enter_maintenance_mode", lambda conn: setattr(conn, "version", "stable-999999")),
+            ("status", "enter_maintenance_mode", lambda conn: setattr(conn, "status_text", "Maintenance Mode")),
+            ("replication", "stop_replication", lambda conn: setattr(conn, "repl_status", "Stopped")),
+        )
+        for label, action, change in cases:
+            with self.subTest(label=label):
+                conn = FakeReadyset()
+                plan = self.api_plan(conn, action)
+                audit_before = len(self.workspace.store.audit_records())
+                change(conn)
+                result = self.api_send(conn, plan)
+                self.assertEqual((result["status"], result["outcome"]), ("refused", "changed"), result)
+                self.assertEqual(result["sent"], [])
+                self.assertEqual(result["states"], ["not_sent"] * len(plan["statements"]))
+                self.assertEqual(conn.writes, [])
+                records = self.workspace.store.audit_records()
+                self.assertEqual(len(records), audit_before + 1)
+                self.assertEqual((records[0]["status"], records[0]["outcome"]), ("refused", "changed"))
+
+    def test_k15_readyset_send_is_the_reviewed_statements_only_and_the_swap_after_the_reread_is_the_stated_limit(self):
+        # Readyset has no conditional statement that could carry an identity
+        # check (SHOW READYSET ... only prints rows; a proxied @@server_uuid
+        # names the upstream), and the batch client reads each reply but cannot
+        # branch on a result (it can only stop on an error). So the send adds
+        # no guard, and a swap after the status re-read is not detected: this
+        # test pins that limit.
+        conn = FakeReadyset()
+        plan = self.api_plan(conn, "enter_maintenance_mode")
+        self.assertFalse(plan.get("session_guard"), "no unconditional guard may pretend to check identity")
+        events = []
+        original_run, original_write = conn.run, conn.run_write
+
+        def run(sql, extra_flags=None, timeout=None):
+            events.append("read")
+            return original_run(sql, extra_flags=extra_flags, timeout=timeout)
+
+        def write(sql, timeout=None):
+            events.append("write")
+            conn.version = "stable-swapped"  # the target answering the send is another Readyset
+            return original_write(sql, timeout=timeout)
+
+        with mock.patch.object(conn, "run", side_effect=run), mock.patch.object(conn, "run_write", side_effect=write):
+            result = self.api_send(conn, plan)
+        self.assertEqual(result["status"], "done", result)
+        self.assertEqual(conn.writes, plan["statements"], "exactly the reviewed statements, nothing prepended")
+        self.assertEqual(events.count("write"), 1)
+        self.assertLess(events.index("read"), events.index("write"), "the re-read comes before the send")
+        self.assertTrue(all(event == "read" for event in events[:events.index("write")]))
 
     def test_resnapshot_guard_is_reported_name_and_rejects_caller_alias(self):
         conn = FakeReadyset()
@@ -4435,25 +4556,19 @@ class TestPlanActionCatalogRefusals(ReadysetBase):
 
 
 class TestCliSurface(ReadysetBase):
+    """The report, export, explain and gate the removed ``readyset`` command
+    drove (the /api/live/readyset* endpoints return the same data)."""
 
-    def test_cli_json_export_explain_and_fail_on(self):
+    def test_report_export_explain_and_gate(self):
         conn = FakeReadyset()
-        code, out, err, _ = run_cli("readyset", ["--json"], conn)
-        self.assertEqual(code, 0, err)
-        parsed = json.loads(out)
+        parsed = readyset.read_status(conn)
         assert_matches_schema(self, parsed, SCHEMA)
-
-        code, out, err, _ = run_cli("readyset", ["--export-caches"], conn)
-        self.assertEqual(code, 0, err)
-        self.assertIn("CREATE DEEP CACHE", out)
-
-        code, out, err, _ = run_cli("readyset", ["--explain-cache", "SELECT COUNT(*) FROM orders WHERE status = 'open'"], conn)
-        self.assertEqual(code, 0, err)
-        self.assertIn("Shallow cache: yes", out)
-
+        exported = readyset.export_caches(conn)
+        self.assertIn("CREATE DEEP CACHE", exported.get("sql") or exported.get("ddl") or "")
+        explained = readyset.explain_cache(conn, "SELECT COUNT(*) FROM orders WHERE status = 'open'")
+        self.assertEqual(explained["shallow"]["supported"], "yes")
         conn.repl_status = "Stopped"
-        code, out, err, _ = run_cli("readyset", ["--fail-on", "watch"], conn)
-        self.assertEqual(code, 1)
+        self.assertTrue(readyset.at_or_worse(readyset.read_status(conn), "watch"))
 
 
 if __name__ == "__main__":

@@ -143,7 +143,7 @@ function RemoveChoice({ name, catalog, cs, onCancel, onReview }: {
   const unreachable = clusterUnreachable(cs.clusters.find((c) => c.name === name));
   const [force, setForce] = useState(false);
   return (
-    <ConfirmSheet className="clusterset-form" eyebrow="ClusterSet.removeCluster"
+    <ConfirmSheet className="clusterset-form" eyebrow="ClusterSet.remove_cluster"
       title={`Remove ${name} from the ClusterSet`}
       description="Choose how MySQL Shell removes the replica cluster; the next step is the normal review with the exact call."
       confirmTone="primary" confirmLabel="Review the removal…" confirmDisabled={!chosen}
@@ -183,13 +183,13 @@ function CreateForm({ action, catalog, cs, onCancel, onReview }: {
   const ready = nameOk && method !== "";
   const targetLabel = (a: ClusterAction) => a.label.replace(/^Create replica cluster on /, "").replace(/…$/, "");
   return (
-    <ConfirmSheet className="clusterset-form" eyebrow="ClusterSet.createReplicaCluster"
+    <ConfirmSheet className="clusterset-form" eyebrow="ClusterSet.create_replica_cluster"
       title="Create a replica cluster"
-      description="The target is a saved connection of this group that is not in any cluster; the next step is the normal review with the exact call."
+      description="The target is a saved connection of this topology that is not in any cluster; the next step is the normal review with the exact call."
       confirmTone="primary" confirmLabel="Review the change…" confirmDisabled={!ready}
       onCancel={onCancel} onConfirm={() => { if (ready) onReview(target, { name, recoveryMethod: method }); }}>
       <label className="clusterset-field">
-        <span>Target (a saved connection of this group)</span>
+        <span>Target (a saved connection of this topology)</span>
         <Select value={target.id} options={targets.map((a) => [a.id, targetLabel(a)] as [string, string])}
           onChange={setTargetId} />
       </label>
@@ -291,7 +291,7 @@ function RoutingForm({ action, cs, onCancel, onReview }: {
   };
   const ready = !!option && parameters() !== null;
   return (
-    <ConfirmSheet className="clusterset-form" eyebrow="ClusterSet.setRoutingOption"
+    <ConfirmSheet className="clusterset-form" eyebrow="ClusterSet.set_routing_option"
       title={router ? `Change routing for ${router}` : "Change ClusterSet routing defaults"}
       description="This changes stored configuration; Routers apply it on their next refresh. The next step is the normal review with the exact call."
       confirmTone="primary" confirmLabel="Review the change…" confirmDisabled={!ready}

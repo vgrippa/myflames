@@ -73,7 +73,7 @@ class EvidenceTests(unittest.TestCase):
         variable, _ = variable_replay('mariadb-11.4', 'global')
         replica, _ = replication_replay('replication', 'mariadb-11.4-error')
         for name, reader, read, base in (
-                ('accounts', account, lambda c: accounts.plan_lock(c, 'app'),
+                ('accounts', account, lambda c: accounts.plan_change(c, 'lock', 'app'),
                  {'server_id': '42', 'hostname': 'test-server', 'port': '3306', 'version': account.version}),
                 ('variables', variable, lambda c: variables.plan_change(c, 'max_connections', '300', 'global', grants=False),
                  variable.evidence_values),

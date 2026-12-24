@@ -14,12 +14,16 @@ import sys
 import tempfile
 import threading
 
-from . import connector, managed_shell, server_info
+from . import connector, managed_shell, secret_store, server_info
 
 PROGRAMS = ('mysql', 'mariadb', 'mysqldump', 'mariadb-dump', 'mariadb-backup',
             'mariadb-upgrade', 'mysqlpump', 'mysqlsh')
 # Skip only the costly MySQL Shell tree walk so query-client groups and order match Settings.
 QUERY_DISCOVERY_NAMES = tuple(name for name in PROGRAMS if name != 'mysqlsh')
+COMMON_BIN_DIRS = ('/opt/local/bin', '/usr/sbin', '/opt/mysqlsh/bin', '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin',
+                   '/usr/local/mysql/bin', '/opt/homebrew/opt/mysql-client/bin',
+                   '/opt/homebrew/opt/mysql-shell/bin', '/usr/local/opt/mysql-client/bin',
+                   '/opt/homebrew/opt/mariadb/bin', '/usr/local/opt/mariadb/bin')
 _PROBE_CACHE = collections.OrderedDict()
 _PROBE_LOCK = threading.Lock()
 _PROBE_FLIGHTS = {}
@@ -56,6 +60,46 @@ def _banner_version(banner, name):
     return tuple(int(n) for n in match.group(1).split('.')) if match else (0, 0, 0)
 
 
+#: Version probe time limits: a busy computer can delay a healthy client
+#: past the first, so one longer attempt follows before it counts as
+#: unavailable (B30). Timeouts are never cached.
+_PROBE_TIMEOUTS = (8, 30)
+
+
+def _run_version(argv, env, cancel, stop, limit):
+    """Run ``<client> --version`` within *limit* seconds (TimeoutExpired)."""
+    from . import read_cancel
+    if cancel is None:
+        return subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, timeout=limit, env=env)
+    # The bounded runner polls cancellation and kills/reaps the process
+    # group before the probe's temporary HOME closes, including an ordinary
+    # discovery owned by a live read. A warm-up stop and the caller's read
+    # cancellation both end it.
+    outer_cancel = read_cancel.current()
+    if stop is not None and outer_cancel is not None:
+        class ProbeCancellation:
+            def is_set(self):
+                return stop.is_set() or outer_cancel.is_set()
+
+        cancel = ProbeCancellation()
+    with read_cancel.scope(cancel, guard=read_cancel.current_guard()):
+        child = connector._run_bounded(argv, timeout=limit, input=b'', env=env, kill_tree=True)
+    child.stdout += child.stderr
+    return child
+
+
+def _clean_env(home, shell=False):
+    # Allowlist rather than deleting MYSQL_PWD alone: no AWS, vault, API, or
+    # arbitrary application secrets are inherited by external lifecycle tools.
+    result = {key: os.environ[key] for key in ('PATH', 'SYSTEMROOT', 'WINDIR',
+              'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'TMPDIR', 'TEMP', 'TMP') if key in os.environ}
+    result.update(HOME=home, USERPROFILE=home, MYSQLSH_USER_CONFIG_HOME=home)
+    if shell:
+        result.update(OPENSSL_CONF=os.devnull, PYTHONDONTWRITEBYTECODE='1', PYTHONNOUSERSITE='1')
+    return result
+
+
 def probe(name, binary, refresh=False, job=None, stop=None):
     """Return independent lifecycle-compatible banner fields; successes use LRU.
 
@@ -65,7 +109,7 @@ def probe(name, binary, refresh=False, job=None, stop=None):
     With ``stop``, cancellation kills and reaps an owned child, or leaves a
     shared flight without interrupting the other caller that owns it.
     """
-    from . import lifecycle, read_cancel
+    from . import read_cancel
     stopped = {'available': False, 'error': 'Version probe stopped.'}
     while True:
         read_cancel.check()
@@ -112,26 +156,19 @@ def probe(name, binary, refresh=False, job=None, stop=None):
                     binary = connector.checked_shell_program(binary)
                 read_cancel.check()
                 argv = [os.path.abspath(binary), '--version']
-                env = lifecycle._clean_env(home, shell=name == 'mysqlsh')
+                env = _clean_env(home, shell=name == 'mysqlsh')
                 cancel = stop if stop is not None else read_cancel.current()
-                if cancel is None:
-                    child = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                           stderr=subprocess.STDOUT, timeout=8, env=env)
-                else:
-                    # The bounded runner polls cancellation and kills/reaps the
-                    # process group before the probe's temporary HOME closes,
-                    # including an ordinary discovery owned by a live read. A
-                    # warm-up stop and the caller's read cancellation both end it.
-                    outer_cancel = read_cancel.current()
-                    if stop is not None and outer_cancel is not None:
-                        class ProbeCancellation:
-                            def is_set(self):
-                                return stop.is_set() or outer_cancel.is_set()
-
-                        cancel = ProbeCancellation()
-                    with read_cancel.scope(cancel, guard=read_cancel.current_guard()):
-                        child = connector._run_bounded(argv, timeout=8, input=b'', env=env, kill_tree=True)
-                    child.stdout += child.stderr
+                child = None
+                for limit in _PROBE_TIMEOUTS:
+                    try:
+                        child = _run_version(argv, env, cancel, stop, limit)
+                        break
+                    except subprocess.TimeoutExpired:
+                        # A busy computer can delay a healthy client's
+                        # --version past the first limit (B30): try once more
+                        # with a longer one before calling it unavailable.
+                        if limit == _PROBE_TIMEOUTS[-1]:
+                            raise
             banner = child.stdout.decode('utf-8', 'replace').strip()[:4096]
             # Preserve lifecycle's historical tuple semantics here. Discovery
             # derives its distribution version from this cached banner instead.
@@ -153,7 +190,10 @@ def probe(name, binary, refresh=False, job=None, stop=None):
                     result.update(available=False, error='The resolved program is not MySQL Shell.')
             if not result['available']:
                 result.setdefault('error', 'Version probe failed or returned an unrecognized version.')
-        except (OSError, subprocess.TimeoutExpired, connector.ConnectorError) as exc:
+        except subprocess.TimeoutExpired:
+            result['error'] = ('The program did not answer --version within %d seconds; the computer may be busy. '
+                               'Try again.' % _PROBE_TIMEOUTS[-1])
+        except (OSError, connector.ConnectorError) as exc:
             result['error'] = str(exc) if isinstance(exc, connector.ClientMissingError) else type(exc).__name__
         with _PROBE_LOCK:
             if (result['available'] and _banner_version(result['version'], name) != (0, 0, 0)
@@ -193,7 +233,7 @@ def snapshot(path=None, common_dirs=None, bundled=None, cache_shell_trust=False,
     Trust checks are stat-only; execution still requires a fresh check.
     Optional names limits discovery before any per-program filesystem checks.
     """
-    from . import lifecycle, read_cancel
+    from . import read_cancel
     read_cancel.check()
     names = frozenset(PROGRAMS if names is None else names)
     programs = tuple(name for name in PROGRAMS if name in names)
@@ -214,7 +254,7 @@ def snapshot(path=None, common_dirs=None, bundled=None, cache_shell_trust=False,
             folders.append((folder, 'path'))
     if os.name != 'nt':
         folders.extend((folder, 'common') for folder in
-                       (lifecycle.COMMON_BIN_DIRS if common_dirs is None else common_dirs)
+                       (COMMON_BIN_DIRS if common_dirs is None else common_dirs)
                        if not (bundle and connector._same_dir(folder, bundle)))
     if bundle:
         folders.append((bundle, 'bundled'))
@@ -617,6 +657,16 @@ def server_facts(key):
     return None
 
 
+def known_server(options):
+    """The {engine,version} this process already knows for a connection's endpoint, or None.
+
+    Reads only the facts that sessions the user opened remembered (editor
+    sessions, connector reads, lifecycle reads); it never connects. An
+    endpoint remembered as unidentified, or never seen, is not known.
+    """
+    return server_facts(endpoint_key(options))
+
+
 def first_contact_client(discovered, keys):
     """Prefer a valid Settings choice, then the trusted unknown-server fallback.
 
@@ -648,8 +698,12 @@ def choice_keys(discovered, choices):
         try:
             if group is None:
                 raise ValueError('The installation is unavailable.')
+            if value != 'bundled':
+                secret_store.check_public_path(os.path.realpath(value))
             program = (group['programs'][_program(group, 'client')]['path'] if value == 'bundled'
                        else _choice_program(engine, value))
+            if value != 'bundled':
+                secret_store.check_public_path(os.path.realpath(program))
             connector.checked_program(program, bundled=value == 'bundled')
         except (OSError, ValueError, connector.ClientMissingError):
             errors[engine] = ('The client tools chosen in Settings > Client tools are no longer at %s.' % value)
@@ -694,8 +748,11 @@ def validate_choice(engine, path):
     # Refuse network/device paths before any stat can contact a remote host.
     if os.name == 'nt' and value.replace('/', '\\').startswith('\\\\'):
         raise ValueError('Choose a local client named mysql.exe or mariadb.exe.')
+    if not bundled:
+        secret_store.check_public_path(os.path.realpath(value))
     program = _choice_program(engine, value)
     if not bundled:
+        secret_store.check_public_path(os.path.realpath(program))
         connector._check_client_trust(program)
         connector._check_client_trust(os.path.realpath(program))
     banner = connector.probe_client(os.path.realpath(program), check_trust=not bundled, chosen=program)['version']
@@ -725,7 +782,9 @@ def discover_choices(choices, refresh=False, automatic=True, names=None):
         if not value or value == 'bundled':
             continue
         try:
+            secret_store.check_public_path(os.path.realpath(value))
             program = _choice_program(engine, value)
+            secret_store.check_public_path(os.path.realpath(program))
             connector._check_client_trust(program)
             connector._check_client_trust(os.path.realpath(program))
         except (ValueError, OSError):
@@ -772,7 +831,9 @@ def discover_lifecycle(path=None, common_dirs=None, choices=None, refresh=False,
         if not value or value == 'bundled':
             continue
         try:
+            secret_store.check_public_path(os.path.realpath(value))
             program = _choice_program(engine, value)
+            secret_store.check_public_path(os.path.realpath(program))
             connector._check_client_trust(program)
             connector._check_client_trust(os.path.realpath(program))
         except (ValueError, OSError):

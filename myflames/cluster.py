@@ -15,8 +15,8 @@ was not measured: a Galera node other than this one has no state here,
 because the server exposes only its own (``state`` is null and the member is
 not judged).
 
-One severity scale for every kind (the CLI, JSON, MCP, the place, the sidebar
-and ``--fail-on`` all read it): ``ok`` with quorum and every expected member
+One severity scale for every kind (the JSON envelope, the place and the
+sidebar all read it): ``ok`` with quorum and every expected member
 present and healthy; ``watch`` while quorum holds but a member is missing (a
 Galera node not in the component, an InnoDB Cluster member MISSING from the
 group or UNREACHABLE), a member is in a transitional state (Donor/Desynced,
@@ -210,15 +210,33 @@ test/fixtures/cluster):
   (``RWEndpoint``, ``ROEndpoint``, ``RWSplitEndpoint``, ``RWXEndpoint``,
   ``ROXEndpoint``; same file :107-146).
 """
+import copy
 import datetime
+import hashlib
 import json
 import re
+import subprocess
 import time
 
 from .connection_groups import grouped_read
 from .connector import ConnectorError, terminal_text
-from .perf_common import PREFLIGHT_VARIABLES, Reader, Server, _LOST_SQL, _number, denied, now, preflight, reason, show_variables
+from .perf_common import PREFLIGHT_VARIABLES, Reader, Server, _LOST_SQL, _number, denied, now, reason, show_variables
 from .server_info import galera_enabled, galera_provider_loaded, product_name, server_label
+# The ClusterSet version check lives in shell_guard (platform layer). These
+# names come back for this module's own code and its importers; they are the
+# shell_guard objects, so a test patches shell_guard (test_shell_guard_bindings).
+from .shell_guard import (
+    SHELL_CLUSTERSET_MIN_VERSION,
+    SHELL_MIN_VERSION,
+    _ADDRESS,
+    _ROUTER_GUIDELINE_ATTRS,
+    _SHA256_HEX,
+    _clusterset_call,
+    _clusterset_shell_version,
+    _py,
+    _shell_check_clusterset,
+    _split_address,
+)
 
 SCHEMA_VERSION = "cluster-1.1"
 CLUSTER_TAG = "/*myflames:cluster*/ "
@@ -240,6 +258,16 @@ GALERA_VARIABLES = (
 #: Variables read with the initial preflight. A name the server does not
 #: have is simply absent from the answer (SHOW GLOBAL VARIABLES WHERE ... IN).
 EXTRA_VARIABLES = GALERA_VARIABLES + (
+    # Bootstrap's provider-plugin capability uses this same bound read.
+    "wsrep_provider_pc_bootstrap",
+    # Only Cluster actions need this send limit. Keep the Full analysis
+    # membership projection unchanged while reusing Cluster's variable read.
+    "pxc_maint_transition_period",
+    # Configuration findings share this preflight, including its bound reread.
+    # Keep GALERA_VARIABLES as the shared membership projection; Full analysis
+    # already extends it with these configuration names in server_checks.py.
+    "binlog_format", "innodb_autoinc_lock_mode", "wsrep_applier_threads",
+    "wsrep_certify_nonpk", "wsrep_mode", "wsrep_slave_threads", "wsrep_sst_method",
     "report_port", "server_uuid", "server_id", "partial_revokes",
     "group_replication_group_name", "group_replication_single_primary_mode", "group_replication_local_address",
     "group_replication_group_seeds", "group_replication_bootstrap_group",
@@ -248,19 +276,28 @@ EXTRA_VARIABLES = GALERA_VARIABLES + (
 _CURRENT_USER_MARKER = "myflames_current_user"
 
 
-def _preflight_variables_sql():
+def _preflight_variables_sql(detached_wsrep=False):
+    from . import dbops
     names = sorted(set(PREFLIGHT_VARIABLES + EXTRA_VARIABLES))
-    return ("SHOW GLOBAL VARIABLES WHERE Variable_name IN (%s); %sSELECT '%s', CURRENT_USER()"
-            % (", ".join("'%s'" % n for n in names), CLUSTER_TAG, _CURRENT_USER_MARKER))
+    from_clause = dbops._DETACHED_WSREP_FROM if detached_wsrep else ""
+    return ("SHOW GLOBAL VARIABLES WHERE Variable_name IN (%s); %sSELECT '%s', CURRENT_USER()%s"
+            % (", ".join("'%s'" % n for n in names), CLUSTER_TAG, _CURRENT_USER_MARKER, from_clause))
 
 
 def _preflight(reader):
     """Read preflight variables and CURRENT_USER() in one client invocation,
     then Uptime and Performance Schema lost counters.
     """
+    from . import dbops
     variables = {}
     current_user = None
-    for row in reader.rows(_preflight_variables_sql()):
+    try:
+        rows = reader.rows(_preflight_variables_sql())
+    except ConnectorError as exc:
+        if not dbops._is_wsrep_not_ready(exc):
+            raise
+        rows = reader.rows(_preflight_variables_sql(detached_wsrep=True))
+    for row in rows:
         if len(row) == 2 and row[0] == _CURRENT_USER_MARKER:
             current_user = row[1]
         elif row:
@@ -268,7 +305,16 @@ def _preflight(reader):
     status = reader.pairs(_LOST_SQL)
     return Server(variables, status), current_user
 
-WSREP_STATUS_SQL = "SHOW GLOBAL STATUS WHERE Variable_name LIKE 'wsrep\\_%'"
+# Explicit ESCAPE '!' avoids backslash escapes, which stop acting as the LIKE
+# escape under sql_mode NO_BACKSLASH_ESCAPES:
+# - MySQL: sql/item_cmpfunc.cc:7029-7088 (Item_func_like::eval_escape_clause
+#   checks MODE_NO_BACKSLASH_ESCAPES and sets m_escape = 0 without an ESCAPE
+#   clause, while honoring an explicit 1-char ESCAPE under both modes).
+# - MariaDB: sql/sql_yacc.yy:129-134,10108-10120 (escape(thd) passes "" under
+#   MODE_NO_BACKSLASH_ESCAPES without an ESCAPE clause) and
+#   sql/item_cmpfunc.cc:6063-6139 (fix_escape_item accepts an explicit 1-char
+#   ESCAPE under both modes).
+WSREP_STATUS_SQL = "SHOW GLOBAL STATUS WHERE Variable_name LIKE 'wsrep!_%' ESCAPE '!'"
 WSREP_MEMBERS_SQL = "SELECT node_uuid, node_name, node_incoming_address FROM mysql.wsrep_cluster_members"
 PXC_VIEW_SQL = "SELECT HOST_NAME, UUID, STATUS, LOCAL_INDEX, SEGMENT FROM performance_schema.pxc_cluster_view"
 _GR_MEMBERS_COLUMNS = ("CHANNEL_NAME", "MEMBER_ID", "MEMBER_HOST", "MEMBER_PORT", "MEMBER_STATE", "MEMBER_ROLE",
@@ -323,6 +369,13 @@ _CS_SOURCE_SQL = ("SELECT HOST, PORT FROM performance_schema.replication_connect
                   "WHERE CHANNEL_NAME = '%s'" % CLUSTERSET_CHANNEL)
 # Column definitions: mysql-server/storage/perfschema/
 # table_replication_applier_status_by_worker.cc:55 (factsheet, SQL verification).
+def _display_error(message, errno):
+    """Replication error text for display (replication.display_error): an
+    applier error can quote a statement that carries a credential."""
+    from .replication import display_error  # lazy: keeps the import graph acyclic
+    return display_error(message, errno)
+
+
 _CS_WORKERS_SQL = ("SELECT WORKER_ID, SERVICE_STATE, LAST_ERROR_NUMBER, LAST_ERROR_MESSAGE "
                    "FROM performance_schema.replication_applier_status_by_worker "
                    "WHERE CHANNEL_NAME = '%s'" % CLUSTERSET_CHANNEL)
@@ -331,6 +384,34 @@ _CS_WORKERS_SQL = ("SELECT WORKER_ID, SERVICE_STATE, LAST_ERROR_NUMBER, LAST_ERR
 # metadata-model-2.1.0.sql:589-600,648-660 (also 2.4.0.sql:658,717).
 _CS_ROUTERS_SQL = ("SELECT r.router_id, r.clusterset_id, r.cluster_id, r.router_name, r.address, r.version, "
                    "r.options FROM %s.v2_routers AS r" % METADATA_SCHEMA)
+# Per-cluster router_options has higher precedence than ClusterSet defaults
+# (mysql-shell/modules/adminapi/common/metadata/metadata-model-2.4.0.sql:1143-1156)
+# and is the third COALESCE source for active Routing Guidelines
+# (mysql-server/router/src/metadata_cache/src/cluster_metadata.h:178-190).
+# v2_clusters.router_options exists from metadata 2.1.0 onward.
+_CS_CLUSTER_OPTIONS_SQL = ("SELECT cluster_id, router_options FROM %s.v2_clusters" % METADATA_SCHEMA)
+# Instance and Router attributes evaluated by Routing Guidelines
+# (mysql-server/router/src/routing_guidelines/src/rpn.cc:316-345,432-443 and
+# router/src/metadata_cache/src/cluster_metadata.cc:567-609,647-722). Only
+# routing-evaluated JSON keys are projected; other Router attributes never leave
+# the server. The attribute names (_ROUTER_GUIDELINE_ATTRS) come from
+# shell_guard, so this read and the guard's routing check use one tuple.
+_CS_GUIDELINE_INSTANCES_SQL = (
+    "SELECT instance_id, cluster_id, mysql_server_uuid, CONCAT('=', label), endpoint, "
+    "attributes->'$.tags', attributes->'$.instance_type' FROM %s.v2_instances" % METADATA_SCHEMA
+)
+_CS_GUIDELINE_ROUTERS_SQL = (
+    "SELECT r.router_id, r.clusterset_id, r.cluster_id, " +
+    ", ".join("r.attributes->'$.%s'" % key for key in _ROUTER_GUIDELINE_ATTRS) +
+    " FROM %s.v2_routers AS r" % METADATA_SCHEMA
+)
+# Routing Guideline documents (metadata 2.3.0+, kRoutingGuidelinesMetadataVersion in
+# mysql-server/router/src/router/include/mysqlrouter/cluster_metadata.h:100; table
+# and columns in router/src/metadata_cache/src/cluster_metadata.h:179-180 and
+# router/src/router/src/cluster_metadata.cc:466-467).
+_CS_ROUTING_GUIDELINES_SQL = (
+    "SELECT guideline_id, guideline FROM %s.routing_guidelines" % METADATA_SCHEMA
+)
 #: Router ports, read by key so the rest of the attributes (configuration,
 #: the metadata account name) never leave the server.
 ROUTER_PORTS = ("RWEndpoint", "ROEndpoint", "RWSplitEndpoint", "RWXEndpoint", "ROXEndpoint")
@@ -390,13 +471,16 @@ PORT_ZERO_NOTE = ("%s reports port 0 for %s, so only the host is shown: with wsr
                   "to report the client port.")
 #: Certification failures: one rule and one sentence for the Cluster place
 #: and the Full analysis (checks.wsrep). The counter is the provider's.
+#: Galera 4.x stats_reset does not clear local_cert_failures_ (Galera
+#: galera/src/replicator_smm_stats.cpp:367-378). Galera 3 was not checked.
 CERT_FAILURES_TEXT = ("wsrep_local_cert_failures is %s: transactions from this node that certification rolled "
-                      "back because they conflicted with a write from another node. It is a cumulative count kept "
-                      "by the Galera provider, not a current rate, and applications may have retried them.")
+                      "back because they conflicted with a write from another node since the Galera provider "
+                      "started. Statistics resets do not clear this counter in Galera 4. It is not a current rate, and "
+                      "applications may have retried them.")
 CERT_FAILURES_CAVEAT = ("Certification failures count this node's transactions that certification rolled back, "
                         "cumulative since the Galera provider started; the server asks the provider to reset its "
                         "statistics on FLUSH GLOBAL STATUS (also on FLUSH STATUS before MariaDB 11.5 and on MySQL), "
-                        "and whether this counter resets is up to the provider. It is not a current failure rate, "
+                        "but Galera 4 does not reset this counter. It is not a current failure rate, "
                         "and applications may retry them.")
 NOT_PRIMARY_RUNS = ("SET, SHOW, SELECT without tables, reads of only information_schema or performance_schema "
                     "tables, and reads with wsrep_dirty_reads still run")
@@ -414,22 +498,6 @@ def _on(value):
 
 def _worse(a, b):
     return a if _RANK[a] >= _RANK[b] else b
-
-
-def _split_address(address):
-    """('host', port or None) from 'host:port', '[v6]:port' or 'host'."""
-    address = (address or "").strip()
-    if not address:
-        return None, None
-    match = re.match(r"^\[([^\]]+)\](?::(\d+))?$", address)
-    if match:
-        return match.group(1), (_number(match.group(2)) or None) if match.group(2) else None
-    if address.count(":") == 1:
-        host, port = address.rsplit(":", 1)
-        # Port 0 means the node did not know its client port when it
-        # registered the address (see PORT_ZERO_NOTE).
-        return host or None, (_number(port) or None) if port.isdigit() else None
-    return address, None
 
 
 def join_address(host, port):
@@ -468,13 +536,6 @@ def cluster_address_entries(address):
         if entry not in out:
             out.append(entry)
     return out
-
-
-def cluster_address_nodes(address):
-    """How many nodes wsrep_cluster_address names; 0 for a bootstrap
-    address, None when it is not a gcomm URL."""
-    entries = cluster_address_entries(address)
-    return None if entries is None else len(entries)
 
 
 _IPV4 = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
@@ -581,12 +642,6 @@ def galera_membership(variables, status, members=()):
         out["expected"] = len(entries) + (0 if listed else 1)
     out["unmatched"] = [e for e, v in zip(entries, verdicts) if v is not True and not other(e)]
     return out
-
-
-def configured_nodes(variables, status=None, members=()):
-    """The expected size wsrep_cluster_address gives, or None (bootstrap
-    address, no gcomm URL, or this node not identified)."""
-    return galera_membership(variables, status or {}, members)["expected"]
 
 
 def is_galera_node(variables):
@@ -700,11 +755,18 @@ def read_status(conn, _identity=None, profiles=(), open_profile=None, reached_ho
     returns ``kind: "none"`` with the reason in ``message``; an account that
     cannot read the cluster tables returns ``available: false``.
     """
+    from . import dbops, reviewed_writes
+    existing_evidence = isinstance(conn, dbops.TargetEvidenceConnection)
     reader = Reader(conn, CLUSTER_TAG)
     try:
         server, current_user = _preflight(reader)
     except ConnectorError as exc:
-        if "Access denied" not in str(exc):
+        from .connector import PartialReadError
+        # Ordinary preflight reads discard stdout. Their original diagnostic
+        # still distinguishes a statement refusal from a failed login; no
+        # synthetic line number or successful identity is added here.
+        login_error = exc if isinstance(exc, PartialReadError) else PartialReadError(str(exc), "")
+        if not existing_evidence and not reviewed_writes.failed_read_login(login_error):
             from . import proxysql
             try:
                 is_proxy, proxy_version = proxysql.identify(conn)
@@ -742,15 +804,14 @@ def read_status(conn, _identity=None, profiles=(), open_profile=None, reached_ho
     report = _ActionReport(_base(server), conn, server.variables, current_user=current_user)
     report["statements"].append("SHOW GLOBAL VARIABLES")
     wsrep_on = _on(server.var("wsrep_on"))
-    if is_galera_node(server.variables):
-        _read_galera(reader, server, report)
+    galera_candidate = (is_galera_node(server.variables) or
+                        (wsrep_on is False and provider_loaded(server.variables)))
+    if galera_candidate:
+        report = _read_galera_scoped(conn, reader, server, current_user, report, existing_evidence)
     elif server.engine == "mariadb":
-        if wsrep_on is False and provider_loaded(server.variables):
-            _read_galera_off(reader, server, report)
-        else:
-            report["message"] = ("Not part of a cluster: wsrep_on is %s and no Galera provider is loaded "
-                                 "(MariaDB has no Group Replication)."
-                                 % ("OFF" if wsrep_on is False else "not set"))
+        report["message"] = ("Not part of a cluster: wsrep_on is %s and no Galera provider is loaded "
+                             "(MariaDB has no Group Replication)."
+                             % ("OFF" if wsrep_on is False else "not set"))
     else:
         _read_group_replication(reader, server, report, wsrep_on)
     # The first cluster/metadata reads use separate client logins. Probe the
@@ -777,6 +838,26 @@ def read_status(conn, _identity=None, profiles=(), open_profile=None, reached_ho
         _read_clusterset_routes(reader, report, profiles, open_profile, current_profile_id)
         _clusterset_findings(report)
         _judge_clusterset(report["clusterset"])
+    if _identity is not None and '_topology_observation' in _identity and report.get('available'):
+        from .connection_groups import routing_evidence, _uuid
+        from .topology_links import _DB_VARS_SQL
+        from .server_info import is_readyset_comment
+        if is_readyset_comment(server.variables.get('version_comment') or ''):
+            raise ConnectorError('The member identity changed during the read.')
+        bound = conn if isinstance(conn, dbops.TargetEvidenceConnection) else dbops.TargetEvidenceConnection(conn)
+        try:
+            values = Reader(bound, CLUSTER_TAG).pairs(_DB_VARS_SQL)
+            evidence = routing_evidence(bound, values)
+            bound.check()
+            if (server.engine == 'mysql' and evidence.get('server_uuid') !=
+                    _uuid((report.get('server') or {}).get('server_uuid'))):
+                raise ConnectorError('The server identity changed during the cluster read.')
+            if report.get('kind') in ('galera', 'pxc'):
+                if _uuid((bound.variables or {}).get('wsrep_gcomm_uuid')) != _uuid((report.get('galera') or {}).get('gcomm_uuid')):
+                    raise ConnectorError('The Galera node identity changed during the cluster read.')
+            _identity['_topology_probe'] = evidence
+        except ConnectorError:
+            _identity['_topology_probe'] = {'available': False}
     _finish(report)
     return report
 
@@ -940,36 +1021,250 @@ def _denied_read_grant_sql(server, schema=None, report=None):
         return None
 
 
+_GALERA_UNBOUND_OFF_NOTE = (
+    "This Galera report could not be bound to one identified node because MariaDB hides "
+    "wsrep_gcomm_uuid while global wsrep_on is OFF. Cluster actions are disabled."
+)
+_GALERA_UNBOUND_DENIED_NOTE = (
+    "This Galera report could not be bound to one identified node because the server identity "
+    "status could not be read. Cluster actions are disabled."
+)
+_GALERA_UNBOUND_NOTE = (
+    "This Galera report could not be bound to one identified node (for example, a router or proxy "
+    "switched nodes between reads or wsrep_gcomm_uuid was unavailable), so it may combine more "
+    "than one node. Cluster actions are disabled; connect directly to one node and Refresh."
+)
+
+
+def _normalize_server_uid(value):
+    if not isinstance(value, str):
+        return None
+    uid = value.strip()
+    if not uid or uid.lower() == "unknown":
+        return None
+    return uid
+
+
+def _galera_evidence_agrees(evidence_vars, server, status):
+    """Confirm the bound packet identity matches the read variables and status."""
+    from . import dbops
+    ev = evidence_vars or {}
+    variables = server.variables or {}
+    preflight_keys = set(PREFLIGHT_VARIABLES) | set(EXTRA_VARIABLES)
+    for key in dbops._EVIDENCE_VARIABLES:
+        if key in preflight_keys and variables.get(key) != ev.get(key):
+            return False
+    expected_engine = "mysql" if "server_uuid" in ev else "mariadb"
+    if server.engine != expected_engine or server.version != ev.get("version"):
+        return False
+    gcomm = ev.get("wsrep_gcomm_uuid")
+    status_gcomm = (status or {}).get("wsrep_gcomm_uuid")
+    if (not isinstance(gcomm, str) or not _UUID.fullmatch(gcomm) or
+            gcomm == "00000000-0000-0000-0000-000000000000"):
+        return False
+    if not isinstance(status_gcomm, str) or status_gcomm.lower() != gcomm.lower():
+        return False
+    return True
+
+
+def _bind_galera_identity(evidence, server, report, status):
+    """Verify same-packet Galera/PXC identity and attach it to *report*."""
+    from . import dbops
+    evidence.check()
+    ev = evidence.variables
+    if not ev or not _galera_evidence_agrees(ev, server, status):
+        evidence.problem = ("The identity check could not run: the Galera report and packet "
+                            "identity disagree. Nothing was sent. Refresh and review again.")
+        evidence.check()
+    if server.engine == "mariadb":
+        base = {
+            "server_id": _number(ev.get("server_id")),
+            "hostname": _text(ev.get("hostname")),
+            "port": _number(ev.get("port")),
+            "version": ev.get("version"),
+            "wsrep_node_name": _text(ev.get("wsrep_node_name")),
+        }
+    else:
+        base = {"server_uuid": _text(ev.get("server_uuid"))}
+    bound = dbops.target_galera_identity(evidence, server.engine, base, server.variables, CLUSTER_TAG)
+    try:
+        dbops.target_session_guard(server.engine, bound)
+    except ValueError as exc:
+        evidence.problem = str(exc)
+        evidence.check()
+    if server.engine == "mariadb":
+        galera_id = {
+            "server_id": bound["server_id"],
+            "wsrep_node_name": bound["wsrep_node_name"],
+            "version": bound["version"],
+        }
+        if "server_uid" in bound:
+            galera_id["server_uid"] = bound["server_uid"]
+    else:
+        galera_id = {}
+    report._galera_identity = galera_id
+    report._galera_bound = True
+    report._galera_unbound_reason = None
+
+
+def _evidence_matches_identity(evidence_vars, expected):
+    """True when one evidence packet's identity matches a reviewed _server_identity."""
+    from . import reviewed_writes
+    if not isinstance(evidence_vars, dict) or not isinstance(expected, dict):
+        return False
+    engine = expected.get("engine")
+    packet_engine = "mysql" if "server_uuid" in evidence_vars else "mariadb"
+    if engine != packet_engine:
+        return False
+    server = expected.get("server")
+    if not isinstance(server, dict):
+        return False
+    if expected.get("server_version") is not None and not reviewed_writes.same_reviewed_value(
+            evidence_vars.get("version"), expected.get("server_version")):
+        return False
+    if engine == "mariadb":
+        if (not reviewed_writes.same_reviewed_value(_number(evidence_vars.get("server_id")), server.get("server_id")) or
+                not reviewed_writes.same_reviewed_value(_text(evidence_vars.get("hostname")), server.get("hostname")) or
+                not reviewed_writes.same_reviewed_value(_number(evidence_vars.get("port")), server.get("port"))):
+            return False
+        if "version" in server and not reviewed_writes.same_reviewed_value(
+                evidence_vars.get("version"), server.get("version")):
+            return False
+        if "wsrep_node_name" in server and not reviewed_writes.same_reviewed_value(
+                _text(evidence_vars.get("wsrep_node_name")), server.get("wsrep_node_name")):
+            return False
+        packet_uid = _normalize_server_uid(evidence_vars.get("server_uid"))
+        expected_uid = server.get("server_uid") if "server_uid" in server else None
+        if not reviewed_writes.same_reviewed_value(packet_uid, expected_uid):
+            return False
+    else:
+        if not reviewed_writes.same_reviewed_value(_text(evidence_vars.get("server_uuid")), server.get("server_uuid")):
+            return False
+    if expected.get("kind") in ("galera", "pxc") or "wsrep_gcomm_uuid" in server:
+        packet_gcomm = evidence_vars.get("wsrep_gcomm_uuid")
+        expected_gcomm = server.get("wsrep_gcomm_uuid")
+        if (not isinstance(packet_gcomm, str) or not isinstance(expected_gcomm, str) or
+                not _UUID.fullmatch(packet_gcomm) or packet_gcomm.lower() != expected_gcomm.lower()):
+            return False
+    return True
+
+
+def _read_galera_in_scope(evidence, server, report):
+    """Read Galera/PXC status and membership inside one TargetEvidenceConnection."""
+    bound_reader = Reader(evidence, CLUSTER_TAG)
+    wsrep_on = _on(server.var("wsrep_on"))
+    if is_galera_node(server.variables):
+        status = _read_galera(bound_reader, server, report)
+    elif wsrep_on is False and provider_loaded(server.variables):
+        status = _read_galera_off(bound_reader, server, report)
+    else:
+        evidence.problem = ("The identity check could not run: the connection did not stay on one "
+                            "Galera node. Nothing was sent. Refresh and review again.")
+        evidence.check()
+        return report
+    evidence.check()
+    if report.get("kind") in ("galera", "pxc"):
+        if report.get("available"):
+            _bind_galera_identity(evidence, server, report, status)
+            if report._galera_bound:
+                from . import galera_checks
+                # Judge only variables read through this bound scope. Table
+                # checks belong to the Full analysis, not this view's reads.
+                checked = galera_checks.config_findings(
+                    server.engine, server.product, server.version, server.variables,
+                    tables=None, status=status)
+                report["findings"].extend(checked["findings"])
+        else:
+            report._galera_bound = False
+            report._galera_identity = {}
+            report._galera_unbound_reason = _GALERA_UNBOUND_DENIED_NOTE
+    return report
+
+
+def _read_galera_scoped(conn, reader, server, current_user, report, existing_evidence):
+    """Bind Galera/PXC reads to one TargetEvidenceConnection, or fail closed for actions.
+
+    When the caller already owns a TargetEvidenceConnection (action planning and
+    execution), identity refusals propagate without falling back. For ordinary
+    status reads, an identity refusal still shows the unbound report with a note
+    and disables actions.
+    """
+    from . import dbops, reviewed_writes
+    if existing_evidence:
+        return _read_galera_in_scope(conn, server, report)
+    evidence = dbops.TargetEvidenceConnection(conn)
+    try:
+        bound_reader = Reader(evidence, CLUSTER_TAG)
+        bound_server, bound_user = _preflight(bound_reader)
+        bound_report = _ActionReport(_base(bound_server), evidence, bound_server.variables,
+                                     current_user=bound_user)
+        bound_report["statements"].append("SHOW GLOBAL VARIABLES")
+        return _read_galera_in_scope(evidence, bound_server, bound_report)
+    except ConnectorError as exc:
+        failure = getattr(exc, "read_failure", None)
+        if (getattr(exc, "identity_outcome", None) != "identity_unavailable" or
+                failure is not None and reviewed_writes.failed_read_login(failure)):
+            raise
+    wsrep_on = _on(server.var("wsrep_on"))
+    if is_galera_node(server.variables):
+        _read_galera(reader, server, report)
+    else:
+        _read_galera_off(reader, server, report)
+    if report.get("kind") in ("galera", "pxc"):
+        if not report.get("available"):
+            note = _GALERA_UNBOUND_DENIED_NOTE
+        elif wsrep_on is False and server.engine == "mariadb":
+            note = _GALERA_UNBOUND_OFF_NOTE
+        else:
+            note = _GALERA_UNBOUND_NOTE
+        report._galera_bound = False
+        report._galera_identity = {}
+        report._galera_unbound_reason = note
+        report["notes"].append(note)
+    return report
+
+
 def _read_galera(reader, server, report):
+    from . import dbops
     report["kind"] = galera_kind(server.variables)
     try:
         status = reader.pairs(WSREP_STATUS_SQL)
     except ConnectorError as exc:
+        if isinstance(reader.conn, dbops.TargetEvidenceConnection):
+            reader.conn.check()
         if denied(exc):
             report["available"] = False
             report["message"] = "This account cannot read the wsrep status variables: %s" % reason(exc)
             report["grant_sql"] = _denied_read_grant_sql(server, report=report)
-            return
+            return None
         raise
     report["statements"].append("SHOW GLOBAL STATUS (wsrep_%)")
     table = reader.optional(WSREP_MEMBERS_SQL, "mysql.wsrep_cluster_members", report["notes"])
+    if isinstance(reader.conn, dbops.TargetEvidenceConnection):
+        reader.conn.check()
     if table is not None:
         report["statements"].append("SELECT mysql.wsrep_cluster_members")
     pxc = None
     if report["kind"] == "pxc":
         pxc = reader.optional(PXC_VIEW_SQL, "performance_schema.pxc_cluster_view", report["notes"])
+        if isinstance(reader.conn, dbops.TargetEvidenceConnection):
+            reader.conn.check()
         if pxc is not None:
             report["statements"].append("SELECT performance_schema.pxc_cluster_view")
     build_galera(report, server.variables, status, table, pxc)
+    return status
 
 
 def _read_galera_off(reader, server, report):
-    """MariaDB with the global wsrep_on OFF and a provider loaded: still a
-    member while the provider stays connected, but new sessions do not
-    replicate (module docstring)."""
+    """MariaDB or Galera Cluster for MySQL with global wsrep_on OFF and a
+    provider loaded: still a member while the provider stays connected, but
+    new sessions do not replicate (module docstring)."""
+    from . import dbops
     try:
         status = reader.pairs(WSREP_STATUS_SQL)
     except ConnectorError as exc:
+        if isinstance(reader.conn, dbops.TargetEvidenceConnection):
+            reader.conn.check()
         if not denied(exc):
             raise
         # Unreadable is not disconnected: the node may still be in a cluster.
@@ -979,19 +1274,22 @@ def _read_galera_off(reader, server, report):
                              "status variables, so whether this node is still in a cluster is not known: %s"
                              % reason(exc))
         report["grant_sql"] = _denied_read_grant_sql(server, report=report)
-        return
+        return None
     connected = _on(status.get("wsrep_connected"))
     size = _number(status.get("wsrep_cluster_size"))
     if not (connected or size):
         report["message"] = ("Not part of a cluster: wsrep_on is OFF, and the Galera provider (wsrep_provider %s) "
                              "is not connected." % server.variables.get("wsrep_provider"))
-        return
+        return None
     report["statements"].append("SHOW GLOBAL STATUS (wsrep_%)")
     report["kind"] = "galera"
     table = reader.optional(WSREP_MEMBERS_SQL, "mysql.wsrep_cluster_members", report["notes"])
+    if isinstance(reader.conn, dbops.TargetEvidenceConnection):
+        reader.conn.check()
     if table is not None:
         report["statements"].append("SELECT mysql.wsrep_cluster_members")
     build_galera(report, server.variables, status, table, None, wsrep_off=True)
+    return status
 
 
 def build_galera(report, variables, status, table=None, pxc=None, wsrep_off=False):
@@ -1015,9 +1313,11 @@ def build_galera(report, variables, status, table=None, pxc=None, wsrep_off=Fals
         "cluster_address": _text(variables.get("wsrep_cluster_address")),
         "incoming_addresses": _addresses(status.get("wsrep_incoming_addresses")),
         "gcomm_uuid": _text(status.get("wsrep_gcomm_uuid")),
+        "local_state_uuid": _text(status.get("wsrep_local_state_uuid")),
         "desync": _text(variables.get("wsrep_desync")),
         "pxc_strict_mode": _text(variables.get("pxc_strict_mode")),
         "pxc_maint_mode": _text(variables.get("pxc_maint_mode")),
+        "pxc_maint_transition_period": _text(variables.get("pxc_maint_transition_period")),
         "wsrep_on": _text(variables.get("wsrep_on")),
         "members_source": None,
         "address_nodes": None,
@@ -1124,6 +1424,11 @@ def _galera_members(report, metrics, table, pxc, variables):
             if member is None:
                 continue
             member["uuid"] = member["uuid"] or uuid
+            if member["uuid"]:
+                uuid_key = "node:%s" % member["uuid"]
+                if member["key"] != uuid_key and not any(
+                        other is not member and other["key"] == uuid_key for other in members):
+                    member["key"] = uuid_key
             member["pxc_status"] = state
             member["segment"] = _number(row[4])
             if not member["local"]:
@@ -1272,8 +1577,8 @@ def _judge_galera(report, metrics, membership, wsrep_off=False):
     paused = metrics["flow_control_paused"]
     if paused is not None and FLOW_CONTROL_WATCH <= paused <= 1:
         _finding(report, "watch", "flow_control", "Flow control paused replication",
-                 "wsrep_flow_control_paused is %s: replication waited for slow nodes %s of the time since the "
-                 "provider's statistics were last reset (%s) or since start." % (
+                 "wsrep_flow_control_paused is %s: replication waited for slow nodes %s of the time "
+                 "since start or the last statistics reset (%s). This is not a current-window rate." % (
                      paused, flow_percent(paused), reset_statement(report)))
     failures = metrics["local_cert_failures"]
     if failures:
@@ -1663,7 +1968,98 @@ _CLUSTERSET_SNAPSHOT_QUERIES = (
     ("groups", "SELECT cluster_id, CONCAT('=', cluster_name), primary_mode, group_name "
      "FROM (" + _MD_CLUSTERS_SQL + ") AS cluster_names", 4),
     ("routers", _CS_ROUTERS_SQL, 7),
+    ("cluster_options", _CS_CLUSTER_OPTIONS_SQL, 2),
 )
+_CLUSTERSET_GUIDELINE_QUERIES = (
+    ("guideline_instances", _CS_GUIDELINE_INSTANCES_SQL, 7),
+    ("guideline_routers", _CS_GUIDELINE_ROUTERS_SQL, 9),
+    ("guidelines", _CS_ROUTING_GUIDELINES_SQL, 2),
+)
+_INVALID_JSON = object()
+_MISSING_SCOPE = object()
+
+
+def _canonical_json_text(raw):
+    """Canonical strict JSON text for a SQL JSON value, or None for SQL NULL."""
+    if raw is None:
+        return None
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            raw = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return _INVALID_JSON
+    if not isinstance(raw, str):
+        return _INVALID_JSON
+    def _reject_constant(_):
+        raise ValueError("non-JSON constant")
+    try:
+        parsed = json.loads(raw, parse_constant=_reject_constant)
+        return json.dumps(parsed, sort_keys=True, separators=(",", ":"),
+                          ensure_ascii=True, allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        return _INVALID_JSON
+
+
+def _guideline_content_hash(raw):
+    """Canonical type-strict SHA-256 hex digest of a Routing Guideline JSON document."""
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            raw = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    if not isinstance(raw, str):
+        return None
+    def _reject_constant(_):
+        raise ValueError("non-JSON constant")
+    try:
+        doc = json.loads(raw, parse_constant=_reject_constant)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    try:
+        canonical = json.dumps(doc, sort_keys=True, separators=(",", ":"),
+                               ensure_ascii=True, allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return hashlib.sha256(canonical.encode("ascii")).hexdigest()
+
+
+def _raw_options_has_guideline(raw):
+    if raw is None:
+        return False
+    try:
+        options = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return False
+    return isinstance(options, dict) and options.get("guideline") is not None
+
+
+def _snapshot_has_active_guideline(snapshot):
+    cs_ids = set()
+    cluster_ids = set()
+    for row in snapshot.get("membership") or ():
+        if len(row) > 1:
+            if _text(row[0]):
+                cs_ids.add(_text(row[0]))
+            if _text(row[1]):
+                cluster_ids.add(_text(row[1]))
+        if len(row) > 7 and _raw_options_has_guideline(row[7]):
+            return True
+    router_cluster_ids = set()
+    for row in snapshot.get("routers") or ():
+        if len(row) > 6:
+            set_id, cid = _text(row[1]), _text(row[2])
+            if set_id in cs_ids or (set_id is None and cid in cluster_ids):
+                if cid:
+                    router_cluster_ids.add(cid)
+                if _raw_options_has_guideline(row[6]):
+                    return True
+    needed_cids = cluster_ids | router_cluster_ids
+    for row in snapshot.get("cluster_options") or ():
+        if len(row) > 1 and _text(row[0]) in needed_cids and _raw_options_has_guideline(row[1]):
+            return True
+    return False
 
 
 def _decode_metadata_names(rows, columns):
@@ -1688,18 +2084,29 @@ def _clusterset_metadata_snapshot(reader):
 
     MySQL can ignore WITH CONSISTENT SNAPSHOT at other isolation levels. A
     marker before each result set distinguishes projections with equal column
-    counts, including empty result sets. Router privileges are optional: on a
-    failed Router read retry the required projections and leave Routers unread.
+    counts, including empty result sets. Router and cluster_options privileges
+    are optional for topology discovery: on denial retry without them and leave
+    routing unread so actions fail closed. When any ClusterSet default, cluster
+    option or Router override references a Routing Guideline ID, re-read all
+    projections plus guideline-evaluated attributes and routing_guidelines in
+    one consistent snapshot so guideline hashes and attributes match the view.
     """
-    def read(include_routers):
-        queries = _CLUSTERSET_SNAPSHOT_QUERIES if include_routers else _CLUSTERSET_SNAPSHOT_QUERIES[:-1]
+    def read(include_routers=True, include_cluster_options=True, include_guidelines=False):
+        if not include_routers:
+            queries = _CLUSTERSET_SNAPSHOT_QUERIES[:4]
+        elif not include_cluster_options:
+            queries = _CLUSTERSET_SNAPSHOT_QUERIES[:5]
+        elif include_guidelines:
+            queries = _CLUSTERSET_SNAPSHOT_QUERIES + _CLUSTERSET_GUIDELINE_QUERIES
+        else:
+            queries = _CLUSTERSET_SNAPSHOT_QUERIES
         parts = ["SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
                  "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY"]
         for name, sql, _ in queries:
             parts.extend(("SELECT '__myflames_clusterset_%s__'" % name, sql))
         parts.append("COMMIT")
-        # Separate statements by input line so an optional Router privilege
-        # failure can be attributed to that projection, not another read.
+        # Separate statements by input line so an optional Router, cluster
+        # options or guideline failure can be attributed to that projection.
         data = reader.rows(";\n".join(parts))
         result, index = {}, -1
         for row in data:
@@ -1715,29 +2122,85 @@ def _clusterset_metadata_snapshot(reader):
             raise _ClusterSetIdentityError("The ClusterSet metadata snapshot was incomplete.")
         for projection, columns in (("membership", (2, 5)), ("groups", (1,))):
             result[projection] = _decode_metadata_names(result[projection], columns)
+        if "guideline_instances" in result:
+            result["guideline_instances"] = _decode_metadata_names(result["guideline_instances"], (3,))
         return result
 
     try:
-        return read(True), None
+        result = read(True, True)
     except _ClusterSetIdentityError:
         raise
     except ConnectorError as exc:
-        # A denied Router projection must not prevent topology discovery.
-        # The second transaction still binds every accepted row to one view;
-        # no Router state from a different snapshot is used for actions.
+        # A denied Router or cluster_options projection must not prevent
+        # topology discovery. The retry still binds every accepted row to one
+        # view; no routing state from a different snapshot is used for actions.
         from .dbops import error_code
         from .reviewed_writes import failed_line
-        router_line = 2 + 2 * len(_CLUSTERSET_SNAPSHOT_QUERIES)
-        if failed_line(str(exc)) != router_line or error_code(str(exc)) not in (1044, 1142, 1143, 1227):
+        router_line = 2 + 2 * 5
+        cluster_options_line = 2 + 2 * 6
+        line = failed_line(str(exc))
+        code = error_code(str(exc))
+        if line == router_line and code in (1044, 1142, 1143, 1227):
+            result = read(False, False)
+            result["routers"] = None
+            result["cluster_options"] = None
+            result["_cluster_options_error"] = None
+            result["guidelines"] = None
+            result["guideline_instances"] = None
+            result["guideline_routers"] = None
+            result["_guidelines_error"] = None
+            return result, exc
+        if line == cluster_options_line and code in (1044, 1142, 1143, 1227):
+            result = read(True, False)
+            result["cluster_options"] = None
+            result["_cluster_options_error"] = exc
+            result["guidelines"] = None
+            result["guideline_instances"] = None
+            result["guideline_routers"] = None
+            result["_guidelines_error"] = None
+            return result, None
+        raise
+    result["_cluster_options_error"] = None
+    if _snapshot_has_active_guideline(result):
+        try:
+            result = read(True, True, include_guidelines=True)
+            result["_cluster_options_error"] = None
+            result["_guidelines_error"] = None
+        except _ClusterSetIdentityError:
             raise
-        result = read(False)
-        result["routers"] = None
-        return result, exc
+        except ConnectorError as exc:
+            from .dbops import error_code
+            from .reviewed_writes import failed_line
+            base = len(_CLUSTERSET_SNAPSHOT_QUERIES)
+            inst_line = 2 + 2 * (base + 1)
+            rtr_line = 2 + 2 * (base + 2)
+            guideline_line = 2 + 2 * (base + 3)
+            line = failed_line(str(exc))
+            code = error_code(str(exc))
+            allowed = ((line in (inst_line, rtr_line) and code in (1044, 1142, 1143, 1227)) or
+                       (line == guideline_line and code in (1044, 1142, 1143, 1146, 1227)))
+            if not allowed:
+                raise
+            result["guidelines"] = None
+            result["guideline_instances"] = None
+            result["guideline_routers"] = None
+            result["_guidelines_error"] = exc
+    else:
+        result["guidelines"] = []
+        result["guideline_instances"] = None
+        result["guideline_routers"] = None
+        result["_guidelines_error"] = None
+    return result, None
 
 
 class _ClusterSetRouterSnapshot(object):
-    def __init__(self, rows, error=None):
+    def __init__(self, rows, error=None, guidelines=None, guidelines_error=None,
+                 cluster_options=None, cluster_options_error=None,
+                 guideline_instances=None, guideline_routers=None):
         self._rows, self._error = rows, error
+        self.guidelines, self.guidelines_error = guidelines, guidelines_error
+        self.cluster_options, self.cluster_options_error = cluster_options, cluster_options_error
+        self.guideline_instances, self.guideline_routers = guideline_instances, guideline_routers
 
     def rows(self, sql):
         if self._error is not None:
@@ -1912,7 +2375,10 @@ def _clusterset_initial_metadata(reader, report, uuid):
         original.clear()
         original.update(fresh)
         report["clusterset"] = original
-    report._clusterset_router_snapshot = _ClusterSetRouterSnapshot(snapshot["routers"], router_error)
+    report._clusterset_router_snapshot = _ClusterSetRouterSnapshot(
+        snapshot["routers"], router_error, snapshot.get("guidelines"), snapshot.get("_guidelines_error"),
+        snapshot.get("cluster_options"), snapshot.get("_cluster_options_error"),
+        snapshot.get("guideline_instances"), snapshot.get("guideline_routers"))
     return True
 
 
@@ -2172,12 +2638,15 @@ def _read_clusterset_routes(reader, report, profiles, open_profile, current_prof
         seen.add(profile["id"])
         route = {"profile_id": profile["id"], "profile_name": profile.get("name") or profile["id"], "self": False}
         step = "opening the saved connection"
+        from .workspace_store import _topology_probe_observation
+        from .connection_groups import _uuid, routing_evidence
+        from .topology_links import _DB_VARS_SQL
+        observation = _topology_probe_observation(profile)
         try:
             with open_profile(profile) as conn:
                 peer = _ClusterSetReader(conn, limits["deadline"])
                 step = "reading server_uuid"
-                uuid = _text(show_variables(peer, ("server_uuid",)).get("server_uuid"))
-                peer.server_uuid = uuid
+                uuid = _uuid(show_variables(peer, ("server_uuid",)).get("server_uuid"))
                 # A successful login to a different or unidentified server
                 # contradicts an earlier refusal for the expected member.
                 # Keep the saved hint until that ambiguity has been recorded.
@@ -2185,7 +2654,7 @@ def _read_clusterset_routes(reader, report, profiles, open_profile, current_prof
                 if uuid:
                     record_reachability(profile, True, uuid)
                 identities[profile["id"]] = uuid
-                record_read(open_profile, profile, "read", identity={"server_uuid": uuid} if uuid else None)
+                record_read(open_profile, profile, "read")
                 actual = known_clusters().get(uuid.lower() if uuid else None)
                 if actual is None:
                     if uuid and not any(inst.get("server_uuid") == uuid for item in cs["clusters"]
@@ -2244,6 +2713,16 @@ def _read_clusterset_routes(reader, report, profiles, open_profile, current_prof
                         _refresh_clusterset_metadata(peer, report, actual, uuid, observed, speculative=True)
                     if reject_mixed(actual, peer) and cs.get("metadata_read_on") == route:
                         cs["from_local_copy"] = True
+                # Optional saved identity uses the remaining route budget;
+                # it must not displace the group's status or primary reads.
+                try:
+                    values = peer.pairs(_DB_VARS_SQL)
+                    probe_identity = routing_evidence(conn, values, reader=peer)
+                    probe_identity.update(profile_id=profile['id'], kind='database', server_uuid=uuid)
+                    record_read(open_profile, profile, "read", identity={
+                        '_topology_probe': probe_identity, '_topology_observation': observation})
+                except (ConnectorError, ValueError, OSError):
+                    pass
         except (ConnectorError, ValueError, OSError) as exc:
             if (step in ("opening the saved connection", "reading server_uuid") and
                     _clusterset_initial_connection_failure(exc)):
@@ -2300,6 +2779,9 @@ def _read_clusterset_routes(reader, report, profiles, open_profile, current_prof
         upgrade_primary(mine)
     if cs["metadata_read_on"]["self"]:
         _read_clusterset_routers(report._clusterset_router_snapshot, report)
+        _read_clusterset_cluster_options(report._clusterset_router_snapshot, report)
+        _read_clusterset_guidelines(report._clusterset_router_snapshot, report)
+        _read_clusterset_guideline_attributes(report._clusterset_router_snapshot, report)
         if local_reader.identity_error:
             if (mine.get("route") or {}).get("self"):
                 reject_mixed(mine, local_reader)
@@ -2441,7 +2923,14 @@ def _refresh_clusterset_metadata(reader, report, cluster, uuid, observed=None, s
         cs.update(fresh)
         cs.update(metadata_read_on=cluster["route"], from_local_copy=False)
         report["clusterset"] = cs
-        _read_clusterset_routers(_ClusterSetRouterSnapshot(snapshot["routers"], router_error), report)
+        router_snapshot = _ClusterSetRouterSnapshot(
+            snapshot["routers"], router_error, snapshot.get("guidelines"), snapshot.get("_guidelines_error"),
+            snapshot.get("cluster_options"), snapshot.get("_cluster_options_error"),
+            snapshot.get("guideline_instances"), snapshot.get("guideline_routers"))
+        _read_clusterset_routers(router_snapshot, report)
+        _read_clusterset_cluster_options(router_snapshot, report)
+        _read_clusterset_guidelines(router_snapshot, report)
+        _read_clusterset_guideline_attributes(router_snapshot, report)
     except (ConnectorError, ValueError, OSError) as exc:
         if speculative:
             return
@@ -2583,7 +3072,7 @@ def _clusterset_status(cluster, primary_uuid=None):
     if cluster["invalidated"]:
         return "INVALIDATED", "The metadata marks this cluster invalidated; its live replication and writes may continue."
     if cluster["read"] == "metadata_only":
-        return "NOT_READ", "No saved connection in this group was verified as a route into this cluster."
+        return "NOT_READ", "No saved connection in this topology was verified as a route into this cluster."
     if cluster["read"] == "failed":
         return "NOT_READ", cluster["read_error"] or "The route could not read this cluster."
     if cluster["quorum"] is None:
@@ -2763,6 +3252,7 @@ def _use_clusterset_metadata(report, metadata, rows, others, cluster_rows):
                          "role": _text(r[3]), "invalidated": _on(r[4]) is True,
                          "local": r is mine, "instances": instances})
     # The private map also binds complete group identity into action reviews.
+    report._clusterset_id = _text(mine[0])
     report._clusterset_groups = {_text(r[2]): groups.get(_text(r[1])) for r in rows
                                 if _text(r[0]) == _text(mine[0])}
     report._clusterset_ids = {_text(r[2]): _text(r[1]) for r in rows if _text(r[0]) == _text(mine[0])}
@@ -2783,10 +3273,21 @@ def _use_clusterset_metadata(report, metadata, rows, others, cluster_rows):
     report["clusterset"] = cs
 
 
-# Shell setRoutingOption keys, factsheet section 5 / common/router.h.
+# Shell setRoutingOption keys (ClusterSet + Cluster), factsheet section 5 /
+# mysql-shell/modules/adminapi/common/router.h:87-105 and
+# mysql-server/router/src/metadata_cache/src/router_options.cc:138-410.
 # Stored Router Configuration and unrelated settings are deliberately absent.
 CLUSTERSET_ROUTING_KEYS = ("target_cluster", "invalidated_cluster_policy", "stats_updates_frequency",
-                         "use_replica_primary_as_rw", "read_only_targets", "tags", "guideline")
+                           "use_replica_primary_as_rw", "read_only_targets",
+                           "unreachable_quorum_allowed_traffic", "tags", "guideline")
+
+
+class _ClusterSetRouter(dict):
+    """Router entry retaining v2_routers scope IDs outside cluster-1.0.json."""
+    def __init__(self, data, clusterset_id=None, cluster_id=None):
+        super().__init__(data)
+        self._clusterset_id = clusterset_id
+        self._cluster_id = cluster_id
 
 
 def _clusterset_options(value, notes):
@@ -2825,13 +3326,160 @@ def _read_clusterset_routers(reader, report):
             # v2_cs_router_options). _text alone would lose that empty name.
             address, router_name = _text(row[4]), _text(row[3]) or ""
             name = "%s::%s" % (address, router_name) if address is not None else None
-            routers.append({"id": _number(row[0]), "name": name, "address": address,
-                            "version": _text(row[5]), "cluster_name": names.get(cluster_id),
-                            "options": _clusterset_options(row[6], report["notes"]), "stored_configuration": True})
+            routers.append(_ClusterSetRouter(
+                {"id": _number(row[0]), "name": name, "address": address,
+                 "version": _text(row[5]), "cluster_name": names.get(cluster_id),
+                 "options": _clusterset_options(row[6], report["notes"]), "stored_configuration": True},
+                clusterset_id=set_id, cluster_id=cluster_id))
         cs["routers"] = sorted(routers, key=lambda r: _natural(r["name"] or r["address"] or ""))
     except (ConnectorError, ValueError, OSError) as exc:
         cs["routers"] = None
         report["notes"].append("Stored Router configuration could not be read: %s" % safe_problem(exc))
+
+
+def _clusterset_needed_cluster_ids(report, routers=None):
+    cids = {cid for cid in getattr(report, "_clusterset_ids", {}).values()
+            if isinstance(cid, str) and cid}
+    if routers is None:
+        routers = (report.get("clusterset") or {}).get("routers") or ()
+    for router in routers:
+        cid = getattr(router, "_cluster_id", None)
+        if isinstance(cid, str) and cid:
+            cids.add(cid)
+    return sorted(cids)
+
+
+def _read_clusterset_cluster_options(snapshot, report):
+    """Read per-cluster v2_clusters.router_options from the same metadata snapshot."""
+    from .connection_groups import safe_problem
+    error = getattr(snapshot, "cluster_options_error", None)
+    if error is not None:
+        report._clusterset_cluster_options = None
+        report["notes"].append("Stored cluster Router options could not be read: %s" % safe_problem(error))
+        return
+    rows = getattr(snapshot, "cluster_options", None)
+    if rows is None:
+        report._clusterset_cluster_options = None
+        return
+    needed = set(_clusterset_needed_cluster_ids(report))
+    parsed = {}
+    for row in rows:
+        if not row or len(row) < 2:
+            continue
+        cid = _text(row[0])
+        if not cid or cid not in needed:
+            continue
+        if cid in parsed:
+            # Duplicate cluster_id rows cannot be bound unambiguously.
+            parsed[cid] = None
+            continue
+        parsed[cid] = _clusterset_options(row[1], report["notes"])
+    report._clusterset_cluster_options = {cid: parsed.get(cid) for cid in sorted(needed)}
+
+
+def _read_clusterset_guidelines(snapshot, report):
+    """Hash stored Routing Guideline documents from the same metadata snapshot."""
+    from .connection_groups import safe_problem
+    error = getattr(snapshot, "guidelines_error", None)
+    if error is not None:
+        report._clusterset_guideline_hashes = None
+        report["notes"].append("Stored Routing Guidelines could not be read: %s" % safe_problem(error))
+        return
+    rows = getattr(snapshot, "guidelines", None)
+    if rows is None:
+        report._clusterset_guideline_hashes = None
+        return
+    hashes = {}
+    for row in rows:
+        if not row or len(row) < 2:
+            continue
+        gid = _text(row[0])
+        if not gid:
+            continue
+        if gid in hashes:
+            # Duplicate guideline_id rows cannot be bound unambiguously.
+            hashes[gid] = None
+            continue
+        hashes[gid] = _guideline_content_hash(row[1])
+    report._clusterset_guideline_hashes = hashes
+
+
+def _read_clusterset_guideline_attributes(snapshot, report):
+    """Bind instance and Router attributes evaluated by active Routing Guidelines."""
+    if getattr(snapshot, "guidelines_error", None) is not None:
+        report._clusterset_guideline_attributes = None
+        return
+    inst_rows = getattr(snapshot, "guideline_instances", None)
+    rtr_rows = getattr(snapshot, "guideline_routers", None)
+    if inst_rows is None or rtr_rows is None:
+        report._clusterset_guideline_attributes = None
+        return
+    cs = report["clusterset"]
+    cs_id = cs.get("id")
+    cluster_ids = {cid for cid in getattr(report, "_clusterset_ids", {}).values()
+                   if isinstance(cid, str) and cid}
+    needed_cids = set(_clusterset_needed_cluster_ids(report))
+    instances = []
+    for row in inst_rows:
+        if not row or len(row) < 7:
+            report._clusterset_guideline_attributes = None
+            return
+        cid = _text(row[1])
+        if cid not in needed_cids:
+            continue
+        iid = _number(row[0])
+        if row[0] is not None and type(iid) is not int:
+            report._clusterset_guideline_attributes = None
+            return
+        label, endpoint = row[3], row[4]
+        if (label is not None and not isinstance(label, str)) or (
+                endpoint is not None and not isinstance(endpoint, str)):
+            report._clusterset_guideline_attributes = None
+            return
+        tags = _canonical_json_text(row[5])
+        itype = _canonical_json_text(row[6])
+        if tags is _INVALID_JSON or itype is _INVALID_JSON:
+            report._clusterset_guideline_attributes = None
+            return
+        instances.append({
+            "id": iid,
+            "cluster_id": cid,
+            "server_uuid": _text(row[2]),
+            "label": label,
+            "endpoint": endpoint,
+            "tags": tags,
+            "instance_type": itype,
+        })
+    routers = []
+    for row in rtr_rows:
+        if not row or len(row) < 9:
+            report._clusterset_guideline_attributes = None
+            return
+        set_id, cid = _text(row[1]), _text(row[2])
+        if set_id != cs_id and not (set_id is None and cid in cluster_ids):
+            continue
+        rid = _number(row[0])
+        if row[0] is not None and type(rid) is not int:
+            report._clusterset_guideline_attributes = None
+            return
+        attrs = {}
+        for idx, key in enumerate(_ROUTER_GUIDELINE_ATTRS, start=3):
+            val = _canonical_json_text(row[idx])
+            if val is _INVALID_JSON:
+                report._clusterset_guideline_attributes = None
+                return
+            attrs[key] = val
+        routers.append({
+            "id": rid,
+            "clusterset_id": set_id,
+            "cluster_id": cid,
+            "attributes": attrs,
+        })
+    instances.sort(key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":"),
+                                               ensure_ascii=True, allow_nan=False))
+    routers.sort(key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":"),
+                                             ensure_ascii=True, allow_nan=False))
+    report._clusterset_guideline_attributes = {"instances": instances, "routers": routers}
 
 
 def _clusterset_findings(report):
@@ -2906,13 +3554,17 @@ def _read_clusterset_channel(reader, report, cs, local, primary_cluster=False):
     has_source_uuid = len(raw_row) >= 4
     row = (raw_row + [None] * 4)[:4]
     receiver, error, message, source_uuid = _text(row[0]), _number(row[1]), _text(row[2]), _text(row[3])
+    # Display text once, right after the read: the channel fields and the
+    # sentences below (status_why, findings) never carry the raw column.
+    message = _display_error(message, error)
     apply_state = _text(((applier or [[]])[0] + [None])[0]) if applier else None
     source = reader.optional(_CS_SOURCE_SQL, "performance_schema.replication_connection_configuration",
                              report["notes"])
     source_row = (list(source[0]) + [None, None])[:2] if source else [None, None]
     source_address = join_address(_text(source_row[0]), _number(source_row[1])) if _text(source_row[0]) else None
     base = dict((k, v) for k, v in (("receiver_state", receiver), ("applier_state", apply_state),
-                                    ("last_error_number", error), ("last_error_message", message),
+                                    ("last_error_number", error),
+                                    ("last_error_message", message),
                                     ("source", source_address), ("source_uuid", source_uuid)) if v is not None)
     if not primary_cluster:
         cs["channel"] = base
@@ -2925,7 +3577,8 @@ def _read_clusterset_channel(reader, report, cs, local, primary_cluster=False):
                           source_uuid=(source_uuid if source_uuid is not None
                                        else ("" if (has_source_uuid and receiver == "ON") else None)),
                           workers=[dict(worker_id=_number(w[0]), state=_text(w[1]),
-                                        last_error_number=_number(w[2]), last_error_message=_text(w[3]))
+                                        last_error_number=_number(w[2]),
+                                        last_error_message=_display_error(_text(w[3]), _number(w[2])))
                                    for w in worker_rows],
                           read_error=("The replication channel could not be read in full."
                                       if any(rows is None for rows in (connection, applier, source, workers)) else None))
@@ -3080,6 +3733,8 @@ def _judge_read_replica(reader, report, local):
         return
     row = ((connection or [[]])[0] + [None] * 3)[:3] if connection else [None, None, None]
     receiver, error, message = _text(row[0]), _number(row[1]), _text(row[2])
+    # Display text once, right after the read (replication.display_error).
+    message = _display_error(message, error)
     apply_state = _text(((applier or [[]])[0] + [None])[0]) if applier else None
     local["metrics"] = dict((k, v) for k, v in (("receiver_state", receiver), ("applier_state", apply_state),
                                                 ("last_error_number", error)) if v is not None)
@@ -3231,9 +3886,9 @@ def _finish(report):
     status = "ok" if any(m["status"] != "unknown" for m in report["members"]) else "unknown"
     for item in report["findings"]:
         status = _worse(item["status"], status)
-    if (report.get("galera") or {}).get("incomplete"):
-        # The rules could not run on what the server reported (see notes).
-        status = "unknown"
+    # Incomplete Galera status already leaves its members unjudged and its
+    # status findings empty. Independent bound configuration findings still
+    # determine the summary; the notes retain the missing-status explanation.
     report["status"] = status
     report["findings"].sort(key=lambda f: -_RANK[f["status"]])
     if report["findings"]:
@@ -3373,7 +4028,7 @@ def state_text(report, member):
 
 def check_in_text(router):
     """'last check-in 4 s ago (2026-10-20 15:47:23 UTC)', the one format for
-    the CLI and MCP text (the workspace shows the same parts)."""
+    the text output (the workspace shows the same parts)."""
     if not router.get("last_check_in"):
         return "last check-in not recorded"
     age = age_text(router.get("last_check_in_age_s"))
@@ -3422,12 +4077,27 @@ def check_in_text(router):
 #     (remote_clone_handler.cc:285-296).
 #   - START, STOP and the UDFs need SUPER or GROUP_REPLICATION_ADMIN
 #     (M/sql/sql_parse.cc:3560-3564, 3653-3657; udf_utils.cc:66-102).
-# * MariaDB Galera (Ma/; not Percona XtraDB Cluster or Galera for MySQL,
-#   whose sources were not checked):
+# * MariaDB Galera (Ma/), Percona XtraDB Cluster (PXC 5.7/8.0/8.4) and
+#   Galera Cluster for MySQL (Codership 8.0/8.4):
+#   Galera 4.x claims were checked against Galera 4.x (release_26.4.29; PXC
+#   8.0/8.4, MariaDB and Codership 8.x) and live on MariaDB, PXC 8.4 and
+#   Codership 8.0.42 (Galera 4.23); PXC 5.7 (5.7.44-48-57, Galera 3.65) was
+#   verified live for all five PXC actions. Codership 8.0/8.4 server-side
+#   behavior was checked against mysql-wsrep-8.0.43-26.24 and 8.4.6-26.24
+#   (sql/wsrep_var.cc:532-552,799-853 / :539-564,811-865;
+#   sql/sys_vars.cc:6533,6700,6793 / :6275,6442,6535;
+#   sql/set_var.cc:203-213,1601-1606,1729-1733 / :207-217,1672-1677,1802-1806).
 #   - desync and resync: SET GLOBAL wsrep_desync = ON takes the node out of
-#     flow control and OFF puts it back, waiting until it caught up
-#     (Ma/sql/wsrep_var.cc:846-863; sys_vars.cc:6659-6665;
-#     mysql-test/suite/galera/t/galera_var_desync_on.test). A node that is
+#     flow control. OFF returns after the node asks to rejoin flow control;
+#     it shows Joined until its receive queue reaches the flow-control lower
+#     limit, then Synced. A state transfer or backup holding another desync
+#     keeps it Donor/Desynced (Galera 4.x/gcs/src/gcs.cpp:597-603,873-899;
+#     gcs/src/gcs_group.cpp:1209-1213).
+#     The statement returns after requesting JOIN
+#     (Ma/sql/wsrep_var.cc:854-856; PXC/sql/wsrep_var.cc:733-741;
+#     Codership/sql/wsrep_var.cc:828-848;
+#     Galera 4.x/galera/src/replicator_smm.cpp:3182-3185 and
+#     gcs/src/gcs.cpp:980-1002,2439-2462). A node that is
 #     Donor/Desynced with wsrep_desync OFF is serving a state transfer or
 #     holds a backup lock or an RSU change; neither action applies then
 #     (SET to the current value only warns, wsrep_var.cc:832-844).
@@ -3437,6 +4107,28 @@ def check_in_text(router):
 #     Offered only on a connected, non-joining node whose component is
 #     non-Primary, with a typed name: if another component is Primary, or a
 #     second node is bootstrapped, two components take writes.
+#     PXC and Codership pass the option to the provider
+#     (PXC/sql/wsrep_var.cc:470-486; Codership/sql/wsrep_var.cc:541-552);
+#     Galera 4.x/gcomm/src/pc_proto.cpp:1704-1716 handles the bootstrap key.
+#     MariaDB 11.0.1+ with the wsrep_provider plugin ACTIVE makes the options
+#     variable read-only (Ma/sql/wsrep_plugin.cc:278-294, wsrep_var.cc:534-538).
+#     When SHOW exposes wsrep_provider_pc_bootstrap, SET that variable ON.
+#     Option names replace dots with underscores before registration
+#     (Ma/wsrep-lib/src/provider_options.cpp:40-48,84;
+#     sql/wsrep_server_state.cc:112-117; sql/sql_plugin.cc:4251,4262).
+#     The plugin registers Boolean variables and passes updates to options->set
+#     (Ma/sql/wsrep_plugin.cc:119-143,179-198,330-332). Presence selects this path;
+#     the variable's ON/OFF value does not describe component membership.
+#   - PXC maintenance: DISABLED to MAINTENANCE and back, never SHUTDOWN
+#     (PXC/sql/wsrep_var.cc:1046-1076). Entering maintenance sleeps after
+#     setting the value for pxc_maint_transition_period seconds
+#     (sql/sql_parse.cc:4518-4523; sys_vars.cc:8616-8620, range 0–3600).
+#     The app refuses periods over 600 seconds and allows 30 seconds beyond
+#     the reviewed period for the send. A timeout requires a bound readback.
+#     PXC 8.0/8.4 also forces MAINTENANCE for mixed major versions under
+#     ENFORCING/MASTER, refuses changes and restores DISABLED itself once the
+#     versions agree (P84/sql/wsrep_server_service.cc:201-228;
+#     P84/sql/wsrep_var.cc:1033-1044, ER_UNKNOWN_ERROR).
 #   - SET GLOBAL wsrep_on is not offered: it stops replicating writes from
 #     sessions opened later only (Ma/sql/wsrep_var.cc:112-215), which
 #     silently diverges the data.
@@ -3472,7 +4164,7 @@ GR_UDF_MIN = (8, 0, 13)
 #: START GROUP_REPLICATION and the UDFs wait for the group (a join, the old
 #: primary's transactions), so a send waits longer than a read.
 ACTION_TIMEOUT = 120
-_UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_UUID = re.compile(r"\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
 _GR_PRIVILEGE = "GROUP_REPLICATION_ADMIN or SUPER"
 
 
@@ -3491,10 +4183,39 @@ class _ActionReport(dict):
         self._action_conn = conn
         self._action_grants = None
         self._current_user = current_user if isinstance(current_user, str) and "@" in current_user else None
+        self._clusterset_id = None
         self._clusterset_groups = {}
+        self._clusterset_cluster_options = None
+        self._clusterset_guideline_hashes = {}
+        self._clusterset_guideline_attributes = None
         self._galera_identity = ({"server_id": _number(variables.get("server_id")),
                                   "wsrep_node_name": _text(variables.get("wsrep_node_name"))}
                                  if report.get("engine") == "mariadb" else {})
+        # Discovery sets kind after construction. Only the binder can prove
+        # a Galera report; other cluster kinds do not consult this flag.
+        self._galera_bound = False
+        self._galera_unbound_reason = None
+        self._galera_provider_bootstrap = "wsrep_provider_pc_bootstrap" in variables
+
+    def __deepcopy__(self, memo):
+        import copy
+        copied = _ActionReport(copy.deepcopy(dict(self), memo), self._action_conn, {},
+                               current_user=self._current_user)
+        memo[id(self)] = copied
+        copied._action_grants = copy.deepcopy(self._action_grants, memo)
+        copied._clusterset_id = self._clusterset_id
+        copied._clusterset_groups = copy.deepcopy(self._clusterset_groups, memo)
+        copied._clusterset_cluster_options = copy.deepcopy(self._clusterset_cluster_options, memo)
+        copied._clusterset_guideline_hashes = copy.deepcopy(self._clusterset_guideline_hashes, memo)
+        copied._clusterset_guideline_attributes = copy.deepcopy(self._clusterset_guideline_attributes, memo)
+        copied._galera_identity = copy.deepcopy(self._galera_identity, memo)
+        copied._galera_bound = self._galera_bound
+        copied._galera_unbound_reason = self._galera_unbound_reason
+        copied._galera_provider_bootstrap = self._galera_provider_bootstrap
+        for key, value in self.__dict__.items():
+            if key not in copied.__dict__:
+                copied.__dict__[key] = copy.deepcopy(value, memo)
+        return copied
 
     def action_grants(self):
         from . import dbops
@@ -3553,27 +4274,12 @@ def _group_ready(report):
 #: bracketed), a cluster name in the characters MySQL Shell allows (letters,
 #: digits, _ - ., not starting with a digit: Sh/modules/adminapi/common/
 #: common.cc validate_name). Anything else is not offered.
-_ADDRESS = re.compile(r"(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9_.-]+):[0-9]{1,5}")
 _CLUSTER_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,62}")
 #: The actions MySQL Shell runs; ids with a cluster name end in ":<name>".
 CLUSTERSET_ACTIONS = ("set_primary_cluster", "force_primary_cluster", "rejoin_cluster", "repair_cluster",
                       "remove_cluster", "remove_cluster_keep", "set_routing_option", "create_replica_cluster",
                       "dissolve_clusterset", "check_clusterset")
 SHELL_ACTIONS = ("rejoin_instance",) + CLUSTERSET_ACTIONS
-#: All three topology methods first appear in Shell 8.0.14 (absent in
-#: 8.0.13): mysql-shell tag 8.0.14, modules/adminapi/mod_dba_cluster.cc:132-142.
-#: The session server and every group member need MySQL 8.0.13:
-#: modules/adminapi/cluster/topology_configuration_command.cc:49-54, 231-245;
-#: mysql-server tag mysql-8.0.13, plugin/group_replication/src/udf/
-#: udf_multi_primary.cc:87-94 registers the UDF (absent in mysql-8.0.12).
-# Option-file loading first appears in Shell 8.0.32 (shell_options.cc:
-# 205-214,887-891 at that tag). Earlier methods cannot use our credentials.
-SHELL_MIN_VERSION = (8, 0, 32)
-# Capability gates are independent of the credential-file floor above.
-# Untagged mysql-shell source citations below refer to commit 9104d2f0b.
-# mysql-shell @8.0.27 modules/adminapi/mod_dba_cluster_set.cc:90-115;
-# @9.0.0 modules/adminapi/mod_dba_cluster_set.cc:91 and cluster_set/api_options.cc:195-202.
-SHELL_CLUSTERSET_MIN_VERSION = (8, 0, 27)
 CLUSTERSET_METHOD_MINIMUM = dict((name, SHELL_CLUSTERSET_MIN_VERSION) for name in CLUSTERSET_ACTIONS)
 CLUSTERSET_METHOD_MINIMUM.update(remove_cluster_keep=(9, 0, 0), dissolve_clusterset=(9, 0, 0))
 # mysql-shell common/router.h at tags 8.0.27:35-47, 8.0.31:45-51,
@@ -3643,9 +4349,19 @@ MYSQL_SHELL_SCHEMA_PRIVILEGES = (
 
 # MariaDB: sys_vars.cc Sys_wsrep_desync / Sys_wsrep_provider_options and
 # set_var.cc on_check_access_global -> privilege.h SUPER_ACL (review D1/E1).
+# Plugin variables use the same global access check: wsrep_plugin.cc:148-155,
+# sql_plugin.cc:3495-3510, set_var.cc:763-765,792-793, privilege.h:340.
+# PXC 8.4: sql/set_var.cc:207-217,1674-1679 accepts SUPER or
+# SYSTEM_VARIABLES_ADMIN for SET GLOBAL, including these wsrep variables.
 # Resolve through the existing variable-specific dbops table, not a new rule.
-MARIADB_ACTION_PRIVILEGES = {"desync_node": "wsrep_desync", "resync_node": "wsrep_desync",
-                             "bootstrap_pc": "wsrep_provider_options"}
+GALERA_ACTION_VARIABLES = {"desync_node": "wsrep_desync", "resync_node": "wsrep_desync",
+                           "bootstrap_pc": "wsrep_provider_options",
+                           "maint_on": "pxc_maint_mode", "maint_off": "pxc_maint_mode"}
+_PXC_MIXED_MAJOR_ERROR = "pxc_maint_mode cannot be changed while using of multiple major versions"
+_PXC_MIXED_MAJOR_DIAGNOSTIC = re.compile(
+    r"(?:mysql client exited [0-9]+: )?ERROR 1105(?: \([A-Z0-9]{5}\))? at line [0-9]+: " +
+    re.escape(_PXC_MIXED_MAJOR_ERROR))
+_GALERA_FOLLOWUP_UNKNOWN = "The change was sent but the follow-up read could not confirm this node."
 _PRIVILEGES_UNREADABLE = ("Privileges could not be read; the server refuses the change if one is missing.")
 _SHELL_RUNTIME_PRIVILEGES = "MySQL Shell checks the privileges it needs when it runs."
 _GRANT_FIX = "Run the statement below as an administrator, then Refresh."
@@ -3703,6 +4419,20 @@ def _catalog_grants(report, checks):
     return report.action_grants() if isinstance(report, _ActionReport) else None
 
 
+def _galera_action_variable(report, action):
+    """Select the reviewed variable from this node's server-read capabilities."""
+    if (action == "bootstrap_pc" and report.get("engine") == "mariadb" and
+            report.get("kind") != "pxc" and getattr(report, "_galera_provider_bootstrap", False)):
+        return "wsrep_provider_pc_bootstrap"
+    return GALERA_ACTION_VARIABLES.get(action)
+
+
+def _codership_actions_supported(report):
+    """Galera Cluster for MySQL actions are verified only on 8.0 and 8.4."""
+    version = _version_of(report)
+    return (8, 0, 0) <= version < (8, 5, 0)
+
+
 def _privilege_requirements(report, action):
     """(requirements, Shell-runtime-only). Specs retain scope/grant option.
 
@@ -3712,14 +4442,21 @@ def _privilege_requirements(report, action):
     from . import dbops
     base, _ = _action_name(action["id"])
     version = _version_of(report)
-    if report.get("engine") == "mariadb":
-        variable = MARIADB_ACTION_PRIVILEGES.get(base)
+    if report.get("engine") == "mariadb" or report.get("kind") in ("galera", "pxc"):
+        if (report.get("kind") == "galera" and report.get("engine") == "mysql" and
+                not _codership_actions_supported(report)):
+            return [], False
+        variable = _galera_action_variable(report, base)
         if not variable:
             return [], False
-        need = dbops.required_privileges("set_global", "mariadb", version, variable)
-        # Both wsrep variables have a single-privilege alternative today.
+        need = dbops.required_privileges("set_global", report.get("engine"), version, variable)
+        # These variables have single-privilege alternatives today.
         # Preserve the existing helper's alternatives without parsing grants.
         alternatives = tuple(a[0] for a in need["any_of"])
+        if report.get("engine") == "mysql" and version < (8, 0, 0):
+            # MySQL 5.7 predates dynamic privileges. The shared helper's
+            # MySQL branch does not currently version-gate its alternatives.
+            alternatives = ("SUPER",)
         return [(alternatives, None, False)], False
     rules = MYSQL_ACTION_PRIVILEGES.get(base, {}).get(action["via"], ())
     if rules == "shell_runtime":
@@ -3812,6 +4549,10 @@ def _tool_issue(report, action, checks):
                 if version < GR_UDF_MIN:
                     return ("Every group member must run MySQL 8.0.13 or later for this change.",
                             "Upgrade the group members to MySQL 8.0.13 or later, then Refresh.")
+    if report.get("kind") == "galera" and report.get("engine") == "mysql":
+        if not _codership_actions_supported(report):
+            return ("Galera Cluster for MySQL actions require MySQL 8.0 or 8.4.",
+                    "Use the read-only Topology view for this server.")
     return None
 
 
@@ -3835,6 +4576,8 @@ _LOCAL_ACTIONS = {
     "desync_node": ("Desync runs on the node it changes", "desync it"),
     "resync_node": ("Resync runs on the node it changes", "resync it"),
     "bootstrap_pc": ("Bootstrap runs on the node it changes", "bootstrap its component"),
+    "maint_on": ("Maintenance runs on the node it changes", "start maintenance on it"),
+    "maint_off": ("Maintenance runs on the node it changes", "end maintenance on it"),
 }
 
 
@@ -3909,14 +4652,14 @@ def _member_route_issue(report, member, checks):
         return ("%s %s reach this member." %
                 (" and ".join(names), "both" if len(names) == 2 else "all"),
                 "A MySQL Router or ProxySQL connection reaches whichever server is primary. "
-                "Connect to %s to act on this member, or keep only one of them in the group." % names[0])
+                "Connect to %s to act on this member, or keep only one of them in the topology." % names[0])
     if not candidates:
         candidates = _member_address_profiles(report, member, checks)
         if len(candidates) > 1:
             names = sorted(p.get("name") or p["id"] for p in candidates)
             return ("%s %s use this member's address." %
                     (" and ".join(names), "both" if len(names) == 2 else "all"),
-                    "Keep one saved connection for this member in the group, or correct their addresses.")
+                    "Keep one saved connection for this member in the topology, or correct their addresses.")
     if candidates:
         return ("The saved connection %s has no saved password." % (candidates[0].get("name") or candidates[0]["id"]),
                 "Save its password before reviewing a cluster action.")
@@ -3933,9 +4676,9 @@ def _member_route_issue(report, member, checks):
         choices = " or ".join(names[:3])
         if len(names) > 3:
             choices += " and %d more" % (len(names) - 3)
-        return ("No saved connection in this group is confirmed as %s yet." % name,
-                "Open the one that reaches %s (%s) on its own and view Cluster once to confirm it." % (name, choices))
-    fix = "Add a saved connection for %s to this group." % name
+        return ("No saved connection in this topology is confirmed as %s yet." % name,
+                "Open the one that reaches %s (%s) on its own and open Topology once to confirm it." % (name, choices))
+    fix = "Add a saved connection for %s to this topology." % name
     return fix, fix
 
 
@@ -4046,13 +4789,16 @@ def _member_issue(report, action, member, checks):
         if action["via"] == "mysqlsh" and not _ADDRESS.fullmatch(member.get("address") or ""):
             return "This member has no valid MySQL Shell address.", "Correct its address in the cluster metadata, then Refresh."
         return _group_issue(report)
-    if checks.get("group_name") and not member.get("local") and base in ("desync_node", "resync_node"):
-        # Peer-local wsrep_desync/state is not part of this node's report.
+    if checks.get("group_name") and not member.get("local") and base in (
+            "desync_node", "resync_node", "maint_on", "maint_off"):
+        # Peer-local settings/state are not part of this node's report.
         # Catalog availability invites Review on the peer's own saved login.
         return None
     galera = report.get("galera") or {}
     metrics = galera.get("metrics") or {}
-    if (galera.get("wsrep_on") or "").upper() != "ON":
+    # PXC 5.7, 8.0 and 8.4 wsrep_on is session-only; a node started with
+    # wsrep_on=OFF refuses these statements itself. A missing global is normal.
+    if kind != "pxc" and (galera.get("wsrep_on") or "").upper() != "ON":
         return "Galera replication is not enabled on this node.", "Enable Galera replication on this node, then Refresh."
     comment = (metrics.get("local_state_comment") or "").strip()
     desync = (galera.get("desync") or "").upper()
@@ -4066,14 +4812,45 @@ def _member_issue(report, action, member, checks):
         if desync != "ON":
             return ("wsrep_desync is not ON on this node.",
                     "Resync only a node desynced with wsrep_desync; let a state transfer or backup finish on its own.")
-    else:
+    elif base in ("maint_on", "maint_off"):
+        mode = (galera.get("pxc_maint_mode") or "").upper()
+        if mode == "SHUTDOWN":
+            return ("pxc_maint_mode is SHUTDOWN; maintenance cannot change it.",
+                    "Wait for the server to finish shutting down, then Refresh after it restarts.")
+        if mode not in ("DISABLED", "MAINTENANCE"):
+            return "pxc_maint_mode could not be read.", "Read pxc_maint_mode on this node, then Refresh."
+        if base == "maint_on":
+            if mode == "MAINTENANCE":
+                return "This node is already in maintenance.", "End maintenance before starting it again."
+            period = _pxc_maint_period(report)
+            if period is None:
+                return ("pxc_maint_transition_period could not be read.",
+                        "Read pxc_maint_transition_period on this node, then Refresh.")
+            if period > 600:
+                return ("pxc_maint_transition_period is %d s." % period,
+                        "Lower it to 600 or less, then Refresh.")
+        elif mode != "MAINTENANCE":
+            return "This node is not in maintenance.", "Start maintenance before ending it."
+    elif base == "bootstrap_pc":
         if (report.get("cluster") or {}).get("component") != "non-Primary":
             return "This node is not in a non-Primary component.", "Bootstrap only after verifying this component has lost its Primary status."
         if metrics.get("connected") is not True:
             return "This node is not connected to its Galera component.", "Restore the node's Galera connection, then Refresh."
         if _joining(metrics):
             return "This node is joining the component.", "Wait for the state transfer to finish, then Refresh."
+        refusals = (checks.get("bootstrap_guard") or {}).get("refuse") or []
+        if refusals:
+            return refusals[0], "Resolve the peer comparison before reviewing Bootstrap again."
     return None
+
+
+def _pxc_maint_period(report):
+    """Only a whole, nonnegative period read from this node sets the limit."""
+    value = (report.get("galera") or {}).get("pxc_maint_transition_period")
+    text = str(value) if isinstance(value, int) and not isinstance(value, bool) else value
+    if not isinstance(text, str) or not re.fullmatch(r"[0-9]{1,10}", text):
+        return None
+    return int(text)
 
 
 def _overview_issue(report, action):
@@ -4214,6 +4991,10 @@ def _evaluate_action(report, aid, label, danger, description, scope, checks, mem
         issue = _tool_issue(report, action, checks)
     if issue is None and not report.get("available"):
         issue = ("The cluster could not be read on this connection.", "Refresh with an account that can read the cluster state.")
+    if issue is None and report.get("kind") in ("galera", "pxc") and getattr(report, "_galera_bound", False) is not True:
+        issue = (getattr(report, "_galera_unbound_reason", None) or
+                 "This Galera report could not be bound to one identified node.",
+                 "Connect directly to one node, then Refresh.")
     if issue is None and getattr(report, "_clusterset_discovery_error", False):
         issue = ("ClusterSet membership could not be verified on this server.",
                  "Read the InnoDB Cluster metadata before reviewing a cluster change.")
@@ -4222,8 +5003,11 @@ def _evaluate_action(report, aid, label, danger, description, scope, checks, mem
                  _overview_issue(report, action))
     if issue:
         action.update(enabled=False, why_not=issue[0], fix=issue[1])
-    elif grouped and member is not None and not member.get("local") and aid in ("desync_node", "resync_node"):
-        action["why_not"] = "Review checks wsrep_desync and the state on this node's own connection."
+    elif grouped and member is not None and not member.get("local"):
+        if aid in ("desync_node", "resync_node"):
+            action["why_not"] = "Review checks wsrep_desync and the state on this node's own connection."
+        elif aid in ("maint_on", "maint_off"):
+            action["why_not"] = "Review checks pxc_maint_mode on this node's own connection."
     _action_privileges(report, action, checks)
     if grouped and target and profile is None:
         action["why_not"] = issue[0]
@@ -4301,7 +5085,7 @@ def _clusterset_actions(report, checks):
         out.append(_clusterset_entry(report, checks, "create_replica_cluster", pid,
                                      "Create replica cluster on %s…" % (profile.get("name") or pid) if profile else
                                      "Create replica cluster…",
-                                     "Creates a replica on a standalone server read in this Group connection.",
+                                     "Creates a replica on a standalone server read in this topology.",
                                      candidate=candidate, profile=profile))
     out.append(_clusterset_entry(report, checks, "dissolve_clusterset", None, "Dissolve ClusterSet…",
                                  "Removes ClusterSet metadata and dissolves its clusters, keeping user data."))
@@ -4566,8 +5350,8 @@ def _clusterset_route_issue(report, route, checks):
         return _shell_connection_issue(options)
     if checks.get("group_name"):
         if not profile or profile.get("group") != checks["group_name"]:
-            return ("The selected ClusterSet route has no saved connection in the active group.",
-                    "Add a direct saved connection for this route to the active group, then Refresh.")
+            return ("The selected ClusterSet route has no saved connection in the active topology.",
+                    "Add a direct saved connection for this route to the active topology, then Refresh.")
     # Report-only callers may have no saved-connection context. Actual
     # grouped catalogs and planning always supply the store's profile list.
     if profile:
@@ -4578,8 +5362,8 @@ def _clusterset_route_issue(report, route, checks):
 
 def _clusterset_candidate_issue(report, checks, candidate, profile):
     if not checks.get("group_name") or not profile:
-        return ("No standalone saved connection in the active group is available.",
-                "Add a standalone MySQL server to this Group connection and read it before review.")
+        return ("No standalone saved connection in the active topology is available.",
+                "Add a standalone MySQL server to this topology and read it before review.")
     if profile.get("read_only") or (candidate or {}).get("read_only"):
         return ("This standalone saved connection is Read-only in myflames.",
                 "Turn off Read-only for this saved connection or choose another standalone server.")
@@ -4596,7 +5380,7 @@ def _clusterset_candidate_issue(report, checks, candidate, profile):
     if (not candidate or candidate.get("read") not in ("route", "this_connection") or
             candidate.get("read_error")):
         return ("This saved connection was not read as a standalone server in this pass.",
-                "Read this saved connection in the active group before reviewing creation.")
+                "Read this saved connection in the active topology before reviewing creation.")
     route = candidate.get("route") or {}
     uuid = candidate.get("server_uuid")
     if (not isinstance(uuid, str) or not _UUID.fullmatch(uuid) or route.get("server_uuid") != uuid or
@@ -4663,10 +5447,10 @@ def _clusterset_issue(report, checks, base, cluster=None, router=None, candidate
             any(item.get("reachable") is True for item in (evidence or {}).get(primary["name"], ()))))
         if not primary or reachable or (not catalog_check and not _clusterset_unreachable(report, primary, checks)):
             return ("Every member of the primary cluster must be confirmed unreachable before failover.",
-                    "Check every primary-cluster member through this group; use switchover if one is reachable.")
+                    "Check every primary-cluster member through this topology; use switchover if one is reachable.")
     elif not _clusterset_ready(report, primary):
         return ("The primary cluster was not read with quorum and an ONLINE primary.",
-                "Read an available primary-cluster member through this Group connection, then Refresh.")
+                "Read an available primary-cluster member through this topology, then Refresh.")
     elif base != "dissolve_clusterset" and primary.get("fenced_writes") is not False:
         # The read model verifies both SRO and the member action, matching
         # Shell (modules/adminapi/cluster/cluster_impl.cc:2043-2067). Missing
@@ -4678,12 +5462,12 @@ def _clusterset_issue(report, checks, base, cluster=None, router=None, candidate
     elif base != "dissolve_clusterset" and primary.get("super_read_only") is True:
         return ("The primary cluster is not writable: its primary reports super_read_only ON.",
                 "Resolve the primary cluster's blocked writes, then Refresh before this change.")
-    if base in ("set_primary_cluster", "force_primary_cluster", "set_routing_option") and _clusterset_routing_configuration(cs) is None:
-        return ("Global and per-Router routing options could not all be read.",
-                "Read global and per-Router routing options before reviewing this change.")
-    if base in ("remove_cluster", "remove_cluster_keep") and _clusterset_routing_configuration(cs) is None:
-        return ("The routing targets that removal would affect could not all be read.",
-                "Read global and per-Router routing options before reviewing removal.")
+    if base in ("set_primary_cluster", "force_primary_cluster", "set_routing_option") and _clusterset_routing_configuration(cs, report) is None:
+        return ("Global and per-Router routing options or active Routing Guidelines could not all be read.",
+                "Read global and per-Router routing options and Routing Guidelines before reviewing this change.")
+    if base in ("remove_cluster", "remove_cluster_keep") and _clusterset_routing_configuration(cs, report) is None:
+        return ("The routing targets or active Routing Guidelines that removal would affect could not all be read.",
+                "Read global and per-Router routing options and Routing Guidelines before reviewing removal.")
     if base in ("set_primary_cluster", "force_primary_cluster", "rejoin_cluster", "repair_cluster",
                 "remove_cluster", "remove_cluster_keep"):
         if cluster is None:
@@ -4699,7 +5483,7 @@ def _clusterset_issue(report, checks, base, cluster=None, router=None, candidate
         if not _clusterset_ready(report, cluster):
             fix = ("Restore quorum and an ONLINE primary on %s, then Refresh." % cluster["name"]
                    if _clusterset_route(report, cluster) else
-                   "Add a saved connection for a %s member to this group and Refresh." % cluster["name"])
+                   "Add a saved connection for a %s member to this topology and Refresh." % cluster["name"])
             return "Cluster %s was not read with quorum and an ONLINE primary." % cluster["name"], fix
         if base == "set_primary_cluster" and cluster.get("status") != "OK":
             return ("Cluster %s was not read as OK." % cluster["name"],
@@ -4771,7 +5555,7 @@ def _clusterset_entry(report, checks, base, name, label, description, cluster=No
     elif base == "force_primary_cluster" and checks.get("clusterset_catalog"):
         action["label"] = "Fail over to %s: check reachability, then review…" % (name or "a replica cluster")
         action["description"] = ("Check reachability, then review. Every old-primary member is checked through "
-                                 "saved connections in this group before failover can be reviewed.")
+                                 "saved connections in this topology before failover can be reviewed.")
     return action
 
 
@@ -4810,12 +5594,19 @@ def available_actions(report, member_key=None, checks=None):
         if kind == "innodb_cluster":
             definitions.append(("rejoin_instance", "Rejoin to the cluster…", True,
                                 "MySQL Shell rejoins this member with incremental recovery from a donor (Cluster.rejoin_instance)."))
-    elif kind == "galera" and report.get("engine") == "mariadb":
+    elif kind in ("galera", "pxc"):
         definitions = [
             ("desync_node", "Desync this node…", False, "Takes this node out of flow control (wsrep_desync = ON), for example for a backup."),
             ("resync_node", "Resync this node…", False, "Puts this node back in flow control (wsrep_desync = OFF)."),
             ("bootstrap_pc", "Bootstrap a Primary component…", True, "Makes this node, and the nodes it reaches, a Primary component that accepts writes."),
         ]
+        if kind == "pxc":
+            definitions += [
+                ("maint_on", "Start maintenance…", False,
+                 "Sets pxc_maint_mode to MAINTENANCE so a proxy that reads it stops sending new traffic."),
+                ("maint_off", "End maintenance…", False,
+                 "Sets pxc_maint_mode to DISABLED so a proxy that reads it can send new traffic again."),
+            ]
     return [_evaluate_action(report, aid, label, danger, description, "member", checks or {}, member=member)
             for aid, label, danger, description in definitions]
 
@@ -4858,6 +5649,45 @@ def with_actions(report, shell=None, ssh=False, group_profiles=(), current_profi
         member["actions"] = available_actions(report, member.get("key"), checks)
     report["actions"] = overview_actions(report, checks)
     return report
+
+
+def _reconcile_galera_reads(report, scope, observer_host):
+    """Current component membership supersedes a successful discovery probe.
+
+    Discovery caches identities, not liveness. Only a complete, bound member
+    view can establish absence, and only for a probe of this same cluster.
+    Keep the private probe evidence and shared cache unchanged: this adjusts
+    the request's displayed outcome, never a write route or a login budget.
+    """
+    from .connection_groups import _uuid
+    from .topology_links import match_database_endpoint
+    galera = report.get("galera") or {}
+    component = report.get("cluster") or {}
+    if (scope is None or report.get("kind") not in ("galera", "pxc") or
+            not report.get("available") or getattr(report, "_galera_bound", False) is not True or
+            galera.get("incomplete") or component.get("component") != "Primary"):
+        return
+    members = report.get("members") or []
+    node_ids = {_uuid(m.get("uuid")) for m in members}
+    cluster_id = _uuid(component.get("uuid"))
+    if (not cluster_id or not members or None in node_ids or
+            len(node_ids) != len(members) or len(members) != component.get("size")):
+        # Missing/ambiguous membership is not evidence that a peer is down.
+        return
+    for read in scope.read:
+        probe = read.alias_probe or {}
+        node_id = _uuid(probe.get("wsrep_node_uuid"))
+        if (read.get("outcome") != "read" or probe.get("kind") != "database" or
+                probe.get("cluster_kind") not in ("galera", "pxc") or not node_id or
+                _uuid(probe.get("cluster_identity")) != cluster_id or node_id in node_ids):
+            continue
+        # A restarted node may have a new provider UUID at the same endpoint.
+        # That is not proof its saved connection is outside the component.
+        if any(match_database_endpoint(m.get("host"), m.get("port"), [probe],
+                                       observer_host=observer_host)[0] is not None for m in members):
+            continue
+        read.update(outcome="not_reached", message=(
+            "This node is not in the component in the current cluster read; it may be down or still joining."))
 
 
 @grouped_read
@@ -4938,22 +5768,82 @@ def attach_topology_tiers(conn, report, profiles=(), open_profile=None, reached_
         conn, local_ident, peer_endpoints=peers, profiles=profiles, open_profile=open_profile,
         observer_host=obs_host, current_profile_id=current_profile_id, check_footprint=True,
         performance_schema=report.get("performance_schema"))
+    _reconcile_galera_reads(report, scope, obs_host)
     return report
 
 
-def action_checks(conn, report, action, check_grants=True):
+GALERA_ACTIONS = ("desync_node", "resync_node", "bootstrap_pc", "maint_on", "maint_off")
+
+
+def _bootstrap_comparison(report, checks):
+    """Compare server-read peers without using them to select a write target.
+
+    The HTTP layer owns consent, cancellation and the peer login budget. Its
+    callback runs only during a Bootstrap review or execution, never while
+    building the ordinary action catalog. Keep unread rows for guard warnings.
+    """
+    read_peers = checks.get("bootstrap_peers")
+    if not callable(read_peers):
+        return None
+    if getattr(report, "_galera_bound", False) is not True:
+        raise ActionUnavailable("This Galera report could not be bound to one identified node.")
+    from .galera_recovery import bootstrap_guard
+    galera = report.get("galera") or {}
+    position = (galera.get("metrics") or {}).get("last_committed")
+    local = {"state_uuid": galera.get("local_state_uuid"),
+             "last_committed": None if position is None else str(position),
+             "recv_queue": (galera.get("metrics") or {}).get("local_recv_queue"),
+             "gcomm_uuid": galera.get("gcomm_uuid")}
+    members = []
+    for member in _members(report):
+        # IDs come from the report or existing saved connections. Peer
+        # observations never establish topology_identity or a write route.
+        profile = _member_profile(report, member, checks) if checks.get("group_name") else None
+        members.append({"name": member.get("name"), "uuid": member.get("uuid"),
+                        "profile_id": profile.get("id") if profile else member.get("profile_id")})
+    peers = read_peers()
+    return bootstrap_guard(local, peers, members)
+
+
+def action_checks(conn, report, action, check_grants=True, checks=None):
     """Check the bootstrap flag and MySQL Shell, plus fresh grants for planning.
 
     Sending skips grants: the same-session identity guard and the server's
     privilege checks enforce the reviewed write. All other checks still run.
+    Galera and PXC checks run inside one TargetEvidenceConnection scope and
+    confirm that the packet identity matches the reviewed report identity.
     """
     from . import dbops
+    base = _action_name(action)[0] if isinstance(action, str) else None
+    galera = (report or {}).get("kind") in ("galera", "pxc") or base in GALERA_ACTIONS
+    if galera:
+        if getattr(report, "_galera_bound", False) is not True:
+            raise ValueError(getattr(report, "_galera_unbound_reason", None) or
+                             "This Galera report could not be bound to one identified node.")
+        conn = conn if isinstance(conn, dbops.TargetEvidenceConnection) else dbops.TargetEvidenceConnection(conn)
+        conn.check()
     requirements, _ = _privilege_requirements(report, {"id": action, "via": _action_via(report, action)})
     # An explicit unknown prevents sibling catalog entries from triggering a
     # lazy grants read during send or when Shell validates the privileges.
-    out = {"grants": None}
+    out = dict(checks or {}, grants=None)
+    out.pop("bootstrap_guard", None)
     if check_grants and requirements:
-        out["grants"] = _grant_model(report, dbops.read_grants(conn, CLUSTER_TAG))
+        raw_grants = dbops.read_grants(conn, CLUSTER_TAG)
+        if galera:
+            conn.check()
+            if (report or {}).get("kind") in ("galera", "pxc") and not _evidence_matches_identity(
+                    conn.variables, _server_identity(report)):
+                conn.problem = ("The identity check could not run: the server identity changed "
+                                "while checking action privileges. Nothing was sent. Refresh and review again.")
+                conn.check()
+        out["grants"] = _grant_model(report, raw_grants)
+    elif galera:
+        conn.check()
+        if conn.variables is not None and (report or {}).get("kind") in ("galera", "pxc"):
+            if not _evidence_matches_identity(conn.variables, _server_identity(report)):
+                conn.problem = ("The identity check could not run: the server identity changed "
+                                "during the action recheck. Nothing was sent. Refresh and review again.")
+                conn.check()
     if (report or {}).get("kind") == "innodb_cluster" and _via_shell(report, action):
         from .cluster_shell import find_shell
         out["shell"] = find_shell()
@@ -4967,6 +5857,8 @@ def action_checks(conn, report, action, check_grants=True):
             out["bootstrap_group"] = _text(rows[0][0]) if rows and rows[0] else None
         except ConnectorError:
             out["bootstrap_group"] = None
+    if base == "bootstrap_pc":
+        out["bootstrap_guard"] = _bootstrap_comparison(report, out)
     return out
 
 
@@ -4979,14 +5871,16 @@ def prepare_action(conn, action, group_checks=None, check_grants=True, verify_re
     reviewed server identity check there, so a changed server is refused
     before more evidence is read from it.
     """
+    from . import dbops
     group = group_checks() if group_checks is not None else {}
     base = _action_name(action)[0] if isinstance(action, str) else None
     read_options = group.get("read_options") or {}
+    if base in GALERA_ACTIONS:
+        conn = conn if isinstance(conn, dbops.TargetEvidenceConnection) else dbops.TargetEvidenceConnection(conn)
     report = read_status(conn, **read_options) if base in CLUSTERSET_ACTIONS else read_status(conn)
     if verify_report is not None:
         verify_report(report)
-    checks = action_checks(conn, report, action, check_grants=check_grants)
-    checks.update(group)
+    checks = action_checks(conn, report, action, check_grants=check_grants, checks=group)
     if base == "force_primary_cluster":
         checks["clusterset_reachability"] = _clusterset_failover_evidence(
             report, read_options.get("profiles") or (), read_options.get("open_profile"))
@@ -5007,9 +5901,13 @@ def prepare_action(conn, action, group_checks=None, check_grants=True, verify_re
 
 def _server_identity(report):
     server = dict(report.get("server") or {})
-    server.update(getattr(report, "_galera_identity", {}))
+    unbound = report.get("kind") in ("galera", "pxc") and getattr(report, "_galera_bound", False) is not True
+    if not unbound:
+        server.update(getattr(report, "_galera_identity", {}))
     if report.get("kind") in ("galera", "pxc"):
-        server["wsrep_gcomm_uuid"] = (report.get("galera") or {}).get("gcomm_uuid")
+        server["wsrep_gcomm_uuid"] = None if unbound else (report.get("galera") or {}).get("gcomm_uuid")
+        if report.get("engine") == "mariadb" and not unbound and "version" not in server:
+            server["version"] = report.get("server_version")
     return {"engine": report.get("engine"), "server_version": report.get("server_version"),
             "server": server, "kind": report.get("kind")}
 
@@ -5024,6 +5922,8 @@ def _connected_text(report, local):
 def target_server_identity(report):
     """The node identity persisted as route evidence, without topology labels."""
     if report.get("kind") in ("galera", "pxc"):
+        if getattr(report, "_galera_bound", False) is not True:
+            return {"wsrep_node_uuid": None}
         return {"wsrep_node_uuid": (report.get("galera") or {}).get("gcomm_uuid")}
     return {"server_uuid": (report.get("server") or {}).get("server_uuid")}
 
@@ -5053,6 +5953,8 @@ def plan_action(report, action, member_key=None, checks=None, target=None, param
     # gate, including when a caller reuses its catalog evaluation context.
     checks = dict(checks or {})
     checks.pop("clusterset_catalog", None)
+    if action == "bootstrap_pc" and "bootstrap_guard" not in checks:
+        checks["bootstrap_guard"] = _bootstrap_comparison(report, checks)
     local = _local_member(report)
     catalog = available_actions(report, member_key, checks)
     # Keep member identity checks for legacy callers that pass a key for an
@@ -5082,8 +5984,8 @@ def plan_action(report, action, member_key=None, checks=None, target=None, param
         # saved target and supply its binding; that fresh local identity then
         # replaces the suggestion before any write plan can be produced.
         raise ValueError("Review this action through the member's saved connection to confirm its identity.")
-    if action in ("desync_node", "resync_node") and member_key != (local or {}).get("key"):
-        raise ValueError("Review this action through the node's saved connection to check its own wsrep_desync state.")
+    if action in GALERA_ACTIONS and member_key != (local or {}).get("key"):
+        raise ValueError("Review this action through the node's saved connection to check its own settings and state.")
     if selected["scope"] == "overview":
         member_key = local["key"]
     checks = checks or {}
@@ -5122,11 +6024,19 @@ def plan_action(report, action, member_key=None, checks=None, target=None, param
                               ("SUPER" if _version_of(report) < (8, 0, 0) else _GR_PRIVILEGE)])
         _plan_group(report, plan, action, member, local, checks, expect, server_name=member_name)
     else:
+        if getattr(report, "_galera_bound", False) is not True:
+            raise ActionUnavailable(getattr(report, "_galera_unbound_reason", None) or
+                                    "This Galera report could not be bound to one identified node. "
+                                    "Connect directly to one node, then Refresh.")
         galera = report.get("galera") or {}
+        metrics = galera.get("metrics") or {}
         expect.update(desync=galera.get("desync"), wsrep_on=galera.get("wsrep_on"),
-                      local_state=(galera.get("metrics") or {}).get("local_state_comment"))
-        plan["facts"].append(["Privilege", "Needs SUPER"])
-        _plan_galera(report, plan, action, member, expect, server_name=member_name)
+                      local_state=metrics.get("local_state_comment"),
+                      wsrep_ready=metrics.get("ready"))
+        requirements, _ = _privilege_requirements(report, selected)
+        plan["facts"].append(["Privilege", "Needs " + " and ".join(" or ".join(alternatives)
+                              for alternatives, _, _ in requirements)])
+        _plan_galera(report, plan, action, member, expect, checks, server_name=member_name)
     plan["expect"] = expect
     if target is not None:
         # The caller supplies only a store-built binding. Node identity comes
@@ -5153,7 +6063,7 @@ def plan_action(report, action, member_key=None, checks=None, target=None, param
         plan["statements"] = [s + CLUSTER_SHELL_ACTION_TAG for s in plan["statements"]]
     else:
         plan["statements"] = [CLUSTER_ACTION_TAG + s for s in plan["statements"]]
-    plan["timeout_s"] = SHELL_TIMEOUT if plan.get("via") == "mysqlsh" else ACTION_TIMEOUT
+    plan.setdefault("timeout_s", SHELL_TIMEOUT if plan.get("via") == "mysqlsh" else ACTION_TIMEOUT)
     plan["checks"] = _checks(action, member, local)
     return plan
 
@@ -5163,24 +6073,26 @@ def _checks(action, member, local):
     name = (member or {}).get("name") or "the member"
     here = (local or {}).get("name") or "this node"
     first = {
-        "switchover": "Refresh the Cluster place and see which member is PRIMARY now.",
-        "stop_member": "Refresh the Cluster place and look at %s's member state." % here,
-        "start_member": "Refresh the Cluster place and look at %s's member state." % here,
-        "switch_to_single_primary": "Refresh the Cluster place: the group mode says single-primary or "
+        "switchover": "Refresh Topology and see which member is PRIMARY now.",
+        "stop_member": "Refresh Topology and look at %s's member state." % here,
+        "start_member": "Refresh Topology and look at %s's member state." % here,
+        "switch_to_single_primary": "Refresh Topology: the group mode says single-primary or "
                                     "multi-primary.",
-        "switch_to_multi_primary": "Refresh the Cluster place: the group mode says single-primary or "
+        "switch_to_multi_primary": "Refresh Topology: the group mode says single-primary or "
                                    "multi-primary.",
-        "desync_node": "Refresh the Cluster place: %s's wsrep_desync and state." % here,
-        "resync_node": "Refresh the Cluster place: %s's wsrep_desync and state." % here,
-        "bootstrap_pc": "Refresh the Cluster place: whether %s's component is Primary." % here,
-        "rejoin_instance": "Refresh the Cluster place and look at %s's member state." % name,
-        "set_primary_cluster": "Refresh the Cluster place on a member of the primary cluster, or run "
+        "desync_node": "Refresh Topology: %s's wsrep_desync and state." % here,
+        "resync_node": "Refresh Topology: %s's wsrep_desync and state." % here,
+        "maint_on": "Refresh Topology: %s's pxc_maint_mode." % here,
+        "maint_off": "Refresh Topology: %s's pxc_maint_mode." % here,
+        "bootstrap_pc": "Refresh Topology: whether %s's component is Primary." % here,
+        "rejoin_instance": "Refresh Topology and look at %s's member state." % name,
+        "set_primary_cluster": "Refresh Topology on a member of the primary cluster, or run "
                                "dba.get_cluster_set().status() in MySQL Shell's Python mode (\\py).",
         "force_primary_cluster": "Run dba.get_cluster_set().status() in MySQL Shell's Python mode (\\py) to see "
                                  "which cluster is primary and which are invalidated.",
         "rejoin_cluster": "Run dba.get_cluster_set().status() in MySQL Shell's Python mode (\\py) to see whether "
                           "the cluster is still invalidated.",
-    }.get(_action_name(action)[0], "Refresh the Cluster place and look at %s." % name)
+    }.get(_action_name(action)[0], "Refresh Topology and look at %s." % name)
     return [first, "The Audit log keeps this attempt as Outcome unknown; nothing is sent again."]
 
 
@@ -5282,6 +6194,9 @@ def _effect(plan, before, after):
     if action == "bootstrap_pc":
         return [["Component", word(before.get("component"), "Component status not reported"),
                  word(after.get("component"), "Component status not reported")]]
+    if action in ("maint_on", "maint_off"):
+        return [["pxc_maint_mode", word(before.get("pxc_maint_mode"), "No value reported before the action"),
+                 word(after.get("pxc_maint_mode"), "No value reported after the action")]]
     return [["Group mode", word(before.get("topology"), "Mode not reported by the server"),
              word(after.get("topology"), "Mode not reported by the server")]]
 
@@ -5291,7 +6206,9 @@ def _plan_group(report, plan, action, member, local, checks, expect, server_name
     primary = next((m for m in _group_members(report) if m.get("role") == "PRIMARY"), None)
     online = [m for m in _group_members(report) if m.get("state") == "ONLINE"]
     if action == "switchover":
-        uuid = member.get("uuid") or ""
+        uuid = member.get("uuid")
+        if not isinstance(uuid, str) or not _UUID.fullmatch(uuid):
+            raise ValueError("The new primary's server UUID is missing or invalid. Refresh before reviewing it.")
         plan.update(eyebrow="SELECT group_replication_set_as_primary", title="Make %s the primary?" % name,
                     confirm_label="Make %s primary" % name, target_text=name,
                     description="The current primary becomes a read-only secondary once its running transactions "
@@ -5383,17 +6300,6 @@ def _via_shell(report, action):
     return base == "switchover" and (report.get("clusterset") or {}).get("local_role") == "REPLICA"
 
 
-def _py(value):
-    """Strict JSON-compatible value as a single-line pure-ASCII Python literal."""
-    from .cluster_shell import py_literal
-    return py_literal(value)
-
-
-def _clusterset_shell_version(version, minimum):
-    if tuple(version or ()) < minimum:
-        raise ValueError("This MySQL Shell call needs version %s or later." % ".".join(str(n) for n in minimum))
-
-
 def _clusterset_shell_options(options, allowed, version, gates=None):
     if not isinstance(options, dict) or any(not isinstance(key, str) for key in options):
         raise ValueError("MySQL Shell options must be an object.")
@@ -5419,13 +6325,6 @@ def _clusterset_shell_options(options, allowed, version, gates=None):
             # ambiguous automatic recovery fails with --no-wizard.
             raise ValueError("Choose recoveryMethod clone or incremental explicitly.")
     return dict(options)
-
-
-def _clusterset_call(method, arguments, options=None):
-    values = [_py(value) for value in arguments]
-    if options:
-        values.append(_py(options))
-    return "myflames_cluster_set.%s(%s)" % (method, ", ".join(values))
 
 
 def _shell_set_primary_cluster(name, options, version):
@@ -5509,15 +6408,6 @@ def _shell_dissolve_clusterset(options, version):
     return _clusterset_call("dissolve", [], options)
 
 
-def _shell_check_clusterset(version):
-    # mysql-shell/modules/adminapi/cluster_set/api_options.cc:207, status.cc:340,423:
-    # extended level 1 includes topology, channel and GTID consistency detail.
-    _clusterset_shell_version(version, SHELL_CLUSTERSET_MIN_VERSION)
-    call = _clusterset_call("status", [], {"extended": 1})
-    return ('print(__import__("json").dumps(%s, indent=2, allow_nan=False, '
-            'default=lambda v: dict(v.items()) if hasattr(v, "items") else list(v)))' % call)
-
-
 def _clusterset_plan_parameters(base, parameters):
     if parameters is None:
         parameters = {}
@@ -5560,8 +6450,23 @@ def _clusterset_router_targets(report, name):
     return labels
 
 
-def _clusterset_routing_configuration(cs):
-    """Return the stored global and per-Router options, or None on read failure.
+def _active_guideline_ids(defaults_options, cluster_options, routers):
+    active = set()
+    all_options = [defaults_options] + list(cluster_options.values()) + [router["options"] for router in routers]
+    for options in all_options:
+        gid = options.get("guideline")
+        if gid is None:
+            continue
+        if not isinstance(gid, str) or not gid:
+            return None
+        active.add(gid)
+    return active
+
+
+def _clusterset_routing_configuration(cs, report=None):
+    """Return stored ClusterSet, per-cluster and per-Router options plus active
+    Routing Guideline content hashes and evaluated attributes, or None on read
+    failure.
 
     Router rows have no SQL order. Sort their JSON representations so rows
     with equal natural names cannot make an unchanged review appear stale.
@@ -5571,8 +6476,90 @@ def _clusterset_routing_configuration(cs):
             not isinstance(routers, list) or
             any(not isinstance(router, dict) or not isinstance(router.get("options"), dict) for router in routers)):
         return None
-    return {"defaults": defaults,
-            "routers": sorted(routers, key=lambda router: json.dumps(router, sort_keys=True, allow_nan=False))}
+    if report is None:
+        return None
+    cs_id = getattr(report, "_clusterset_id", None) or cs.get("id")
+    base_cluster_ids = {cid for cid in getattr(report, "_clusterset_ids", {}).values()
+                        if isinstance(cid, str) and cid}
+    if not isinstance(cs_id, str) or not cs_id or not base_cluster_ids:
+        return None
+    bound_routers = []
+    needed_cids = set(base_cluster_ids)
+    for router in routers:
+        set_id = getattr(router, "_clusterset_id", _MISSING_SCOPE)
+        cid = getattr(router, "_cluster_id", _MISSING_SCOPE)
+        if set_id is _MISSING_SCOPE or cid is _MISSING_SCOPE:
+            return None
+        if (set_id is not None and (not isinstance(set_id, str) or not set_id)) or (
+                cid is not None and (not isinstance(cid, str) or not cid)):
+            return None
+        if set_id != cs_id and not (set_id is None and cid in base_cluster_ids):
+            return None
+        if cid is not None:
+            needed_cids.add(cid)
+        bound_routers.append(dict(router, clusterset_id=set_id, cluster_id=cid))
+    raw_clusters = getattr(report, "_clusterset_cluster_options", None)
+    if not isinstance(raw_clusters, dict):
+        return None
+    clusters = {}
+    for cid in sorted(needed_cids):
+        copts = raw_clusters.get(cid)
+        if not isinstance(copts, dict) or set(copts) - set(CLUSTERSET_ROUTING_KEYS):
+            return None
+        clusters[cid] = copy.deepcopy(copts)
+    active = _active_guideline_ids(defaults["options"], clusters, bound_routers)
+    if active is None:
+        return None
+    guidelines = {}
+    guideline_attributes = None
+    if active:
+        hashes = getattr(report, "_clusterset_guideline_hashes", None)
+        if not isinstance(hashes, dict):
+            return None
+        for gid in sorted(active):
+            digest = hashes.get(gid)
+            if not isinstance(digest, str) or not _SHA256_HEX.fullmatch(digest):
+                return None
+            guidelines[gid] = digest
+        attrs = getattr(report, "_clusterset_guideline_attributes", None)
+        if (not isinstance(attrs, dict) or set(attrs) != {"instances", "routers"} or
+                not isinstance(attrs.get("instances"), list) or not isinstance(attrs.get("routers"), list)):
+            return None
+        guideline_attributes = copy.deepcopy(attrs)
+    return {
+        "defaults": defaults,
+        "clusters": clusters,
+        "routers": sorted(bound_routers, key=lambda router: json.dumps(router, sort_keys=True, allow_nan=False)),
+        "guidelines": guidelines,
+        "guideline_attributes": guideline_attributes,
+    }
+
+
+def _clusterset_shell_routing_identity(cs, report, routing_config):
+    """Build the ClusterSet routing identity rechecked inside MySQL Shell."""
+    cs_id = getattr(report, "_clusterset_id", None) or cs.get("id")
+    cluster_ids = sorted({cid for cid in getattr(report, "_clusterset_ids", {}).values()
+                          if isinstance(cid, str) and cid})
+    if not isinstance(cs_id, str) or not cs_id or not cluster_ids:
+        raise ValueError("ClusterSet metadata identifiers are required to verify routing in MySQL Shell.")
+    routers = [
+        {"id": router.get("id"), "name": router.get("name"),
+         "clusterset_id": router.get("clusterset_id"),
+         "cluster_id": router.get("cluster_id"),
+         "options": copy.deepcopy(router["options"])}
+        for router in routing_config["routers"]
+    ]
+    routers.sort(key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":"),
+                                             ensure_ascii=True, allow_nan=False))
+    return {
+        "clusterset_id": cs_id,
+        "cluster_ids": cluster_ids,
+        "defaults": copy.deepcopy(routing_config["defaults"]["options"]),
+        "clusters": copy.deepcopy(routing_config["clusters"]),
+        "routers": routers,
+        "guidelines": copy.deepcopy(routing_config["guidelines"]),
+        "guideline_attributes": copy.deepcopy(routing_config["guideline_attributes"]),
+    }
 
 
 def _plan_clusterset(report, selected, checks, parameters, target_binding=None):
@@ -5642,9 +6629,15 @@ def _plan_clusterset(report, selected, checks, parameters, target_binding=None):
                       ["Privilege", _SHELL_PRIVILEGE]],
             "timeout_s": SHELL_TIMEOUT, "target_text": name or cs["name"]}
     if base in ("set_primary_cluster", "force_primary_cluster"):
-        # Router options are stored independently of the ClusterSet view_id.
-        # Bind both the defaults and every Router override to this review.
-        expect["routing_configuration"] = _clusterset_routing_configuration(cs)
+        # Router options and Routing Guideline bodies can change without
+        # advancing ClusterSet view_id. Bind both defaults, every Router
+        # override and active guideline content hashes into review and Shell.
+        routing_config = _clusterset_routing_configuration(cs, report)
+        if routing_config is None:
+            raise ValueError("Router routing or active Routing Guidelines could not all be read. Review the action again.")
+        expect["routing_configuration"] = routing_config
+        expect["server_identity"]["adminapi"]["routing"] = _clusterset_shell_routing_identity(cs, report, routing_config)
+        plan["verified"].append("Router routing and active Routing Guidelines")
         options = _clusterset_shell_options(parameters, ("timeout", "invalidateReplicaClusters"), version,
                                             {"timeout": (8, 0, 32)} if base == "force_primary_cluster" else None)
         for invalidated in options.get("invalidateReplicaClusters") or ():
@@ -5700,13 +6693,18 @@ def _plan_clusterset(report, selected, checks, parameters, target_binding=None):
             options["dissolve"] = not keep
         call = _shell_remove_cluster(name, options, version)
         routers = _clusterset_router_targets(report, name)
-        expect["routing_configuration"] = _clusterset_routing_configuration(cs)
+        routing_config = _clusterset_routing_configuration(cs, report)
+        if routing_config is None:
+            raise ValueError("Router routing or active Routing Guidelines could not all be read. Review the action again.")
+        expect["routing_configuration"] = routing_config
+        expect["server_identity"]["adminapi"]["routing"] = _clusterset_shell_routing_identity(cs, report, routing_config)
+        plan["verified"].append("Router routing and active Routing Guidelines")
         # Put affected routing first, before the effects of the removal.
         plan["facts"].insert(0, ["Routing targets to change first", ", ".join(routers) if routers else
                                 "No explicit or inherited target was found in the configuration read here"])
         if routers:
             plan["warnings"].append("Change these routing targets before removal: %s." % ", ".join(routers))
-        plan.update(eyebrow="ClusterSet.removeCluster", title="Remove %s%s?" % (name, " and keep it running" if keep else " and dissolve it"),
+        plan.update(eyebrow="ClusterSet.remove_cluster", title="Remove %s%s?" % (name, " and keep it running" if keep else " and dissolve it"),
                     confirm_label="Remove, keep running" if keep else "Remove and dissolve", typed_guard=name,
                     description=("MySQL Shell removes %s from this set and keeps it running as a standalone InnoDB Cluster. "
                                  "This introduces divergent transactions, so it cannot simply be re-added to this set." % name
@@ -5727,7 +6725,7 @@ def _plan_clusterset(report, selected, checks, parameters, target_binding=None):
                 (report.get("metadata") or {}).get("schema_version")) < (2, 3, 0):
             raise ValueError("Routing guidelines need ClusterSet metadata 2.3.0 or later.")
         call = _shell_set_routing_option(suffix, option, value, version)
-        plan.update(eyebrow="ClusterSet.setRoutingOption", title="Change routing for %s?" % (suffix or cs["name"]),
+        plan.update(eyebrow="ClusterSet.set_routing_option", title="Change routing for %s?" % (suffix or cs["name"]),
                     confirm_label="Store routing option", target_text=suffix or "ClusterSet routing defaults",
                     description="This changes stored configuration; Routers apply it on their next refresh. "
                                 "A successful metadata write does not prove that traffic follows the new setting.",
@@ -5736,7 +6734,12 @@ def _plan_clusterset(report, selected, checks, parameters, target_binding=None):
                                 "use_replica_primary_as_rw has no effect with an active guideline.")
         if option == "guideline":
             plan["warnings"].append("MySQL Shell requires an existing guideline and compatible Router versions.")
-        expect["routing_configuration"] = _clusterset_routing_configuration(cs)
+        routing_config = _clusterset_routing_configuration(cs, report)
+        if routing_config is None:
+            raise ValueError("Router routing or active Routing Guidelines could not all be read. Review the action again.")
+        expect["routing_configuration"] = routing_config
+        expect["server_identity"]["adminapi"]["routing"] = _clusterset_shell_routing_identity(cs, report, routing_config)
+        plan["verified"].append("Router routing and active Routing Guidelines")
     elif base == "create_replica_cluster":
         name = parameters.get("name")
         if not isinstance(name, str) or not _CLUSTER_NAME.fullmatch(name):
@@ -5762,7 +6765,7 @@ def _plan_clusterset(report, selected, checks, parameters, target_binding=None):
                                 "another connection for clone; a changed address can still reach another server. "
                                 "Use a direct server address, without a router or load balancer.")
         call = _shell_create_replica_cluster(candidate["address"], name, options, version)
-        plan.update(eyebrow="ClusterSet.createReplicaCluster", title="Create replica cluster %s?" % name,
+        plan.update(eyebrow="ClusterSet.create_replica_cluster", title="Create replica cluster %s?" % name,
                     confirm_label="Create replica cluster", target_text=candidate["address"], typed_guard=name,
                     description="MySQL Shell creates %s on %s using %s recovery, creates its accounts and replication "
                                 "channel, and makes it read-only. Recovery progress is streamed while Shell runs." %
@@ -5928,7 +6931,7 @@ def _plan_shell(report, plan, action, member, local, expect, server_name=None):
         "dba.get_cluster()", "myflames_cluster") for statement in plan["statements"]]
 
 
-def _plan_galera(report, plan, action, member, expect, server_name=None):
+def _plan_galera(report, plan, action, member, expect, checks, server_name=None):
     name = server_name or member.get("name")
     metrics = (report.get("galera") or {}).get("metrics") or {}
     if action == "desync_node":
@@ -5946,15 +6949,45 @@ def _plan_galera(report, plan, action, member, expect, server_name=None):
     elif action == "resync_node":
         plan.update(eyebrow="SET GLOBAL", title="Resync %s?" % name, confirm_label="Resync this node",
                     target_text=name,
-                    description="Puts this node back in flow control. The statement waits until the node has "
-                                "caught up.")
+                    description="The statement returns after this node asks to rejoin flow control. "
+                                "It shows Joined until its receive queue falls to the flow-control lower limit, "
+                                "then Synced; it stays Donor/Desynced while a state transfer or backup still "
+                                "holds a desync.")
         plan["statements"] = ["SET GLOBAL wsrep_desync = OFF;"]
         plan["undo"] = "SET GLOBAL wsrep_desync = ON; (Desync this node)"
-    else:
+    elif action in ("maint_on", "maint_off"):
+        entering = action == "maint_on"
+        desired = "MAINTENANCE" if entering else "DISABLED"
+        expect["pxc_maint_mode"] = (report.get("galera") or {}).get("pxc_maint_mode")
+        plan.update(eyebrow="SET GLOBAL", title=("Start maintenance on %s?" if entering else
+                                                "End maintenance on %s?") % name,
+                    confirm_label="Start maintenance" if entering else "End maintenance",
+                    target_text=name, description="Sets pxc_maint_mode to %s on this node." % desired)
+        plan["statements"] = ["SET GLOBAL pxc_maint_mode = '%s';" % desired]
+        # ProxySQL v3.0 lib/MySQL_Monitor.cpp:820,2639-2647,2756-2757.
+        # This controls new traffic; it does not promise completed draining.
+        plan["warnings"].append("A ProxySQL that monitors this node through mysql_galera_hostgroups stops "
+                                "sending it new traffic while the value is not DISABLED.")
+        plan["facts"].append(["pxc_maint_mode now", expect["pxc_maint_mode"]])
+        if entering:
+            period = _pxc_maint_period(report)
+            expect["pxc_maint_transition_period"] = period
+            plan["timeout_s"] = period + 30
+            plan["facts"].append(["Transition period", "%d s" % period])
+            plan["description"] += " The statement waits %d s after setting the value." % period
+        elif (_version_of(report) >= (8, 0, 0) and
+              ((report.get("galera") or {}).get("pxc_strict_mode") or "").upper() in ("ENFORCING", "MASTER")):
+            plan["warnings"].append("If PXC set MAINTENANCE itself because nodes run different major versions, "
+                                    "the server refuses this change; it returns to DISABLED by itself once "
+                                    "every node runs the same major version.")
+        plan["undo"] = ("SET GLOBAL pxc_maint_mode = '%s'; (%s maintenance on this node)" %
+                        ("DISABLED" if entering else "MAINTENANCE", "End" if entering else "Start"))
+    elif action == "bootstrap_pc":
         cluster = report.get("cluster") or {}
         last_committed = metrics.get("last_committed")
         conf_id = metrics.get("cluster_conf_id")
         expect["last_committed"] = None if last_committed is None else str(last_committed)
+        expect["local_state_uuid"] = (report.get("galera") or {}).get("local_state_uuid")
         # The component as this node sees it: another node joining or leaving
         # (even while it stays non-Primary) needs another review. Keep 64-bit
         # Galera counters as exact decimal text so JavaScript JSON round-trips
@@ -5973,14 +7006,34 @@ def _plan_galera(report, plan, action, member, expect, server_name=None):
                                 "Primary component and that this node has the highest wsrep_last_committed of all "
                                 "nodes. Otherwise two components take writes (split brain) and one side's writes "
                                 "are lost.")
-        plan["statements"] = ["SET GLOBAL wsrep_provider_options = 'pc.bootstrap=YES';"]
+        variable = _galera_action_variable(report, action)
+        expect["bootstrap_variable"] = variable
+        statement = ("SET GLOBAL wsrep_provider_pc_bootstrap = ON;"
+                     if variable == "wsrep_provider_pc_bootstrap" else
+                     "SET GLOBAL wsrep_provider_options = 'pc.bootstrap=YES';")
+        plan["statements"] = [statement]
+        plan["facts"].append(["Bootstrap statement", statement])
         plan["facts"] += [["wsrep_cluster_status", cluster.get("component") or "Not reported"],
                           ["Nodes this node sees", str(cluster.get("size")) if cluster.get("size") is not None
                            else "Not reported"],
                           ["wsrep_last_committed here", str(metrics.get("last_committed"))
                            if metrics.get("last_committed") is not None else "Not reported"]]
-        plan["warnings"].append("Compare wsrep_last_committed on every node first: bootstrap the node with the "
-                                "highest value.")
+        comparison = checks.get("bootstrap_guard")
+        if comparison is None:
+            plan["warnings"].append("Other nodes were not compared%s Bootstrap only the most advanced node." %
+                                    ("." if checks.get("group_name") else ": this is not a topology."))
+        else:
+            import copy
+            # Preserve decimal text and detach the reviewed evidence from the
+            # callback's mutable result. Execution reads and compares it again.
+            expect["peer_positions"] = copy.deepcopy(comparison.get("positions") or [])
+            plan["warnings"].extend(comparison.get("warn") or [])
+            compared, known = comparison.get("compared"), comparison.get("known")
+            plan["verified"].append("positions compared for %s of %s known nodes" % (compared, known)
+                                    if compared is not None and known is not None else "peer positions compared")
+        if checks.get("group_name") or comparison is not None:
+            plan["warnings"].append("Only this component and the saved connections in this topology were compared. "
+                                    "A node outside this component with no saved connection here was not checked.")
         plan["typed_guard"] = name
         plan["undo"] = "Cannot be undone."
 
@@ -5993,7 +7046,8 @@ def _after(report, plan):
     out = {"member": _identity(member), "local": _identity(local), "primary": _identity(primary),
            "component": (report.get("cluster") or {}).get("component"),
            "topology": (report.get("cluster") or {}).get("topology"),
-           "desync": galera.get("desync"), "local_state": (galera.get("metrics") or {}).get("local_state_comment")}
+           "desync": galera.get("desync"), "pxc_maint_mode": galera.get("pxc_maint_mode"),
+           "local_state": (galera.get("metrics") or {}).get("local_state_comment")}
     cs = report.get("clusterset")
     out["cs_present"] = bool(cs) if report.get("available") else None
     if (report.get("metadata") or {}).get("schema_version") is not None:
@@ -6039,7 +7093,27 @@ def _done_text(plan, after):
                                                        (after or {}).get("local_state") or "not readable")
     if action == "bootstrap_pc":
         return "Sent. The component is %s." % ((after or {}).get("component") or "not readable")
+    if action in ("maint_on", "maint_off"):
+        return "Sent. pxc_maint_mode is %s." % ((after or {}).get("pxc_maint_mode") or "not readable")
     return "Sent. The group is %s." % ((after or {}).get("topology") or "not readable").replace("_", "-")
+
+
+class _GaleraProgress(object):
+    """Publish completion only after Cluster has judged the same-node read."""
+
+    def __init__(self, progress):
+        self._progress = progress
+
+    def set(self, phase, states=None, status=None):
+        if phase == "finished":
+            return  # execute_action publishes the final result after its audit.
+        if status == "done":
+            # The SQL reply is not yet a verified Galera outcome. A concurrent
+            # progress request must not observe Done before the follow-up read.
+            status = None
+            if states is not None:
+                states = ["sent" if state == "done" else state for state in states]
+        self._progress.set(phase, states, status)
 
 
 def execute_action(conn, reviewed, audit=None, typed=None, before_send=None, progress=None, target=None,
@@ -6047,28 +7121,50 @@ def execute_action(conn, reviewed, audit=None, typed=None, before_send=None, pro
     """Send a reviewed plan: read the cluster again, refuse with nothing sent
     when the member, the server or the group changed, then send it.
     *progress* follows the steps for the sheet (reviewed_writes.Progress)."""
-    from . import reviewed_writes
+    from . import dbops, reviewed_writes
     reviewed = reviewed_writes.check_reviewed(reviewed)
     expect = reviewed.get("expect") if isinstance(reviewed.get("expect"), dict) else {}
     if audit is not None:
         audit.server(expect.get("engine"), expect.get("server_version"))
-    clusterset = _action_name(reviewed["action"])[0] in CLUSTERSET_ACTIONS
+    base = _action_name(reviewed["action"])[0]
+    clusterset = base in CLUSTERSET_ACTIONS
+    maintenance = base in ("maint_on", "maint_off")
+    galera_action = (expect.get("kind") in ("galera", "pxc") or
+                     _action_name(reviewed["action"])[0] in GALERA_ACTIONS)
+    reviewed_identity = {k: expect.get(k) for k in ("engine", "server_version", "server", "kind")}
     state = {"progress": progress}
-    if clusterset and audit is not None:
+    if (clusterset or galera_action) and audit is not None:
         from .clusterset_execution import DeferredAudit
         audit = DeferredAudit(audit)
 
     def same_server(report):
-        if not reviewed_writes.same_reviewed_value(
-                _server_identity(report),
-                {k: expect.get(k) for k in ("engine", "server_version", "server", "kind")}):
+        if galera_action and getattr(report, "_galera_bound", False) is not True:
+            raise ValueError(getattr(report, "_galera_unbound_reason", None) or
+                             "This Galera report could not be bound to one identified node.")
+        if not reviewed_writes.same_reviewed_value(_server_identity(report), reviewed_identity):
             raise ValueError("This connection now reaches another server or cluster.")
 
     def fresh():
-        report, checks = prepare_action(conn, reviewed["action"], group_checks=group_checks,
-                                        check_grants=False, verify_report=same_server)
+        if galera_action:
+            read_conn = conn if isinstance(conn, dbops.TargetEvidenceConnection) else dbops.TargetEvidenceConnection(conn)
+            try:
+                report, checks = prepare_action(read_conn, reviewed["action"], group_checks=group_checks,
+                                                check_grants=False, verify_report=same_server)
+                read_conn.check()
+                if not _evidence_matches_identity(read_conn.variables, reviewed_identity):
+                    raise ValueError("This connection now reaches another server or cluster.")
+            except ConnectorError as exc:
+                failure = getattr(exc, "read_failure", None)
+                if (getattr(exc, "identity_outcome", None) == "identity_unavailable" and
+                        not (failure is not None and reviewed_writes.failed_read_login(failure))):
+                    raise ValueError("The identity check could not run: review evidence did not come from "
+                                     "one identified server. Refresh and review again.") from None
+                raise
+        else:
+            report, checks = prepare_action(conn, reviewed["action"], group_checks=group_checks,
+                                            check_grants=False, verify_report=same_server)
         if "routing_configuration" in expect:
-            current = _clusterset_routing_configuration(report.get("clusterset") or {})
+            current = _clusterset_routing_configuration(report.get("clusterset") or {}, report)
             if current is None:
                 raise ValueError("Router routing could not be read after review. Review the action again.")
             # Python considers False == 0 and True == 1, but they are distinct
@@ -6091,14 +7187,6 @@ def execute_action(conn, reviewed, audit=None, typed=None, before_send=None, pro
     # from the plan made again here (a mismatch sends nothing).
     shell = reviewed.get("via") == "mysqlsh"
 
-    def refused_text(statement, error):
-        action = _action_name(reviewed["action"])[0]
-        status = ("dba.get_cluster_set().status()" if action in
-                  ("set_primary_cluster", "force_primary_cluster", "rejoin_cluster", "switchover") else
-                  "dba.get_cluster().status()")
-        return ("MySQL Shell refused %s: %s. No change is visible here; check %s in MySQL Shell's Python mode "
-                "(\\py) before you try again." % (statement, error, status))
-
     def effect(plan, after):
         rows = _effect(plan, state.get("before") or {}, after)
         if plan.get("via") != "mysqlsh":
@@ -6112,11 +7200,26 @@ def execute_action(conn, reviewed, audit=None, typed=None, before_send=None, pro
         try:
             with verification_reads(conn, state.get("read_options"), state) as (source, options):
                 if not clusterset:
-                    return _after(read_status(source), reviewed)
+                    if galera_action:
+                        # Post-send values must come from the reviewed node,
+                        # including after a timeout. Never use the ordinary
+                        # unbound status fallback as proof of a write outcome.
+                        source = dbops.TargetEvidenceConnection(source)
+                    report = read_status(source)
+                    if galera_action:
+                        source.check()
+                        same_server(report)
+                    return _after(report, reviewed)
                 from .clusterset_verify import verify
                 verification = verify(source, reviewed, state["before_report"], options)
-        except ConnectorError:
-            if state.get("workspace_shutdown"):
+        except (ConnectorError, ValueError) as exc:
+            if galera_action:
+                # None is the shared executor's unreadable-after signal. Do
+                # not leak a pre-send identity error's "nothing was sent"
+                # text after the send; finalize this outcome below instead.
+                state["galera_read_after_failed"] = True
+                return None
+            if isinstance(exc, ConnectorError) and state.get("workspace_shutdown"):
                 return None
             raise
         state["verification"] = {k: v for k, v in verification.items() if k != "after"}
@@ -6128,11 +7231,60 @@ def execute_action(conn, reviewed, audit=None, typed=None, before_send=None, pro
                                    typed=typed, before_send=before_send,
                                    read_after=read_after,
                                    timeout=SHELL_TIMEOUT if shell else ACTION_TIMEOUT, done_text=_done_text,
-                                   progress=progress, effect=effect, verify_on_error=shell,
-                                   refused_text=refused_text if shell else None)
+                                   progress=_GaleraProgress(progress) if galera_action and progress is not None else progress,
+                                   effect=effect, verify_on_error=shell)
     if clusterset:
         from .clusterset_execution import finish
         return finish(result, reviewed, state, audit=audit, progress=progress)
+    if maintenance:
+        if result["status"] == "unknown" and state.get("maintenance_timeout"):
+            reviewed_writes._set(progress, "reading", result["states"], "unknown")
+            try:
+                result["after"] = read_after()
+            except (ConnectorError, ValueError):
+                result["after"] = None
+            after = result["after"]
+            if after is not None:
+                result["effect"] = effect(state["plan"], after)
+                desired = "MAINTENANCE" if base == "maint_on" else "DISABLED"
+                mode = after.get("pxc_maint_mode")
+                if mode == desired:
+                    result.update(status="done", outcome="applied", states=["done"] * len(result["statements"]),
+                                  sent=list(result["statements"]),
+                                  message="The statement timed out, but a fresh read confirmed pxc_maint_mode "
+                                          "is %s." % desired)
+                elif mode:
+                    # The old value cannot prove that an in-flight packet
+                    # never ran. Report the observation without retrying.
+                    result["message"] = ("The statement timed out. A fresh read found pxc_maint_mode is %s; "
+                                         "whether the statement completed is unknown. Nothing will be sent again." % mode)
+            if audit is not None:
+                audit.complete("ok" if result["status"] == "done" else "unknown",
+                               outcome="applied" if result["status"] == "done" else "timeout",
+                               error=result["error"], message=result["message"], after=after)
+        if result["status"] == "failed" and state.get("maintenance_mixed_major"):
+            # ER_UNKNOWN_ERROR is shared by many server errors. Only the
+            # exact forced-maintenance diagnostic after a proved SQL refusal
+            # gets this outcome, never a lost reply or a guard refusal.
+            result.update(outcome="pxc_mixed_major_versions",
+                          message="PXC refused the change because nodes run different major versions under "
+                                  "ENFORCING or MASTER strict mode. It returns to DISABLED by itself once "
+                                  "every node runs the same major version.")
+            if audit is not None:
+                audit.complete("error", outcome=result["outcome"], error=result["error"], message=result["message"])
+    if galera_action:
+        if state.get("galera_read_after_failed"):
+            result.update(status="unknown", outcome="unknown", states=["unknown"] * len(result["statements"]),
+                          message=_GALERA_FOLLOWUP_UNKNOWN, after=None, effect=None, next=None)
+            if audit is not None:
+                audit.complete("unknown", outcome="unknown", error=result["error"],
+                               message=result["message"], after=None)
+        # AuditTrail completion is immutable. Defer completion until Galera
+        # verification is known; the durable attempt still precedes the send.
+        if audit is not None and audit.completion is not None:
+            status, completion = audit.completion
+            audit.audit.complete(status, **completion)
+        reviewed_writes._set(progress, "finished", result["states"], result["status"])
     if shell:
         from .clusterset_execution import SHELL_SHUTDOWN_MESSAGE, bounded_output
         if state.get("workspace_shutdown"):
@@ -6189,4 +7341,17 @@ class _Sender(object):
                 if "shell_output" not in self._state:
                     self._state["shell_output"] = writer.stdout
                 self._state["shell_stderr"] = writer.stderr
-        return self._conn.run_write(sql, extra_flags=extra_flags, timeout=timeout)
+        if plan.get("action") == "maint_on":
+            # Never trust a timeout supplied by the client. The freshly read
+            # period is capped and compared in expect before this send.
+            timeout = plan["timeout_s"]
+        try:
+            return self._conn.run_write(sql, extra_flags=extra_flags, timeout=timeout)
+        except ConnectorError as exc:
+            if plan.get("action") in ("maint_on", "maint_off"):
+                # MySQLConnection.run_write wraps its TimeoutExpired in a
+                # ConnectorError with `raise ... from None`. Python retains
+                # that typed __context__; arbitrary diagnostics prove no timeout.
+                self._state["maintenance_timeout"] = isinstance(exc.__context__, subprocess.TimeoutExpired)
+                self._state["maintenance_mixed_major"] = bool(_PXC_MIXED_MAJOR_DIAGNOSTIC.fullmatch(str(exc).strip()))
+            raise

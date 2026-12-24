@@ -18,12 +18,13 @@ from unittest import mock
 
 
 def _budget(seconds):
-    """Scale absolute timing bounds for older, slower CI interpreters.
+    """Return the absolute timing bound unchanged.
 
-    Older interpreters on CI runners are several times slower; quadratic paths
-    still exceed the scaled budget by a wide margin.
+    Python 3.14 is the only supported interpreter, so no scaling for older,
+    slower interpreters is needed; quadratic paths still exceed the budget by
+    a wide margin.
     """
-    return seconds * (3 if sys.version_info < (3, 11) else 1)
+    return seconds
 
 
 TEST_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -620,8 +621,8 @@ class TestSQLScannerTiming(unittest.TestCase):
         from myflames import dbops
 
         def quadratic_scanner(sql):
-            # Hashing every step=6 prefix does O(n^2) work (~16x from 16K to 64K)
-            # while keeping 64K under 0.5 s on Python 3.7.
+            # Hashing every step=6 prefix does O(n^2) work (~16x from 16K to
+            # 64K) while keeping 64K fast enough for the timing budget.
             return sum(hash(sql[:i]) for i in range(0, len(sql), 6))
 
         nbe_short = dict(_hostile_sql_shapes(16384))["nbe_literal"]

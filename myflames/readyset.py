@@ -22,9 +22,11 @@ Every mutation goes through :mod:`myflames.reviewed_writes` and
 :mod:`myflames.dbops` with fresh re-planning, collision checks and post-error
 state verification.
 """
+import bisect
 import copy
 import hashlib
 import heapq
+import inspect
 import json
 import re
 import unicodedata
@@ -47,7 +49,7 @@ SHALLOW_ENTRIES_LIMIT = 200
 
 STATUSES = ("ok", "watch", "problem", "unknown")
 _STATUS_RANK = {"ok": 0, "watch": 1, "problem": 2, "unknown": 1}
-_QUERY_ID_RE = re.compile(r"^q_[0-9a-fA-F]{1,64}$")
+_QUERY_ID_RE = re.compile(r"\Aq_[0-9a-fA-F]{1,64}\Z")
 _SAFE_SCHEMA_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
 _MAX_BYTES = 1099511627776  # 1 TiB
 _MAX_PERIOD_MS = 86400000   # 24 h
@@ -61,9 +63,41 @@ SHALLOW_ALLOWLIST_KINDS = {
 }
 
 
+def _accepts_charset_guard(conn, method_name):
+    """True when the underlying *method_name* explicitly accepts ``charset_guard``."""
+    target = conn
+    seen = set()
+    while target is not None and id(target) not in seen:
+        seen.add(id(target))
+        fn = getattr(target, method_name, None)
+        if callable(fn):
+            try:
+                params = inspect.signature(fn).parameters
+                if "charset_guard" in params:
+                    return True
+            except (TypeError, ValueError):
+                pass
+        nxt = getattr(target, "connection", None)
+        if nxt is None:
+            nxt = getattr(target, "_conn", None)
+        if nxt is None or nxt is target:
+            break
+        target = nxt
+    return False
+
+
 def select(conn, sql, timeout=None):
-    """Run *sql* with ``--comments --xml`` so NULLs and multi-line SQL queries round-trip."""
-    text = conn.run(sql, extra_flags=["--comments", "--xml"], timeout=timeout)
+    """Run *sql* with ``--comments --xml`` so NULLs and multi-line SQL queries round-trip.
+
+    Readyset's SQL/Admin listeners parse cache SQL in Rust UTF-8 and do not
+    accept MySQL multi-statement ``SET @myflames_target`` packets; keep
+    ``CLIENT_CHARSET_FLAGS`` (``--default-character-set=utf8mb4`` and
+    ``--init-command=SET NAMES utf8mb4``) without adding a MySQL variable guard.
+    """
+    kwargs = {"extra_flags": ["--comments", "--xml"], "timeout": timeout}
+    if sql and not sql.isascii() and _accepts_charset_guard(conn, "run"):
+        kwargs["charset_guard"] = False
+    text = conn.run(sql, **kwargs)
     try:
         return named_rows(text)
     except ValueError:
@@ -415,7 +449,7 @@ def _detect_port_mode(conn, schema_name, timeout=None):
             # A shallow copy must not own the original connection's cleanup
             # resources: MySQLConnection.__del__ closes leases and its legacy
             # defaults file. The probe acquires its own transport if needed.
-            for name in ("_held_lease", "_legacy_lease", "_defaults_file_path"):
+            for name in ("_held_lease", "_legacy_lease", "_defaults_file_path", "_defaults_file_home"):
                 setattr(probe_conn, name, None)
             probe_conn.database = None
             if getattr(probe_conn, "database", None) is not None:
@@ -1326,6 +1360,23 @@ _EXPORT_URL_UNSAFE_CHARS = frozenset("\\'\"`/*-#\r\n\v\f\x1c\x1d\x1e\x85\u2028\u
 _EXPORT_URL_CODE_UNSAFE = re.compile(
     r"[\\'\"`#\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029;=,]|/\*|\*/|--"
 )
+# In lex_sql's server pass the escapes flag is read only while scanning a
+# string body, where a backslash consumes the next char (identifiers escape
+# only by doubling). The two backslash readings can therefore diverge only
+# at an odd-length backslash run immediately before a quote char; an even
+# run leaves the quote a delimiter under both readings. The lookbehind starts
+# a match only at the first backslash of a run, so a long run that ends in no
+# quote is scanned once (without it, every position inside the run retries
+# the whole run: quadratic on server-provided text).
+_EXPORT_BACKSLASH_RUN_QUOTE = re.compile(r"(?<!\\)\\+['\"]")
+
+
+def _export_backslash_inert(sql):
+    """True when *sql* lexes identically with and without backslash escapes."""
+    for match in _EXPORT_BACKSLASH_RUN_QUOTE.finditer(sql):
+        if (match.end() - match.start()) % 2 == 0:
+            return False
+    return True
 
 
 def _export_url_spans(sql, backslash_escapes=True, prefixes=None, scan=None, skipped=None):
@@ -1487,15 +1538,16 @@ def _export_literal_password_spans(sql, password, backslash_escapes=True, scan=N
         scan = dbops.lex_sql(sql, backslash_escapes=backslash_escapes)
     unclosed = set(scan["unclosed"])
     for kind, start, end in scan["tokens"]:
-        tok = sql[start:end]
         replacement = None
         if kind == "string":
+            tok = sql[start:end]
             closed = (start, end) not in unclosed and len(tok) >= 2 and tok[-1] == tok[0]
             quote = tok[0] if tok[:1] in ("'", '"') else "'"
             body = tok[1:-1] if closed else tok[1:]
             if _export_token_has_password(body, password, quote):
                 replacement = quote + dbops.REDACTED + quote
         elif kind == "comment":
+            tok = sql[start:end]
             closed = (start, end) not in unclosed
             if tok.startswith("/*"):
                 body = tok[2:-2] if closed and tok.endswith("*/") and len(tok) >= 4 else tok[2:]
@@ -1511,12 +1563,20 @@ def _export_literal_password_spans(sql, password, backslash_escapes=True, scan=N
             yield start, end, replacement
 
 
-def _merge_export_literal_spans(sql, password, scan1=None, scan2=None):
-    """Merge password-bearing string/comment spans across both backslash readings."""
+def _merge_export_literal_spans(sql, password, scan1=None, scan2=None, second_reading=None):
+    """Merge password-bearing string/comment spans across both backslash readings.
+
+    *second_reading* defaults to "any backslash present"; callers that can
+    prove the two readings lex identically (see :func:`_export_backslash_inert`)
+    pass False, which is safe because both generators then yield identical
+    spans and merging a stream with its own duplicate collapses to it.
+    """
     if not isinstance(password, str) or not password:
         return []
+    if second_reading is None:
+        second_reading = "\\" in sql
     spans = _export_literal_password_spans(sql, password, True, scan=scan1)
-    if "\\" in sql:
+    if second_reading:
         spans = heapq.merge(spans, _export_literal_password_spans(sql, password, False, scan=scan2))
     merged, pending = [], None
     for start, end, replacement in spans:
@@ -1876,6 +1936,220 @@ def _has_uncovered_url_prefix(skipped, spans):
     return False
 
 
+def _password_spellings(password):
+    """The ways *password* can be written inside a SQL string literal: as is,
+    with a quote doubled or backslash-escaped, and with backslashes doubled."""
+    spellings = {password}
+    for quote in ("'", '"'):
+        if quote in password:
+            spellings.add(password.replace(quote, quote * 2))
+            spellings.add(password.replace(quote, "\\" + quote))
+    if "\\" in password:
+        spellings.add(password.replace("\\", "\\\\"))
+    return spellings
+
+
+def _password_outside_literals(sql, password, *scans, touching_quote=False, every_reading=False):
+    """True when an occurrence of *password* in *sql* is not inside one string
+    token of every reading (a stray quote moved it into code). With
+    *touching_quote* (nothing is unclosed), only an occurrence that touches a
+    quote and that no reading holds inside one string, comment or identifier
+    counts: a literal boundary that two stray quotes shifted, not an
+    identifier or comment that happens to hold the password. Tokens are
+    looked up by bisect. With *every_reading* (an escaped spelling such as
+    it''s), an occurrence counts only when no reading holds it inside one
+    string, comment or identifier."""
+    readings = []
+    for scan in scans:
+        tokens = sorted(scan.get("tokens") or (), key=lambda token: token[1])
+        readings.append(([token[1] for token in tokens], tokens))
+    start = sql.find(password)
+    while start >= 0:
+        end = start + len(password)
+        touches = (start > 0 and sql[start - 1] in "'\"") or (end < len(sql) and sql[end] in "'\"")
+        held = []
+        for lefts, tokens in readings:
+            index = bisect.bisect_right(lefts, start) - 1
+            token = tokens[index] if index >= 0 else None
+            inside = token is not None and token[1] <= start and end <= token[2]
+            held.append(token[0] if inside else None)
+        in_code = all(kind in (None, "code") for kind in held)
+        if touching_quote:
+            if touches and in_code:
+                return True
+        elif in_code if every_reading else any(kind != "string" for kind in held):
+            return True
+        start = sql.find(password, start + 1)
+    return False
+
+
+def _password_in_quoted_identifier(sql, password, *scans):
+    """True when an occurrence of *password* sits inside an identifier token,
+    in any reading, whose text also holds a quote or SQL comment marker: stray
+    backticks moved a literal or comment into an identifier (3.7.1, K5). An
+    identifier that only equals or contains the password stays as written."""
+    for scan in scans:
+        for kind, start, end in scan.get("tokens") or ():
+            if kind != "identifier":
+                continue
+            body = sql[start + 1:end - 1] if end - start >= 2 else ""
+            if password not in body:
+                continue
+            # Quotes or comment markers that belong to the password itself are not stray.
+            rest = body.replace(password, " ")
+            if any(marker in rest for marker in ("'", '"', "/*", "*/", "--", "#")):
+                return True
+    return False
+
+
+#: Words that can validly start a code token immediately after a string literal.
+_EXPORT_AFTER_STRING_WORDS = frozenset((
+    "AND", "OR", "XOR", "AS", "IS", "IN", "NOT", "LIKE", "RLIKE", "REGEXP",
+    "BETWEEN", "CASE", "WHEN", "THEN", "ELSE", "END", "FROM", "WHERE", "GROUP",
+    "ORDER", "HAVING", "LIMIT", "UNION", "COLLATE", "ESCAPE", "SOUNDS", "DIV",
+    "MOD", "FOR", "INTO", "SET", "ON", "USING", "EXCEPT", "INTERSECT", "WINDOW",
+    "OFFSET", "FETCH",
+))
+#: Words that can validly end a code token immediately before a string literal.
+_EXPORT_BEFORE_STRING_WORDS = frozenset((
+    "SELECT", "WHERE", "AND", "OR", "XOR", "NOT", "LIKE", "RLIKE", "REGEXP",
+    "IN", "BETWEEN", "IS", "AS", "BY", "THEN", "ELSE", "WHEN", "CASE", "RETURN",
+    "SET", "DEFAULT", "VALUES", "ESCAPE", "COLLATE", "BINARY", "USING",
+    "PASSWORD", "IDENTIFIED", "COMMENT", "INTO", "OUTFILE", "DUMPFILE",
+    "TERMINATED", "ENCLOSED", "ESCAPED", "STARTING", "UNION", "ALL", "DISTINCT",
+    "HAVING", "ON", "SOUNDS", "DIV", "MOD", "MATCH", "AGAINST", "X", "B", "N",
+))
+_EXPORT_LEADING_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_EXPORT_TRAILING_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _code_between_strings_runnable(code_text, next_kind, next_text):
+    """False when *code_text* (between a string token and a string or comment
+    token) cannot be runnable SQL around an identifier, indicating stray quotes
+    shifted a literal into code (3.7.1, K5 / R115a-F4)."""
+    if not code_text:
+        return False
+    if next_kind == "comment":
+        if "'" in next_text or '"' in next_text:
+            return False
+    if not code_text[0].isspace() and code_text[0] not in ",)=!<>+-*/%|&^;:":
+        return False
+    stripped = code_text.strip()
+    if not stripped:
+        return False
+    head = _EXPORT_LEADING_WORD.match(stripped)
+    if head is not None and head.group(0).upper() not in _EXPORT_AFTER_STRING_WORDS:
+        return False
+    if next_kind == "string":
+        if not code_text[-1].isspace() and code_text[-1] not in ",(=!<>+-*/%|&^;:":
+            tail = _EXPORT_TRAILING_WORD.search(code_text)
+            if tail is None:
+                return False
+            word = tail.group(0)
+            if not (word.lower() in _EXPORT_INTRODUCERS or word.startswith("_")):
+                return False
+        else:
+            tail = _EXPORT_TRAILING_WORD.search(stripped)
+            if tail is not None:
+                word = tail.group(0)
+                if word.upper() not in _EXPORT_BEFORE_STRING_WORDS and not word.startswith("_"):
+                    return False
+    return True
+
+
+def _password_between_strings(sql, password, *scans):
+    """True when, in every reading, an occurrence of *password* lies in a
+    non-runnable code token between a string token and a string or comment
+    token: a literal that stray quotes shifted into code ('x' ' AND b =
+    'my-pw-key' AND c = ' 'y'; 3.7.1, K5). Each token is checked once."""
+    readings = []
+    for scan in scans:
+        tokens = sorted(scan.get("tokens") or (), key=lambda token: token[1])
+        readings.append(([token[1] for token in tokens], tokens, {}))
+    start = sql.find(password)
+    while start >= 0:
+        end = start + len(password)
+        hit = True
+        for lefts, tokens, checked in readings:
+            index = bisect.bisect_right(lefts, start) - 1
+            if index <= 0 or index + 1 >= len(tokens):
+                hit = False
+                break
+            known = checked.get(index)
+            if known is None:
+                kind, left, right = tokens[index]
+                next_kind, next_left, next_right = tokens[index + 1]
+                known = checked[index] = (
+                    kind == "code" and tokens[index - 1][0] == "string"
+                    and next_kind in ("string", "comment")
+                    and not _code_between_strings_runnable(
+                        sql[left:right], next_kind, sql[next_left:next_right]))
+            if not known or end > tokens[index][2]:
+                hit = False
+                break
+        if hit:
+            return True
+        start = sql.find(password, start + 1)
+    return False
+
+
+#: Words that open a literal glued to its quote (x'41', b'01', N'a', _utf8mb4'a').
+_EXPORT_INTRODUCERS = frozenset(("x", "b", "n"))
+
+
+def _has_stray_apostrophe(sql, in_password, *scans):
+    """True when, in any reading, a single or double quote sits between two
+    word characters and is neither an opposite quote inside a closed string
+    token, inside an identifier or comment, part of *password*, nor a literal
+    introducer directly opening a string token after code (it's, 'n'a';
+    3.7.1, K5 / R115a-F4 / R115a-F7)."""
+    matches = [found.start() for found in re.finditer(r"(?<=\w)['\"](?=\w)", sql)]
+    if not matches:
+        return False
+    for scan in scans:
+        tokens = sorted(scan.get("tokens") or (), key=lambda token: token[1])
+        lefts = [token[1] for token in tokens]
+        for at in matches:
+            index = bisect.bisect_right(lefts, at) - 1
+            if index >= 0 and at < tokens[index][2]:
+                kind, start, end = tokens[index]
+                if kind in ("identifier", "comment"):
+                    continue
+                if (kind == "string" and start < at < end - 1 and end - start >= 2
+                        and sql[start] != sql[at] and sql[end - 1] == sql[start]):
+                    continue
+            if in_password(at):
+                continue
+            if (index > 0 and tokens[index][0] == "string" and at == tokens[index][1]
+                    and tokens[index - 1][0] == "code" and tokens[index - 1][2] == at):
+                word_start = at
+                code_left = tokens[index - 1][1]
+                while word_start > code_left and (sql[word_start - 1].isalnum() or sql[word_start - 1] == "_"):
+                    word_start -= 1
+                word = sql[word_start:at]
+                if word.lower() in _EXPORT_INTRODUCERS or word.startswith("_"):
+                    continue
+            return True
+    return False
+
+
+def _has_adjacent_strings(sql, *scans):
+    """True when any reading has two string tokens separated only by whitespace
+    (e.g. 'x' ' AND b = '), which can shift a later literal into code."""
+    for scan in scans:
+        tokens = sorted(scan.get("tokens") or (), key=lambda token: token[1])
+        for i in range(len(tokens) - 1):
+            if tokens[i][0] != "string":
+                continue
+            nxt = tokens[i + 1]
+            if nxt[0] == "string":
+                return True
+            if (nxt[0] == "code" and i + 2 < len(tokens) and tokens[i + 2][0] == "string"
+                    and not sql[nxt[1]:nxt[2]].strip()):
+                return True
+    return False
+
+
 def _redact_export_sql(sql, password=None):
     """Redact credential syntax and password-bearing literals or comments.
 
@@ -1892,9 +2166,51 @@ def _redact_export_sql(sql, password=None):
     raw_sql = sql
     has_backslash = "\\" in raw_sql
     scan1 = dbops.lex_sql(raw_sql, backslash_escapes=True)
-    scan2 = dbops.lex_sql(raw_sql, backslash_escapes=False) if has_backslash else scan1
+    # The escapes=False reading is computed only when a backslash can change
+    # a quote boundary; otherwise scan2 would equal scan1 (see
+    # _export_backslash_inert), so every second-reading pass reuses scan1.
+    second_reading = has_backslash and not _export_backslash_inert(raw_sql)
+    scan2 = dbops.lex_sql(raw_sql, backslash_escapes=False) if second_reading else scan1
+    # A stray unbalanced quote or backtick shifts every literal boundary after
+    # it, so a password written as a literal can land in code, where it is not
+    # scrubbed (identifiers may equal the password). With the password (in any
+    # of its escaped spellings) in the text and an unclosed quote or backtick
+    # in either reading, hide the definition (B18). Two stray quotes leave
+    # nothing unclosed, so a password in code that touches a quote or
+    # backtick, sits in non-runnable code between strings, or appears after
+    # stray apostrophes or adjacent strings also hides it (K5).
+    if password:
+        spellings = [spelling for spelling in _password_spellings(password) if spelling in raw_sql]
 
-    lit_spans = _merge_export_literal_spans(raw_sql, password, scan1=scan1, scan2=scan2)
+        def in_password(position):
+            # A quote or backtick that is part of the password is not stray.
+            for spelling in spellings:
+                found = raw_sql.rfind(spelling, max(0, position - len(spelling) + 1), position + len(spelling))
+                if found >= 0 and position < found + len(spelling):
+                    return True
+            return False
+        active_scans = (scan1, scan2) if second_reading else (scan1,)
+        stray_quote = any(raw_sql[at[0]:at[0] + 1] in ("'", '"', "`") and not in_password(at[0])
+                          for scan in active_scans for at in scan.get("unclosed") or ())
+        stray_shift = bool(spellings) and (
+            _has_stray_apostrophe(raw_sql, in_password, *active_scans)
+            or _has_adjacent_strings(raw_sql, *active_scans))
+        for spelling in spellings:
+            if _password_outside_literals(raw_sql, spelling, scan1, scan2, touching_quote=not stray_quote,
+                                          every_reading=spelling != password):
+                return _EXPORT_AMBIGUOUS_COMMENT, True
+            # 3.7.1 (K5 / R115a-F4): stray backticks around a literal or
+            # comment, or two stray quotes that shift a literal into code
+            # without a quote next to the password.
+            if _password_in_quoted_identifier(raw_sql, spelling, *active_scans):
+                return _EXPORT_AMBIGUOUS_COMMENT, True
+            if stray_shift and _password_outside_literals(raw_sql, spelling, scan1, scan2, every_reading=True):
+                return _EXPORT_AMBIGUOUS_COMMENT, True
+            if _password_between_strings(raw_sql, spelling, scan1, scan2):
+                return _EXPORT_AMBIGUOUS_COMMENT, True
+
+    lit_spans = _merge_export_literal_spans(raw_sql, password, scan1=scan1, scan2=scan2,
+                                            second_reading=second_reading)
 
     url_spans1, url_spans2 = [], []
     url_skipped1, url_skipped2 = [], []
@@ -1903,21 +2219,21 @@ def _redact_export_sql(sql, password=None):
         if prefixes:
             url_spans1 = list(_export_url_spans(raw_sql, True, prefixes, scan=scan1, skipped=url_skipped1))
             url_spans2 = (list(_export_url_spans(raw_sql, False, prefixes, scan=scan2, skipped=url_skipped2))
-                          if has_backslash else url_spans1)
-            if not has_backslash:
+                          if second_reading else url_spans1)
+            if not second_reading:
                 url_skipped2 = url_skipped1
     if (_has_uncovered_url_prefix(url_skipped1, url_spans1) or
-            (has_backslash and _has_uncovered_url_prefix(url_skipped2, url_spans2))):
+            (second_reading and _has_uncovered_url_prefix(url_skipped2, url_spans2))):
         return _EXPORT_AMBIGUOUS_COMMENT, True
     url_disagree = url_spans1 != url_spans2
-    url_spans = _merge_export_url_spans(url_spans1, url_spans2 if has_backslash else None)
+    url_spans = _merge_export_url_spans(url_spans1, url_spans2 if second_reading else None)
 
     ident_spans1 = _export_identifier_spans(raw_sql, True, scan=scan1)
-    ident_spans2 = _export_identifier_spans(raw_sql, False, scan=scan2) if has_backslash else ident_spans1
+    ident_spans2 = _export_identifier_spans(raw_sql, False, scan=scan2) if second_reading else ident_spans1
 
     if url_spans:
         if (not _export_url_spans_safe(raw_sql, url_spans, scan1, ident_spans1) or
-                (has_backslash and not _export_url_spans_safe(raw_sql, url_spans, scan2, ident_spans2))):
+                (second_reading and not _export_url_spans_safe(raw_sql, url_spans, scan2, ident_spans2))):
             return _EXPORT_AMBIGUOUS_COMMENT, True
 
     if url_disagree:
@@ -3413,6 +3729,28 @@ def _done_text(plan, after):
     return "Applied on Readyset."
 
 
+class _ReadysetWriteConnection(object):
+    """Forward Readyset cache DDL without a MySQL multi-statement charset guard
+    (Readyset parses cache DDL as UTF-8 in Rust and does not accept MySQL
+    ``SET @myflames_target`` packets; ``CLIENT_CHARSET_FLAGS`` still applies)."""
+
+    def __init__(self, conn):
+        self._conn = conn
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def run_write(self, sql, extra_flags=None, timeout=None):
+        kwargs = {}
+        if extra_flags is not None:
+            kwargs["extra_flags"] = extra_flags
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        if sql and not sql.isascii() and _accepts_charset_guard(self._conn, "run_write"):
+            kwargs["charset_guard"] = False
+        return self._conn.run_write(sql, **kwargs)
+
+
 def execute_action(conn, reviewed, audit=None, typed=None, before_send=None, progress=None):
     """Re-read Readyset, verify reviewed expectations, execute, and verify post-state
     (including after single-statement server errors that may have partially mutated state)."""
@@ -3421,6 +3759,11 @@ def execute_action(conn, reviewed, audit=None, typed=None, before_send=None, pro
     # but that SHOW result cannot be used in a conditional SQL expression.
     # The batch sender cannot inspect it before supplying the changes.
     # In particular, a proxied @@server_uuid identifies the upstream only.
+    # K15: the status read cannot move into the send's login. No Readyset
+    # statement is conditional, and MySQLConnection.run_write runs a batch
+    # script that reads each reply but cannot branch on a result (it can only
+    # stop on an error); a status read placed before the change in that login
+    # would report a swap only after the change ran.
     # Keep this limitation explicit until a read/check/send session exists.
     from . import reviewed_writes
     reviewed = reviewed_writes.check_reviewed(reviewed)
@@ -3446,7 +3789,7 @@ def execute_action(conn, reviewed, audit=None, typed=None, before_send=None, pro
             raise
 
     return reviewed_writes.execute(
-        conn, reviewed, fresh, ACTION_SCHEMA_VERSION,
+        _ReadysetWriteConnection(conn), reviewed, fresh, ACTION_SCHEMA_VERSION,
         audit=audit, typed=typed, before_send=before_send,
         read_after=read_after, timeout=ACTION_TIMEOUT,
         done_text=_done_text, progress=progress,

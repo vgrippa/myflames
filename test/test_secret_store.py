@@ -676,7 +676,7 @@ class TestWindowsACL(unittest.TestCase):
         try:
             from ctypes import wintypes  # noqa: F401
         except ValueError:
-            # Off Windows, older Pythons (3.7 here) reject wintypes.VARIANT_BOOL's 'v' type
+            # Off Windows, some interpreters reject wintypes.VARIANT_BOOL's 'v' type
             # on import; the production code only runs this on Windows.
             self.skipTest('ctypes.wintypes cannot be imported on this non-Windows Python %d.%d' % sys.version_info[:2])
         for directory, error in ((False, 0), (True, 0), (False, 5)):
@@ -1105,7 +1105,7 @@ class TestProfilePasswords(IsolatedHome):
         saved = self.save()
         self.assertEqual(self.store.find_profile(saved['id'])['id'], saved['id'])
         self.assertEqual(self.store.find_profile('prod')['id'], saved['id'])
-        with self.assertRaisesRegex(ValueError, 'myflames profiles list'):
+        with self.assertRaisesRegex(ValueError, 'Connections section of Home'):
             self.store.find_profile('staging')
         self.save()
         with self.assertRaisesRegex(ValueError, 'Several'):
@@ -1126,6 +1126,90 @@ class TestVaultCrossProcessLock(IsolatedHome):
         for name in ('a', 'b', 'c'):
             for i in range(40):
                 self.assertEqual(self.vault.get('%s-%d' % (name, i)), 'pw')
+
+
+class TestPrivateFoldersSecurity(IsolatedHome):
+    def test_private_folders_reads_env_roots_and_ignores_invalid_entries(self):
+        data_dir = self.home / '.config' / 'myflames-desktop'
+        machine_dir = self.home / '.local' / 'share' / 'myflames-desktop'
+        runtime_dir = machine_dir / 'runtime'
+        temp_dir = runtime_dir / 'temp-1234'
+        # A colon is a valid POSIX folder name character (and the JSON list must
+        # not split on it); Windows refuses it in names, so it is POSIX only.
+        colon_dirs = [] if os.name == 'nt' else [self.home / 'dir:with:colon' / 'myflames-desktop']
+        for folder in [data_dir, machine_dir, runtime_dir, temp_dir] + colon_dirs:
+            folder.mkdir(parents=True, exist_ok=True)
+        roots = [str(data_dir), str(machine_dir), str(temp_dir)] + [str(d) for d in colon_dirs] + [
+            '', 'relative/path', '/', str(self.home / 'a' / '..' / 'b'), '/bad\x00path',
+        ]
+        with mock.patch.dict(os.environ, {'MYFLAMES_PRIVATE_DIRS': json.dumps(roots)}):
+            listed = secret_store.private_folders()
+            for expected in [data_dir, machine_dir, temp_dir] + colon_dirs:
+                self.assertIn(os.path.realpath(str(expected)), listed)
+            self.assertNotIn('/', listed)
+            self.assertNotIn(os.path.realpath(str(self.home / 'b')), listed)
+            # Normal sibling folder outside private roots stays allowed.
+            downloads = self.home / 'Downloads'
+            downloads.mkdir(exist_ok=True)
+            secret_store.check_public_path(downloads / 'export.sql')
+            for target in [
+                data_dir / 'chromium' / 'Cookies',
+                machine_dir / 'updates' / 'staged-update.json',
+                machine_dir / 'tools' / 'mysqlsh',
+                temp_dir / 'myflames-opt.cnf',
+            ] + [d / 'file' for d in colon_dirs]:
+                with self.subTest(target=str(target)):
+                    with self.assertRaisesRegex(ValueError, 'private to myflames'):
+                        secret_store.check_public_path(target)
+
+    def test_private_folders_also_supports_pathsep_and_desktop_dir_env_vars(self):
+        updates = self.home / 'desktop-updates'
+        tools = self.home / 'desktop-tools'
+        runtime = self.home / 'desktop-runtime'
+        extra = self.home / 'desktop-extra'
+        for folder in (updates, tools, runtime, extra):
+            folder.mkdir(parents=True, exist_ok=True)
+        env = {
+            'MYFLAMES_PRIVATE_DIRS': os.pathsep.join(['', 'relative', str(extra), '/']),
+            'MYFLAMES_UPDATES_DIR': str(updates),
+            'MYFLAMES_TOOLS_DIR': str(tools),
+            'MYFLAMES_TOOL_GROUPS_FILE': str(runtime / 'tool-groups-abc.json'),
+        }
+        with mock.patch.dict(os.environ, env):
+            for target in (updates / 'staged-update.json', tools / 'bin',
+                           runtime / 'tool-groups-abc.json', extra / 'state'):
+                with self.subTest(target=str(target)):
+                    with self.assertRaisesRegex(ValueError, 'private to myflames'):
+                        secret_store.check_public_path(target)
+            # The backend's own internal use of updates/tools keeps working.
+            from myflames import app_update, managed_shell
+            updates.chmod(0o700)
+            self.assertEqual(app_update._updates_directory(), updates)
+            self.assertEqual(managed_shell._tools_directory(), os.path.abspath(str(tools)))
+
+    def test_check_not_private_ancestor_refuses_ancestors_and_private_paths(self):
+        config = self.home / '.config'
+        data_dir = config / 'myflames-desktop'
+        local = self.home / '.local'
+        share = local / 'share'
+        machine_dir = share / 'myflames-desktop'
+        for folder in (data_dir, machine_dir, self.vault.directory):
+            folder.mkdir(parents=True, exist_ok=True)
+        sibling = self.home / 'Downloads'
+        sibling.mkdir(exist_ok=True)
+        with mock.patch.dict(os.environ, {'MYFLAMES_PRIVATE_DIRS': json.dumps([str(data_dir), str(machine_dir)])}):
+            for ancestor in (self.home, config, data_dir, local, share, machine_dir,
+                             self.vault.directory, self.vault.directory / 'vault.key'):
+                with self.subTest(ancestor=str(ancestor)):
+                    with self.assertRaisesRegex(ValueError, 'private to myflames'):
+                        secret_store.check_not_private_ancestor(ancestor)
+            # Unrelated sibling folder is allowed.
+            secret_store.check_not_private_ancestor(sibling)
+            # Case-variant ancestor on case-insensitive volumes is also caught by (st_dev, st_ino).
+            upper_config = self.home / '.CONFIG'
+            if upper_config.exists():
+                with self.assertRaisesRegex(ValueError, 'private to myflames'):
+                    secret_store.check_not_private_ancestor(upper_config)
 
 
 if __name__ == '__main__':

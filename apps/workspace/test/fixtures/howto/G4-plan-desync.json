@@ -1,0 +1,91 @@
+{
+ "schema_version": "cluster-action-1.1",
+ "action": "desync_node",
+ "member_key": "node:58f352a6-cc92-11f1-8b10-7672dd4ac63d",
+ "typed_guard": null,
+ "warnings": [
+  "A proxy that routes by node state takes a Donor/Desynced node out of traffic until it is Synced again (ProxySQL's Galera monitor moved it to its offline hostgroup, seen live on 3.0.11)."
+ ],
+ "next": null,
+ "verified": [
+  "server identity",
+  "member state and role"
+ ],
+ "facts": [
+  [
+   "Runs on",
+   "galera-1 (mf-galera-1:3306)"
+  ],
+  [
+   "Server",
+   "MariaDB 11.8.9-MariaDB-ubu2404-log"
+  ],
+  [
+   "Cluster",
+   "MariaDB Galera Cluster mf_galera"
+  ],
+  [
+   "Privilege",
+   "Needs SUPER"
+  ]
+ ],
+ "eyebrow": "SET GLOBAL",
+ "title": "Desync galera-1?",
+ "confirm_label": "Desync this node",
+ "target_text": "galera-1",
+ "description": "Takes this node out of flow control, so the cluster keeps committing when it falls behind (for example during a backup). It keeps receiving and applying writes, reports Donor/Desynced, and its reads can be stale.",
+ "statements": [
+  "/*myflames:cluster_op*/ SET GLOBAL wsrep_desync = ON;"
+ ],
+ "undo": "SET GLOBAL wsrep_desync = OFF; (Resync this node)",
+ "expect": {
+  "engine": "mariadb",
+  "server_version": "11.8.9-MariaDB-ubu2404-log",
+  "server": {
+   "hostname": "mf-galera-1",
+   "port": 3306,
+   "report_host": null,
+   "server_uuid": null,
+   "server_id": 1,
+   "wsrep_node_name": "galera-1",
+   "version": "11.8.9-MariaDB-ubu2404-log",
+   "server_uid": "AQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+   "wsrep_gcomm_uuid": "58f352a6-cc92-11f1-8b10-7672dd4ac63d"
+  },
+  "kind": "galera",
+  "member": {
+   "key": "node:58f352a6-cc92-11f1-8b10-7672dd4ac63d",
+   "uuid": "58f352a6-cc92-11f1-8b10-7672dd4ac63d",
+   "name": "galera-1",
+   "role": null,
+   "state": "Synced"
+  },
+  "local": {
+   "key": "node:58f352a6-cc92-11f1-8b10-7672dd4ac63d",
+   "uuid": "58f352a6-cc92-11f1-8b10-7672dd4ac63d",
+   "name": "galera-1",
+   "role": null,
+   "state": "Synced"
+  },
+  "component": "Primary",
+  "quorum": true,
+  "topology": null,
+  "desync": "OFF",
+  "wsrep_on": "ON",
+  "local_state": "Synced"
+ },
+ "timeout_s": 120,
+ "checks": [
+  "Refresh the Cluster place: galera-1's wsrep_desync and state.",
+  "The Audit log keeps this attempt as Outcome unknown; nothing is sent again."
+ ],
+ "review_token": "tok-desync_node",
+ "policy": {
+  "action": "confirm",
+  "tone": "danger",
+  "title": "Production connection",
+  "text": "Connection galera is a Production connection, so myflames asks before every write.",
+  "connection_type": "production",
+  "read_only": false
+ }
+}

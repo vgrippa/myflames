@@ -8,14 +8,82 @@
 // untouched unless focus is inside a chart that binds it.
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { api, safePreview, type Plan } from "./api";
+import { api, createPreview, number, safePreview, time, type Plan } from "./api";
 import { availableViews, mount, type ChartHandle } from "./charts";
+import { DuckdbPlanCaption } from "./DuckdbPlan";
 import type { MetricName } from "./charts/core/types";
 import { bindFrameAppearance, themeFrame } from "./charts/core/appearance";
-import { withFrameCopySanitizer } from "./clipboard";
+import { copyFeedback, copyToClipboardResult, withFrameCopySanitizer } from "./clipboard";
+import { ContextMenu, type TableContextAction } from "./kit";
 import { PlanStats } from "./PlanStats";
 import { MIN_WORKSPACE_WIDTH as BAR_MIN_WIDTH } from "./charts/bargraph";
 import { MIN_WORKSPACE_WIDTH as TREE_MIN_WIDTH } from "./charts/tree";
+
+export type PlanInspectorRequest =
+  | { kind: "inspect"; nodeId: string }
+  | { kind: "focus"; nodeId: string }
+  | { kind: "occurrences"; nodeId: string }
+  | { kind: "lesson"; lesson: string };
+
+type PlanInspectorHandler = (request: PlanInspectorRequest) => void;
+type PlanInspectorSlot = { handler: PlanInspectorHandler | null; pending: PlanInspectorRequest | null };
+
+const inspectorSlots = new WeakMap<HTMLElement, PlanInspectorSlot>();
+
+function inspectorScope(element: Element | null): HTMLElement | null {
+  return element?.closest<HTMLElement>(".plan-fold, .compare-pane") || null;
+}
+
+/** Pair a ContextPanel with its sibling PlanChart (instance-scoped per pane). */
+export function registerPlanInspector(element: HTMLElement | null, handler: PlanInspectorHandler): () => void {
+  const scope = inspectorScope(element);
+  if (!scope) return () => {};
+  let slot = inspectorSlots.get(scope);
+  if (!slot) {
+    slot = { handler: null, pending: null };
+    inspectorSlots.set(scope, slot);
+  }
+  slot.handler = handler;
+  if (slot.pending) {
+    const req = slot.pending;
+    slot.pending = null;
+    handler(req);
+  }
+  return () => {
+    if (slot.handler === handler) slot.handler = null;
+  };
+}
+
+function dispatchPlanInspector(element: Element | null, request: PlanInspectorRequest) {
+  const scope = inspectorScope(element);
+  if (!scope) return;
+  let slot = inspectorSlots.get(scope);
+  if (!slot) {
+    slot = { handler: null, pending: null };
+    inspectorSlots.set(scope, slot);
+  }
+  if (slot.handler) {
+    slot.pending = null;
+    slot.handler(request);
+  } else {
+    slot.pending = request;
+  }
+}
+
+function clearPendingPlanInspector(element: Element | null) {
+  const scope = inspectorScope(element);
+  const slot = scope ? inspectorSlots.get(scope) : undefined;
+  if (slot) slot.pending = null;
+}
+
+type ChartNodeMenu = {
+  id: string;
+  x: number;
+  y: number;
+  opener: Element;
+  zoom?: () => void;
+  zoomDisabledReason?: string;
+};
 
 type Variant = "inspect" | "compare";
 
@@ -51,12 +119,11 @@ export function isNativeView(plan: Plan | undefined, view: string) {
 }
 
 export function PlanChart(props: PlanChartProps) {
-  if (props.view === "stats") return <PlanStats {...props} />;
-  return isNativeView(props.plan, props.view) ? (
-    <NativeChart {...props} />
-  ) : (
-    <FrameChart {...props} />
-  );
+  return <>
+    {props.variant === "compare" && <DuckdbPlanCaption plan={props.plan} />}
+    {props.view === "stats" ? <PlanStats {...props} />
+      : isNativeView(props.plan, props.view) ? <NativeChart {...props} /> : <FrameChart {...props} />}
+  </>;
 }
 
 // Every chart keeps its linked operator metric list.
@@ -165,6 +232,10 @@ function NativeChart({
   const host = useRef<HTMLDivElement>(null);
   const handle = useRef<ChartHandle | null>(null);
   const [error, setError] = useState("");
+  const [menu, setMenu] = useState<ChartNodeMenu | null>(null);
+  const [toast, setToast] = useState("");
+  const toastTimer = useRef<number | null>(null);
+  const pendingFocusNode = useRef("");
   const [toolbarSlot, setToolbarSlot] = useState<HTMLElement | null>(null);
   const toolbarSlotRef = useRef<HTMLDivElement | null>(null);
   const toolbarFocus = useRef<HTMLElement | null>(null);
@@ -176,6 +247,8 @@ function NativeChart({
   onSelectRef.current = onSelect;
   const onRevealRef = useRef(onReveal);
   onRevealRef.current = onReveal;
+  const onNodeContextMenuRef = useRef((detail: ChartNodeMenu) => setMenu(detail));
+  onNodeContextMenuRef.current = (detail: ChartNodeMenu) => setMenu(detail);
   const data = plan.chart_data!;
   // A stable dependency for the collapsed set (a fresh array each render).
   const collapsedKey = collapsed.join("\n");
@@ -193,10 +266,19 @@ function NativeChart({
   const resizing = useRef(false);
   const carry = useRef<Carry | null>(null);
   const pending = useRef<Carry | null>(null);
+  useEffect(() => () => {
+    if (toastTimer.current) window.clearTimeout(toastTimer.current);
+    clearPendingPlanInspector(host.current);
+  }, []);
+  useEffect(() => {
+    pendingFocusNode.current = "";
+    clearPendingPlanInspector(host.current);
+  }, [data, view]);
   useLayoutEffect(() => {
     const element = host.current;
     if (!element) return;
     setError("");
+    setMenu(null);
     let chart: ChartHandle | null = null;
     let toolbarResize: ResizeObserver | null = null;
     const fold = element.closest<HTMLElement>(".plan-fold");
@@ -208,12 +290,17 @@ function NativeChart({
     try {
       // Focus, collapse, metric and selection are a copy-only projection
       // of the full tree, so switching them needs no server round trip.
+      const chartOptions: Record<string, unknown> = {
+        workspace: true,
+        onNodeContextMenu: (detail: ChartNodeMenu) => onNodeContextMenuRef.current(detail),
+      };
+      if (restore?.zoom) chartOptions.zoom_id = restore.zoom;
       chart = mount(element, data, {
         view,
         width: chartWidth,
         panels: PANELS,
         bridge: false,
-        options: restore?.zoom ? { workspace: true, zoom_id: restore.zoom } : { workspace: true },
+        options: chartOptions,
         projection: {
           focus_id: focusId,
           collapsed_ids: collapsedKey ? collapsedKey.split("\n") : [],
@@ -308,6 +395,12 @@ function NativeChart({
           viewport.scrollLeft = restore.left;
         }
         pending.current = restore;
+      } else if (pendingFocusNode.current && focusId === pendingFocusNode.current) {
+        const focusTargetId = pendingFocusNode.current;
+        pendingFocusNode.current = "";
+        const target = Array.from(container.querySelectorAll<HTMLElement | SVGElement>("[data-node-id]"))
+          .find((candidate) => candidate.getAttribute("data-node-id") === focusTargetId);
+        (target || container).focus({ preventScroll: true });
       }
     } catch (e) {
       // A partly drawn chart must not linger beside the message.
@@ -399,6 +492,142 @@ function NativeChart({
       onRevealRef.current?.(reveal.id, shown);
     }
   }, [revealN]);
+  const showToast = (msg: string, ms = 1800) => {
+    if (toastTimer.current) window.clearTimeout(toastTimer.current);
+    setToast(msg);
+    toastTimer.current = window.setTimeout(() => setToast(""), ms);
+  };
+  const copyOperatorDetails = async (text: string, opener: Element | null) => {
+    const res = await copyToClipboardResult(text).catch(() => null);
+    showToast(
+      res?.ok ? copyFeedback("Operator details copied", res.removed) : "Could not copy operator details",
+      res?.ok && res.removed > 0 ? 3200 : 1800,
+    );
+    // clipboard.ts's execCommand fallback only restores HTMLElement focus;
+    // return focus to an SVG chart node if the fallback left it on body.
+    if (
+      opener?.isConnected &&
+      opener instanceof SVGElement &&
+      (!document.activeElement || document.activeElement === document.body)
+    ) {
+      opener.focus({ preventScroll: true });
+    }
+  };
+  const operatorMenu = (() => {
+    if (!menu) return null;
+    const chartNode = data.nodes.find((node) => node.id === menu.id);
+    const op = plan.operators.find((node) => node.node_id === menu.id);
+    if (!chartNode && !op) return null;
+    const shortLabel = chartNode?.short_label || op?.label || "Operator";
+    const measured = chartNode ? chartNode.measured : typeof op?.details.actual_last_row_ms === "number";
+    const selfMs = chartNode?.self_ms ?? (measured ? op?.self_time_ms ?? null : null);
+    const totalMs = chartNode?.total_ms ?? (measured ? op?.total_time_ms ?? null : null);
+    const actualRows = chartNode
+      ? chartNode.actual_rows
+      : typeof op?.details.actual_rows === "number"
+        ? op.details.actual_rows
+        : null;
+    const estimatedRows = chartNode
+      ? chartNode.estimated_rows
+      : typeof op?.details.estimated_rows === "number"
+        ? op.details.estimated_rows
+        : null;
+    const loops = chartNode ? chartNode.loops : typeof op?.loops === "number" ? op.loops : null;
+    const findingsCount = plan.analysis.warnings.filter(
+      (w) => w.node_ids?.includes(menu.id) || (op && w.node_labels?.includes(op.label)),
+    ).length;
+    const timingFact =
+      measured && selfMs !== null && totalMs !== null
+        ? `Self ${time(selfMs)} · Total ${time(totalMs)}`
+        : "Estimated plan";
+    const rowsFact =
+      actualRows !== null && loops !== null
+        ? `${number(actualRows)} ${actualRows === 1 ? "row" : "rows"} × ${number(loops)} ${loops === 1 ? "loop" : "loops"}`
+        : estimatedRows !== null
+          ? `Est. ${number(estimatedRows)} ${estimatedRows === 1 ? "row" : "rows"}`
+          : "";
+    const statusFact = chartNode?.misestimate
+      ? chartNode.misestimate.label
+      : findingsCount > 0
+        ? `${findingsCount} ${findingsCount === 1 ? "finding" : "findings"}`
+        : "";
+    const factLines = [timingFact, rowsFact, statusFact].filter(Boolean);
+    const header = (
+      <>
+        <strong><bdi>{shortLabel}</bdi></strong>
+        {factLines.map((line, index) => <span key={index}><bdi>{line}</bdi></span>)}
+      </>
+    );
+    const group = chartNode?.group;
+    const hasOccurrences = !!group && !!data.groups?.[group];
+    const hook = plan.teach_hooks?.find((h) => h.match.short_label === (op?.label || chartNode?.short_label));
+    const detailsText = chartNode?.details_text || chartNode?.full_label || op?.label || "";
+    const isExplore = variant === "inspect";
+    const focusDisabledReason = !isExplore
+      ? "Open this plan in Explore to focus a branch."
+      : focusId === menu.id
+        ? "Already focused on this branch."
+        : undefined;
+    const branchAction: TableContextAction = view === "flamegraph"
+      ? {
+          label: "Zoom to this branch",
+          icon: "branches",
+          disabled: !!menu.zoomDisabledReason || !menu.zoom,
+          hint: menu.zoomDisabledReason || (!menu.zoom ? "Zoom is unavailable for this frame." : undefined),
+          onClick: () => menu.zoom?.(),
+        }
+      : {
+          label: "Focus branch",
+          icon: "branches",
+          disabled: !!focusDisabledReason,
+          hint: focusDisabledReason,
+          onClick: () => {
+            pendingFocusNode.current = menu.id;
+            dispatchPlanInspector(host.current, { kind: "focus", nodeId: menu.id });
+            if (selectedRef.current !== menu.id) onSelectRef.current(menu.id);
+          },
+        };
+    const actions: TableContextAction[] = [
+      {
+        label: "Inspect operator",
+        icon: "inspector",
+        onClick: () => {
+          dispatchPlanInspector(host.current, { kind: "inspect", nodeId: menu.id });
+          onSelectRef.current(menu.id);
+        },
+      },
+      branchAction,
+      {
+        label: "All occurrences",
+        icon: "search",
+        disabled: !hasOccurrences,
+        hint: hasOccurrences ? undefined : "Occurrences are unavailable for this plan.",
+        onClick: () => {
+          dispatchPlanInspector(host.current, { kind: "occurrences", nodeId: menu.id });
+          onSelectRef.current(menu.id);
+        },
+      },
+      ...(hook ? [{
+        label: "Learn this operator",
+        icon: "learn",
+        disabled: !isExplore,
+        hint: isExplore ? undefined : "Open this plan in Explore to see its lesson.",
+        onClick: () => {
+          onSelectRef.current(menu.id);
+          dispatchPlanInspector(host.current, { kind: "lesson", lesson: hook.lesson });
+        },
+      }] : []),
+      { divider: true },
+      {
+        label: "Copy operator details",
+        icon: "copy",
+        disabled: !detailsText,
+        hint: detailsText ? undefined : "No details available for this operator.",
+        onClick: () => { void copyOperatorDetails(detailsText, menu.opener); },
+      },
+    ];
+    return { header, actions };
+  })();
   return (
     <>
       {toolbarSlot && createPortal(toolbar, toolbarSlot)}
@@ -415,6 +644,21 @@ function NativeChart({
         data-view={view}
         hidden={!!error}
       />
+      {menu && operatorMenu && (
+        <ContextMenu
+          x={menu.x}
+          y={menu.y}
+          label="Operator actions"
+          header={operatorMenu.header}
+          className="has-facts"
+          opener={menu.opener as unknown as HTMLElement | null}
+          actions={operatorMenu.actions}
+          onClose={() => setMenu(null)}
+          portal
+        />
+      )}
+      <div className="visually-hidden" role="status" aria-live="polite">{toast}</div>
+      {toast && <div className="table-copy-toast" aria-hidden="true">{toast}</div>}
     </>
   );
 }
@@ -433,7 +677,7 @@ function FrameChart({
   toolbar,
 }: PlanChartProps) {
   const frame = useRef<HTMLIFrameElement>(null);
-  const [html, setHtml] = useState("");
+  const [previewUrl, setPreviewUrl] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const selectedRef = useRef(selectedId);
@@ -457,8 +701,11 @@ function FrameChart({
       },
       controller.signal,
     )
-      .then((r) => {
-        if (!controller.signal.aborted) setHtml(safePreview(withFrameCopySanitizer(themeFrame(r.html))));
+      .then(async (r) => {
+        if (controller.signal.aborted) return;
+        const doc = safePreview(withFrameCopySanitizer(themeFrame(r.html)));
+        const url = await createPreview(doc, variant === "inspect" ? "interactive" : "comparison", controller.signal);
+        if (!controller.signal.aborted) setPreviewUrl(url);
       })
       .catch((e) => {
         if (!controller.signal.aborted) setError(e.message);
@@ -467,10 +714,10 @@ function FrameChart({
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [plan.raw, plan.id, view, metric, focusId, collapsedKey]);
+  }, [plan.raw, plan.id, view, variant, metric, focusId, collapsedKey]);
   useEffect(() => {
     if (frame.current) return bindFrameAppearance(frame.current);
-  }, [html, loading]);
+  }, [previewUrl, loading]);
   const post = () =>
     frame.current?.contentWindow?.postMessage(
       { type: "myflames-select", node_id: selectedRef.current },
@@ -512,7 +759,7 @@ function FrameChart({
           ? "allow-scripts allow-downloads allow-modals"
           : "allow-scripts"
       }
-      srcDoc={html}
+      src={previewUrl}
       onLoad={post}
     />
     </>

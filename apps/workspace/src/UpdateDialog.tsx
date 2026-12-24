@@ -2,15 +2,16 @@
 // desktop app, Update downloads and verifies the update file and hands it to
 // the app; Restart to update installs it (or it installs when you quit).
 // Elsewhere, or when this copy cannot replace itself, Download update saves
-// the installer to the Downloads folder as before.
+// the installer to the Downloads folder as before. A Microsoft Store copy is
+// updated by the Store, so it shows the reason and offers no download.
 import { useEffect, useRef, useState } from "react";
 import { appUpdateStatus, appVersion, downloadAppUpdate, type AppUpdateInfo } from "./api";
 import { Icon } from "./components";
-import { useFocusScope } from "./kit";
+import { DialogCloseButton, useFocusScope } from "./kit";
 import { ReleaseNotes } from "./releaseNotes";
 import { hasUnsavedWork } from "./unsavedWork";
 import {
-  checkAgainInDialog, checkForUpdates, desktopUpdate, installUpdate, readUpdateSupport, restartToUpdate, stagingPercent, useUpdateStatus,
+  checkAgainInDialog, checkForUpdates, desktopUpdate, installUpdate, readUpdateSupport, releasePageOnly, restartToUpdate, stagingPercent, useUpdateStatus,
 } from "./updateStatus";
 
 const megabytes = (bytes: number) => `${Math.max(1, Math.round(bytes / 1_000_000))} MB`;
@@ -62,7 +63,8 @@ export function UpdateDialog({
       // Opened without a fresh answer (after a reload): the download needs the asset a check finds.
       const info = updateInfo ?? await checkForUpdates();
       if (!info) { setError("Could not read the latest release. Try again."); return; }
-      const res = await downloadAppUpdate(info.asset_url, info.html_url);
+      // A .deb or .rpm copy gets the release page, never the AppImage.
+      const res = await downloadAppUpdate(pageOnly ? null : info.asset_url, info.html_url);
       setDownloadResult(res);
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : "Could not download the update.");
@@ -96,8 +98,19 @@ export function UpdateDialog({
   const unknownState = !updateInfo && !isNewer;
   // In place: the desktop app can replace this copy. Unknown (null) until it answers.
   const inPlace = desktopUpdate() ? (s.support ? s.support.supported : null) : false;
+  // A Microsoft Store copy gets its updates from the Store: no download here.
+  const storeCopy = !!desktopUpdate() && s.support?.store === true;
+  // A Linux .deb or .rpm copy, or a Linux copy of unknown kind: the release page.
+  const pageOnly = releasePageOnly(s.support);
   const percent = stagingPercent(s.staging);
   const downloadingNow = s.installing && s.staging?.state === "running";
+  const hasActions = Boolean(
+    updateInfo?.html_url
+    || unknownState
+    || (isNewer && !s.ready && !storeCopy && (inPlace === false || s.installError))
+    || (isNewer && !s.ready && inPlace !== false)
+    || s.ready
+  );
 
   return (
     <dialog
@@ -111,15 +124,7 @@ export function UpdateDialog({
     >
       <div className="dialog-heading">
         <h2 id="update-dialog-title">Software update</h2>
-        <button
-          ref={closeButton}
-          type="button"
-          className="icon-button"
-          aria-label="Close dialog"
-          onClick={onClose}
-        >
-          <Icon name="close" size={14} />
-        </button>
+        <DialogCloseButton ref={closeButton} onClick={onClose} />
       </div>
 
       <div className="update-body">
@@ -174,7 +179,7 @@ export function UpdateDialog({
 
         {isNewer && !s.ready && inPlace === false && s.support?.reason && (
           <p className="hint update-in-place-hint">
-            {s.support.reason} Download update saves the installer in your Downloads folder instead.
+            {storeCopy || pageOnly ? s.support.reason : `${s.support.reason} Download update saves the installer in your Downloads folder instead.`}
           </p>
         )}
 
@@ -229,78 +234,77 @@ export function UpdateDialog({
         )}
       </div>
 
-      <div className="dialog-actions">
-        {updateInfo?.html_url && (
-          <a
-            href={updateInfo.html_url}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-button"
-          >
-            View on GitHub
-          </a>
-        )}
-        <div className="action-spacer" />
-        <button type="button" className="text-button" onClick={onClose}>
-          {isNewer ? "Later" : "Close"}
-        </button>
-        {unknownState && (
-          <button type="button" className="button primary" disabled={s.checking} onClick={() => void checkAgainInDialog()}>
-            {s.checking ? (<><span className="spinner" aria-hidden="true" /><span>Checking…</span></>) : <span>Check again</span>}
-          </button>
-        )}
-        {isNewer && !s.ready && (inPlace === false || s.installError) && (
-          <button
-            type="button"
-            className={inPlace === false ? "button primary" : "text-button"}
-            disabled={downloading || s.installing}
-            onClick={handleDownload}
-          >
-            {downloading ? (
-              <>
-                <span className="spinner" aria-hidden="true" />
-                <span>Downloading…</span>
-              </>
-            ) : (
-              <span>{inPlace === false ? "Download update" : "Download instead"}</span>
-            )}
-          </button>
-        )}
-        {isNewer && !s.ready && inPlace !== false && (
-          <button
-            type="button"
-            className="button primary"
-            disabled={s.installing || inPlace === null}
-            onClick={() => void installUpdate(isNewer ? latest : null)}
-          >
-            {s.installing ? (
-              <>
-                <span className="spinner" aria-hidden="true" />
-                <span>Updating…</span>
-              </>
-            ) : (
-              <span>{s.installError ? "Try again" : "Update"}</span>
-            )}
-          </button>
-        )}
-        {s.ready && (
-          <button
-            type="button"
-            className="button primary"
-            aria-disabled={restarting || undefined}
-            onClick={() => void handleRestart(!!stops)}
-          >
-            {restarting ? (
-              <>
-                <span className="spinner" aria-hidden="true" />
-                <span>Restarting…</span>
-              </>
-            ) : (
-              <span>{stops ? "Restart anyway" : "Restart to update"}</span>
-            )}
-          </button>
-        )}
-      </div>
+      {hasActions && (
+        <div className="dialog-actions">
+          {updateInfo?.html_url && (
+            <a
+              href={updateInfo.html_url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-button"
+            >
+              View on GitHub
+            </a>
+          )}
+          <div className="action-spacer" />
+          {unknownState && (
+            <button type="button" className="button primary" disabled={s.checking} onClick={() => void checkAgainInDialog()}>
+              {s.checking ? (<><span className="spinner" aria-hidden="true" /><span>Checking…</span></>) : <span>Check again</span>}
+            </button>
+          )}
+          {isNewer && !s.ready && !storeCopy && (inPlace === false || s.installError) && (
+            <button
+              type="button"
+              className={inPlace === false ? "button primary" : "text-button"}
+              disabled={downloading || s.installing}
+              onClick={handleDownload}
+            >
+              {downloading ? (
+                <>
+                  <span className="spinner" aria-hidden="true" />
+                  <span>{pageOnly ? "Opening…" : "Downloading…"}</span>
+                </>
+              ) : (
+                <span>{pageOnly ? "Open download page" : inPlace === false ? "Download update" : "Download instead"}</span>
+              )}
+            </button>
+          )}
+          {isNewer && !s.ready && inPlace !== false && (
+            <button
+              type="button"
+              className="button primary"
+              disabled={s.installing || inPlace === null}
+              onClick={() => void installUpdate(isNewer ? latest : null)}
+            >
+              {s.installing ? (
+                <>
+                  <span className="spinner" aria-hidden="true" />
+                  <span>Updating…</span>
+                </>
+              ) : (
+                <span>{s.installError ? "Try again" : "Update"}</span>
+              )}
+            </button>
+          )}
+          {s.ready && (
+            <button
+              type="button"
+              className="button primary"
+              aria-disabled={restarting || undefined}
+              onClick={() => void handleRestart(!!stops)}
+            >
+              {restarting ? (
+                <>
+                  <span className="spinner" aria-hidden="true" />
+                  <span>Restarting…</span>
+                </>
+              ) : (
+                <span>{stops ? "Restart anyway" : "Restart to update"}</span>
+              )}
+            </button>
+          )}
+        </div>
+      )}
     </dialog>
   );
 }

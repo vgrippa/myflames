@@ -641,6 +641,7 @@ try {
     {},
     view,
   );
+  await page.click(`${view} [data-action=other-connection-show]`);
   const staleTopoText = await h.text(topoSel);
   assert.doesNotMatch(staleTopoText, /This connection/, "a stale report claims no This connection");
   assert.doesNotMatch(staleTopoText, /mysql\.test:3306/, "a stale report never borrows the connection in use's address");
@@ -1806,6 +1807,7 @@ try {
     {},
     view,
   );
+  await page.click(`${view} [data-action=other-connection-show]`);
   await selectRow("cache:c_recent_shallow");
   assert.equal(await page.$eval(".view-inspector .review-actions button", (b) => b.getAttribute("aria-disabled")), "true");
   assert.match(await page.$eval(".view-inspector .review-actions", (e) => e.textContent), /read on Readyset lab/);
@@ -2014,6 +2016,123 @@ try {
   }
   await page.evaluate(() => { delete document.documentElement.dataset.theme; });
   await pause(150);
+
+  // Right-click and Shift+F10 context menus on Caches, Proxied, and Tables.
+  await page.setViewport({ width: 1440, height: 1000 });
+  await pause(150);
+  const rsCtx = ".context-menu[role=menu]";
+  const rsCtxItems = () => page.$$eval(`${rsCtx} [role=menuitem]`, (els) => els.map((e) => ({
+    label: (e.querySelector(".context-menu-text > span, :scope > span:not(.context-menu-icon):not(.context-menu-text)")?.textContent || "").trim(),
+    off: e.getAttribute("aria-disabled") === "true" || e.disabled,
+    disabledAttr: e.disabled,
+    hint: e.querySelector(".context-menu-hint")?.textContent || "",
+  })));
+  const rsCtxClick = async (label) => {
+    const handle = await page.evaluateHandle((m, l) => [...document.querySelectorAll(`${m} [role=menuitem]`)]
+      .find((e) => (e.querySelector(".context-menu-text > span, :scope > span:not(.context-menu-icon):not(.context-menu-text)")?.textContent || "").trim() === l), rsCtx, label);
+    await handle.asElement().click();
+  };
+
+  await tab("Caches");
+  await page.click(`${rowSelector("cache:c_orders_deep")} td[data-col="name"]`, { button: "right" });
+  await page.waitForSelector(rsCtx);
+  const deepMenu = await rsCtxItems();
+  assert.deepEqual(deepMenu.map((i) => i.label), ["Flush entries…", "Copy SQL", "Copy query ID", "Drop cache…", "Copy cell"]);
+  assert.equal(deepMenu[0].off, true);
+  assert.equal(deepMenu[0].disabledAttr, false);
+  assert.match(deepMenu[0].hint, /shallow caches/i);
+  assert.equal(deepMenu[3].off, false);
+  await page.keyboard.press("Escape");
+  await page.waitForFunction((m) => !document.querySelector(m), {}, rsCtx);
+  await page.waitForFunction((s) => document.activeElement?.matches(s), {}, rowSelector("cache:c_orders_deep"));
+
+  await page.click(`${rowSelector("cache:c_recent_shallow")} td[data-col="name"]`);
+  await page.focus(rowSelector("cache:c_recent_shallow"));
+  await page.keyboard.down("Shift"); await page.keyboard.press("F10"); await page.keyboard.up("Shift");
+  await page.waitForSelector(rsCtx);
+  await page.evaluate(() => {
+    window.__rsCopied = [];
+    window.__prevClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: (t) => { window.__rsCopied.push(t); return Promise.resolve(); } },
+    });
+  });
+  await rsCtxClick("Copy query ID");
+  await page.waitForSelector(".table-copy-toast");
+  assert.equal(await page.evaluate(() => window.__rsCopied.at(-1)), "q_2222bbbb");
+
+  planAnswer = () => ({ status: 200, body: R["plan-flush-cache"] });
+  const rsPlansBefore = plans.length;
+  const rsSendsBefore = sends.length;
+  const rsDeclinedBefore = declined.length;
+  await page.click(`${rowSelector("cache:c_recent_shallow")} td[data-col="name"]`, { button: "right" });
+  await page.waitForSelector(rsCtx);
+  await rsCtxClick("Flush entries…");
+  await page.waitForSelector("dialog.action-review[open]");
+  assert.equal(plans.length, rsPlansBefore + 1);
+  assert.equal(plans.at(-1).action, "flush_cache");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector("dialog.action-review[open]"));
+  while (declined.length <= rsDeclinedBefore) await pause(25);
+  assert.equal(sends.length, rsSendsBefore, "cancelling Flush entries… sends nothing");
+
+  // Missing catalog entry fails closed.
+  const noRowCatalog = structuredClone(R.lab);
+  noRowCatalog.caches = noRowCatalog.caches.map((c) => ({ ...c, actions: [] }));
+  await refreshTo(noRowCatalog);
+  await tab("Caches");
+  await page.click(`${rowSelector("cache:c_orders_deep")} td[data-col="name"]`, { button: "right" });
+  await page.waitForSelector(rsCtx);
+  const missingMenu = await rsCtxItems();
+  assert.equal(missingMenu[0].off, true);
+  assert.match(missingMenu[0].hint, /Readyset did not offer this change/);
+  assert.equal(missingMenu[3].off, true);
+  assert.match(missingMenu[3].hint, /Readyset did not offer this change/);
+  await page.keyboard.press("Escape");
+  await page.waitForFunction((m) => !document.querySelector(m), {}, rsCtx);
+
+  await refreshTo(R.lab);
+  await tab("Proxied");
+  await page.click(`${rowSelector("pq:q_3333cccc")} td[data-col="query_id"]`, { button: "right" });
+  await page.waitForSelector(rsCtx);
+  assert.deepEqual((await rsCtxItems()).map((i) => i.label), ["Create cache…", "Copy SQL", "Copy query ID", "Copy cell"]);
+  await page.keyboard.press("Escape");
+  await page.waitForFunction((m) => !document.querySelector(m), {}, rsCtx);
+  await page.focus(rowSelector("pq:q_3333cccc"));
+  await page.keyboard.down("Shift"); await page.keyboard.press("F10"); await page.keyboard.up("Shift");
+  await page.waitForSelector(rsCtx);
+  await rsCtxClick("Create cache…");
+  await page.waitForSelector("dialog.readyset-create-dialog[open]");
+  assert.equal(await page.$eval("dialog.readyset-create-dialog textarea", (e) => e.value), "q_3333cccc");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector("dialog.readyset-create-dialog[open]"));
+
+  await tab("Tables");
+  const tblSel = rowSelector("tbl:`shop`.`orders`");
+  await page.click(`${tblSel} td[data-col="table"]`, { button: "right" });
+  await page.waitForSelector(rsCtx);
+  assert.deepEqual((await rsCtxItems()).map((i) => i.label), ["Re-snapshot table…", "Copy table name", "Copy cell"]);
+  await rsCtxClick("Copy table name");
+  await page.waitForSelector(".table-copy-toast");
+  assert.equal(await page.evaluate(() => window.__rsCopied.at(-1)), "`shop`.`orders`");
+  await page.evaluate(() => {
+    if (window.__prevClipboard) Object.defineProperty(navigator, "clipboard", window.__prevClipboard);
+    else delete navigator.clipboard;
+    delete window.__rsCopied;
+    delete window.__prevClipboard;
+  });
+
+  planAnswer = () => ({ status: 200, body: R["plan-resnapshot"] });
+  await page.focus(tblSel);
+  await page.keyboard.down("Shift"); await page.keyboard.press("F10"); await page.keyboard.up("Shift");
+  await page.waitForSelector(rsCtx);
+  await rsCtxClick("Re-snapshot table…");
+  await page.waitForSelector("dialog.action-review[open]");
+  assert.equal(plans.at(-1).action, "resnapshot_table");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector("dialog.action-review[open]"));
+  assert.equal(sends.length, rsSendsBefore, "cancelling Re-snapshot table… sends nothing");
 
   assert.deepEqual(h.errors, []);
   console.log("readyset: ok");

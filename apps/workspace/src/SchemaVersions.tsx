@@ -16,13 +16,13 @@ import { deletedConnectionLabel } from "./savedConnections";
 import { connectionKey, connectionLabel } from "./binding";
 import { Icon } from "./components";
 import { copyFeedback, copyToClipboardResult } from "./clipboard";
-import { clientCommandNote } from "./sqlPasteSafety";
+import { copyNote, clientCommandNote } from "./sqlPasteSafety";
 import { ComparisonBadge, ComparisonSetup } from "./compareShared";
 import {
   ActionButton, ActionStatus, Checkbox, ConfirmSheet, DataTable, Disclosure, EmptyState, ExportMenu, Fields, FormGrid, FormRow,
   InspectorContext, InspectorSection, Pill, Segmented, Select, SummaryLine, ToolbarButton, ToolbarSelect, ViewLayout, ViewStatus,
   storedInspectorWidth, useAction, useInspector, useWindowStatus,
-  type Column, type InspectorContent, type InspectorShared, type Selection,
+  type Column, type InspectorContent, type InspectorShared, type Selection, type TableContextAction,
 } from "./kit";
 import { useSchemaCatalog } from "./PerfShared";
 import { useViewOnScreen } from "./viewOnScreen";
@@ -65,6 +65,10 @@ function profileConnection(p: Profile): Connection {
 
 const STATUS_ORDER: CompareStatus[] = ["different", "only_in_source", "only_in_target", "not_compared", "identical"];
 const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+function menuFacts(lines: (string | false | null | undefined)[]): ReactNode {
+  const [name, ...rest] = lines;
+  return <>{name && <strong><bdi>{name}</bdi></strong>}{rest.filter(Boolean).map((l, i) => <span key={i}><bdi>{l as string}</bdi></span>)}</>;
+}
 
 export function SchemaVersionsPlace({ connection, profiles, onOpenSql }: {
   /** The connection in use (with its typed password when not saved). */
@@ -516,12 +520,31 @@ function SchemaVersionsView({ connection, profiles, onOpenSql, tab, onTab, selec
             <EmptyState icon="branches" title={emptyDatabase ? `No saved versions of ${database}` : "No saved versions"}
               action={<ActionButton data-action="schema-save" primary icon="plus" disabled={!connection.host} aria-haspopup="dialog"
                 onClick={openSave}>{emptyDatabase ? `Save version of ${database}…` : "Save version…"}</ActionButton>}>
-              {emptyDatabase ? "Save its schema now to compare it later with the database, another version or another server."
-                : "Save the schema of a database to compare it later with the database, another version or another server."}
+              Save a schema version
             </EmptyState>
           ) : versions && (
             <DataTable<VersionItem> id="schema.versions" label="Saved schema versions" rows={shown} rowKey={(v) => v.id}
-              selection={selection} defaultSort={{ key: "saved", dir: "desc" }} columns={versionColumns(previous)} />
+              selection={selection} defaultSort={{ key: "saved", dir: "desc" }} columns={versionColumns(previous)}
+              rowContextMenuHeader={(v) => menuFacts([`${v.database} · ${versionTitle(v)}`, countsText(v.counts), serverAddress(v.server)])}
+              rowContextMenu={(v, { close }): TableContextAction[] => {
+                const via = nowVia(v);
+                return [
+                  {
+                    label: "Compare with the database now",
+                    icon: "compare",
+                    disabled: !via,
+                    hint: via ? undefined : nowReason(v),
+                    onClick: () => { if (via) { close(); compareWithNow(v); } },
+                  },
+                  { label: "Compare with…", icon: "compare", onClick: () => { close(); compareFrom(v); } },
+                  { divider: true },
+                  { label: "Export", icon: "export", onClick: () => { close(); exportItem(v); } },
+                  { label: "Export as SQL…", icon: "export", onClick: () => { close(); setExportSheet({ kind: "version", item: v }); } },
+                  { divider: true },
+                  { label: "Rename…", icon: "edit", onClick: () => { close(); renaming.reset(); setRenameSheet({ item: v, name: v.name, note: v.note }); } },
+                  { label: "Delete…", icon: "trash", danger: true, onClick: () => { close(); deleting.reset(); setDeleteSheet(v); } },
+                ];
+              }} />
           )}
         </> : <>
           <ComparisonSetup className="schema-compare-bar" runClassName="schema-compare-run"
@@ -566,8 +589,7 @@ function SchemaVersionsView({ connection, profiles, onOpenSql, tab, onTab, selec
               onClick={() => void regenerateSync(chosenKeys)}>Try again</button></p>}
           {!report ? (
             <EmptyState icon="compare" title={sidesProblem ? "Choose a source and a target" : "Ready to compare"}>
-              {sidesProblem ? "Each side can be a saved version or a database read now. The source is the schema to match; the target is the one that would change."
-                : "Compare lists what differs and the sync script that would change the target to match the source."}
+              {sidesProblem ? "Pick a saved version or a database for each side." : "Lists the differences and a sync script."}
             </EmptyState>
           ) : <>
             <SummaryLine
@@ -585,6 +607,32 @@ function SchemaVersionsView({ connection, profiles, onOpenSql, tab, onTab, selec
                 <DataTable<CompareEntry> id="schema.differences" label="Differences" rows={entries} rowKey={entryKey}
                   selection={selection} columns={differenceColumns(report, chosen, toggleEntry,
                     (include) => void regenerateSync(include ? report.objects.map((e) => e.key) : []), comparing.pending)}
+                  rowContextMenuHeader={(e) => menuFacts([`${TYPE_LABELS[e.type]} ${e.name}`, STATUS_LABELS[e.status],
+                    chosen.has(e.key) ? (e.blocked_by?.length ? "Not generated" : SYNC_ACTIONS[e.status]) : "Excluded"])}
+                  rowContextMenu={(e, { copy }): TableContextAction[] => {
+                    const sourceMissing = e.status === "only_in_target" ? "Not in the source"
+                      : e.status === "identical" ? "Identical definitions are omitted"
+                        : e.status === "not_compared" ? "Source definition could not be read" : "No source definition";
+                    const targetMissing = e.status === "only_in_source" ? "Not in the target"
+                      : e.status === "identical" ? "Identical definitions are omitted"
+                        : e.status === "not_compared" ? "Target definition could not be read" : "No target definition";
+                    return [
+                      {
+                        label: "Copy source definition",
+                        icon: "copy",
+                        disabled: !e.source_ddl,
+                        hint: e.source_ddl ? undefined : sourceMissing,
+                        onClick: () => { if (e.source_ddl) void copy(e.source_ddl, copyNote("Source definition copied", e.source_ddl)); },
+                      },
+                      {
+                        label: "Copy target definition",
+                        icon: "copy",
+                        disabled: !e.target_ddl,
+                        hint: e.target_ddl ? undefined : targetMissing,
+                        onClick: () => { if (e.target_ddl) void copy(e.target_ddl, copyNote("Target definition copied", e.target_ddl)); },
+                      },
+                    ];
+                  }}
                   empty={<p className="schema-versions-empty-filter">{report.identical ? "The source and the target have the same objects and definitions." : "Every difference is hidden."}</p>} />
               ) : <SyncPanel report={report} openable={openable} onOpenSql={onOpenSql} current={scriptCurrent} />}
             </div>

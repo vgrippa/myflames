@@ -318,8 +318,8 @@ const model = { global: ["SELECT", "INSERT", "UPDATE"], dynamic: ["BACKUP_ADMIN"
 const target = { name: "app<probe>", host: "%" };
 let fingerprint = 1;
 let grants = ["GRANT SELECT ON *.* TO `app<probe>`@`%`"];
-const detail = user => ({ schema_version: "account-1.0", name: user, host: "%", engine, version: engine === "mysql" ? "8.4.0" : "11.4.13-MariaDB", exists: true,
-  fingerprint: `fp-${fingerprint}`, grants, attributes: { locked: false, expired: false, plugin: "caching_sha2_password" }, model,
+const detail = (user, host = "%") => ({ schema_version: "account-1.0", name: user, host, role: user === "reader", system: user === "mysql.sys", engine, version: engine === "mysql" ? "8.4.0" : "11.4.13-MariaDB", exists: true,
+  fingerprint: `fp-${fingerprint}`, grants, attributes: { locked: user === "mysql.sys" || user === "reader", expired: false, plugin: "caching_sha2_password" }, model,
   roles: [{ name: "reader", host: "%", admin_option: false }], default_roles: defaultRole, defaults_checked: true, warnings: [],
 
 });
@@ -336,8 +336,8 @@ const catalog = {
   routine:[{name:"EXECUTE",grantable_here:true}], proxy:[{name:"PROXY",grantable_here:true,description:"Act as another account."}]
 };
 const baseDetail = detail;
-const readDetail = user => {
-  const value = baseDetail(user);
+const readDetail = (user, host = "%") => {
+  const value = baseDetail(user, host);
   if (!grantMode) return value;
   return {...value, role:user === "reader", privilege_catalog:catalog, privilege_catalog_meta:{engine,version:value.version,source:"server"}, grant_scopes:[
     {id:"server:global",label:"*.*",level:"global",cells:model.global.map(privilege=>({privilege,direct:true,grantable:false}))},
@@ -348,13 +348,26 @@ const readDetail = user => {
 };
 let latestPlan;
 let holdApply = false, releaseApply = null;
+let holdRead = false, releaseRead = null, detailOverride = null;
 let h;
 try {
   h = await open("/api/accounts/list", "accounts", {
     "/api/audit/object": objectAuditFixture,
     "/": content("text/html", html), "/__accounts.js": content("text/javascript", js), "/__accounts.css": content("text/css", css),
     "/api/live/privileges": () => { privilegeReads++; return { status: 200, delay: privilegeDelay, body: { schema_version: "privileges-1.0", account: "operator@localhost", actions: { kill: denied, explain: unknown, ...actions } } }; },
-    "/api/accounts/read": body => ({ status: 200, body: readDetail(body.user) }),
+    "/api/accounts/read": (body, request) => {
+      const base = readDetail(body.user, body.host);
+      const response = { status: 200, body: detailOverride ? detailOverride(base, body) : base };
+      if (holdRead) {
+        releaseRead = () => {
+          if (!request.isInterceptResolutionHandled()) {
+            void request.respond({ status: response.status, contentType: "application/json", body: JSON.stringify(response.body) });
+          }
+        };
+        return null;
+      }
+      return response;
+    },
     "/api/accounts/scope-objects": body => ({status:scopeFailure ? 400 : 200, delay:scopeDelay,
       body:scopeFailure ? {error:"Object list unavailable."} : {database:body.database,tables:[{name:body.database==="shop"?"orders":"items"}],procedures:[{name:"recount"}],functions:[{name:"total"}],truncated:true,warnings:[]}}),
     "/api/live/table-columns": body => ({status:columnFailure ? 400 : 200,
@@ -365,8 +378,10 @@ try {
       if (planFailure || planCount === planFailureAt) return { status: 400, body: { error: "The account changed during review." } };
       latestPlan = { schema_version: "account-plan-1.0", plan_id: `plan-${planCount}`, change_set_id: `set-${planCount}`, name: body.user, host: body.host, role: body.role,
         operation: body.operation, account: body.user, engine, version: engine === "mysql" ? "8.4.0" : "11.4.13-MariaDB",
-        request: Object.fromEntries(Object.entries(body).filter(([k]) => !["connection", "password"].includes(k))), before: structuredClone(readDetail(body.user)), generates_password: !!body.random_password, expect: `fp-${fingerprint}`, status: "ready",
-        statements: body.operation === "password" || body.operation === "create" ? ["ALTER USER `app<probe>`@`%` IDENTIFIED BY '[redacted]'"] : [`${body.operation.toUpperCase()} ${(body.privileges || ["reader"]).join(", ")} ON *.* ${body.operation === "revoke" ? "FROM" : "TO"} ` + "`app<probe>`@`%`"],
+        request: Object.fromEntries(Object.entries(body).filter(([k]) => !["connection", "password"].includes(k))), before: structuredClone(readDetail(body.user, body.host)), generates_password: !!body.random_password, expect: `fp-${fingerprint}`, status: "ready",
+        statements: body.operation === "password" || body.operation === "create" ? ["ALTER USER `app<probe>`@`%` IDENTIFIED BY '[redacted]'"]
+          : body.operation === "drop" ? [`DROP ${body.role ? "ROLE" : "USER"} \`${body.user}\`@\`${body.host}\``]
+          : [`${body.operation.toUpperCase()} ${(body.privileges || ["reader"]).join(", ")} ON *.* ${body.operation === "revoke" ? "FROM" : "TO"} ` + "`app<probe>`@`%`"],
         warnings: nextWarnings, guards: { blocked: [], typed_name: nextTyped }, privileges: unknown, policy: { action: "confirm", text: "Production: confirm this account change." } };
       if (grantMode && body.level === "database") latestPlan.statements = [`GRANT ${body.privileges.join(", ")} ON \`${body.database.replaceAll("_", "\\_")}\`.* TO \`${body.user}\`@\`${body.host}\``];
       return { status: 200, body: latestPlan, delay: planDelay };
@@ -388,7 +403,7 @@ try {
       }
       grants = ["GRANT SELECT, INSERT, UPDATE ON *.* TO `app<probe>`@`%`" + (model.static_grant_option ? " WITH GRANT OPTION" : "")];
       const response = { status: 200, body: { schema_version: "account-change-1.0", change_set_id: latestPlan.change_set_id, status: "applied", message: "Statements accepted.",
-        before, after: readDetail(latestPlan.name), diff: { added: grants, removed: ["GRANT SELECT ON *.*"] },
+        before, after: readDetail(latestPlan.name, latestPlan.host), diff: { added: grants, removed: ["GRANT SELECT ON *.*"] },
         statements: [{ index: 0, statement: latestPlan.statements[0], status: "ok" }], warnings: [], audit_ids: ["audit-1"],
         ...(latestPlan.generates_password ? { generated_password: "shown-once-secret" } : {}) } };
       if (holdApply) {
@@ -456,6 +471,12 @@ try {
       assert.ok(value); await page.select(field("Grant scope"),value);
     };
     await click("Toggle Accounts visibility"); await page.waitForSelector(".accounts-view tbody tr"); await inspect();
+    assert.equal(
+      (await page.$$eval(".account-inspector .account-note", els => els.map(e => e.textContent)))
+        .some(t => /inherited grants and restrictions omitted|No privilege catalog/i.test(t)),
+      false,
+      "GrantMatrix hides fallback note when grant_scopes is present",
+    );
     // Newly supported dynamic privilege offers its own option despite being unheld.
     await rowInput("FLUSH_TABLES"); await rowInput("FLUSH_TABLES",1);
     assert.match(await h.text(".account-pending"),/with grant option/); await click("Discard");
@@ -645,6 +666,11 @@ try {
   assert.deepEqual(probes.compact[0].privileges, ["INSERT", "UPDATE"]);
 
   await inspect();
+  assert.ok(
+    (await page.$$eval(".account-inspector .account-note", els => els.map(e => e.textContent)))
+      .some(t => t.includes("No privilege catalog; inherited grants and restrictions omitted. Empty means no direct grant read.")),
+    "fallback GrantMatrix without privilege_catalog shows no-catalog and omitted-grants note",
+  );
   await assertObjectHistory(page, "account");
   assert.equal(count("audit/object"), 1, "one local lookup on inspector open");
   assert.equal(await h.text(".accounts-view .summary-text"), "Accounts read · 2 users · 1 role", "the read result precedes the pluralized counts");
@@ -1000,7 +1026,23 @@ try {
   await click("Toggle read-only"); await h.refresh(); await inspect();
   assert.equal(await page.$eval('[data-privilege-action="create_user"]', e => e.getAttribute("aria-disabled")), "true");
   assert.equal(await page.$eval(".account-matrix input", e => e.getAttribute("aria-disabled")), "true");
+  await page.select('.account-inspector select[aria-label="Grant level"]', "database");
+  const readOnlyNotes = await page.$$eval(".view-inspector .account-note", els => els.map(e => e.textContent.trim()).filter(t => t.includes("read-only")));
+  assert.equal(readOnlyNotes.length, 1, "read-only note appears once in the inspector");
+  await page.select('.account-inspector select[aria-label="Grant level"]', "global");
   await click("Toggle read-only"); await h.refresh(); await inspect();
+  // Unverified privileges note appears at most once across actions and inspector tabs.
+  const prevLock = actions.lock_account, prevGrant = actions.grant;
+  actions.lock_account = unknown; actions.grant = unknown;
+  await click("Fresh privileges");
+  await page.waitForFunction(() => [...document.querySelectorAll(".view-inspector .account-note")].some(e => e.textContent.includes("Privileges unverified")));
+  assert.equal(await page.$$eval(".view-inspector .account-note", els => els.filter(e => e.textContent.includes("Privileges unverified")).length), 1);
+  actions.lock_account = allowed;
+  await click("Fresh privileges");
+  await page.waitForFunction(() => [...document.querySelectorAll(".account-inspector .account-note")].some(e => e.textContent.includes("Privileges unverified")));
+  assert.equal(await page.$$eval(".view-inspector .account-note", els => els.filter(e => e.textContent.includes("Privileges unverified")).length), 1);
+  actions.lock_account = prevLock; actions.grant = prevGrant;
+  await click("Fresh privileges");
 
   // MariaDB uses the same random-password control and once-only result.
   engine = "mariadb"; list.engine = engine; list.version = "11.4.13-MariaDB";
@@ -1057,11 +1099,380 @@ try {
   await page.waitForSelector('.accounts-view th[data-col="plugin"]');
   assert.equal(await page.evaluate(() => window.accountColumns["accounts.list"].widths.account), savedWidth);
 
+  // Row context menu (right click and Shift+F10): item order, header facts,
+  // unloaded row gates and Copy account, system account read-only gate,
+  // Drop user parity with the inspector, and pending grant edit gate.
+  const ctx = ".context-menu[role=menu]";
+  const rowOf = (name, host) => `.accounts-view tbody tr[data-row-key=${JSON.stringify(JSON.stringify([name, host]))}]`;
+  const userRow = rowOf(target.name, target.host);
+  const roleRow = rowOf("reader", "%");
+  const systemRow = rowOf("mysql.sys", "localhost");
+  const ctxItems = () => page.$$eval(`${ctx} [role=menuitem]`, els => els.map(e => ({
+    label: e.querySelector(".context-menu-text > span, :scope > span:not(.context-menu-icon):not(.context-menu-text)")?.textContent.trim(),
+    off: e.getAttribute("aria-disabled") === "true" || e.disabled,
+    danger: e.classList.contains("is-danger"),
+    hint: e.querySelector(".context-menu-hint")?.textContent || "",
+  })));
+  const ctxHeader = () => page.$$eval(`${ctx} .context-menu-header > span`, els => els.map(e => e.textContent.trim()));
+  const ctxItem = label => page.evaluateHandle((m, l) => [...document.querySelectorAll(`${m} [role=menuitem]`)]
+    .find(e => (e.querySelector(".context-menu-text > span, :scope > span:not(.context-menu-icon):not(.context-menu-text)")?.textContent || "").trim() === l), ctx, label);
+  const focusRow = async selector => {
+    for (let attempt = 0; attempt < 20; attempt++) {
+      await page.focus(selector);
+      await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+      if (await page.$eval(selector, e => document.activeElement === e)) break;
+    }
+    assert.equal(await page.$eval(selector, e => document.activeElement === e), true, `row ${selector} holds focus`);
+  };
+  await page.evaluate(() => {
+    window.__accountCopies = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: async text => { window.__accountCopies.push(text); } },
+    });
+  });
+
+  // 1. Right click a loaded user row: items in order and header facts.
+  await inspect();
+  await backToAccounts();
+  await page.click(`${userRow} td[data-col=account]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  assert.deepEqual(await ctxHeader(), [`Account ${target.name}@${target.host}`, "Type User"],
+    "loaded user menu header shows account and type");
+  const loadedItems = await ctxItems();
+  assert.deepEqual(loadedItems.map(i => i.label),
+    ["Lock", "Expire password", "Set password…", "Rename…", "Drop user…", "Copy account", "Copy grants", "Copy cell"],
+    "loaded user row menu lists actions and copy items in order");
+  assert.ok(loadedItems.every(i => !i.off && !i.hint), "loaded user menu items are enabled without block hints");
+  assert.equal(loadedItems.find(i => i.label === "Drop user…")?.danger, true, "Drop user… is marked destructive");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(m => !document.querySelector(m), {}, ctx);
+
+  // 2. Shift+F10 on a focused row opens the same menu; Escape returns focus.
+  await focusRow(userRow);
+  await page.keyboard.down("Shift"); await page.keyboard.press("F10"); await page.keyboard.up("Shift");
+  await page.waitForSelector(ctx);
+  assert.deepEqual(await ctxHeader(), [`Account ${target.name}@${target.host}`, "Type User"],
+    "Shift+F10 shows the same menu header");
+  assert.deepEqual(await ctxItems(), loadedItems, "Shift+F10 opens the same items as right click");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(m => !document.querySelector(m), {}, ctx);
+  await page.waitForFunction(s => document.activeElement?.matches(s), {}, userRow);
+  assert.equal(await page.$eval(userRow, e => document.activeElement === e), true,
+    "Escape closes the row menu and returns focus to the row");
+
+  // 3. Unloaded rows disable action items with "Select the account to load its details."
+  // and Copy account still copies the account label. Opening a row menu must not
+  // change the selection or trigger a read.
+  const selectedBeforeRoleMenu = await page.$eval('.accounts-view tr[aria-current="true"]', row => row.dataset.rowKey);
+  const readsBeforeRoleMenu = count("accounts/read");
+  holdRead = true; releaseRead = null;
+  try {
+    await page.click(`${roleRow} td[data-col=account]`, { button: "right" });
+    await page.waitForSelector(ctx);
+    assert.equal(await page.$eval('.accounts-view tr[aria-current="true"]', row => row.dataset.rowKey), selectedBeforeRoleMenu,
+      "right clicking an unloaded row does not change selection");
+    assert.equal(count("accounts/read"), readsBeforeRoleMenu,
+      "right clicking an unloaded row does not start a detail read");
+    assert.equal(releaseRead, null, "no detail read is pending from opening a row menu");
+    assert.deepEqual(await ctxHeader(), ["Account reader@%", "Type Role"],
+      "unloaded role menu header shows account and Role type");
+    const unloadedRoleItems = await ctxItems();
+    assert.deepEqual(unloadedRoleItems.find(i => i.label === "Drop role…"),
+      { label: "Drop role…", off: true, danger: true, hint: "Select the account to load its details." },
+      "unloaded role disables Drop role… with load-details hint");
+    assert.deepEqual(unloadedRoleItems.find(i => i.label === "Copy grants"),
+      { label: "Copy grants", off: true, danger: false, hint: "Read this account's details first." },
+      "unloaded row disables Copy grants until details are read");
+    assert.equal(unloadedRoleItems.find(i => i.label === "Copy account")?.off, false,
+      "unloaded row keeps Copy account enabled");
+    const copyRoleHandle = await ctxItem("Copy account");
+    await copyRoleHandle.asElement().click();
+    await copyRoleHandle.dispose();
+    await page.waitForFunction(m => !document.querySelector(m), {}, ctx);
+    await page.waitForFunction(() => window.__accountCopies.length === 1);
+    assert.equal(await page.evaluate(() => window.__accountCopies[0]), "reader@%",
+      "Copy account on an unloaded role copies its label");
+  } finally {
+    holdRead = false;
+    releaseRead?.();
+    releaseRead = null;
+  }
+  await h.idle(".accounts-view");
+  // Load reader@% explicitly so app<probe>@% is unloaded: check all five user actions.
+  await page.locator(roleRow).click();
+  await page.waitForFunction(() => document.querySelector(".account-matrix") &&
+    document.querySelector(".inspector-title")?.textContent.includes("reader"));
+  await backToAccounts();
+  await focusRow(userRow);
+  await page.keyboard.down("Shift"); await page.keyboard.press("F10"); await page.keyboard.up("Shift");
+  await page.waitForSelector(ctx);
+  const unloadedUserItems = await ctxItems();
+  const userActionLabels = ["Lock", "Expire password", "Set password…", "Rename…", "Drop user…"];
+  assert.deepEqual(unloadedUserItems.filter(i => userActionLabels.includes(i.label)).map(i => [i.label, i.off, i.hint]),
+    userActionLabels.map(label => [label, true, "Select the account to load its details."]),
+    "unloaded user disables every account action with the load-details hint");
+  assert.equal(unloadedUserItems.find(i => i.label === "Copy grants")?.off, true,
+    "unloaded user disables Copy grants");
+  const copyUserHandle = await ctxItem("Copy account");
+  await copyUserHandle.asElement().click();
+  await copyUserHandle.dispose();
+  await page.waitForFunction(m => !document.querySelector(m), {}, ctx);
+  await page.waitForFunction(() => window.__accountCopies.length === 2);
+  assert.equal(await page.evaluate(() => window.__accountCopies[1]), `${target.name}@${target.host}`,
+    "Copy account on an unloaded user copies its label");
+
+  // 4. A loaded system account disables every action with "System accounts are read-only."
+  await page.locator(systemRow).click();
+  await page.waitForFunction(() => document.querySelector(".account-matrix") &&
+    document.querySelector(".inspector-title")?.textContent.includes("mysql.sys@localhost"));
+  await backToAccounts();
+  await page.click(`${systemRow} td[data-col=account]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  assert.deepEqual(await ctxHeader(), ["Account mysql.sys@localhost", "Type User"],
+    "system account menu header shows mysql.sys@localhost and User type");
+  const sysItems = await ctxItems();
+  const sysActionLabels = ["Unlock", "Expire password", "Set password…", "Rename…", "Drop user…"];
+  assert.deepEqual(sysItems.filter(i => sysActionLabels.includes(i.label)).map(i => [i.label, i.off, i.hint]),
+    sysActionLabels.map(label => [label, true, "System accounts are read-only."]),
+    "system account disables every action with System accounts are read-only.");
+  assert.equal(sysItems.find(i => i.label === "Copy account")?.off, false, "system account allows Copy account");
+  assert.equal(sysItems.find(i => i.label === "Copy grants")?.off, false, "loaded system account allows Copy grants");
+  const plansBeforeSys = count("accounts/plan");
+  const sysDropHandle = await ctxItem("Drop user…");
+  await sysDropHandle.asElement().click();
+  await sysDropHandle.dispose();
+  await pause(80);
+  assert.ok(await page.$(ctx), "clicking a disabled system action leaves the menu open");
+  assert.equal(count("accounts/plan"), plansBeforeSys, "disabled system action never plans a change");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(m => !document.querySelector(m), {}, ctx);
+
+  // 5. Drop user… on the loaded account opens the same review sheet as the
+  // inspector's Drop button; cancelling sends nothing.
+  const readDropReview = () => page.$eval(".account-review[open]", d => ({
+    title: document.getElementById(d.getAttribute("aria-labelledby") || "")?.textContent?.trim() || "",
+    statement: d.querySelector('pre[aria-label="Statements to apply"] code')?.textContent?.trim() || "",
+  }));
+  await inspect();
+  await page.click('.account-actions [data-privilege-action="drop_user"]');
+  await page.waitForSelector(".account-review[open]");
+  const inspectorDrop = await readDropReview();
+  await dismiss();
+  await backToAccounts();
+  const applyBeforeDrop = count("accounts/apply");
+  const declinesBeforeDrop = count("audit/declined");
+  await page.click(`${userRow} td[data-col=account]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  const menuDropHandle = await ctxItem("Drop user…");
+  await menuDropHandle.asElement().click();
+  await menuDropHandle.dispose();
+  await page.waitForSelector(".account-review[open]");
+  const menuDrop = await readDropReview();
+  assert.deepEqual(menuDrop, inspectorDrop,
+    "row menu Drop user… opens the same review title and statement as the inspector Drop button");
+  assert.equal(menuDrop.title, `Drop account ${target.name}@${target.host}?`);
+  assert.equal(menuDrop.statement, `DROP USER \`${target.name}\`@\`${target.host}\``);
+  await page.locator('.account-review[open] button ::-p-text(Cancel)').click();
+  await page.waitForFunction(() => !document.querySelector(".account-review"));
+  for (let i = 0; i < 50 && count("audit/declined") <= declinesBeforeDrop; i++) await pause(20);
+  assert.ok(count("audit/declined") > declinesBeforeDrop, "cancelling Drop user… records a declined audit entry");
+  assert.equal(count("accounts/apply"), applyBeforeDrop, "cancelling Drop user… sends no apply request");
+
+  // 6. With a pending grant edit staged, actions are disabled with
+  // "Review or discard pending changes first." Right-clicking another account
+  // opens its menu without changing selection or opening the pending-changes modal.
+  await inspect();
+  await tick("INSERT");
+  await page.waitForSelector(".account-pending");
+  await backToAccounts();
+  const userSelectedKey = await page.$eval('.accounts-view tr[aria-current="true"]', row => row.dataset.rowKey);
+  const copiesBeforePendingMenu = await page.evaluate(() => window.__accountCopies.length);
+  await page.click(`${roleRow} td[data-col=account]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  assert.equal(await page.$(".account-selection-review"), null,
+    "right clicking another account with pending changes opens no modal");
+  assert.equal(await page.$eval('.accounts-view tr[aria-current="true"]', row => row.dataset.rowKey), userSelectedKey,
+    "right clicking another account with pending changes preserves selection");
+  assert.deepEqual(await ctxHeader(), ["Account reader@%", "Type Role"],
+    "right clicking another account opens that row's menu header");
+  const pendingOtherItems = await ctxItems();
+  assert.deepEqual(pendingOtherItems.find(i => i.label === "Drop role…"),
+    { label: "Drop role…", off: true, danger: true, hint: "Review or discard pending changes first." },
+    "unloaded row with pending changes shows the pending-changes blocking reason first");
+  const copyPendingOther = await ctxItem("Copy account");
+  await copyPendingOther.asElement().click();
+  await copyPendingOther.dispose();
+  await page.waitForFunction(m => !document.querySelector(m), {}, ctx);
+  await page.waitForFunction(n => window.__accountCopies.length === n, {}, copiesBeforePendingMenu + 1);
+  assert.equal(await page.evaluate(() => window.__accountCopies.at(-1)), "reader@%");
+  assert.equal(await page.$(".account-selection-review"), null,
+    "closing the menu after Copy account opens no modal");
+  // Left-clicking another account still prompts to review or discard pending changes.
+  await page.locator(roleRow).click();
+  await page.waitForSelector(".account-selection-review[open]");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".account-selection-review"));
+  await page.waitForSelector(".account-pending");
+  await backToAccounts();
+  await page.click(`${userRow} td[data-col=account]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  const pendingItems = await ctxItems();
+  assert.deepEqual(pendingItems.filter(i => userActionLabels.includes(i.label)).map(i => [i.label, i.off, i.hint]),
+    userActionLabels.map(label => [label, true, "Review or discard pending changes first."]),
+    "pending grant edit disables every row menu action with the pending-changes hint");
+  assert.equal(pendingItems.find(i => i.label === "Copy account")?.off, false,
+    "pending grant edit keeps Copy account enabled");
+  assert.equal(pendingItems.find(i => i.label === "Copy grants")?.off, false,
+    "pending grant edit keeps Copy grants enabled");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(m => !document.querySelector(m), {}, ctx);
+  await inspect();
+  await page.waitForSelector(".account-pending");
+  await click("Discard");
+  await page.waitForFunction(() => !document.querySelector(".account-pending"));
+  await backToAccounts();
+
+  // Keyboard selection (Arrow, Enter) right after a right click on the header
+  // or an empty area of the table still selects without a stale suppression timer.
+  const orderedRows = await page.$$eval('.accounts-view tbody tr[data-row-key]', rows =>
+    rows.map(r => ({ key: r.dataset.rowKey, name: r.querySelector('td[data-col="account"]')?.textContent?.trim() || "" })));
+  assert.ok(orderedRows.length >= 2, "at least two accounts for keyboard selection check");
+  const firstRowSel = `.accounts-view tbody tr[data-row-key=${JSON.stringify(orderedRows[0].key)}]`;
+  const secondRowSel = `.accounts-view tbody tr[data-row-key=${JSON.stringify(orderedRows[1].key)}]`;
+  await page.locator(firstRowSel).click();
+  await page.waitForFunction((k) => document.querySelector('.accounts-view tr[aria-current="true"]')?.dataset.rowKey === k, {}, orderedRows[0].key);
+  await backToAccounts();
+  await focusRow(firstRowSel);
+  await page.$eval('.accounts-view thead th[data-col="risk"]', el => {
+    el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 }));
+    document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+  });
+  await page.waitForFunction((k) => document.querySelector('.accounts-view tr[aria-current="true"]')?.dataset.rowKey === k, {}, orderedRows[1].key);
+  await page.keyboard.press("Enter");
+  await page.waitForFunction((name) => document.querySelector(".inspector-title")?.textContent?.includes(name), {}, orderedRows[1].name);
+  await backToAccounts();
+  await focusRow(secondRowSel);
+  await page.$eval('.accounts-view .data-table-wrap', el => {
+    const r = el.getBoundingClientRect();
+    el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: r.right - 8, clientY: r.bottom - 4 }));
+  });
+  await page.keyboard.press("ArrowUp");
+  await page.waitForFunction((k) => document.querySelector('.accounts-view tr[aria-current="true"]')?.dataset.rowKey === k, {}, orderedRows[0].key);
+  await page.keyboard.press("Enter");
+  await page.waitForFunction((name) => document.querySelector(".inspector-title")?.textContent?.includes(name), {}, orderedRows[0].name);
+  await backToAccounts();
+
+  // 7. Row menu uses isRole (including role_grants without row.role), shows
+  // "Type unknown" when metadata is unreadable, shows blocking reason on an
+  // unloaded row after a connection switch, and GrantMatrix hides its fallback
+  // note whenever grant_scopes is present (even without privilege_catalog).
+  const edgeRole = { name: "edge_role", host: "", role: false, locked: true };
+  state.queue.push({
+    status: 200,
+    body: {
+      ...list,
+      accounts: [...list.accounts, edgeRole],
+      role_grants: [...list.role_grants, { role: { name: "edge_role", host: "" }, grantee: target, admin_option: false }],
+    },
+  });
+  await h.refresh();
+  const edgeRoleRow = rowOf("edge_role", "");
+  await page.waitForSelector(edgeRoleRow);
+  const copiesBeforeEdge = await page.evaluate(() => window.__accountCopies.length);
+  await page.click(`${edgeRoleRow} td[data-col=account]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  assert.deepEqual(await ctxHeader(), ["Account edge_role", "Type Role"],
+    "row menu header classifies role via isRole(row, report) and formats role label");
+  const edgeItems = await ctxItems();
+  assert.deepEqual(edgeItems.find(i => i.label === "Drop role…"),
+    { label: "Drop role…", off: true, danger: true, hint: "Select the account to load its details." },
+    "row menu actions classify role via isRole(row, report)");
+  assert.equal(edgeItems.some(i => i.label === "Drop user…"), false);
+  const copyEdge = await ctxItem("Copy account");
+  await copyEdge.asElement().click();
+  await copyEdge.dispose();
+  await page.waitForFunction(m => !document.querySelector(m), {}, ctx);
+  await page.waitForFunction(n => window.__accountCopies.length === n, {}, copiesBeforeEdge + 1);
+  assert.equal(await page.evaluate(() => window.__accountCopies.at(-1)), "edge_role",
+    "Copy account uses role-aware label from isRole");
+
+  state.queue.push({
+    status: 200,
+    body: {
+      ...list,
+      complete: false,
+      warnings: [unreadableReason],
+      accounts: [{ name: "limited", host: "%", connected: true }],
+      role_grants: [],
+      default_roles: [],
+    },
+  });
+  await h.refresh();
+  const limitedRow = rowOf("limited", "%");
+  await page.waitForSelector(limitedRow);
+  await page.click(`${limitedRow} td[data-col=account]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  assert.deepEqual(await ctxHeader(), ["Account limited@%", "Type unknown"],
+    "unreadable metadata shows Type unknown in row menu header");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(m => !document.querySelector(m), {}, ctx);
+  await h.refresh();
+  await page.waitForSelector(userRow);
+
+  // After switching connections, unloaded rows show the stale blocking reason first.
+  await click("Switch connection");
+  await page.waitForFunction(() => document.querySelector(".accounts-view")?.dataset.otherConnection === "true");
+  await page.click(".accounts-view [data-action=other-connection-show]");
+  await page.waitForSelector(".accounts-view:not(.is-other-hidden) tbody tr");
+  await page.click(`${roleRow} td[data-col=account]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  assert.deepEqual((await ctxItems()).find(i => i.label === "Drop role…"),
+    { label: "Drop role…", off: true, danger: true, hint: "Refresh Users and roles for the connection in use." },
+    "unloaded role shows stale connection blocking reason after switch");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(m => !document.querySelector(m), {}, ctx);
+  await page.click(`${userRow} td[data-col=account]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  assert.deepEqual((await ctxItems()).filter(i => userActionLabels.includes(i.label)).map(i => [i.label, i.off, i.hint]),
+    userActionLabels.map(label => [label, true, "Refresh Users and roles for the connection in use."]),
+    "unloaded user shows stale connection blocking reason after switch");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(m => !document.querySelector(m), {}, ctx);
+  await h.refresh();
+  await page.waitForFunction(() => document.querySelector(".accounts-view")?.dataset.otherConnection !== "true");
+  await h.idle(".accounts-view");
+
+  // GrantMatrix note: catalog present without grant_scopes drops "No privilege catalog";
+  // grant_scopes present without privilege_catalog hides the fallback note completely.
+  detailOverride = d => ({ ...d, privilege_catalog: catalog, privilege_catalog_meta: { engine: d.engine, version: d.version, source: "server" } });
+  await page.locator(roleRow).click();
+  await page.waitForFunction(() => document.querySelector(".account-matrix") &&
+    document.querySelector(".inspector-title")?.textContent.includes("reader"));
+  const catalogOnlyNotes = await page.$$eval(".account-inspector .account-note", els => els.map(e => e.textContent));
+  assert.ok(catalogOnlyNotes.some(t => t.includes("Inherited grants and restrictions omitted; empty means no direct grant read.")),
+    "fallback GrantMatrix with catalog shows omitted-grants note without No privilege catalog");
+  assert.equal(catalogOnlyNotes.some(t => /No privilege catalog/i.test(t)), false,
+    "No privilege catalog is hidden when catalog is present");
+  await backToAccounts();
+  detailOverride = d => ({
+    ...d,
+    grant_scopes: [{ id: "server:global", label: "*.*", level: "global", cells: model.global.map(privilege => ({ privilege, direct: true, grantable: false })) }],
+  });
+  await page.locator(userRow).click();
+  await page.waitForFunction(name => document.querySelector(".account-matrix") &&
+    document.querySelector(".inspector-title")?.textContent.includes(name), {}, target.name);
+  const scopesOnlyNotes = await page.$$eval(".account-inspector .account-note", els => els.map(e => e.textContent));
+  assert.equal(scopesOnlyNotes.some(t => /inherited grants and restrictions omitted|No privilege catalog/i.test(t)), false,
+    "GrantMatrix hides fallback note when grant_scopes is present even without privilege_catalog");
+  detailOverride = null;
+  await backToAccounts();
+
   if (process.env.PERF_SHOTS) await fs.mkdir(process.env.PERF_SHOTS, { recursive: true });
   await page.screenshot({ path: path.join(h.shots, "accounts-desktop.png"), fullPage: true });
   await h.narrow("accounts-phone.png");
   assert.deepEqual(h.errors, []);
-  console.log("accounts: gates, draft grants, review, audit, connection binding, passwords, roles, MySQL 5.7 without roles, unknown outcome, refresh and 390px passed");
+  console.log("accounts: gates, draft grants, review, audit, connection binding, passwords, roles, MySQL 5.7 without roles, unknown outcome, row menu, refresh and 390px passed");
 } finally { if (h) await h.close(); }
 
 // Keep the new grant workflows in the ordinary accounts suite as well.

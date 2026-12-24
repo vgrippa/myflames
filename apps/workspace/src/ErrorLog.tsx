@@ -10,6 +10,7 @@ import { Icon } from "./components";
 import { engineName } from "./OpsShared";
 import { bytes, CompactNumber, count, engineLabel } from "./PerfShared";
 import { copyFeedback, copyToClipboardResult } from "./clipboard";
+import { formulaGuard } from "./reportTableExport";
 import {
   Checkbox, DataTable, Disclosure, EmptyState, FactStrip, Fields, InspectorSection,
   Popover, SearchField, Segmented, StatusPill, SummaryLine, ToolbarSelect, ViewLayout, ViewStatus,
@@ -88,7 +89,9 @@ export function parseLogTimestamp(val: string): number {
 
 export function escapeCsv(val: unknown): string {
   if (val === null || val === undefined) return "";
-  const str = String(val);
+  // The shared spreadsheet formula guard: error log text is untrusted
+  // server output and Excel would run = + - @ and tab/CR-led values.
+  const str = formulaGuard(String(val));
   if (/[",\r\n]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }
@@ -396,7 +399,7 @@ export function ErrorLogView({ connection, disabled, onBack, selection, report: 
     status={<ViewStatus loading={reads.loading} error={reads.error} errorCode={reads.errorCode}
       onStop={reads.loading ? reads.stop : undefined} onRetry={reads.error ? () => void load() : undefined} doneAt={reads.doneAt} />}>
     {!report && !reads.loading && !reads.error && <EmptyState icon="errorlog" title="Error log">
-      {disabled ? "Read when the Query editor finishes its capture." : "MySQL: performance_schema.error_log. MariaDB: the error log file, only when the server runs on this computer."}
+      {disabled ? "Read when the Query editor finishes its capture." : "Server error log entries."}
     </EmptyState>}
     {report && <>
       <SummaryLine tone={report.summary.status} notes={report.notes}>{!report.available ? (report.reason_text || report.summary.text) : report.summary.text}</SummaryLine>

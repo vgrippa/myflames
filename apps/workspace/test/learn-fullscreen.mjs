@@ -54,11 +54,11 @@ try {
   await frame.waitForSelector("#btn-play");
   await frame.waitForFunction(() => typeof teachFocus !== "undefined");
 
-  // The button: icon and label, its accessible name, and a frame allowed to
-  // go full screen.
+  // The button: icon and label, its accessible name, and fullscreen stays
+  // owned by the parent workspace frame (never delegated to the sandboxed iframe).
   const button = await page.$eval(FULL, (el) => ({ text: el.textContent.trim(), icon: !!el.querySelector("svg"), disabled: el.disabled }));
   assert.deepEqual(button, { text: "Full screen", icon: true, disabled: false });
-  assert.equal(await page.$eval(".lesson-frame", (el) => el.getAttribute("allow")), "fullscreen");
+  assert.equal(await page.$eval(".lesson-frame", (el) => el.getAttribute("allow")), null);
   // Embedded, the lesson's own Full screen button gives way to the workspace's.
   assert.equal(await frame.$eval("#btn-fullscreen", (el) => getComputedStyle(el).display), "none");
   assert.equal(await frame.$eval("#btn-details", (el) => getComputedStyle(el).display), "none");

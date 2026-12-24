@@ -15,6 +15,7 @@ import {
   type EditorRun,
   type EditorStatement,
 } from "./api";
+import { ALISQL_DUCKDB_PLAN_ERROR, duckdbProfileCell, OpenDuckdbPlan } from "./DuckdbPlan";
 import { Icon } from "./components";
 import { insertDefaults } from "./sqlSelection";
 import { prettyJson, totals, totalsText } from "./resultTotals";
@@ -37,6 +38,7 @@ import {
 } from "./resultFilter";
 import { MAC } from "./platform";
 import { copyFeedback, copyToClipboardResult } from "./clipboard";
+import { formulaGuard } from "./reportTableExport";
 import { ACTION_ELAPSED_AFTER_MS, ActionButton, ActionStatus, ContextMenu, DataTable, IconButton, Popover, StatusPill, closePopovers, sortRows,
   useElapsed, useFocusScope, useSince, type Column, type SortState, type Tone } from "./kit";
 import "./result-grid.css";
@@ -94,10 +96,15 @@ export function resultLabel(r: EditorRows, n: number) {
   return parts.join(" · ");
 }
 
-/** Tab-separated text with the CSV rules (NULL is an empty field). */
+/** Tab-separated text with the CSV rules (NULL is an empty field). Every
+ * value passes the spreadsheet formula guard: a paste into Excel or Google
+ * Sheets must never evaluate a server string as a formula. */
 export function tsv(rows: (string | null)[][]) {
-  const field = (v: string | null) =>
-    v === null ? "" : /[\t"\r\n]/.test(v) || v === "" ? `"${v.replace(/"/g, '""')}"` : v;
+  const field = (v: string | null) => {
+    if (v === null) return "";
+    const guarded = formulaGuard(v);
+    return /[\t"\r\n]/.test(guarded) || guarded === "" ? `"${guarded.replace(/"/g, '""')}"` : guarded;
+  };
   return rows.map((r) => r.map(field).join("\t")).join("\r\n");
 }
 
@@ -750,7 +757,7 @@ function ExportMenu({
   const [defaults] = useState(() => insertDefaults(editorRun, result, backslash));
   const [table, setTable] = useState(defaults.table);
   const [schema, setSchema] = useState(defaults.schema);
-  const [guard, setGuard] = useState(false);
+  const [guard, setGuard] = useState(true);
   const [busy, setBusy] = useState("");
   const busySince = useSince(!!busy);
   const hexColumns = result.columns.map((c, j) => [c, j] as const).filter(([c]) => c.hex);
@@ -772,7 +779,7 @@ function ExportMenu({
         },
         engine: engine || "mysql",
         ...(format === "sql" ? { table: table.trim(), schema: schema.trim() || undefined } : {}),
-        options: format === "csv" ? { header: true, formula_guard: guard } : {},
+        options: format === "csv" || format === "tsv" ? { header: true, formula_guard: guard } : {},
       });
       if (format === "tsv") {
         const res = await copyToClipboardResult(reply.content);
@@ -831,9 +838,9 @@ function ExportMenu({
       <ActionStatus className="export-status" state={{ phase: busy ? "pending" : "idle", startedAt: busySince,
         message: busy === "tsv" ? `Copying result ${n}…` : `Exporting result ${n} as ${busy === "markdown" ? "Markdown" : busy.toUpperCase()}…` }} />
       <label className="checkbox export-guard" style={{ whiteSpace: "normal", alignItems: "flex-start" }}
-        title="Prefix CSV values starting with = + - @ with a single quote to protect spreadsheet formulas">
+        title="Prefix CSV and TSV values starting with = + - @ with a single quote to protect spreadsheet formulas">
         <input type="checkbox" checked={guard} onChange={(e) => setGuard(e.target.checked)} />
-        <span>Protect spreadsheet formulas (CSV)</span>
+        <span>Protect spreadsheet formulas (CSV, TSV)</span>
       </label>
       <fieldset className="export-sql">
         <legend>SQL INSERT</legend>
@@ -882,9 +889,10 @@ function StatementMessage({
   results,
   base,
   stale,
-  onJump,
+  onJump, duckdbPlan,
 }: {
   statement: EditorStatement;
+  duckdbPlan?: (statement: EditorStatement) => ReactNode;
   results: EditorResult[];
   base: number;
   stale: boolean;
@@ -922,9 +930,11 @@ function StatementMessage({
       {errors.map((e, k) => (
         <div className="message-error" key={k} role={k === 0 ? "note" : undefined}>
           <span>
-            {e.interrupted ? "Stopped: " : `ERROR ${e.code ?? ""}${e.sqlstate ? ` (${e.sqlstate})` : ""}: `}
+            {e.interrupted ? "Stopped: " : e.message === ALISQL_DUCKDB_PLAN_ERROR ? "" : `ERROR ${e.code ?? ""}${e.sqlstate ? ` (${e.sqlstate})` : ""}: `}
             {e.message}
           </span>
+          {e.message === ALISQL_DUCKDB_PLAN_ERROR && duckdbPlan?.(statement)}
+          {e.message === ALISQL_DUCKDB_PLAN_ERROR && (e as EditorError & { detail?: string }).detail && <details><summary>Server details</summary><pre>{(e as EditorError & { detail?: string }).detail}</pre></details>}
           {e.position && (
             <button
               type="button"
@@ -957,9 +967,11 @@ export type ResultsPaneProps = {
   onSelect: (key: string) => void;
   engine: string | null;
   plan: ReactNode | null;
+  duckdbPlan?: (statement: EditorStatement) => ReactNode;
   explain?: boolean;
   explaining?: boolean;
   onExplore?: (result: EditorRows) => void;
+  onImportPlan?: (raw: string) => Promise<unknown>;
   exploreBusy?: boolean;
   exploreDisabled?: boolean;
   onJump: (offset: number) => void;
@@ -1230,6 +1242,7 @@ function ResultView({
   result,
   n,
   onLoadMore,
+  onImportPlan,
   canLoadMore,
   reloaded,
   onNote,
@@ -1272,7 +1285,8 @@ function ResultView({
   keyCol: number;
   onKeyColChange: (col: number) => void;
 }) {
-  const statement = run?.statements[result.statement];
+  const statement = run?.statements.find(item => item.index === result.statement);
+  const duckdbCell = duckdbProfileCell(result, statement);
   const index = rowResults(run).indexOf(result);
   const cut = result.stopped !== null || result.truncated;
   const more = cut && canLoadMore(result) && result.limit < 100_000;
@@ -1415,6 +1429,8 @@ function ResultView({
         )}
         {reloaded[index] && <span className="result-note">{reloaded[index]}</span>}
         <span className="result-actions">
+          {duckdbCell !== null && onImportPlan && <OpenDuckdbPlan key={`${run?.id}:${result.statement}:${n}`}
+            text={duckdbCell} onImport={onImportPlan} />}
           {comparing && canCompareWithPinned && (
             <label className="toolbar-field result-compare-key">
               <span>Key column</span>
@@ -1604,7 +1620,7 @@ function ResultCompareView({
   );
 }
 
-function Messages({ run, base, stale, onJump, running, fromConnection }: ResultsPaneProps & { run: EditorRun }) {
+function Messages({ run, base, stale, onJump, running, fromConnection, duckdbPlan }: ResultsPaneProps & { run: EditorRun }) {
   const c = run.counts;
   // Count statement outcomes, never infer successes from planned statements.
   // Stop and a lost connection can leave part of a Continue script unexecuted.
@@ -1657,6 +1673,7 @@ function Messages({ run, base, stale, onJump, running, fromConnection }: Results
             base={base}
             stale={stale}
             onJump={onJump}
+            duckdbPlan={duckdbPlan}
           />
         ))}
       </ol>

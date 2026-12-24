@@ -12,6 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { chooseConnection, chooseView, openConnectionPicker, openRefreshMenu } from "./chrome-helpers.mjs";
+import { listView } from "./connection-helpers.mjs";
 import { operationScenarios } from "./action-feedback-operations.mjs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
@@ -192,7 +193,8 @@ export const DEFAULTS = {
 // The real server answers these (session, connections, plans, investigations, Learn, audit, kill reviews).
 const REAL = [/^\/api\/auth\//, /^\/api\/session\//, /^\/api\/profiles\//, /^\/api\/(analyze|render|report|compare)$/,
   /^\/api\/investigations\//, /^\/api\/teach\//, /^\/api\/audit\/(list|export|settings)$/, /^\/api\/news\/settings$/,
-  /^\/api\/app\/update\/status$/, /^\/api\/report\/export$/, /^\/api\/analysis\//, /^\/api\/live\/kill\/(bulk\/)?prepare$/];
+  /^\/api\/app\/update\/status$/, /^\/api\/report\/export$/, /^\/api\/analysis\//, /^\/api\/live\/kill\/(bulk\/)?prepare$/,
+  /^\/api\/preview$/];
 
 // ---- In-page probe: the click, the first visible change, the page clock ----------------
 
@@ -251,6 +253,7 @@ export async function startWorkspace(name) {
 /** A page whose /api requests are mocked; paths in ctx.hold wait in ctx.held. */
 export async function openPage(browser, url, viewport = { width: 1440, height: 900 }) {
   const page = await browser.newPage();
+  await listView(page);
   const ctx = { page, hold: new Set(), held: [], log: [], mocks: {}, errors: [] };
   page.on("pageerror", (e) => ctx.errors.push(String(e)));
   await page.setRequestInterception(true);
@@ -340,6 +343,25 @@ export async function waitText(page, selector, pattern, timeout = 8000) {
     throw Error(`no ${selector} matching ${pattern}; saw ${JSON.stringify(seen)}`);
   });
 }
+async function checkRefreshWidths(page, state) {
+  const longText = await page.$eval(`.server-place .refresh-all-status .refresh-all-${state === "running" ? "progress" : "finished"}-long`, (e) => e.textContent);
+  const match = state === "running" ? /^Refreshing (\d+) of (\d+)$/.exec(longText) : /^(\d+) of (\d+) refreshed(?: · (\d+) failed)?(?: · (stopped))?$/.exec(longText);
+  assert.ok(match, `unexpected refresh status: ${longText}`);
+  const shortText = state === "running" ? `${match[1]}/${match[2]}` : match[3] ? `${match[3]} failed` : match[4] ? "Stopped" : `${match[1]}/${match[2]}`;
+  for (const width of [1440, 1040, 720]) {
+    await page.setViewport({ width, height: 900 });
+    const status = await page.$eval(".server-place .refresh-all-status", (button) => ({
+      text: [...button.querySelectorAll(":is(.refresh-all-progress-long, .refresh-all-progress-short, .refresh-all-finished-long, .refresh-all-finished-short)")]
+        .filter((span) => getComputedStyle(span).display !== "none").map((span) => span.textContent),
+      width: button.clientWidth, scroll: button.scrollWidth, title: button.title,
+    }));
+    assert.deepEqual(status.text, [width >= 1280 ? longText : shortText]);
+    assert.ok(status.scroll <= status.width, `${width}px refresh status fits`);
+    if (state === "running") assert.match(status.title, /Health/);
+    if (state === "error") assert.match(status.title, /Health/);
+  }
+  await page.setViewport({ width: 1440, height: 900 });
+}
 /** Wait until no element for *selector* is aria-busy. */
 export async function waitNotBusy(page, selector, timeout = 8000) {
   await page.waitForFunction((sel) => ![...document.querySelectorAll(sel)].some((e) => e.getAttribute("aria-busy") === "true"),
@@ -360,8 +382,8 @@ async function switchConnection(page) {
     return name && target ? `${name} (${target})` : name || target;
   });
   await openConnectionPicker(page);
-  const to = await page.$eval('.window-toolbar select[aria-label="Connection"]',
-    (select) => [...select.options].find((o) => o.value && o.value !== select.value)?.value || "");
+  const to = await page.$$eval('.window-toolbar .picker-choice[data-profile-id]',
+    rows => rows.find(row => row.dataset.profileId && !row.hasAttribute('aria-current'))?.dataset.profileId || "");
   assert.ok(to, "another saved connection to switch to");
   await page.keyboard.press("Escape");
   await chooseConnection(page, to);
@@ -438,7 +460,7 @@ export const SCENARIOS = [
   viewRefresh("instruments", "server", "/api/live/instruments", { label: "Instruments" }),
   viewRefresh("waits", "workload", "/api/live/waits", { label: "Waits" }),
   viewRefresh("io", "workload", "/api/live/io", { label: "I/O" }),
-  viewRefresh("cluster", "cluster", "/api/live/cluster", { label: "Cluster", go: async (page) => { await goPlace(page, "cluster"); await pause(800); } }),
+  viewRefresh("cluster", "cluster", "/api/live/cluster", { label: "Cluster", go: async (page) => { await goPlace(page, "topology"); await pause(800); } }),
   viewRefresh("accounts", "server", "/api/accounts/list", {
     name: "accounts-load", label: "Users and roles: Refresh",
     setup: async ({ page }) => {
@@ -475,24 +497,28 @@ export const SCENARIOS = [
     target: ".server-place [data-action=refresh-all]",
     afterClick: async ({ page, ctx }) => {
       assert.ok(await page.$(".server-place .refresh-all-stop"), "a double click on Refresh all keeps it running (Stop is not armed yet)");
-      await waitText(page, ".server-place .refresh-all-status", /^Refreshing 1 of \d+ · /);
+      await waitText(page, ".server-place .refresh-all-status .refresh-all-progress-long", /^Refreshing 1 of \d+$/);
+      await checkRefreshWidths(page, "running");
       void ctx;
     },
     ok: async ({ page, ctx }) => {
       ctx.hold.clear();
       for (const h of ctx.held.splice(0)) answer(ctx, h.path, h.body, h.request);
-      await waitText(page, ".server-place .refresh-all-status", /^\d+ of \d+ views refreshed$/, 20000);
+      await waitText(page, ".server-place .refresh-all-status .refresh-all-finished-long", /^\d+ of \d+ refreshed$/, 20000);
+      await checkRefreshWidths(page, "ok");
     },
     error: async ({ page, ctx }) => {
       ctx.hold.clear();
       for (const h of ctx.held.splice(0)) respond(h.request, 400, { error: failure(h.path) });
       for (const p of LIVE_VIEWS) ctx.mocks[p] = () => ({ __status: 400, body: { error: failure(p) } });
-      await waitText(page, ".server-place .refresh-all-status", /failed$/, 20000);
+      await waitText(page, ".server-place .refresh-all-status .refresh-all-finished-long", /failed$/, 20000);
+      await checkRefreshWidths(page, "error");
     },
     hang: async ({ page }) => {
       await waitText(page, ".server-place .refresh-all-status .action-elapsed", /^\d{2,} s so far$/);
       await page.click(".server-place .refresh-all-stop");
-      await waitText(page, ".server-place .refresh-all-status", /stopped$/);
+      await waitText(page, ".server-place .refresh-all-status .refresh-all-finished-long", /stopped$/);
+      await checkRefreshWidths(page, "stopped");
     },
     skipAnswer: true,
   },
@@ -551,7 +577,7 @@ export const SCENARIOS = [
     hang: async ({ page }) => {
       await waitText(page, "dialog.confirm-sheet[open] .sheet-progress", /^No reply yet/);
       await waitText(page, "dialog.confirm-sheet[open] .sheet-leave-note", /^Still deleting\. Close does not stop it/);
-      await click(page, "Close", "dialog.confirm-sheet[open]");
+      await click(page, "Close", "dialog.confirm-sheet[open] .sheet-buttons");
       await page.waitForFunction(() => !document.querySelector("dialog.confirm-sheet[open]"));
       await waitText(page, ".connections-progress", /Deleting the chosen connections/);
     },
@@ -628,7 +654,9 @@ export const SCENARIOS = [
     ok: async ({ page }) => waitText(page, ".library-status", /Deleted “Checkout slowdown” from this computer\./),
     error: async ({ page }) => waitText(page, "dialog.confirm-sheet[open] [role=alert]", /Simulated failure/),
     hang: async ({ page }) => {
-      await click(page, "Close", "dialog.confirm-sheet[open]");
+      // Slow enough to leave: the heading Close works the same as the footer Close.
+      await waitText(page, "dialog.confirm-sheet[open] .sheet-leave-note", /./);
+      await click(page, "Close", "dialog.confirm-sheet[open] .dialog-heading");
       await page.waitForFunction(() => !document.querySelector("dialog.confirm-sheet[open]"));
       await waitText(page, ".library-status", /Deleting “Checkout slowdown”…/);
     },
@@ -746,7 +774,7 @@ export const SCENARIOS = [
       assert.equal(await page.$(".table-data-panel button ::-p-text(Check status)"), null, "no status check after a refusal");
     },
     hang: async ({ page }) => {
-      await click(page, "Close", "dialog.confirm-sheet[open]");
+      await click(page, "Close", "dialog.confirm-sheet[open] .sheet-buttons");
       await page.waitForFunction(() => !document.querySelector("dialog.confirm-sheet[open]"));
       await waitText(page, ".table-data-panel .table-data-step", /Applying the reviewed changes/);
     },
@@ -963,7 +991,7 @@ export const SCENARIOS = [
       assert.doesNotMatch(await page.$eval('.server-view[data-view="indexes"] [data-reviewed-status]', (e) => e.textContent), /unknown/i);
     },
     hang: async ({ page }) => {
-      await click(page, "Close", "dialog.confirm-sheet[open]");
+      await click(page, "Close", "dialog.confirm-sheet[open] .sheet-buttons");
       await page.waitForFunction(() => !document.querySelector("dialog.confirm-sheet[open]"));
       await waitText(page, '.server-view[data-view="indexes"] [data-reviewed-status]', /Sending the reviewed statements/);
     },

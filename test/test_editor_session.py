@@ -36,10 +36,27 @@ from unittest import mock
 from _client_tools_fixture import private_client_dir
 
 from myflames import dbops, editor_session as ed
-from myflames.workspace_store import WorkspaceStore
+from myflames.parser import load_explain_json
+from myflames.workspace_store import WorkspaceStore, validate_session_state
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "editor"
 FAKE = Path(__file__).resolve().parent / "_fake_mysql_client.py"
+
+#: Upper bound of lexer calls over a >64 KB statement in one full run:
+#: measured at 54 (the run plans the same text more than once, a few passes
+#: each). A per-literal re-scanning regression would push this into the
+#: thousands.
+_LARGE_LEX_CALL_BUDGET = 120
+
+
+def _budget(seconds):
+    """Return the absolute timing bound unchanged.
+
+    Python 3.14 is the only supported interpreter, so no scaling for older,
+    slower interpreters is needed; quadratic paths still exceed the budget by
+    a wide margin.
+    """
+    return seconds
 
 
 def packet_client(source):
@@ -70,6 +87,7 @@ def packet_client(source):
         self.route_uuid = route.get("server_uuid", "11111111-2222-3333-4444-555555555555")
         self.route_connection_id = route.get("connection_id", self.conn_id)
         self.route_sql_mode = route.get("sql_mode", self.sql_mode)
+        self.route_client_charset = route.get("client_charset", self.client_charset)
         statement = re.sub(r"/\*myflames:editor:[0-9a-f]{32}\*/ ", "", wire)
         if statement.startswith("SET @myflames_target = "):
             guard, separator, statement = statement.partition("; ")
@@ -81,6 +99,9 @@ def packet_client(source):
             expected_mode = re.search(r"FIND_IN_SET\('NO_BACKSLASH_ESCAPES', @@SESSION.sql_mode\) > 0\) <=> ([01])", guard)
             no_backslash = "NO_BACKSLASH_ESCAPES" in self.route_sql_mode.upper().split(",")
             mismatch = mismatch or bool(expected_mode and int(expected_mode.group(1)) != int(no_backslash))
+            # The UTF-8 client character set check of a non-ASCII packet.
+            mismatch = mismatch or ("@@SESSION.character_set_client" in guard and
+                                    self.route_client_charset not in ("utf8mb4", "utf8mb3", "utf8"))
             if mismatch:
                 self.error(line, 1242, "21000", "Subquery returns more than 1 row")
                 return
@@ -236,6 +257,11 @@ PLAN_FAKE = r'''
                 return
             if "PLAN_INVALID()" in inner:
                 raw = "this is not JSON"
+            elif "PLAN_NULL()" in inner:
+                raw = None
+            elif "PLAN_MARIADB_QUOTES()" in inner:
+                # MariaDB's Json_writer writes SQL text without JSON escaping.
+                raw = '{\n  "query_block": {\n    "select_id": 1,\n    "table": {\n      "table_name": "tt",\n      "access_type": "ALL",\n      "rows": 1,\n      "attached_condition": "tt.kind = \'a"b\'"\n    }\n  }\n}'
             elif ENGINE == "mariadb":
                 raw = '{"query_block":{"select_id":1,"table":{"table_name":"tt","access_type":"ALL","rows":1}}}'
             else:
@@ -1046,9 +1072,10 @@ def replay_session(name, chunk_seed=7, crlf=False, chunk_sizes=None):
     session._write("DELIMITER %s\n" % session.delimiter)
     steps = []
     for item in data["steps"]:
-        # A user statement with a row limit in these captures is one plain SELECT.
+        # Replay historical client stdout/stderr captures with their original unguarded framing.
         steps.append(session._send(item["kind"], item["send"], limit=item["limit"], results=item["results"],
-                                   kill_ok=item["kind"] == "user" and item["limit"] is not None))
+                                   kill_ok=item["kind"] == "user" and item["limit"] is not None,
+                                   charset_guard=False))
     rng = random.Random(chunk_seed)
 
     def chunks(text):
@@ -1276,6 +1303,31 @@ class ResultBudgetTests(unittest.TestCase):
                   "".join(fields) + "</resultset>" + newline +
                   ("%d rows in set" % len(rows)) + newline * 2, chunk_size)
 
+    def test_explain_duckdb_error_mapping_preserves_server_detail(self):
+        from myflames.live import ALISQL_DUCKDB_PLAN_ERROR
+        raw = '[DuckDB] Parser Error: syntax error at or near "FORMAT"'
+        for engine, version, code, message, mapped in (
+                ("mysql", "8.0.44-3-alisql-dev", 7501, raw, True),
+                ("mariadb", "11.8.10-MariaDB", 7501, raw, False),
+                ("mysql", "8.4.0", 1064, "syntax error", False)):
+            with self.subTest(engine=engine, version=version):
+                self.setUp()
+                self.session.engine, self.session.server_version = engine, version
+                plan = ed._plan_run({"sql": "SELECT 1", "explain_format": "json"}, self.session)
+                self.units = plan["units"]
+                self.run = ed.Run(self.units, ed.MAX_LIMIT, None, plan["text"], plan["offsets"], plan["scope"])
+                self.session.run = self.run
+                unit = self.units[0]
+                unit["status"] = "error"
+                step = self.send()
+                with self.session.lock:
+                    self.session._feed_stderr("ERROR %d (HY000) at line %d: %s\n" % (code, step.first_line, message))
+                result = self.session._snapshot(self.run)["results"][0]
+                self.assertEqual(result["message"], ALISQL_DUCKDB_PLAN_ERROR if mapped else message)
+                self.assertEqual(result.get("detail"), "ERROR 7501 (HY000): " + message if mapped else None)
+                unit.pop("explain_prefix")
+                self.assertEqual(self.session._snapshot(self.run)["results"][0]["message"], message)
+
     def test_null_and_empty_cells_are_bounded_across_sets_and_statements(self):
         for value in (None, ""):
             with self.subTest(value=value):
@@ -1494,6 +1546,86 @@ class PlanTests(unittest.TestCase):
         pos = ed.error_position("Table 't' doesn't exist", units[1], offsets)
         self.assertEqual((pos["offset"], pos["exact"]), (units[1]["start"], False))
 
+    def test_planning_reuses_one_scanner_cache_for_the_big_statement(self):
+        # Work-count proof of the shared planning cache: every lexer call
+        # during one plan must receive the caller's cache, equal scans are
+        # shared (the big statement is scanned once per pass, not once per
+        # phase), and planning the same text again adds no cache entry.
+        # Dropping the cache anywhere would rescan the big statement.
+        row = "(1, '" + "v" * 22000 + "')"
+        sql = ("INSERT INTO t (id, v) VALUES\n%s;\nALTER USER u IDENTIFIED BY 'pw'"
+               % ",\n".join([row] * 10))
+        context = dict(engine="mysql", server_version="8.4.11", identity_bound=True,
+                       sql_mode="STRICT_ALL_TABLES", client_engine="mysql")
+        real_lex = dbops.lex_sql
+        seen_caches, big_results = [], []
+
+        def checking(sql_text, *args, **kwargs):
+            result = real_lex(sql_text, *args, **kwargs)
+            seen_caches.append(kwargs.get("_cache"))
+            if len(sql_text) > 1024:
+                big_results.append(result)
+            return result
+
+        cache = {}
+        with mock.patch.object(dbops, "lex_sql", checking):
+            units = ed.plan_statements(sql, _cache=cache, **context)
+            ed.classify_units(units, True, sql, engine="mysql",
+                              server_version="8.4.11", _cache=cache)
+        self.assertTrue(seen_caches)
+        self.assertTrue(all(entry is cache for entry in seen_caches))
+        # Only the framing pass, its server pass and the executable-comment
+        # check scan the big statement; equal scans share one result.
+        self.assertLessEqual(len({id(result) for result in big_results}), 4)
+        entries = len(cache)
+        with mock.patch.object(dbops, "lex_sql", checking):
+            units2 = ed.plan_statements(sql, _cache=cache, **context)
+        self.assertEqual([unit["send"] for unit in units2], [unit["send"] for unit in units])
+        self.assertEqual(len(cache), entries)
+
+    def test_conditional_sql_flag_reads_the_unit_tokens_without_a_rescan(self):
+        # conditional_sql comes from the unit's own token spans: planning a
+        # comment-free big statement costs exactly one unframed server scan
+        # (the executable-comment check), never a second one for the flag.
+        row = "(1, '" + "v" * 22000 + "')"
+        sql = ("INSERT INTO t (id, v) VALUES\n%s;\n/*! SELECT 1 */"
+               % ",\n".join([row] * 10))
+        context = dict(engine="mysql", server_version="8.4.11", identity_bound=True,
+                       sql_mode="STRICT_ALL_TABLES", client_engine="mysql")
+        real_lex = dbops.lex_sql
+        unframed_server = []
+
+        def checking(sql_text, *args, **kwargs):
+            client = args[4] if len(args) > 4 else kwargs.get("client", False)
+            if len(sql_text) > 1024 and not client and not kwargs.get("framing"):
+                unframed_server.append(len(sql_text))
+            return real_lex(sql_text, *args, **kwargs)
+
+        with mock.patch.object(dbops, "lex_sql", checking):
+            units = ed.plan_statements(sql, **context)
+        self.assertEqual([unit["conditional_sql"] for unit in units], [False, True])
+        self.assertLessEqual(len(unframed_server), 1)
+
+    def test_mode_tracking_shortcuts_skip_the_token_walk_for_plain_dml(self):
+        # A large plain INSERT has no assignment, variable, call or routine
+        # word in its masked code: _unit_changes_mode and _next_sql_mode must
+        # answer without the masked-token walk. A removed shortcut would call
+        # finditer here and raise.
+        rows = ",\n".join("(%d, 'v%d')" % (i, i) for i in range(3000))
+        sql = "INSERT INTO t (a, b) VALUES\n%s" % rows
+        unit = ed.plan_statements(sql, engine="mysql", server_version="8.4.11",
+                                  identity_bound=True, sql_mode="", client_engine="mysql")[0]
+
+        class _NoTokenWalk(object):
+            def finditer(self, *args, **kwargs):
+                raise AssertionError("token walk on a plain DML unit")
+
+        with mock.patch.object(ed, "_MASKED_TOKEN", _NoTokenWalk()):
+            self.assertFalse(ed._unit_changes_mode(unit, "mysql"))
+            saved = {"saved_mode": "NO_BACKSLASH_ESCAPES"}
+            self.assertEqual(ed._next_sql_mode(unit, saved, "mysql", True), unit["sql_mode"])
+            self.assertEqual(saved, {})
+
 
 class ModeChangeGuardTests(unittest.TestCase):
     def test_backtick_quoted_sql_mode_is_seen_as_a_mode_change(self):
@@ -1708,6 +1840,183 @@ class RedactionPersistenceTests(unittest.TestCase):
         self.assert_stored_sql("near 'SET GLOBAL wsrep_sst_auth = 'echo-secret'' at line 1",
                                secrets=('echo-secret',))
 
+    def test_comment_between_credential_tokens_never_persists_the_secret(self):
+        secret = 'Zk9SecretOne'
+        cases = (
+            "CREATE USER 'app'@'%%'\n  IDENTIFIED WITH caching_sha2_password  -- default on 8.x\n  BY '%s';",
+            "ALTER USER 'app'@'%%' IDENTIFIED BY  -- new password, ticket OPS-123\n  '%s';",
+            "ALTER USER 'app'@'%%' IDENTIFIED BY /* rotated */ '%s'",
+            "CHANGE REPLICATION SOURCE TO\n  SOURCE_HOST = 'db1',\n  SOURCE_PASSWORD = /* repl */ '%s',\n  SOURCE_SSL = 1",
+            "CHANGE MASTER TO MASTER_HOST='db1',\n  MASTER_PASSWORD= -- repl account\n  '%s'",
+            "SET PASSWORD FOR 'app'@'%%' = /* new */ '%s'",
+            "CREATE USER u IDENTIFIED /*!80000 WITH caching_sha2_password */ BY '%s'",
+            "ALTER USER u IDENTIFIED BY 'n3w' REPLACE /* old */ '%s'",
+        )
+        for template in cases:
+            sql = template % secret
+            with self.subTest(sql=sql):
+                self.assert_stored_sql(sql, secrets=(secret,))
+
+    def test_failed_credential_statement_stores_no_server_echo_text(self):
+        # E1: the server's syntax-error echo can quote the credential in any
+        # lc_messages language. The audit record keeps the error code prefix
+        # plus a fixed sentence, never the server text.
+        secret = 'Zk9SecretEcho'
+        statement = "CREATE USER u IDENTIFIED WITH p BY '%s' REQUIRE SSL" % secret
+        messages = (
+            ("German",
+             "Fehler in der SQL-Syntax. Bitte die korrekte Syntax im Handbuch nachschlagen "
+             "bei 'BY '" + secret + " REQUIRE SSL' in Zeile 1"),
+            ("Spanish",
+             "Algo está equivocado en su sintax cerca 'BY '" + secret + " REQUIRE SSL' en la linea 1"),
+            ("Japanese",
+             "SQL構文エラーです。バージョンに対応するマニュアルを参照して正しい構文を確認してください。 : "
+             "'BY '" + secret + " REQUIRE SSL' 付近 1 行目"),
+            ("English with the client prefix",
+             "ERROR 1064 (42000) at line 1: You have an error in your SQL syntax; check the manual that "
+             "corresponds to your MySQL server version for the right syntax to use near 'BY '" + secret +
+             " REQUIRE SSL' at line 1"),
+        )
+        for language, message in messages:
+            with self.subTest(language=language):
+                audit = dbops.AuditTrail(self.store, 'editor_run', 'ui',
+                                         connection={"host": "db1", "port": 3306, "user": "admin"},
+                                         password='the-connection-password')
+                audit_id = audit.attempt([statement])
+                audit.complete("error", outcome="error", error=1064, message=message)
+                record = next(row for row in self.store.audit_records() if row['id'] == audit_id)
+                prefix = ("ERROR 1064 (42000) at line 1:" if language.startswith("English")
+                          else "ERROR 1064:")
+                self.assertEqual(record['message'], prefix + ' ' + dbops.CREDENTIAL_MESSAGE_OMITTED)
+                for name, text in (("record", json.dumps(record)),
+                                   ("audit_report", json.dumps(dbops.audit_report(self.store))),
+                                   ("export json", json.dumps(dbops.audit_export(self.store, "json"))),
+                                   ("export csv", json.dumps(dbops.audit_export(self.store, "csv")))):
+                    self.assertNotIn(secret, text, name)
+        # Controls: a statement without a credential keeps the server text,
+        # and a successful run stores no transformed message.
+        plain = "SELEC 1 FROM t WHERE a = 'x'"
+        plain_message = ("You have an error in your SQL syntax; check the manual that corresponds to your "
+                         "MySQL server version for the right syntax to use near 'SELEC 1' at line 1")
+        audit = dbops.AuditTrail(self.store, 'editor_run', 'ui')
+        plain_id = audit.attempt([plain])
+        audit.complete("error", outcome="error", error=1064, message=plain_message)
+        record = next(row for row in self.store.audit_records() if row['id'] == plain_id)
+        self.assertEqual(record['message'], plain_message)
+        audit = dbops.AuditTrail(self.store, 'editor_run', 'ui')
+        ok_id = audit.attempt([statement])
+        audit.complete("ok", outcome="completed")
+        record = next(row for row in self.store.audit_records() if row['id'] == ok_id)
+        self.assertEqual(record['status'], 'ok')
+        self.assertIsNone(record['message'])
+        self.assertNotIn(secret, json.dumps(record))
+
+    def test_autosave_redaction_of_adjacent_comment_keywords_stays_linear(self):
+        # P1: a shared 250 KB tab of adjacent keyword-holding comments (the
+        # re-check's adj_block_set shape) is redacted by the session autosave
+        # within budget, where per-keyword comment rescans took over 30 s.
+        body = "SET/*" * 250
+        unit = "/*" + body + "*/"
+        sql = unit * ((250 * 1024) // len(unit)) + " password="
+        state = {"tabs": [{"tab_id": "autosave", "sql": sql}]}
+        began = time.monotonic()
+        clean = validate_session_state(state)
+        elapsed = time.monotonic() - began
+        print('AUTOSAVE_TIMING adj_block_set %.6fs' % elapsed, flush=True)
+        self.assertLess(elapsed, _budget(2.0))
+        self.assertEqual(clean["tabs"][0]["sql"], sql)
+
+
+    def test_comment_marker_shapes_stay_within_redact_and_autosave_budgets(self):
+        # P1b: the second security re-check timed these 250 KB shapes: the
+        # line-comment scan searched for '\n' and '\r' separately (the search
+        # for the missing kind scanned to the end of the text), and the
+        # in-literal '*/' search ran past the literal's end. One '[\r\n]'
+        # search per line comment and a literal-bounded '*/' search keep
+        # dbops.redact and the autosave validation within budget.
+        size = 250 * 1024
+        unit = "'/*',"
+        block_open_bs = "password \\ " + unit * (size // len(unit))
+        rows, total, index = [], 0, 0
+        while total < size:
+            row = "(%d,'/var/log/app%d/*.log')" % (index, index)
+            rows.append(row)
+            total += len(row) + 2
+            index += 1
+        glob_paths = ("-- password rotation log paths\nINSERT INTO paths VALUES\n"
+                      + ",\n".join(rows) + ";")
+        head = ("/*!50530 SET @@SESSION.PSEUDO_SLAVE_MODE=1*/;\n"
+                "/*!50003 SET @OLD_COMPLETION_TYPE=@@COMPLETION_TYPE,COMPLETION_TYPE=0*/;\n"
+                "DELIMITER /*!*/;\n# at 4\n")
+        parts, total, index = [head], len(head), 0
+        while total < size:
+            block = ("# at %d\n#261129 12:00:%02d server id 1  end_log_pos %d CRC32 0x%08x \t"
+                     "Update_rows: table id 108 flags: STMT_END\n"
+                     "### UPDATE `app`.`user_password_history`\n### WHERE\n###   @1=%d\n"
+                     "###   @2='user%d'\n###   @3='$2y$10$abcdefghijklmnopqrstuv%d'\n"
+                     "### SET\n###   @1=%d\n###   @2='user%d'\n###   @3='$2y$10$zyxwvutsrqponmlkjihgfe%d'\n"
+                     % (200 + index * 310, index % 60, 500 + index * 310,
+                        index * 2654435761 % 2 ** 32, index, index, index, index, index, index))
+            parts.append(block)
+            total += len(block)
+            index += 1
+        binlog_like = "".join(parts)
+        shapes = {'block_open_bs': block_open_bs, 'glob_paths': glob_paths, 'binlog_like': binlog_like}
+        for name, text in shapes.items():
+            with self.subTest(shape=name):
+                began = time.monotonic()
+                dbops.redact(text)
+                elapsed = time.monotonic() - began
+                print('REDACT_TIMING %s %.6fs' % (name, elapsed), flush=True)
+                self.assertLess(elapsed, _budget(2.0))
+        began = time.monotonic()
+        clean = validate_session_state({"tabs": [{"tab_id": "autosave", "sql": binlog_like}]})
+        elapsed = time.monotonic() - began
+        print('AUTOSAVE_TIMING binlog_like %.6fs' % elapsed, flush=True)
+        self.assertLess(elapsed, _budget(2.0))
+        self.assertEqual(clean["tabs"][0]["sql"], binlog_like)
+
+    def test_comment_marker_larger_shapes_stay_within_autosave_budget(self):
+        # P1c: the shapes above at larger sizes through the autosave
+        # validation: glob_paths at 1 MB and the binlog-like dump at 5 MB.
+        size = 1024 * 1024
+        rows, total, index = [], 0, 0
+        while total < size:
+            row = "(%d,'/var/log/app%d/*.log')" % (index, index)
+            rows.append(row)
+            total += len(row) + 2
+            index += 1
+        glob_paths = ("-- password rotation log paths\nINSERT INTO paths VALUES\n"
+                      + ",\n".join(rows) + ";")
+        size = 5 * 1024 * 1024
+        head = ("/*!50530 SET @@SESSION.PSEUDO_SLAVE_MODE=1*/;\n"
+                "/*!50003 SET @OLD_COMPLETION_TYPE=@@COMPLETION_TYPE,COMPLETION_TYPE=0*/;\n"
+                "DELIMITER /*!*/;\n# at 4\n")
+        parts, total, index = [head], len(head), 0
+        while total < size:
+            block = ("# at %d\n#261129 12:00:%02d server id 1  end_log_pos %d CRC32 0x%08x \t"
+                     "Update_rows: table id 108 flags: STMT_END\n"
+                     "### UPDATE `app`.`user_password_history`\n### WHERE\n###   @1=%d\n"
+                     "###   @2='user%d'\n###   @3='$2y$10$abcdefghijklmnopqrstuv%d'\n"
+                     "### SET\n###   @1=%d\n###   @2='user%d'\n###   @3='$2y$10$zyxwvutsrqponmlkjihgfe%d'\n"
+                     % (200 + index * 310, index % 60, 500 + index * 310,
+                        index * 2654435761 % 2 ** 32, index, index, index, index, index, index))
+            parts.append(block)
+            total += len(block)
+            index += 1
+        binlog_like = "".join(parts)
+        for name, text in (("glob_paths", glob_paths), ("binlog_like", binlog_like)):
+            with self.subTest(shape=name):
+                began = time.monotonic()
+                clean = validate_session_state({"tabs": [{"tab_id": "autosave", "sql": text}]})
+                elapsed = time.monotonic() - began
+                print('AUTOSAVE_TIMING %s %d chars %.6fs' % (name, len(text), elapsed), flush=True)
+                # Wall clock on shared CI runners swings widely (binlog_like took
+                # 3.6 s and 5.9 s in two runs of the same code; 1.9 s locally). A
+                # quadratic path over 5 MB takes minutes, so 10 s still catches it.
+                self.assertLess(elapsed, _budget(10.0))
+                self.assertEqual(clean["tabs"][0]["sql"], text)
+
 
 @unittest.skipIf(os.name == "nt", "the fake client is a POSIX script")
 class ProcessTests(unittest.TestCase):
@@ -1745,6 +2054,16 @@ class ProcessTests(unittest.TestCase):
         client = client.replace('arg.startswith("--defaults-extra-file=")',
                                 'arg.startswith(("--defaults-file=", "--defaults-extra-file="))')
         client = client.replace('        upper = text.upper()\n', '        upper = text.upper()\n' + PLAN_FAKE)
+        # Server syntax-error echoes that begin at or after a credential
+        # keyword: the secret must not survive in the audit record (F1).
+        client = client.replace('        upper = text.upper()\n', '''        upper = text.upper()
+        if "x9secret" in text:
+            cut = text.find("MASTER_PASSWORD") if "MASTER_PASSWORD" in upper else upper.find("BY 'x9secret'")
+            self.error(line, 1064, "42000", "You have an error in your SQL syntax; check the manual that "
+                                          "corresponds to your MySQL server version for the right syntax to use "
+                                          "near '%s' at line 1" % text[cut:cut + 80])
+            return
+''')
         client = packet_client(client)
         script.write_text("#!%s\n%s" % (sys.executable, client), encoding="utf-8")
         script.chmod(0o755)
@@ -1768,8 +2087,8 @@ class ProcessTests(unittest.TestCase):
         process_patch = mock.patch.object(ed.subprocess, "Popen", side_effect=spawn)
         self.processes = process_patch.start()
         self.addCleanup(process_patch.stop)
-        from myflames import lifecycle, client_tools, connector
-        patcher = mock.patch.object(lifecycle, 'COMMON_BIN_DIRS', ())
+        from myflames import client_tools, connector
+        patcher = mock.patch.object(client_tools, 'COMMON_BIN_DIRS', ())
         patcher.start()
         self.addCleanup(patcher.stop)
         previous = connector.client_choices()
@@ -2100,6 +2419,18 @@ class ProcessTests(unittest.TestCase):
             ui.api_response("/api/live/status", dict(connection=dict(self.connection, user="other"),
                                                    id=started["id"]), self.workspace)
 
+    def test_session_alisql_error_carries_current_bound_query(self):
+        from myflames import live, ui
+        self.call("/api/editor/open")
+        session = self.registry.get("tab1")
+        payload = {"connection": self.connection, "session_tab": "tab1",
+                   "query": "SELECT * FROM events WHERE id = :id", "parameters": {"id": 42}, "mode": "explain"}
+        with mock.patch.object(session, "run_plan", side_effect=ed.EditorError(live.ALISQL_DUCKDB_PLAN_ERROR, "plan_failed")) as run:
+            with self.assertRaises(ed.EditorError) as caught:
+                ui.api_response("/api/live/start", payload, self.workspace)
+        self.assertEqual(caught.exception.capture_query, "SELECT * FROM events WHERE id = 42")
+        self.assertEqual(run.call_args.args[0], caught.exception.capture_query)
+
     def test_plan_read_only_analyze_refuses_delete_but_explain_allows_it(self):
         self.connection["read_only"] = True
         self.call("/api/editor/open")
@@ -2166,6 +2497,26 @@ class ProcessTests(unittest.TestCase):
         if self.engine == "mysql":
             self.assertEqual(self.session_log()[-2:], [ed.TAG + "ROLLBACK",
                                                       ed.TAG + "SET SESSION explain_json_format_version=1"])
+        self.assertFalse(session.ended)
+
+    def test_plan_null_cell_is_a_plan_error(self):
+        self.call("/api/editor/open")
+        session = self.registry.get("tab1")
+        with self.assertRaises(ed.EditorError) as caught:
+            session.run_plan("SELECT 'PLAN_NULL()'", "explain")
+        self.assertEqual(caught.exception.code, "plan_failed")
+        self.assertFalse(session.ended)
+        self.assertFalse(session.run_lock.locked())
+
+    def test_plan_accepts_mariadb_json_with_unescaped_sql_text(self):
+        self.call("/api/editor/open")
+        session = self.registry.get("tab1")
+        raw = session.run_plan("SELECT 'PLAN_MARIADB_QUOTES()'", "explain")
+        self.assertIn('= \'a"b\'', raw)
+        with self.assertRaises(ValueError):
+            json.loads(raw)
+        table = load_explain_json(raw)["query_block"]["table"]
+        self.assertEqual(table["attached_condition"], "tt.kind = 'a\"b'")
         self.assertFalse(session.ended)
 
     def test_plan_timeout_kills_the_statement_and_restores_state(self):
@@ -2406,7 +2757,7 @@ class ProcessTests(unittest.TestCase):
         self.store.assign_profile_group([profile["id"]], "")
         before = self.session_log()
         with mock.patch.object(session, "start_run", wraps=session.start_run) as send, \
-                self.assertRaisesRegex(ValueError, "^This saved connection is outside the current connection group\\.$"):
+                self.assertRaisesRegex(ValueError, "^This saved connection is outside the current topology\\.$"):
             self.run_sql("SELECT 5")
         send.assert_not_called()
         self.assertEqual(self.session_log(), before)
@@ -2431,7 +2782,7 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(self.call("/api/editor/rollback")["status"], "complete")
         self.assertTrue(self.logged("tab1", "ROLLBACK"))
         # A new statement on the removed member is still refused before sending.
-        with self.assertRaisesRegex(ValueError, "outside the current connection group"):
+        with self.assertRaisesRegex(ValueError, "outside the current topology"):
             self.run_sql("SELECT 5")
         self.assertFalse(self.logged("tab1", "SELECT 5"))
         self.assertTrue(self.call("/api/editor/close")["closed"])
@@ -3219,6 +3570,67 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(self.call("/api/editor/history")["items"][0]["sql"], "SET @x = '[redacted]'")
         self.assertNotIn(password.encode(), self.store.path.read_bytes())
 
+    def test_error_echo_of_a_credential_keyword_never_reaches_the_audit(self):
+        secret = "x9secret"
+        # A failed statement that carried a credential always stores the error
+        # code prefix plus the fixed sentence, never the server's echo text
+        # (any lc_messages language). Either way the secret never persists.
+        for sql in ("CHANGE REPLICATION SOURCE TO SOURCE_HOST='h', MASTER_PASSWORD='%s'" % secret,
+                    "CREATE USER u IDENTIFIED WITH p BY '%s'" % secret):
+            with self.subTest(sql=sql):
+                result = self.run_sql(sql)
+                self.assertEqual(result["status"], "error")
+                record = next(r for r in self.store.audit_records()
+                              if r["id"] == result["run"]["audit_id"])
+                self.assertEqual(record["error_code"], 1064)
+                self.assertEqual(record["statements"][0], sql.replace(secret, "[redacted]"))
+                self.assertNotIn(secret, record["message"])
+                for name, text in (("record", json.dumps(record)),
+                                   ("audit_report", json.dumps(dbops.audit_report(self.store))),
+                                   ("export json", json.dumps(dbops.audit_export(self.store, "json"))),
+                                   ("export csv", json.dumps(dbops.audit_export(self.store, "csv")))):
+                    self.assertNotIn(secret, text, name)
+
+    def test_failed_large_credential_statement_stays_within_budget(self):
+        # A failed ~230 KB credential statement finishes the error path in
+        # linear time and stores no secret (no diff scan over the statement).
+        # Wide rows keep the byte count up without per-literal planning cost.
+        secret = "x9secret"
+        row = "(1, '" + "v" * 22000 + "')"
+        sql = ("INSERT INTO t (id, v) VALUES\n%s;\nALTER USER u IDENTIFIED BY '%s'"
+               % (",\n".join([row] * 10), secret))
+        self.assertGreater(len(sql), 210 * 1024)
+        # Count lexer calls over large text instead of asserting wall time:
+        # a planning regression that rescans per literal multiplies this
+        # count, and a loaded CI runner cannot flake it. The generous
+        # absolute bound below still catches a quadratic error path, which
+        # takes minutes at this size.
+        real_lex = dbops.lex_sql
+        large_scans = []
+
+        def counting(sql_text, *args, **kwargs):
+            if isinstance(sql_text, str) and len(sql_text) > 64 * 1024:
+                large_scans.append(len(sql_text))
+            return real_lex(sql_text, *args, **kwargs)
+
+        began = time.monotonic()
+        with mock.patch.object(dbops, "lex_sql", counting):
+            result = self.run_sql(sql)
+        elapsed = time.monotonic() - began
+        print('LARGE_CREDENTIAL_TIMING %.6fs large_lex_calls=%d' % (elapsed, len(large_scans)),
+              flush=True)
+        self.assertLessEqual(len(large_scans), _LARGE_LEX_CALL_BUDGET)
+        self.assertLess(elapsed, _budget(60.0))
+        self.assertEqual(result["status"], "error")
+        record = next(r for r in self.store.audit_records() if r["id"] == result["run"]["audit_id"])
+        self.assertEqual(record["error_code"], 1064)
+        self.assertEqual(record["statements"][-1], "ALTER USER u IDENTIFIED BY '[redacted]'")
+        for name, text in (("record", json.dumps(record)),
+                           ("audit_report", json.dumps(dbops.audit_report(self.store))),
+                           ("export json", json.dumps(dbops.audit_export(self.store, "json"))),
+                           ("export csv", json.dumps(dbops.audit_export(self.store, "csv")))):
+            self.assertNotIn(secret, text, name)
+
     def test_unknown_transaction_state(self):
         os.environ["FAKE_PS"] = "off"
         try:
@@ -3628,7 +4040,11 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(result['status'], 'error')
         self.assertEqual(result['run']['error']['code'], 1231)
         expected = "Variable 'wsrep_sst_auth' can't be set to the value of '[redacted]'"
-        self.assertIn(expected, self.store.audit_records()[0]['message'])
+        # The failed statement carried a credential: the audit record keeps
+        # the error code prefix plus the fixed sentence, never the server text.
+        record = self.store.audit_records()[0]
+        self.assertEqual(record['error_code'], 1231)
+        self.assertEqual(record['message'], "ERROR 1231: " + dbops.CREDENTIAL_MESSAGE_OMITTED)
         for sink, value in (('audit', self.store.audit_records()[0]),
                             ('history', self.call('/api/editor/history')['items'][0])):
             with self.subTest(sink=sink):

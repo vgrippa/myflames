@@ -1,8 +1,7 @@
 """Row-estimate, statistics freshness, redundant-index, and cold-cache rules,
-plus the rule catalog and the ``--ignore`` / ``--list-rules`` CLI controls."""
+plus the rule catalog and the ignore / gate controls."""
 import json
 import os
-import subprocess
 import sys
 import unittest
 
@@ -14,7 +13,7 @@ from myflames.advisor import advise, RULE_CATEGORIES  # noqa: E402
 from myflames.collectors import collect_stats_freshness, parse_show_create_table  # noqa: E402
 from myflames.connector import ConnectorError  # noqa: E402
 from myflames.findings import (  # noqa: E402
-    RULES, apply_ignore, build_findings, rule_catalog, summarize, unknown_ignores,
+    RULES, build_findings, summarize,
 )
 from myflames.live import normalize_capture  # noqa: E402
 from myflames.output_sidecar import (  # noqa: E402
@@ -322,56 +321,19 @@ class TestRuleCatalog(unittest.TestCase):
         cats = [r[0] for r in RULES]
         self.assertEqual(sorted(cats), sorted(set(cats)))
         self.assertEqual(set(cats), set(_WARNING_CATEGORIES))
-        for entry in rule_catalog():
-            self.assertTrue(entry["description"])
-            self.assertTrue(entry["docs"] is None or entry["docs"].startswith("https://"))
+        for _category, _severity, description, docs in RULES:
+            self.assertTrue(description)
+            self.assertTrue(docs is None or docs.startswith("https://"))
 
-    def test_findings_carry_docs_and_ignore_filters(self):
+    def test_findings_carry_docs(self):
         root = parse_explain(_read(HASH_JOIN))
         payload = build_sidecar(root, analyze_plan(root), engine="mysql")
         findings = build_findings(payload)
         warnings = [f for f in findings if f["kind"] == "warning"]
         self.assertTrue(all(f["docs"].startswith("https://") for f in warnings))
-        trimmed = apply_ignore(payload, ["hash_join", "tuning_variable"])
-        self.assertNotIn("hash_join", {w["category"] for w in trimmed["warnings"]})
-        self.assertNotIn("tuning_variable", {s["category"] for s in trimmed["suggestions"]})
         self.assertIn("hash_join", {w["category"] for w in payload["warnings"]})
-        self.assertEqual(unknown_ignores(["hash_join", "fullscan", " "]), ["fullscan"])
         counts = summarize(findings)
         self.assertEqual(sum(counts["warnings"].values()), len(warnings))
-
-
-class TestRuleFlagsCli(unittest.TestCase):
-    def _run(self, *args):
-        return subprocess.run([sys.executable, "-m", "myflames"] + list(args),
-                              cwd=REPO_DIR, capture_output=True, text=True, encoding="utf-8")
-
-    def test_list_rules_needs_no_input(self):
-        for command in ("check", "advise"):
-            r = self._run(command, "--list-rules")
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn("misestimate", r.stdout)
-            self.assertIn("https://dev.mysql.com/doc/refman/8.4/en/hash-joins.html", r.stdout)
-
-    def test_missing_input_and_unknown_ignore_exit_2(self):
-        self.assertEqual(self._run("check").returncode, 2)
-        r = self._run("check", HASH_JOIN, "--ignore", "fullscan")
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("unknown --ignore category: fullscan", r.stderr)
-
-    def test_ignore_turns_a_failing_gate_green(self):
-        self.assertEqual(self._run("check", HASH_JOIN, "--fail-on", "hash_join").returncode, 1)
-        r = self._run("check", HASH_JOIN, "--fail-on", "hash_join", "--ignore", "hash_join")
-        self.assertEqual(r.returncode, 0, r.stderr)
-
-    def test_advise_summary_and_json_docs(self):
-        r = self._run("advise", HASH_JOIN)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("Docs: https://", r.stdout)
-        self.assertTrue(r.stdout.strip().splitlines()[-1].startswith("Summary: "))
-        data = json.loads(self._run("advise", HASH_JOIN, "--json", "--ignore", "full_scan").stdout)
-        self.assertNotIn("full_scan", {f["category"] for f in data})
-        self.assertTrue(any(f.get("docs") for f in data))
 
 
 class TestMySQLFormatVersion1(unittest.TestCase):
@@ -452,12 +414,6 @@ class TestReviewRegressions(unittest.TestCase):
         found = [f for f in analysis["environment_findings"] if f["rule_id"] == "STALE_STATS"]
         self.assertIn("no column histograms", found[0]["warning"])
 
-    def test_list_rules_json(self):
-        r = subprocess.run([sys.executable, "-m", "myflames", "advise", "--list-rules", "--json"],
-                           cwd=REPO_DIR, capture_output=True, text=True, encoding="utf-8")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual({e["category"] for e in json.loads(r.stdout)}, set(_WARNING_CATEGORIES))
-
     def test_subqueries_are_preserved(self):
         from myflames.parser import flatten_nodes
         for name, tables in (("mariadb-10.11-030-complex-correlated-subquery.json", {"p", "r"}),
@@ -509,43 +465,6 @@ class TestColdCacheReadAhead(unittest.TestCase):
 
     def test_mariadb_does_not_double_count(self):
         self.assertEqual(self._found("mariadb"), [])
-
-
-class TestCaptureFileInput(unittest.TestCase):
-    """check / advise / digest read capture-1.0 files (from `myflames capture`
-    or the workspace) and reject JSON that is not a plan."""
-
-    def setUp(self):
-        import tempfile
-        self.tmp = tempfile.mkdtemp()
-        raw = _read(BKA)
-        capture = {"schema_version": "capture-1.0", "mode": "analyze", "engine": "mysql",
-                   "raw": raw, "query": "SELECT 1", "runs": [
-                       {"total_time_ms": 900.0, "plan": "", "session_status_delta": {"Innodb_buffer_pool_reads": 2400}},
-                       {"total_time_ms": 100.0, "plan": "", "session_status_delta": {"Innodb_buffer_pool_reads": 0}}]}
-        self.capture = os.path.join(self.tmp, "capture.json")
-        with open(self.capture, "w") as f:
-            json.dump(capture, f)
-        self.bogus = os.path.join(self.tmp, "bogus.json")
-        with open(self.bogus, "w") as f:
-            f.write('{"foo": 1}')
-
-    def _run(self, *args):
-        return subprocess.run([sys.executable, "-m", "myflames"] + list(args),
-                              cwd=REPO_DIR, capture_output=True, text=True, encoding="utf-8")
-
-    def test_capture_file_is_analyzed_with_its_evidence(self):
-        data = json.loads(self._run("advise", self.capture, "--json").stdout)
-        categories = {f["category"] for f in data}
-        self.assertIn("misestimate", categories)
-        self.assertIn("cold_cache", categories)
-        self.assertEqual(self._run("check", self.capture, "--fail-on", "misestimate", "-q").returncode, 1)
-
-    def test_non_plan_json_is_rejected(self):
-        for command in ("check", "advise", "digest"):
-            r = self._run(command, self.bogus)
-            self.assertEqual(r.returncode, 2, (command, r.stdout, r.stderr))
-            self.assertIn("not an EXPLAIN", r.stderr)
 
 
 if __name__ == "__main__":

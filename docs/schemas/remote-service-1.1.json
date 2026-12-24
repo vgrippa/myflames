@@ -1,0 +1,517 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Remote management service report (1.1)",
+  "description": "On-demand, read-only systemd service status, same-machine proof, per-verb noninteractive sudo permission checks, persisted last_proved summary and service action catalog for one saved database connection. Produced by POST /api/remote/service and POST /api/remote/check.",
+  "type": "object",
+  "required": [
+    "schema",
+    "profile_id",
+    "revision",
+    "read_at",
+    "ssh",
+    "unit",
+    "units",
+    "service",
+    "proof",
+    "sudo",
+    "last_proved",
+    "actions",
+    "systemd",
+    "state",
+    "reason",
+    "notes"
+  ],
+  "properties": {
+    "schema": {
+      "const": "remote-service-1.1"
+    },
+    "profile_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 1,
+      "maxLength": 200
+    },
+    "revision": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 1
+    },
+    "read_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "ssh": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/ssh"
+        }
+      ]
+    },
+    "unit": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9@._-]{0,199}\\.service$"
+    },
+    "units": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/unit_summary"
+      }
+    },
+    "service": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/service"
+        }
+      ]
+    },
+    "proof": {
+      "$ref": "#/$defs/proof"
+    },
+    "sudo": {
+      "$ref": "#/$defs/sudo"
+    },
+    "last_proved": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/last_proved"
+        }
+      ]
+    },
+    "actions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/action"
+      }
+    },
+    "systemd": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "state": {
+      "enum": [
+        "no_link",
+        "invalid_link",
+        "ssh_error",
+        "not_systemd",
+        "ready"
+      ]
+    },
+    "reason": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "ssh": {
+      "type": "object",
+      "required": [
+        "id",
+        "name",
+        "target",
+        "host_key"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string",
+          "minLength": 1
+        },
+        "host_key": {
+          "enum": [
+            "trusted",
+            "unknown",
+            "changed"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "unit_summary": {
+      "type": "object",
+      "required": [
+        "unit",
+        "load_state",
+        "active_state"
+      ],
+      "properties": {
+        "unit": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9@._-]{0,199}\\.service$"
+        },
+        "load_state": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[a-z][a-z-]{0,63}$"
+        },
+        "active_state": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[a-z][a-z-]{0,63}$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "service": {
+      "type": "object",
+      "required": [
+        "unit",
+        "load_state",
+        "active_state",
+        "sub_state",
+        "main_pid",
+        "started_at",
+        "restarts",
+        "fragment_path",
+        "timeout_stop_s",
+        "timeout_start_s"
+      ],
+      "properties": {
+        "unit": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9@._-]{0,199}\\.service$"
+        },
+        "load_state": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[a-z][a-z-]{0,63}$"
+        },
+        "active_state": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[a-z][a-z-]{0,63}$"
+        },
+        "sub_state": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[a-z][a-z-]{0,63}$"
+        },
+        "main_pid": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "started_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "restarts": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "fragment_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timeout_stop_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "timeout_start_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "proof": {
+      "type": "object",
+      "required": [
+        "status",
+        "checks",
+        "detail"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "proved",
+            "warning",
+            "failed",
+            "unknown"
+          ]
+        },
+        "checks": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {
+            "$ref": "#/$defs/proof_check"
+          }
+        },
+        "detail": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "proof_check": {
+      "type": "object",
+      "required": [
+        "id",
+        "ok",
+        "detail"
+      ],
+      "properties": {
+        "id": {
+          "enum": [
+            "pid",
+            "start_time",
+            "hostname"
+          ]
+        },
+        "ok": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "detail": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "sudo_verb": {
+      "type": "object",
+      "required": [
+        "status",
+        "detail",
+        "sudoers_line"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "ok",
+            "denied",
+            "missing",
+            "unknown"
+          ]
+        },
+        "detail": {
+          "type": "string"
+        },
+        "sudoers_line": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "sudo": {
+      "type": "object",
+      "required": [
+        "status",
+        "detail",
+        "sudoers_line",
+        "verbs"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "ok",
+            "denied",
+            "missing",
+            "unknown"
+          ]
+        },
+        "detail": {
+          "type": "string"
+        },
+        "sudoers_line": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "verbs": {
+          "type": "object",
+          "required": [
+            "restart",
+            "start",
+            "stop"
+          ],
+          "properties": {
+            "restart": {
+              "$ref": "#/$defs/sudo_verb"
+            },
+            "start": {
+              "$ref": "#/$defs/sudo_verb"
+            },
+            "stop": {
+              "$ref": "#/$defs/sudo_verb"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "last_proved": {
+      "type": "object",
+      "required": [
+        "proved_at",
+        "unit",
+        "ssh_connection_id",
+        "host_key_fingerprint",
+        "hostname",
+        "valid"
+      ],
+      "properties": {
+        "proved_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "unit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ssh_connection_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "host_key_fingerprint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hostname": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "valid": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "action": {
+      "type": "object",
+      "required": [
+        "id",
+        "label",
+        "scope",
+        "danger",
+        "description",
+        "enabled",
+        "why_not",
+        "fix",
+        "sudoers_line"
+      ],
+      "properties": {
+        "id": {
+          "enum": [
+            "service_restart",
+            "service_stop",
+            "service_start"
+          ]
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "scope": {
+          "const": "service"
+        },
+        "danger": {
+          "type": "boolean"
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "why_not": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fix": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sudoers_line": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

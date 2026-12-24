@@ -3,7 +3,8 @@ writes that recover one failed transaction at a time.
 
 :func:`read_status` returns the ``replication-1.0`` report: one entry per
 replication channel (MySQL) or connection (MariaDB) with thread states, the
-last IO and SQL errors, positions or GTID sets, lag with its caveats, and a
+last IO and SQL errors (server text through dbops.redact, see
+_project_errors), positions or GTID sets, lag with its caveats, and a
 status (``ok`` / ``watch`` / ``problem`` / ``unknown``) with the reasons.
 Group Replication's own channels (group_replication_applier and
 group_replication_recovery) are not asynchronous replication: they are named
@@ -17,10 +18,10 @@ The writes follow the db-operations contract (see :mod:`myflames.dbops`):
 for one channel, per engine and GTID mode; :func:`skip_one` checks the
 connection's write policy (:func:`myflames.dbops.gate`), re-reads the channel
 right before sending, refuses when the confirmed identity (channel, method,
-error number/message/timestamp, failing GTID, relay and apply positions,
-source) changed, sends the plan as one script in one client session
-(``gtid_next`` and ``default_master_connection`` are session variables),
-records the audit trail, and re-reads the channel afterwards to show whether
+error number, a keyed token of the raw error text and its timestamp, failing
+GTID, relay and apply positions, source) changed, sends the plan as one script
+in one client session (``gtid_next`` and ``default_master_connection`` are
+session variables), records the audit trail, and re-reads the channel afterwards to show whether
 the transaction that was planned is the one that was skipped.
 
 :class:`SkipLoop` is the native, opt-in "skip until stopped" loop (the
@@ -126,6 +127,7 @@ it shows them.
 """
 import collections
 import contextlib
+import functools
 import hashlib
 import hmac
 import json
@@ -138,12 +140,36 @@ import time
 import uuid
 
 from . import dbops, privileges, request_secrets
+from .applier_errors import (
+    TEXT_HIDDEN,
+    _COORDINATOR_SUMMARY,
+    _ECHO_ERRNOS,
+    _ERROR_PARTS_MAX_CHARS,
+    _MAX_SERVER_ERRMSG_BYTES,
+    _POSSIBLY_CUT_ERRMSG_BYTES,
+    _QUERY_DB_MARKER,
+    _QUERY_ERROR,
+    _QUERY_SQL_MARKER,
+    _ROW_ERROR,
+    _ROW_EVENT_TAIL,
+    _ROW_TABLE_END,
+    _ROW_TABLE_HEAD,
+    _WORKER_FAILURE,
+    _echo_hidden,
+    _error_details,
+    _hidden_message,
+    _row_error_boundary,
+    _shown,
+    _shown_message,
+    display_error,
+    error_parts,
+)
 from .connection_groups import ProfileReadError, grouped_read, probe_note, record_read
 from .connector import ConnectorError, terminal_text
 from .perf_common import Reader, _duration_text, _version_tuple, denied, now, preflight, reason
 from .reviewed_writes import same_reviewed_value
-from .server_info import identity_from_version, product_identity, product_name, server_label
-from .topology_links import _host_key, _norm_host, is_loopback as _is_loopback
+from .server_info import identity_from_version, product_identity, server_label
+from .endpoints import _host_key, is_loopback as _is_loopback, reached_host
 
 SCHEMA_VERSION = "replication-1.0"
 SKIP_SCHEMA_VERSION = "replication-skip-1.0"
@@ -162,13 +188,13 @@ LAG_WATCH_S = 60
 GROUP_REPLICATION_CHANNELS = ("group_replication_applier", "group_replication_recovery")
 GR_NOTE = "Group Replication member, not judged here."
 #: Why a Group Replication member with no other channel is not a replica.
-GR_NOT_REPLICA = "Its %s %s to Group Replication: Cluster (myflames cluster) shows the group."
+GR_NOT_REPLICA = "Its %s %s to Group Replication: Topology shows the group."
 #: Why a Galera node, or a configured Group Replication member, is not a replica.
-GALERA_NOT_REPLICA = "It is a Galera node: Cluster (myflames cluster) shows replication between the nodes."
-GR_CONFIGURED_NOT_REPLICA = "Group Replication is configured on it: Cluster (myflames cluster) shows the group."
+GALERA_NOT_REPLICA = "It is a Galera node: Topology shows replication between the nodes."
+GR_CONFIGURED_NOT_REPLICA = "Group Replication is configured on it: Topology shows the group."
 #: The note on a report that set Group Replication channels apart.
 GR_CHANNELS_NOTE = ("Group Replication's own channels (%s) are not asynchronous replication and are not "
-                    "listed here: Cluster (myflames cluster) shows the group.")
+                    "listed here: Topology shows the group.")
 
 #: Error codes the skip loop offers, with their meaning. None is preselected.
 COMMON_ERRORS = {1062: "duplicate key", 1032: "row not found", 1452: "foreign key: no parent row"}
@@ -205,11 +231,15 @@ LOOP_HISTORY = 20
 
 #: Variables read with the standard preflight; a name one engine does not
 #: have simply does not appear in the answer.
-EXTRA_VARIABLES = ("enforce_gtid_consistency", "gtid_current_pos", "gtid_domain_id", "gtid_mode",
+EXTRA_VARIABLES = ("duckdb_dml_in_batch", "duckdb_mode", "duckdb_multi_trx_in_batch",
+                   "enforce_gtid_consistency", "gtid_current_pos", "gtid_domain_id", "gtid_mode",
                    "gtid_slave_pos", "gtid_strict_mode", "read_only", "replica_parallel_workers",
                    "replica_preserve_commit_order", "slave_parallel_threads", "slave_parallel_workers",
                    "slave_preserve_commit_order", "super_read_only", "sql_replica_skip_counter", "sql_slave_skip_counter",
                    "server_uuid", "server_id", "hostname", "port", "server_uid", "wsrep_node_name", "wsrep_on")
+
+_DUCKDB_ROW_IMAGE_MARKER = "DuckDB tables require binlog_row_image=FULL"
+_DUCKDB_NO_PK_MARKER = "This table type requires a primary key"
 
 _PS_HEARTBEAT_SQL = ("SELECT CHANNEL_NAME, HEARTBEAT_INTERVAL FROM "
                      "performance_schema.replication_connection_configuration")
@@ -249,12 +279,8 @@ RELAY_PEEK_EVENTS = 100
 _RELAY_META = ("Format_desc", "Previous_gtids", "Rotate", "Stop", "Heartbeat", "Gtid_list", "Binlog_checkpoint",
                "Start_v3")
 
-_FAILED_TRX = re.compile(r"failed executing transaction '([^']+)'")
-_MARIADB_GTID_TEXT = re.compile(r"\bGtid (\d+-\d+-\d+)")
-_END_LOG_POS = re.compile(r"end_log_pos (\d+)")
-_TABLE_TEXT = re.compile(r"\bon table ([^\s;,]+)")
 _UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
-_MYSQL_GTID = re.compile(r"^(%s)(?::([A-Za-z_][A-Za-z0-9_]{0,31}))?:(\d+)$" % _UUID)
+_MYSQL_GTID = re.compile(r"\A(%s)(?::([A-Za-z_][A-Za-z0-9_]{0,31}))?:([0-9]+)\Z" % _UUID)
 _GTID_ITEM = re.compile(r"^(\d+)-(\d+)-(\d+)$")
 _LINE = re.compile(r"\bat line (\d+)")
 _FATAL = ("ERROR 2002", "ERROR 2003", "ERROR 2006", "ERROR 2013", "timed out", "Lost connection to")
@@ -295,16 +321,44 @@ def _ts(value):
     return None if text is None or text.startswith("0000-00-00") else text
 
 
+def _error_time(value):
+    """One display format for status and worker error times."""
+    text = _text(value)
+    if text is None:
+        return None
+    short = re.fullmatch(r"([0-9]{2})([0-9]{2})([0-9]{2}) ([0-9]{2}:[0-9]{2}:[0-9]{2})", text)
+    if short:
+        return "20%s-%s-%s %s" % short.groups()
+    full = re.fullmatch(r"([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.[0-9]+)?", text)
+    return full.group(1) if full else text
+
+
+def _compare_log_files(left, right):
+    """Compare a shared log stem's numeric extensions, otherwise the text."""
+    left_stem, left_dot, left_ext = left.rpartition(".")
+    right_stem, right_dot, right_ext = right.rpartition(".")
+    if (left_dot and right_dot and left_stem == right_stem
+            and re.fullmatch(r"[0-9]+", left_ext) and re.fullmatch(r"[0-9]+", right_ext)):
+        left, right = int(left_ext), int(right_ext)
+    return (left > right) - (left < right)
+
+
+_log_file_order = functools.cmp_to_key(_compare_log_files)
+
+
 def _seconds(microseconds):
     number = _float(microseconds)
     return None if number is None else round(number / _MICRO, 3)
 
 
+_QTEXT_FORBIDDEN = re.compile(r"[\x00-\x1f\x7f\\]")
+
+
 def _qtext(value):
-    """Server-originated text (channel names, GTIDs) inside '...': quotes
-    doubled, backslashes doubled (both readings of NO_BACKSLASH_ESCAPES)."""
+    """Server-originated text (channel names, relay files, GTIDs) inside '...':
+    single quotes doubled; backslashes, C0 controls and DEL refused."""
     text = str(value)
-    if "\\" in text or "\x00" in text or "\n" in text:
+    if _QTEXT_FORBIDDEN.search(text):
         raise ValueError("This name or GTID contains characters myflames will not put in a statement.")
     return text.replace("'", "''")
 
@@ -376,59 +430,208 @@ def gtid_in_set(gtid, gtid_set):
     return any(start <= number <= end for start, end in parse_gtid_set(gtid_set).get(key, ()))
 
 
-def failing_gtid(channel):
-    """The GTID of the transaction the applier failed on, when readable.
+def _is_anonymous(value):
+    return bool(value) and value.upper() == "ANONYMOUS"
 
-    MySQL: from the status error text or the failing worker's error text
-    ("Worker N failed executing transaction 'GTID'"), else the failing
-    worker's APPLYING_TRANSACTION. MariaDB: the "Gtid d-s-n" part of the
-    error text. ``ANONYMOUS`` and empty values are not GTIDs.
-    """
-    status_error = (channel.get("sql") or {}).get("error") or {}
-    sql_error = status_error.get("message") or ""
+
+# ---- server error text: display projection and raw-text tokens ----------------------
+#
+# Applier errors quote the failed statement, and MariaDB writes CREATE USER,
+# ALTER USER and GRANT to the binary log as typed (Ma/sql/sql_acl.cc:11373,
+# :11748, :8159), so the text can hold IDENTIFIED BY 'x'. Every message,
+# reason and statement the report shows goes through dbops.redact, parsed
+# from the raw text first. Comparisons (the reviewed identity, the
+# single-threaded applier row match) use error_token of the raw text, kept
+# as ``message_token`` next to each projected message. Write decisions use
+# the plan read_status built on the raw text (``skip_plan``, _read_plan),
+# never a plan built again from projected text.
+
+#: Keys error_token for this process only: a token proves equality within one
+#: backend run and cannot be tested offline against guessed passwords.
+_ERROR_TOKEN_KEY = os.urandom(32)
+_ERROR_TOKEN = re.compile(r"[0-9a-f]{32}")
+
+
+def error_token(text):
+    """Keyed token (HMAC-SHA256, first 16 bytes in hex) of the whole raw error
+    text, or None for no text. Built before any redaction, so two different
+    secrets never compare equal and a changed error still refuses."""
+    if not isinstance(text, str) or not text:
+        return None
+    return hmac.new(_ERROR_TOKEN_KEY, text.encode("utf-8", "surrogatepass"), hashlib.sha256).digest()[:16].hex()
+
+
+def _message_key(error):
+    """The raw-text token of one error dict: the stored ``message_token`` of a
+    read, else the token of the text it holds (synthetic reports)."""
+    if not isinstance(error, dict):
+        return None
+    return error["message_token"] if "message_token" in error else error_token(error.get("message"))
+
+
+def _project_errors(channel):
+    """Replace the raw server messages of *channel* with display text, keeping
+    each applier message's raw-text token for later comparisons."""
     worker = channel.get("worker") or {}
-    worker_error = (worker.get("error") or {}).get("message") or ""
-    texts = (sql_error, worker_error)
-    if status_error.get("errno") == WORKER_STOPPED_BY_EARLIER:
-        # The status names the worker that stopped behind the failure; the
-        # failed transaction is the one a worker reports with another error.
-        if effective_error(channel) is None:
-            return None
-        texts = (worker_error,)
-    for text in texts:
-        match = _FAILED_TRX.search(text)
-        if match and match.group(1).upper() != "ANONYMOUS":
-            return match.group(1)
-        match = _MARIADB_GTID_TEXT.search(text)
-        if match:
-            return match.group(1)
-    applying = worker.get("failing_applying_transaction")
-    if applying and applying.upper() != "ANONYMOUS":
-        return applying
+    applier = [channel["sql"]["error"]] + ([worker["error"]] if worker.get("error") else []) + \
+        list(worker.get("failed") or ())
+    for error in applier:
+        if "message_token" not in error:
+            error["message_token"] = error_token(error.get("message"))
+        error["message"] = _shown_message(error.get("message"), error.get("errno"))
+    io_error = channel["io"]["error"]
+    io_error["message"] = _shown(io_error.get("message"))
+
+
+def _applier_row(channel, status_error):
+    """The single-threaded applier's worker_id 0 row matching *status_error*, or None."""
+    errno = status_error.get("errno") if isinstance(status_error, dict) else None
+    if not errno:
+        return None
+    message = _message_key(status_error)
+    for failed in (channel.get("worker") or {}).get("failed") or ():
+        wid = failed.get("worker_id")
+        if (wid == 0 and not isinstance(wid, bool)
+                and failed.get("errno") == errno
+                and _message_key(failed) == message):
+            return failed
     return None
+
+
+def failing_transaction(channel):
+    """Decide the failing transaction from server-written fields only.
+
+    Returns ``{"gtid": str or None, "state": "gtid"|"anonymous"|"unknown"|"conflict",
+    "from": "worker"|"summary"|"applier"|None}``. MariaDB channels have no
+    worker rows and end as ``"unknown"`` (the relay log supplies their GTID).
+    """
+    raw_status = (channel.get("sql") or {}).get("error")
+    if not isinstance(raw_status, dict) or not raw_status:
+        return {"gtid": None, "state": "unknown", "from": None}
+    chosen = effective_error(channel)
+    if chosen is None:
+        return {"gtid": None, "state": "unknown", "from": None}
+    named, applying, source = None, None, None
+    if chosen is not raw_status:
+        match = _WORKER_FAILURE.match(chosen.get("message") or "")
+        named = _text(match.group(2)) if match else None
+        applying = _text(chosen.get("applying_transaction"))
+        source = "worker"
+    else:
+        applier = _applier_row(channel, raw_status)
+        if applier is not None:
+            applying = _text(applier.get("applying_transaction"))
+            source = "applier"
+        else:
+            message = raw_status.get("message") or ""
+            if message.startswith(_COORDINATOR_SUMMARY):
+                match = _WORKER_FAILURE.match(message, len(_COORDINATOR_SUMMARY))
+                named = _text(match.group(2)) if match else None
+                source = "summary"
+    if not named and not applying:
+        return {"gtid": None, "state": "unknown", "from": source}
+    if named and applying:
+        if _is_anonymous(named) and _is_anonymous(applying):
+            return {"gtid": None, "state": "anonymous", "from": source}
+        if named != applying:
+            return {"gtid": None, "state": "conflict", "from": source}
+    value = named or applying
+    if _is_anonymous(value):
+        return {"gtid": None, "state": "anonymous", "from": source}
+    return {"gtid": value, "state": "gtid", "from": source}
+
+
+def failing_gtid(channel):
+    """The GTID of the transaction the applier failed on, when readable."""
+    tx = failing_transaction(channel)
+    return tx["gtid"] if tx["state"] == "gtid" else None
+
+
+def _channel_transaction(channel):
+    """Resolve ``(gtid, tx, conflict)`` from :func:`failing_transaction` and
+    (only when allowed) ``channel["relay"]``."""
+    raw_status = (channel.get("sql") or {}).get("error")
+    error = raw_status if isinstance(raw_status, dict) else {}
+    relay = channel.get("relay") or {}
+    tx = failing_transaction(channel)
+    if tx["state"] == "conflict":
+        return None, tx, ("The worker's error and its APPLYING_TRANSACTION name different transactions. "
+                          "Nothing is planned; read the channel again.")
+    if tx["state"] == "anonymous":
+        return None, tx, None
+    if tx["state"] == "gtid":
+        gtid = tx["gtid"]
+        if tx["from"] == "applier" and relay and relay.get("gtid") and relay["gtid"] != gtid:
+            return None, tx, ("The relay log at the applier's position and APPLYING_TRANSACTION name different "
+                              "transactions. Nothing is planned; read the channel again.")
+        return gtid, tx, None
+    chosen = effective_error(channel)
+    if error and chosen is error and error.get("errno") and error.get("errno") != WORKER_STOPPED_BY_EARLIER:
+        return relay.get("gtid"), tx, None
+    return None, tx, None
 
 
 def effective_error(channel):
-    """The error of the transaction that failed: the status error, except
-    when it is :data:`WORKER_STOPPED_BY_EARLIER`, where it is the error of the
-    worker that failed first. None when only workers that stopped behind a
-    failure are visible (the failed transaction cannot be named)."""
+    """Resolve a coordinator summary to its matching worker, or error 3030
+    to the earlier worker failure. None when that earlier failure is hidden."""
     status_error = (channel.get("sql") or {}).get("error") or {}
-    if status_error.get("errno") != WORKER_STOPPED_BY_EARLIER:
+    worker = channel.get("worker") or {}
+    if status_error.get("errno") == WORKER_STOPPED_BY_EARLIER:
+        for failed in worker.get("failed") or ():
+            if failed.get("errno") and failed.get("errno") != WORKER_STOPPED_BY_EARLIER:
+                return failed
+        return None
+    if _applier_row(channel, status_error) is not None:
         return status_error
-    worker_error = (channel.get("worker") or {}).get("error") or {}
-    if worker_error.get("errno") and worker_error.get("errno") != WORKER_STOPPED_BY_EARLIER:
-        return worker_error
-    return None
+    message = status_error.get("message") or ""
+    if message.startswith(_COORDINATOR_SUMMARY):
+        summary = _WORKER_FAILURE.match(message, len(_COORDINATOR_SUMMARY))
+        if summary:
+            for failed in worker.get("failed") or ():
+                own = _WORKER_FAILURE.match(failed.get("message") or "")
+                if (own and own.groups() == summary.groups()
+                        and failed.get("worker_id") == int(own.group(1))
+                        and failed.get("errno") == status_error.get("errno")):
+                    return failed
+    return status_error
 
 
-def _error_details(message):
-    """The table and the source end_log_pos an applier error message names."""
-    message = message or ""
-    table = _TABLE_TEXT.search(message)
-    end = _END_LOG_POS.search(message)
-    end_pos = int(end.group(1)) if end else None
-    return (table.group(1) if table else None), (end_pos or None)
+def _failure(channel):
+    """The displayed failure and its provenance, derived from the current read."""
+    status_error = (channel.get("sql") or {}).get("error") or {}
+    if not status_error.get("errno"):
+        return None
+    failed = effective_error(channel)
+    from_worker = failed is not None and failed is not status_error
+    failed = failed if failed is not None else status_error
+    worker_id = None
+    if from_worker:
+        worker_id = (failed.get("worker_id") if "worker_id" in failed else
+                     (channel.get("worker") or {}).get("failing_worker_id"))
+    failure = {key: failed.get(key) for key in ("errno", "message", "timestamp")}
+    failure["timestamp"] = _error_time(failure["timestamp"])
+    failure.update(error_parts(failed.get("message"), (channel.get("relay") or {}).get("tables") or ()))
+    if from_worker and status_error.get("errno") == WORKER_STOPPED_BY_EARLIER:
+        # These fields already identify the earlier failure in the status read.
+        failure.update(table=status_error.get("table"), end_log_pos=status_error.get("end_log_pos"))
+    failure.update(worker_id=worker_id,
+                   status_message=status_error.get("message") if from_worker else None)
+    return _project_failure(failure, status_error.get("errno"))
+
+
+def _project_failure(failure, status_errno):
+    """Display text for one failure, parsed from the raw message first: the
+    message, reason, statement and status message go through dbops.redact,
+    and ``redacted`` says that some of it is hidden."""
+    hidden = _echo_hidden(failure["message"], failure["errno"])
+    failure["message"] = _shown_message(failure["message"], failure["errno"])
+    failure["reason"] = TEXT_HIDDEN if hidden and failure["reason"] else _shown(failure["reason"])
+    failure["statement"] = _shown(failure["statement"])
+    failure["status_message"] = _shown_message(failure["status_message"], status_errno)
+    failure["redacted"] = any(
+        isinstance(failure[key], str) and (dbops.REDACTED in failure[key] or TEXT_HIDDEN in failure[key])
+        for key in ("message", "reason", "statement", "status_message"))
+    return failure
 
 
 # ---- reading status -----------------------------------------------------------------
@@ -501,7 +704,7 @@ def read_status(conn, source_versions=False, profiles=(), open_profile=None, rep
                     "schema_version": SCHEMA_VERSION, "engine": "mysql", "flavor": "readyset",
                     "server_product": "Readyset", "server_version": rs_ver, "captured_at": now(),
                     "uptime_s": None, "available": True,
-                    "message": "This connection is a Readyset instance (%s): Readyset (myflames readyset) shows its "
+                    "message": "This connection is a Readyset instance (%s): the Readyset place shows its "
                                "upstream replication and caches." % (rs_ver or "Readyset"),
                     "replica": False, "readyset_hint": True, "statement": "SHOW READYSET VERSION",
                     "gtid": {}, "settings": {}, "global_skip_counter": None, "channels": [],
@@ -519,6 +722,16 @@ def _read_status(conn, source_versions=False, profiles=(), open_profile=None, re
     """Read MySQL/MariaDB status entirely within the caller's evidence scope."""
     reader = Reader(conn, REPLICATION_TAG)
     server = preflight(reader, EXTRA_VARIABLES)
+    if _identity is not None and '_topology_observation' in _identity:
+        from .connection_groups import routing_evidence
+        from .topology_links import _DB_VARS_SQL
+        try:
+            values = reader.pairs(_DB_VARS_SQL) if server.engine == 'mysql' else server.variables
+            _identity['_topology_probe'] = routing_evidence(conn, values)
+            _identity['server_uuid'] = values.get('server_uuid')
+        except ConnectorError:
+            # Optional identity evidence cannot prevent a replication read.
+            _identity['_topology_probe'] = {'available': False}
     show_sql = status_statement(server.engine, server.version_tuple)
     report = {
         "schema_version": SCHEMA_VERSION,
@@ -645,6 +858,15 @@ def _read_status(conn, source_versions=False, profiles=(), open_profile=None, re
                                    "whether a channel assigns GTIDs to anonymous transactions are not "
                                    "available.")
     for channel in report["channels"]:
+        if channel["judged"] and channel["sql"]["error"]["errno"] and channel["sql"]["running"] != "Yes":
+            channel["relay"] = _usable_relay(report, channel, _peek_relay(reader, server, channel, report["notes"]))
+            # Relay Table_map names refine display parsing without another read
+            # or changing the fields that decide the failing transaction.
+            failed = effective_error(channel) or channel["sql"]["error"]
+            table, _end_pos, _log_file = _error_details(
+                failed.get("message"), (channel.get("relay") or {}).get("tables") or ())
+            channel["sql"]["error"]["table"] = table
+        channel["failure"] = _failure(channel)
         channel["failing_gtid"] = failing_gtid(channel) if channel["sql"]["error"]["errno"] else None
         _judge(channel, server.engine, "Seconds_Behind_Master" if server.engine == "mariadb"
                or show_sql == "SHOW SLAVE STATUS" else "Seconds_Behind_Source")
@@ -660,13 +882,12 @@ def _read_status(conn, source_versions=False, profiles=(), open_profile=None, re
     report["summary"]["channels"] = len(report["channels"])
     for channel in report["channels"]:
         if channel["judged"] and channel["sql"]["error"]["errno"] and channel["sql"]["running"] != "Yes":
-            channel["relay"] = _usable_relay(report, channel, _peek_relay(reader, server, channel, report["notes"]))
-            if not channel["failing_gtid"] and channel["relay"] and channel["relay"].get("gtid") and \
-                    channel["sql"]["error"]["errno"] != WORKER_STOPPED_BY_EARLIER:
-                # MariaDB 11.4 names no GTID in the error text (seen live); the
-                # relay log does, for the transaction the applier restarts at.
-                channel["failing_gtid"] = channel["relay"]["gtid"]
+            channel["failing_gtid"] = _channel_transaction(channel)[0]
             channel["skip_plan"] = plan_skip(report, channel["name"])
+    # Everything above parsed the raw text; the report shows only projected
+    # text and keeps raw-text tokens for the identity checks of later reads.
+    for channel in report["channels"]:
+        _project_errors(channel)
     if any(c["judged"] for c in report["channels"]):
         lag_name = "Seconds_Behind_Master" if server.engine == "mariadb" or show_sql == "SHOW SLAVE STATUS" \
             else "Seconds_Behind_Source"
@@ -675,6 +896,7 @@ def _read_status(conn, source_versions=False, profiles=(), open_profile=None, re
             "adjusted by the clock difference measured when the receiver connected. A clock change on "
             "either server after that skews it, and one long transaction shows as a jump, so it is never "
             "the only lag signal." % lag_name)
+    _append_duckdb_notes(report, server)
     if source_versions:
         attach_source_versions(reader, report, profiles, open_profile, obs_host, current_profile_id)
     _attach_tiers()
@@ -706,6 +928,101 @@ def _cluster_hint(reader):
     if (values.get("group_replication_group_name") or "").strip():
         return "group_replication"
     return None
+
+
+def _is_on(value):
+    return str(value or "").strip().upper() in ("ON", "1")
+
+
+def _duckdb_route(server):
+    """Return 'alisql', 'mariadb', or None from preflight variables only."""
+    if _is_on(server.var("duckdb_mode")):
+        return "alisql"
+    if server.engine == "mariadb" and "duckdb_dml_in_batch" in server.variables:
+        return "mariadb"
+    return None
+
+
+def _duckdb_row_image_sequence(table=None):
+    target = ("table %s" % table) if table else "the table named in the error"
+    # Lab (MariaDB 11.8.10, plugin 2.0.1): converting to InnoDB lets the stuck
+    # event apply. Events written before every writer used FULL can still omit
+    # columns (ha_duckdb.cc update_row rejects any after-image without every
+    # column), so the table goes back to DuckDB only after those are applied.
+    return (
+        "Set binlog_row_image=FULL on the source; it applies to new sessions, so reconnect the applications "
+        "that write this table, then note the source's current binary log position or GTID. To apply the "
+        "stuck transaction: stop replication, convert %s to InnoDB on this replica with binary logging off "
+        "for the session, and start replication. Events written before every writer used FULL can still "
+        "leave columns out, so let the replica apply past the position you noted before you stop "
+        "replication, convert the table back to DuckDB and start replication. Each conversion copies the "
+        "whole table." % target
+    )
+
+
+def _duckdb_row_image_note(table=None):
+    return (
+        "The source writes partial row images (binlog_row_image is not FULL), and DuckDB tables on this "
+        "replica need the full row for every UPDATE. " + _duckdb_row_image_sequence(table)
+    )
+
+
+def _duckdb_skip_row_image_note(table=None):
+    where = "the DuckDB table (%s)" % table if table else "the DuckDB table"
+    seq = _duckdb_row_image_sequence(table)
+    return "Skipping leaves that row out of date in %s: to apply it instead, %s%s" % (
+        where, seq[0].lower(), seq[1:]
+    )
+
+
+def _channel_sql_error_message(channel):
+    chosen = effective_error(channel)
+    if chosen and chosen.get("message"):
+        return chosen["message"]
+    return ((channel.get("sql") or {}).get("error") or {}).get("message") or ""
+
+
+def _append_duckdb_notes(report, server):
+    """Add DuckDB replica guidance notes from preflight variables and channel errors."""
+    route = _duckdb_route(server)
+    if route is None or not report["channels"]:
+        return
+    notes = report["notes"]
+    if route == "alisql" and _is_on(server.var("duckdb_multi_trx_in_batch")) \
+            and (report["settings"].get("parallel_workers") or 0) > 0:
+        notes.append(
+            "START REPLICA fails with error 7525 on this AliSQL DuckDB replica: batch replay of several "
+            "transactions (duckdb_multi_trx_in_batch) needs replica_parallel_workers=0. Stop replication, "
+            "then set one of them."
+        )
+    saw_row_image = False
+    saw_no_pk = False
+    for channel in report["channels"]:
+        msg = _channel_sql_error_message(channel)
+        if _DUCKDB_ROW_IMAGE_MARKER in msg:
+            saw_row_image = True
+            table = ((channel.get("failure") or {}).get("table")
+                     or ((channel.get("sql") or {}).get("error") or {}).get("table"))
+            note = _duckdb_row_image_note(table)
+            if note not in notes:
+                notes.append(note)
+        if route == "alisql" and _DUCKDB_NO_PK_MARKER in msg:
+            saw_no_pk = True
+    if saw_no_pk:
+        notes.append(
+            "A replicated table has no primary key and no NOT NULL unique key that AliSQL can use as one, and "
+            "DuckDB tables on this replica require one (duckdb_require_primary_key). Add a primary key on the "
+            "source."
+        )
+    if route == "alisql":
+        notes.append("AliSQL's DuckDB replica guide requires ROW binary logging and GTID on the source.")
+    elif route == "mariadb" and not saw_row_image:
+        notes.append(
+            "Replicated UPDATEs into DuckDB tables need the full row: use binlog_row_image=FULL on the source. "
+            "With MINIMAL, NOBLOB or FULL_NODUP, the replica stops on any UPDATE whose row image leaves a column out "
+            "(MINIMAL logs only the columns the statement sets; NOBLOB leaves out unchanged BLOB and TEXT "
+            "columns; FULL_NODUP leaves unchanged columns out of the after-image)."
+        )
 
 
 def _engine_gtid(server):
@@ -741,14 +1058,16 @@ def _error(row, prefix):
 
 def _channel_base(name, kind, row, source, io_running, io_state, sql_running, sql_state, lag, position):
     sql_error = _error(row, "Last_SQL")
-    table, end_log_pos = _error_details(sql_error["message"])
+    table, end_log_pos, _log_file = _error_details(sql_error["message"])
     sql_error["table"], sql_error["end_log_pos"] = table, end_log_pos
+    io_error = _error(row, "Last_IO")
+    io_error["timestamp"] = _error_time(io_error["timestamp"])
     return {
         "name": name,
         "kind": kind,
         "judged": kind != "group_replication",
         "source": source,
-        "io": {"running": _text(io_running), "state": _text(io_state), "error": _error(row, "Last_IO")},
+        "io": {"running": _text(io_running), "state": _text(io_state), "error": io_error},
         "sql": {"running": _text(sql_running), "state": _text(sql_state), "error": sql_error,
                 "delay_s": _int(row.get("SQL_Delay")), "remaining_delay_s": _int(row.get("SQL_Remaining_Delay"))},
         "lag_s": _int(lag),
@@ -871,33 +1190,50 @@ def _read_ps(reader, report, server):
     for channel, row in workers:
         if channel is not None:
             by_channel.setdefault(channel["name"], []).append(list(row) + [None] * (11 - len(row)))
+
+    def failure_order(row):
+        # Commit order follows the source log, not when workers report errors.
+        # Prefer explicit positions; timestamps order failures without them.
+        match = _WORKER_FAILURE.match(row[3] or "")
+        has_position = bool(match and match.group(3) and match.group(4))
+        return (_int(row[2]) == WORKER_STOPPED_BY_EARLIER, not has_position,
+                _log_file_order(match.group(3) if has_position else ""),
+                int(match.group(4)) if has_position else 0, _text(row[4]) or "")
+
     for name, rows in by_channel.items():
         channel = channels[name]
         failing = [r for r in rows if _int(r[2])]
         # The worker that failed first, not one that stopped behind it (3030).
-        failing.sort(key=lambda r: (_int(r[2]) == WORKER_STOPPED_BY_EARLIER, _text(r[4]) or ""))
+        failing.sort(key=failure_order)
         applying = [_seconds(r[7]) for r in rows if _text(r[5]) and _seconds(r[7]) is not None]
         last = max(rows, key=lambda r: _text(r[9]) or "")
         worker = {"workers": len(rows), "error": {"errno": 0, "message": None, "timestamp": None},
+                  "failed": [{"worker_id": _int(r[1]), "errno": _int(r[2]),
+                              "message": _text(r[3]), "timestamp": _ts(r[4]),
+                              "applying_transaction": _text(r[5])} for r in failing],
                   "failing_worker_id": None, "failing_applying_transaction": None,
                   "applying_transactions": [_text(r[5]) for r in rows if _text(r[5])],
                   "last_applied_transaction": _text(last[8]), "last_applied_end_apply": _ts(last[9])}
         if failing:
             row = failing[0]
-            worker["error"] = {"errno": _int(row[2]) or 0, "message": _text(row[3]), "timestamp": _ts(row[4])}
+            worker["error"] = {"errno": _int(row[2]) or 0, "message": _text(row[3]),
+                               "timestamp": _ts(row[4])}
             worker["failing_worker_id"] = _int(row[1])
             # Live (8.4.11, 8.0.46, 4 workers): a worker stopped on an error keeps
             # the failing GTID in APPLYING_TRANSACTION.
             worker["failing_applying_transaction"] = _text(row[5])
-            sql_error = channel["sql"]["error"]
-            table, end_pos = _error_details(worker["error"]["message"])
-            if sql_error["errno"] == WORKER_STOPPED_BY_EARLIER and worker["error"]["errno"] != WORKER_STOPPED_BY_EARLIER:
-                # The status text names the stopped worker's transaction.
-                sql_error["table"], sql_error["end_log_pos"] = table, end_pos
-            else:
-                sql_error["table"] = sql_error["table"] or table
-                sql_error["end_log_pos"] = sql_error["end_log_pos"] or end_pos
         channel["worker"] = worker
+        if failing:
+            sql_error = channel["sql"]["error"]
+            chosen = effective_error(channel)
+            if chosen is not None and chosen is not sql_error:
+                table, end_pos, _log_file = _error_details(chosen.get("message"))
+                if sql_error["errno"] == WORKER_STOPPED_BY_EARLIER:
+                    # The status text names the stopped worker's transaction.
+                    sql_error["table"], sql_error["end_log_pos"] = table, end_pos
+                else:
+                    sql_error["table"] = sql_error["table"] or table
+                    sql_error["end_log_pos"] = sql_error["end_log_pos"] or end_pos
         if not failing:
             channel["lag_signals"]["applying_lag_s"] = max(applying) if applying else None
         channel["lag_signals"]["last_apply_lag_s"] = _seconds(last[10])
@@ -961,8 +1297,8 @@ def parse_relay_transaction(rows):
             previous = "gtid"
             continue
         if etype == "Table_map":
-            table = re.search(r"\(([^)]+)\)", info)
-            if table and table.group(1) not in trx["tables"]:
+            table = re.search(r"\((.*)\)\s*\Z", info, re.S)
+            if table and table.group(1) and table.group(1) not in trx["tables"]:
                 trx["tables"].append(table.group(1))
         ends = etype in ("Xid", "XA_prepare") or (etype == "Query" and upper in ("COMMIT", "ROLLBACK")) or \
             (etype == "Query" and not upper.startswith("BEGIN") and (previous == "gtid" or standalone))
@@ -1168,18 +1504,6 @@ def _endpoint_text(source):
 
 def _profile_name(profile):
     return profile.get("name") or profile.get("id")
-
-
-def reached_host(connection):
-    """The host a replica connection reached its server at, for the loopback
-    checks below: the connection's host, or for a connection through SSH a
-    name that is never this computer ("ssh:bastion"). Through SSH the
-    database host (often 127.0.0.1) is as the SSH host sees it."""
-    get = connection.get if isinstance(connection, dict) else (lambda name: getattr(connection, name, None))
-    ssh = get("ssh_host")
-    if isinstance(ssh, str) and ssh.strip():
-        return "ssh:" + ssh.strip()
-    return get("host")
 
 
 def match_source_profiles(source, profiles, replica_host=None):
@@ -1686,14 +2010,14 @@ def profile_opener(store, current_profile_id=None, expected_current=None, group_
         prof, by_id = _as_profile(profile)
         target_id = prof.get('id')
         if not isinstance(target_id, str) or not (0 < len(target_id) <= 200):
-            raise ProfileReadError('This saved connection is outside the current connection group.')
+            raise ProfileReadError('This saved connection is outside the current topology.')
         if not isinstance(current_profile_id, str) or not (0 < len(current_profile_id) <= 200):
-            raise ProfileReadError('This saved connection is outside the current connection group.')
+            raise ProfileReadError('This saved connection is outside the current topology.')
         try:
             current = store.get('profile', current_profile_id)
             target = store.get('profile', target_id)
         except Exception:
-            raise ProfileReadError('Saved connection group consent could not be read; no saved connection was opened.') from None
+            raise ProfileReadError('Saved topology consent could not be read; no saved connection was opened.') from None
         if not target:
             raise ProfileReadError('The saved connection %s no longer exists, so it was not read.' % _profile_name(prof))
         want_group = None
@@ -1703,7 +2027,7 @@ def profile_opener(store, current_profile_id=None, expected_current=None, group_
             except ValueError:
                 want_group = ''
             if not want_group:
-                raise ProfileReadError('This saved connection is outside the current connection group.')
+                raise ProfileReadError('This saved connection is outside the current topology.')
         profiles, req_current = request_profiles(store, req_conn) if req_conn is not None else ([], None)
         req_target = current_profile(profiles, target_id)
         active_group = want_group if want_group is not None else (selected.get('group') if isinstance(selected, dict) else None)
@@ -1713,7 +2037,7 @@ def profile_opener(store, current_profile_id=None, expected_current=None, group_
                 target.get('id') == current_profile_id or
                 target.get('group') != active_group or req_target.get('group') != active_group or
                 (not by_id and 'group' in prof and prof.get('group') != active_group)):
-            raise ProfileReadError('This saved connection is outside the current connection group.')
+            raise ProfileReadError('This saved connection is outside the current topology.')
         if (want_group is not None or by_id) and (not target.get('remember_password') or not req_target.get('remember_password')):
             raise ProfileReadError('The saved connection %s has no saved password, so it was not read.' % _profile_name(prof))
 
@@ -1781,16 +2105,6 @@ def profile_opener(store, current_profile_id=None, expected_current=None, group_
     return open_profile
 
 
-def saved_profiles(store, current_profile_id=None):
-    """The saved connections (no secrets), or none when the store cannot be read."""
-    try:
-        from .connection_groups import current_profile, members
-        profiles = [p for p in store.list("profile") if isinstance(p, dict)]
-        return members(profiles, current_profile(profiles, current_profile_id))
-    except Exception:  # an unreadable workspace store must not fail a status read
-        return []
-
-
 def _worse(status, new):
     order = {"ok": 0, "unknown": 1, "watch": 2, "problem": 3}
     return new if order[new] > order[status] else status
@@ -1805,15 +2119,21 @@ def _judge(channel, engine, lag_name=None):
     io, sql = channel["io"], channel["sql"]
     if sql["error"]["errno"]:
         status = "problem"
-        why.append("The applier (SQL thread) stopped with error %d: %s" % (
-            sql["error"]["errno"], sql["error"]["message"] or "?"))
+        failure = _failure(channel)
+        if failure.get("reason"):
+            worker = " (worker %d)" % failure["worker_id"] if failure["worker_id"] is not None else ""
+            why.append("The applier (SQL thread) stopped with error %d%s: %s" % (
+                failure["errno"], worker, failure["reason"]))
+        else:
+            why.append("The applier (SQL thread) stopped with error %d: %s" % (
+                sql["error"]["errno"], _shown_message(sql["error"]["message"], sql["error"]["errno"]) or "?"))
     elif sql["running"] != "Yes":
         status = "problem"
         why.append("The applier (SQL thread) is not running.")
     if io["error"]["errno"]:
         status = _worse(status, "problem" if io["running"] != "Yes" else "watch")
         why.append("The receiver (IO thread) reported error %d: %s" % (
-            io["error"]["errno"], io["error"]["message"] or "?"))
+            io["error"]["errno"], _shown(io["error"]["message"]) or "?"))
     elif io["running"] == "No":
         status = "problem"
         why.append("The receiver (IO thread) is not running.")
@@ -1888,6 +2208,20 @@ def find_channel(report, name):
         if channel.get("name") == name:
             return channel
     return None
+
+
+def _read_plan(report, channel):
+    """The skip plan of *channel* in one status read: its ``skip_plan``, which
+    read_status built on the raw server text before projecting it. Review,
+    send and the skip loop use it and never plan again from projected text,
+    where a hidden worker prefix or a redacted table or log file name would
+    refuse a reviewed failure or drop a refusal (the worker cross-check, the
+    counter's source log file check). :func:`plan_skip` runs only for a
+    channel without one: a report built by the caller, or an applier that
+    runs or reports no error, which plan_skip and verify_identity refuse."""
+    found = find_channel(report, channel) if isinstance(report, dict) else None
+    plan = found.get("skip_plan") if isinstance(found, dict) else None
+    return plan if isinstance(plan, dict) else plan_skip(report, channel)
 
 
 # ---- skip one failed transaction ------------------------------------------------
@@ -1972,7 +2306,11 @@ def plan_skip(report, channel):
                          % (channel,))
     position = found.get("position") or {}
     relay = found.get("relay") or {}
-    gtid = found.get("failing_gtid") or relay.get("gtid")
+    gtid, _tx, tx_conflict = _channel_transaction(found)
+    if tx_conflict is None and found.get("failing_gtid") not in (None, gtid):
+        gtid = None
+        tx_conflict = ("The channel's failing GTID does not match the applier error. "
+                       "Nothing is planned; read the channel again.")
     plan = {
         "channel": found["name"],
         "engine": engine,
@@ -1984,7 +2322,7 @@ def plan_skip(report, channel):
         "identity": {
             "channel": found["name"], "method": None,
             "server_identity": dict(report.get("server_identity") or (report.get("settings") or {}).get("server_identity") or {}),
-            "last_sql_errno": error["errno"], "last_sql_error": error.get("message"),
+            "last_sql_errno": error["errno"], "last_sql_error_token": _message_key(error),
             "last_sql_error_timestamp": error.get("timestamp"), "gtid": gtid,
             "position": {k: position.get(k) for k in ("relay_log_file", "relay_log_pos", "exec_file", "exec_pos")},
             "source": {k: (found.get("source") or {}).get(k) for k in ("host", "port", "uuid", "server_id")},
@@ -1994,7 +2332,7 @@ def plan_skip(report, channel):
                  "table": error.get("table") or (relay.get("tables") or [None])[0],
                  "tables": list(relay.get("tables") or ([error["table"]] if error.get("table") else [])),
                  "relay_checked": bool(relay)},
-        "error": {"errno": error["errno"], "message": error.get("message"), "timestamp": error.get("timestamp")},
+        "error": {key: value for key, value in _failure(found).items() if key != "status_message"},
         "drift_warning": DRIFT_WARNING,
         "after": list(AFTER_SKIP_STEPS),
         "privileges": "",
@@ -2009,32 +2347,53 @@ def plan_skip(report, channel):
                                "Nothing is planned; read performance_schema.replication_applier_status_by_worker.")
             plan["identity"]["method"] = None
             return plan
-        plan["error"] = {"errno": failed.get("errno"), "message": failed.get("message"),
-                         "timestamp": failed.get("timestamp"), "table": error.get("table"),
-                         "end_log_pos": error.get("end_log_pos")}
-        # Keep the coordinator's 3030 identity as well as the actual failure
-        # shown in the confirmation. An unchanged coordinator/GTID alone
-        # cannot authorize skipping a different worker error.
-        plan["identity"]["worker_error"] = {
-            "errno": plan["error"]["errno"], "message": plan["error"]["message"],
-            "timestamp": plan["error"]["timestamp"], "table": plan["error"]["table"],
-        }
         plan["notes"].append("The status reports error 3030: a worker stopped because an earlier transaction "
                              "failed, and rolled its own transaction back. myflames skips the earlier one (error %s), "
                              "never the one that stopped." % failed.get("errno"))
-    if engine == "mariadb":
+        real_failures = [item for item in (found.get("worker") or {}).get("failed") or ()
+                         if item.get("errno") and item["errno"] != WORKER_STOPPED_BY_EARLIER]
+        if len(real_failures) > 1:
+            names = [str(item["worker_id"]) for item in real_failures]
+            workers = ", ".join(names[:-1]) + " and " + names[-1]
+            remaining = ("The other fails again after the restart and needs its own review."
+                         if len(real_failures) == 2 else
+                         "The others fail again after the restart and need their own reviews.")
+            plan["notes"].append(
+                "Workers %s failed; myflames skips the one earliest in the source's binary log "
+                "(worker %s, %s). %s" % (workers, plan["error"]["worker_id"], gtid or "transaction unknown", remaining))
+    failed = effective_error(found)
+    if failed is not None and failed is not error:
+        # Bind the worker's own failure as well as the coordinator's status.
+        plan["identity"]["worker_error"] = {
+            "errno": plan["error"]["errno"],
+            "message_token": _message_key(failed),
+            "timestamp": failed.get("timestamp"),
+            "table": plan["error"]["table"],
+        }
+        if error["errno"] != WORKER_STOPPED_BY_EARLIER and (error.get("message") or "").startswith(_COORDINATOR_SUMMARY):
+            plan["notes"].append("The status shows the coordinator's summary; the error above is worker %s's own, "
+                                 "from performance_schema.replication_applier_status_by_worker."
+                                 % plan["error"]["worker_id"])
+    failing_msg = (failed if failed is not None else error).get("message") or ""
+    if _DUCKDB_ROW_IMAGE_MARKER in failing_msg:
+        plan["notes"].append(_duckdb_skip_row_image_note(plan["skip"].get("table")))
+    if tx_conflict:
+        plan["available"] = False
+        plan["message"] = tx_conflict
+    elif engine == "mariadb":
         _mariadb_plan(plan, report, found)
     else:
         _mysql_plan(plan, report, found)
     if plan["available"] and plan["method"] == "skip_counter":
         _check_counter_target(plan, found, report)
-    if engine == "mysql" and (report.get("global_skip_counter") != 0 or position.get("skip_counter") != 0):
+    if plan["available"] and engine == "mysql" and (report.get("global_skip_counter") != 0 or position.get("skip_counter") != 0):
         plan["available"] = False
         plan["message"] = ("The global skip counter is armed or unreadable. Nothing is planned: inspect "
                            "@@GLOBAL.sql_replica_skip_counter and resolve it manually before any START.")
     plan["identity"]["method"] = plan["method"]
     try:
-        plan["session_guard"] = dbops.target_session_guard(engine, plan["identity"]["server_identity"])
+        plan["session_guard"] = dbops.session_guard_for_statements(
+            dbops.target_session_guard(engine, plan["identity"]["server_identity"]), plan["statements"])
     except ValueError as exc:
         plan["session_guard"] = []
         plan["available"] = False
@@ -2046,17 +2405,23 @@ def _check_counter_target(plan, channel, report):
     """A counter may only pass an identified, complete failed transaction."""
     relay = channel.get("relay") or {}
     skip = plan["skip"]
-    error_gtid = failing_gtid(channel)
+    tx = failing_transaction(channel)
+    error_gtid = tx["gtid"] if tx["state"] == "gtid" else None
     error_end = skip.get("error_end_log_pos")
-    error_text = channel["sql"]["error"].get("message") or ""
-    error_file = re.search(r"(?:source|master) log ['\"]?([^,;\s'\"]+)", error_text, re.I)
+    chosen = effective_error(channel)
+    error_text = (chosen.get("message") if chosen is not None else channel["sql"]["error"].get("message")) or ""
+    _table, _end, error_file = _error_details(error_text, relay.get("tables") or ())
     relay_file = relay.get("source_log_file") or (channel.get("position") or {}).get("exec_file")
     problem = None
     if not relay or not relay.get("complete"):
         problem = "The relay transaction is missing or incomplete; myflames could not confirm the failed transaction."
+    elif tx["state"] == "conflict":
+        problem = "The worker's error and its APPLYING_TRANSACTION name different transactions."
+    elif tx["state"] == "anonymous" and relay.get("gtid"):
+        problem = "The relay log starts at a transaction that did not fail (the error is anonymous, not a GTID transaction)."
     elif error_gtid and error_gtid != relay.get("gtid"):
         problem = "The relay log starts at a transaction that did not fail (the error names another GTID)."
-    elif error_file and error_file.group(1) != relay_file:
+    elif error_file and error_file != relay_file:
         problem = "The relay transaction and failed event belong to different source log files."
     elif error_end and not error_gtid and not error_file:
         problem = "The failed anonymous event has no source log filename; its offset alone is ambiguous."
@@ -2193,7 +2558,7 @@ def loop_failure_problem(report, channel, expect, statements):
     if found is None or found.get("kind") == "group_replication":
         return "The reviewed replication channel is unavailable. Nothing was sent; review the action again."
     try:
-        plan = plan_skip(report, channel)
+        plan = _read_plan(report, channel)
     except ValueError as exc:
         return "%s Nothing was sent; review the action again." % exc
     if not plan.get("available"):
@@ -2210,7 +2575,7 @@ def check_expect(expect):
     """Require the whole confirmed identity, including explicit null fields."""
     message = ("Send the complete identity you confirmed: channel, method, failure fields, source, and a "
                "validated GTID or complete relay and applied file-and-position identity.")
-    required = ("channel", "method", "last_sql_errno", "last_sql_error", "last_sql_error_timestamp",
+    required = ("channel", "method", "last_sql_errno", "last_sql_error_token", "last_sql_error_timestamp",
                 "gtid", "position", "source", "server_identity")
     if not isinstance(expect, dict) or any(k not in expect for k in required):
         raise ValueError(message)
@@ -2219,21 +2584,27 @@ def check_expect(expect):
     errno = expect["last_sql_errno"]
     if isinstance(errno, bool) or not isinstance(errno, int) or errno <= 0:
         raise ValueError(message)
-    if errno == WORKER_STOPPED_BY_EARLIER:
+    if errno == WORKER_STOPPED_BY_EARLIER or "worker_error" in expect:
         worker = expect.get("worker_error")
-        if not isinstance(worker, dict) or any(k not in worker for k in ("errno", "message", "timestamp", "table")):
+        if not isinstance(worker, dict) or any(k not in worker for k in ("errno", "message_token", "timestamp", "table")):
             raise ValueError(message)
         code = worker["errno"]
         if isinstance(code, bool) or not isinstance(code, int) or code <= 0 or code == WORKER_STOPPED_BY_EARLIER:
             raise ValueError(message)
-        if any(worker[k] is not None and not isinstance(worker[k], str) for k in ("message", "timestamp", "table")):
+        if any(worker[k] is not None and not isinstance(worker[k], str) for k in ("timestamp", "table")):
+            raise ValueError(message)
+        if not _is_error_token(worker["message_token"]):
             raise ValueError(message)
         required += ("worker_error",)
     if expect["method"] not in ("skip_counter", "empty_gtid_transaction"):
         raise ValueError(message)
-    for key in ("last_sql_error", "last_sql_error_timestamp", "gtid"):
+    for key in ("last_sql_error_timestamp", "gtid"):
         if expect[key] is not None and not isinstance(expect[key], str):
             raise ValueError(message)
+    # A token from error_token, never server text: an identity reviewed
+    # before tokens (raw "last_sql_error") is refused above, not converted.
+    if not _is_error_token(expect["last_sql_error_token"]):
+        raise ValueError(message)
     position, source = expect["position"], expect["source"]
     pkeys = ("relay_log_file", "relay_log_pos", "exec_file", "exec_pos")
     if not isinstance(position, dict) or any(k not in position for k in pkeys):
@@ -2268,15 +2639,21 @@ def check_expect(expect):
             for k in required}
 
 
+def _is_error_token(value):
+    return value is None or (isinstance(value, str) and _ERROR_TOKEN.fullmatch(value) is not None)
+
+
 def verify_identity(channel, plan, expect):
     """(verified field names, refusal text or None): is it still the failure
     the person confirmed? Explicit nulls are compared too."""
     verified, diffs = [], []
     current = plan["identity"]
 
-    def compare(label, now_value, then_value):
+    def compare(label, now_value, then_value, token=False):
         if not same_reviewed_value(now_value, then_value):
-            diffs.append("%s is now %s" % (label, now_value if now_value not in (None, "") else "empty"))
+            # A token says nothing to a person; name the change only.
+            diffs.append("%s changed" % label if token else
+                         "%s is now %s" % (label, now_value if now_value not in (None, "") else "empty"))
         else:
             verified.append(label)
     if channel["sql"]["running"] == "Yes":
@@ -2284,12 +2661,14 @@ def verify_identity(channel, plan, expect):
     compare("the server identity", current.get("server_identity"), expect.get("server_identity"))
     compare("the skip method", current["method"], expect.get("method"))
     compare("the error number", current["last_sql_errno"], expect["last_sql_errno"])
-    compare("the error message", current["last_sql_error"], expect.get("last_sql_error"))
-    compare("the error time", current["last_sql_error_timestamp"], expect.get("last_sql_error_timestamp"))
+    compare("the error message", current["last_sql_error_token"], expect.get("last_sql_error_token"), token=True)
+    compare("the error time", current["last_sql_error_timestamp"],
+            expect.get("last_sql_error_timestamp"))
     if "worker_error" in current or "worker_error" in expect:
-        for key, label in (("errno", "the worker error number"), ("message", "the worker error message"),
+        for key, label in (("errno", "the worker error number"), ("message_token", "the worker error message"),
                            ("timestamp", "the worker error time"), ("table", "the worker error table")):
-            compare(label, (current.get("worker_error") or {}).get(key), (expect.get("worker_error") or {}).get(key))
+            compare(label, (current.get("worker_error") or {}).get(key),
+                    (expect.get("worker_error") or {}).get(key), token=key == "message_token")
     compare("the failing GTID", current["gtid"], expect.get("gtid"))
     for key, label in (("relay_log_file", "the relay log file"), ("relay_log_pos", "the relay log position"),
                        ("exec_file", "the applied source log file"), ("exec_pos", "the applied source position")):
@@ -2541,7 +2920,7 @@ def _skip_one(conn, channel, expect, audit, decision, confirmed, statements, set
         return _unsent(result, audit, "refused", "gone", "Channel %r is gone from this server: nothing was sent."
                        % channel, expect)
     try:
-        plan = plan_skip(report, channel)
+        plan = _read_plan(report, channel)
     except ValueError as exc:
         return _unsent(result, audit, "refused", "identity", "%s Nothing was sent." % exc, expect)
     result["plan"], result["method"] = plan, plan["method"]
@@ -2560,7 +2939,8 @@ def _skip_one(conn, channel, expect, audit, decision, confirmed, statements, set
         return _unsent(result, audit, "refused", "identity", problem, expect, verified)
     result["verified"] = verified
     try:
-        session_guard = dbops.target_session_guard(report["engine"], expect.get("server_identity"))
+        session_guard = dbops.session_guard_for_statements(
+            dbops.target_session_guard(report["engine"], expect.get("server_identity")), plan["statements"])
         script, packet_lines = dbops.target_guarded_script(session_guard, _skip_packets(plan))
     except ValueError as exc:
         return _unsent(result, audit, "refused", "identity_unavailable", str(exc), expect, verified)
@@ -2587,7 +2967,7 @@ def _skip_one(conn, channel, expect, audit, decision, confirmed, statements, set
     if current is None:
         return _unsent(result, audit, "refused", "identity", "Channel unavailable after audit preparation; nothing was sent.", expect)
     try:
-        fresh_plan = plan_skip(fresh, channel)
+        fresh_plan = _read_plan(fresh, channel)
     except ValueError as exc:
         return _unsent(result, audit, "refused", "identity", str(exc), expect)
     _verified, problem = verify_identity(current, fresh_plan, expect)
@@ -2672,7 +3052,7 @@ def _skip_one(conn, channel, expect, audit, decision, confirmed, statements, set
         result["after"] = _read_after(conn, channel, plan, settle_s, sleep)
     except ProfileReadError:
         result["after"] = {"present": None, "passed": None,
-                           "diagnostic": "Connection group consent changed after the script succeeded."}
+                           "diagnostic": "Topology consent changed after the script succeeded."}
     except BaseException as exc:
         if audit is not None:
             audit.complete("unknown", outcome="unverified", message="Script succeeded; verification failed: " + str(exc))
@@ -2912,7 +3292,7 @@ class SkipLoop(object):
     It stops at once on the conditions in :data:`STOP_REASONS`; :meth:`stop`
     takes effect before the next skip and wakes a waiting loop.
 
-    :meth:`run` runs the loop in the calling thread (the CLI);
+    :meth:`run` runs the loop in the calling thread;
     :meth:`start` runs it in a daemon thread (the workspace). *clock* and
     *sleep* are injectable for tests; *on_event* receives each event dict
     (``skip``, ``stopped``, and ``receiver_guard`` when starting without
@@ -3226,12 +3606,23 @@ class SkipLoop(object):
         changed = self._changed(report, channel)
         if changed:
             return changed
-        failed = effective_error(channel)
-        if failed is None:
-            return "refused", "Error 3030: cannot tell which transaction to skip; no underlying worker failure is visible."
-        error = failed.get("errno")
+        error, plan = channel["sql"]["error"]["errno"], None
+        if error:
+            # The error number and the transaction come from the plan built on
+            # the raw text (a 3030 status keeps 3030 only when no worker shows
+            # the earlier failure).
+            try:
+                plan = _read_plan(report, self.channel)
+            except ValueError as exc:
+                return "refused", str(exc)
+            error = plan["error"]["errno"]
+            if error == WORKER_STOPPED_BY_EARLIER:
+                return "refused", ("Error 3030: cannot tell which transaction to skip; no underlying worker "
+                                   "failure is visible.")
         if error not in self.codes:
             return "unselected_error", "The freshly read error %s is not selected." % error
+        if plan is not None and not plan["available"]:
+            return "refused", plan["message"]
         return self._receiver_guard(report)
 
     def _receiver_guard(self, report):
@@ -3276,9 +3667,9 @@ class SkipLoop(object):
             return "max_skips"
         return None
 
-    def _failure_key(self, channel):
+    def _failure_key(self, channel, plan):
         position = channel.get("position") or {}
-        return (channel["sql"]["error"]["errno"], channel.get("failing_gtid"), position.get("exec_file"),
+        return (channel["sql"]["error"]["errno"], plan["skip"].get("gtid"), position.get("exec_file"),
                 position.get("exec_pos"))
 
     def _loop(self):
@@ -3317,19 +3708,20 @@ class SkipLoop(object):
             if not errno:
                 self._finish("applier_stopped")
                 return
-            failed = effective_error(channel)
-            if failed is None:
+            # Error number, message and transaction: the plan read_status
+            # built on the raw text (the report itself shows projected text).
+            plan = _read_plan(report, self.channel)
+            errno, message = plan["error"]["errno"], plan["error"]["message"]
+            if errno == WORKER_STOPPED_BY_EARLIER:
                 self._finish("refused", "Error 3030: a worker stopped behind a failure no worker shows.")
                 return
-            errno, message = failed.get("errno"), failed.get("message")
             if errno not in self.codes:
                 self._finish("unselected_error", "Error %d: %s" % (errno, message or "?"))
                 return
-            key = self._failure_key(channel)
+            key = self._failure_key(channel, plan)
             if key == self._last_skipped:
                 self._finish("no_progress", "Error %d again on the same transaction." % errno)
                 return
-            plan = plan_skip(report, self.channel)
             if not plan["available"]:
                 self._finish("refused", plan["message"])
                 return
@@ -3579,13 +3971,25 @@ def format_text(report):
             out.append("  %s: %s" % (received_label, position[received_key]))
         for why in channel["status_why"]:
             out.append("  - " + why)
+        failure = _failure(channel)
+        if failure:
+            if failure["worker_id"] is not None:
+                out.append("  Worker %d" % failure["worker_id"])
+            if failure["reason"]:
+                out.append("  Reason: " + failure["reason"] +
+                           (" (The server may have cut the end of this text.)"
+                            if failure["statement"] is None and failure["statement_cut"] else ""))
+            if failure["statement"] is not None:
+                out.append("  Statement: " + failure["statement"] +
+                           (" (The server may have cut the end of this text.)"
+                            if failure["statement_cut"] else ""))
         for note in channel["lag_notes"]:
             out.append("  note: " + note)
         plan = channel.get("skip_plan")
         if plan:
             if plan["available"]:
-                out.append("  To skip this one transaction (%s): myflames replication skip --channel %s" % (
-                    plan["method"], _shell_word(channel["name"])))
+                out.append("  To skip this one transaction (%s): Skip this transaction… in the Replication "
+                           "view (channel %s)" % (plan["method"], channel["name"]))
             else:
                 out.append("  No safe automatic skip: " + plan["message"])
     return terminal_text("\n".join(out)) + "\n"
@@ -3608,46 +4012,3 @@ def source_version_text(value):
         return "Source version: %s%s (%s)" % (product + " " if product else "", value["version"], how)
     return " ".join(part for part in ("Source version: unknown.", value.get("reason"), value.get("hint")) if part)
 
-
-def _shell_word(text):
-    return text if re.match(r"^[\w.@:-]+$", text or "") else "'%s'" % (text or "").replace("'", "'\\''")
-
-
-def describe_plan(plan, label="channel"):
-    """The confirmation text for one skip: target, error, statements, drift."""
-    lines = ["Skip one failed transaction on %s %r (%s %s)." % (label, plan["channel"], plan["engine"],
-                                                               plan.get("server_version") or "?"),
-             "  Error %s: %s" % (plan["error"]["errno"], plan["error"]["message"] or "?")]
-    skip = plan["skip"]
-    if skip.get("gtid"):
-        lines.append("  Transaction: %s" % skip["gtid"])
-    if skip.get("exec_file"):
-        lines.append("  Applied up to: %s:%s%s" % (skip["exec_file"], skip.get("exec_pos"),
-                                                    ", failed transaction ends at %s" % skip["end_log_pos"]
-                                                    if skip.get("end_log_pos") else ""))
-    if skip.get("table"):
-        lines.append("  Table: %s" % skip["table"])
-    lines.append("  Statements (one client session):")
-    lines.extend("    %s;" % s for s in plan["statements"])
-    lines.append("  Privileges: %s" % plan["privileges"])
-    for note in plan["notes"]:
-        lines.append("  Note: %s" % note)
-    lines.append("  Warning: %s" % DRIFT_WARNING)
-    return terminal_text("\n".join(lines))
-
-
-def format_skip(result):
-    """Human text for a replication-skip-1.0 result."""
-    out = [result.get("message") or result.get("status") or "?"]
-    if result.get("status") == "skipped":
-        out.append("Next: " + " ".join(AFTER_SKIP_STEPS))
-    return terminal_text("\n".join(out)) + "\n"
-
-
-def format_loop_event(event):
-    if event.get("event") == "skip":
-        what = event.get("gtid") or ("%s:%s" % (event.get("exec_file"), event.get("exec_pos")))
-        return terminal_text("%s  skip %d: error %s on %s%s" % (
-            event.get("at", "")[11:19], event.get("count", 0), event.get("errno"), what,
-            " (table %s)" % event["table"] if event.get("table") else "")) + "\n"
-    return terminal_text(event.get("message") or "") + "\n"

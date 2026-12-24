@@ -53,7 +53,7 @@ const h = await open("/api/unused", "editor-toolbar-layout", {
     if (!profilesArm) { request.continue(); return null; }
     return { status: 200, delay: profilesArm.delay, body: profilesArm.body };
   },
-});
+}, { useConnection: true });
 const { page } = h;
 const shots = process.env.EDITOR_TOOLBAR_SHOTS || h.shots;
 await fs.mkdir(shots, { recursive: true });
@@ -236,7 +236,7 @@ try {
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await openConnectionPicker(page);
   await page.waitForFunction((id) =>
-    [...document.querySelectorAll(".window-toolbar select[aria-label=Connection] option")].some((o) => o.value === id), {}, bravo);
+    [...document.querySelectorAll(".window-toolbar .picker-choice[data-profile-id]")].some((o) => o.dataset.profileId === id), {}, bravo);
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => !document.querySelector(".window-toolbar .picker-panel"));
   for (const width of [1440, 720]) {

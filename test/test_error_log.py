@@ -3,17 +3,14 @@
 The formats follow the source-verified design spec; these tests do not claim
 to be live MySQL/MariaDB validation. No server or network is used.
 """
-import ast
 import calendar
 import datetime
 import email.message
 import inspect
 import json
 import os
-from pathlib import Path
 import re
 import shlex
-import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -23,10 +20,11 @@ from unittest import mock
 os.environ.setdefault("MYFLAMES_NO_DEPRECATION_WARNING", "1")
 
 try:
-    from _perf_replay import FakeFactory, ReplayConn, assert_read_only, batch, fixture, run_cli, run_main
+    from _perf_replay import FakeFactory, ReplayConn, assert_read_only, batch, fixture
 except ImportError:
-    from ._perf_replay import FakeFactory, ReplayConn, assert_read_only, batch, fixture, run_cli, run_main
+    from ._perf_replay import FakeFactory, ReplayConn, assert_read_only, batch, fixture
 from myflames import error_log as m, ui
+from myflames.replication import TEXT_HIDDEN
 from myflames.connector import ConnectorError
 
 START = '2026-10-19 20:26:00'
@@ -370,10 +368,8 @@ class TestMySQL(LogCase):
         report = self.report(conn)
         table = m.format_text(report).split('\n\n', 1)[1]
         self.assertTrue(all(len(line) <= 100 for line in table.splitlines()))
-        code, out, _, _ = run_cli('error_log', ['--json'], conn)
-        self.assertEqual(code, 0)
-        self.assertIn('\x1b', json.loads(out)['entries'][0]['message'])
-        self.assertNotIn('\x1b', out)
+        self.assertIn('\x1b', report['entries'][0]['message'])
+        self.assertNotIn('\x1b', json.dumps(report))
 
     def test_summary_words_count_current_run_errors_and_warnings(self):
         more = [['2026-10-19 20:27:00', 1, 'Error', 'MY-000004', 'Server', 'second error'],
@@ -412,10 +408,6 @@ class TestMySQL(LogCase):
         self.assertEqual([row['prio'] for row in report['entries']], ['Note', 'System'])
         entries_sql = [sql for sql, _ in conn.calls if 'e.LOGGED' in sql][0]
         self.assertEqual(entries_sql.count("WHERE PRIO IN ('System', 'Note')"), 2)
-        code, out, err, _ = run_cli('error_log', ['--json', '-q', '--level', 'Note,SYSTEM,note'], LogConn())
-        self.assertEqual((code, err), (0, ''))
-        self.assertEqual(json.loads(out)['levels'], ['System', 'Note'])
-        self.assertEqual([row['prio'] for row in json.loads(out)['entries']], ['Note', 'System'])
 
     def test_null_data_and_deeply_nested_json_stay_text(self):
         self.assertEqual(m.decode_data(None), '')
@@ -439,9 +431,6 @@ class TestMySQL(LogCase):
             with self.subTest(omit=omit), self.assertRaisesRegex(ValueError, message):
                 m.error_log_report(conn)
             self.assertFalse(any('FROM performance_schema.error_log' in sql for sql, _ in conn.calls))
-        code, out, err, _ = run_cli('error_log', ['--json'], SparseConn(('Uptime',)))
-        self.assertEqual((code, out), (2, ''))
-        self.assertIn('status counters (Uptime)', err)
 
     def test_notes_only_describe_filters_and_expiry_that_apply(self):
         conn = LogConn()
@@ -938,89 +927,42 @@ class TestLiveReplay(unittest.TestCase):
 
 
 class TestCLI(LogCase):
-    def test_unavailable_json_retains_documented_envelope(self):
-        for fail_on in ([], ['--fail-on', 'watch'], ['--fail-on', 'problem']):
-            code, out, err, _ = run_cli('error_log', ['--json'] + fail_on, LogConn(maria=True, path=''))
-            self.assertEqual(code, 2)
-            body = json.loads(out)
-            self.assertEqual(body['schema_version'], 'error-log-1.0')
-            self.assertFalse(body['available'])
-            self.assertTrue(body['reason'])
-            self.assertTrue(body['reason_text'])
-            self.assertIn('journalctl', body['how_to_view'])
-            self.assertIn(body['reason_text'], err)
+    """The report builder, gate and text renderer the removed ``error-log``
+    command drove: error_log.error_log_report, error_log.at_or_worse and
+    error_log.format_text (the /api/live/error-log endpoint in TestAPI
+    returns the same report)."""
 
-    def test_success_json_main_dispatch_and_output_file(self):
-        code, out, err = run_main(['myflames', 'error-log', '--json'], LogConn())
-        self.assertEqual((code, err), (0, ''))
-        self.assertEqual(json.loads(out)['schema_version'], 'error-log-1.0')
-        with tempfile.TemporaryDirectory() as directory:
-            path = os.path.join(directory, 'error-log.json')
-            code, out, err, factory = run_cli('error_log', ['--json', '-o', path], LogConn())
-            self.assertEqual((code, out), (0, ''))
-            with open(path, encoding='utf-8') as handle:
-                self.assertEqual(json.load(handle)['schema_version'], 'error-log-1.0')
-            self.assertEqual(factory.options['query_timeout'], 30)
+    def test_unavailable_retains_documented_envelope(self):
+        report = m.error_log_report(LogConn(maria=True, path=''))
+        self.assertEqual(report['schema_version'], 'error-log-1.0')
+        self.assertFalse(report['available'])
+        self.assertTrue(report['reason'])
+        self.assertTrue(report['reason_text'])
+        self.assertIn('journalctl', report['how_to_view'])
 
-    def test_fail_on_watch_one_problem_zero_and_quiet(self):
-        for level, expected in (('watch', 1), ('problem', 0)):
-            code, out, err, _ = run_cli('error_log', ['--fail-on', level, '--json', '-q', '--level', 'note'], LogConn())
-            self.assertEqual((code, err), (expected, ''))
-            self.assertEqual(json.loads(out)['summary']['status'], 'watch')
+    def test_at_or_worse(self):
+        report = m.error_log_report(LogConn(), levels=['note'])
+        self.assertEqual(report['summary']['status'], 'watch')
+        self.assertTrue(m.at_or_worse(report, 'watch'))
+        self.assertEqual(m.at_or_worse(report, 'problem'), [])
 
-    def test_invalid_input_returns_two_before_connecting(self):
-        for args in (['--level', 'fatal'], ['--level', 'error;DROP'], ['--limit', '0'], ['--limit', '1001'],
-                     ['--limit', '1.5'], ['--fail-on', 'error']):
-            conn = LogConn()
-            code, out, err, _ = run_cli('error_log', args, conn)
-            self.assertEqual((code, out), (2, ''))
-            self.assertTrue(err)
-            self.assertEqual(conn.calls, [])
-
-    def test_unavailable_json_is_two_even_with_fail_on_and_writes_envelope(self):
-        for level in ('watch', 'problem'):
-            with tempfile.TemporaryDirectory() as directory:
-                path = os.path.join(directory, 'existing.json')
-                for exists in (False, True):
-                    if exists:
-                        with open(path, 'w') as handle:
-                            handle.write('preserve me')
-                    conn = LogConn(maria=True, path='')
-                    code, out, err, _ = run_cli('error_log', ['--json', '-q', '-o', path, '--fail-on', level], conn)
-                    self.assertEqual((code, out), (2, ''))
-                    self.assertIn('standard error', err)
-                    self.assertIn('journalctl -u mariadb', err)
-                    if exists:
-                        with open(path) as handle:
-                            body = json.load(handle)
-                            self.assertFalse(body['available'])
-                    else:
-                        with open(path) as handle:
-                            self.assertFalse(json.load(handle)['available'])
-
-    def test_connection_failure_is_two_and_redacts_password(self):
+    def test_connection_failure_redacts_password(self):
         conn = LogConn(fail=('SHOW GLOBAL', 'ERROR 2003 failed secret'))
-        code, out, err, _ = run_cli('error_log', ['--json', '-q', '-psecret'], conn)
-        self.assertEqual((code, out), (2, ''))
-        self.assertIn('[redacted]', err)
-        self.assertNotIn('secret', err)
+        with mock.patch('myflames.connector.MySQLConnection', FakeFactory(conn)):
+            with self.assertRaises(ValueError) as caught:
+                ui.api_response('/api/live/error-log', {'connection': {'host': 'db', 'user': 'root',
+                                                                       'password': 'secret'}}, workspace=object())
+        self.assertIn('[redacted]', str(caught.exception))
+        self.assertNotIn('secret', str(caught.exception))
 
     def test_text_payload_and_notes_are_separate(self):
-        code, out, err, _ = run_cli('error_log', [], LogConn())
-        self.assertEqual(code, 0)
+        report = self.report(LogConn())
+        out = m.format_text(report)
         self.assertIn('TIME', out)
         self.assertIn('current error', out)
-        self.assertIn('note: ', err)
+        self.assertTrue(report['notes'])
         self.assertNotIn('note: ', out)
 
-    def test_help_and_python37_syntax(self):
-        code, out, err = run_main(['myflames', 'error-log', '--help'])
-        self.assertEqual((code, err), (0, ''))
-        for flag in ('--profile', '--json', '--limit', '--level', '--fail-on', '--quiet', '--output'):
-            self.assertIn(flag, out)
-        self.assertIn("never reports 'problem'", out)
-        for path in (Path(m.__file__), Path(__file__)):
-            ast.parse(path.read_text(encoding="utf-8"), **({'feature_version': 7} if sys.version_info >= (3, 8) else {}))
 
 
 class TestAPI(LogCase):
@@ -1080,6 +1022,243 @@ class TestAPI(LogCase):
             handler.do_POST()
         self.assertEqual(handler._send.call_args[0][0], 400)
         self.assertIn('limit', handler._send.call_args[0][1]['error'])
+
+
+SECRET = 'S3cret!Pw'
+# A syntax error (1064) echoes the statement from the failure on, which can
+# start at the password, where no keyword rule can find it.
+ECHO_1064 = ("You have an error in your SQL syntax; check the manual that corresponds to your %s server "
+             "version for the right syntax to use near '" + SECRET + "' ACCOUNT LOCK' at line 1")
+
+
+def query_error(reason, database, statement):
+    """The applier's query error text (M/sql/log_event.cc:4890-4891,
+    Ma/sql/log_event_server.cc:2289-2290)."""
+    return "Error '%s' on query. Default database: '%s'. Query: '%s'" % (reason, database, statement)
+
+
+def mysql_applier(body, errno):
+    """MySQL 8.4's applier line: "Replica %s%s: %s%s Error_code: MY-%06d"
+    (M/sql/rpl_reporting.cc:182-189), thread name "SQL" (M/sql/rpl_rli.cc:126)
+    and " for channel '%s'" (M/sql/rpl_mi.cc:236); a worker puts "Worker %u
+    failed executing transaction '%s' at source log %s, end_log_pos %llu; "
+    first (M/sql/rpl_rli_pdb.cc:1173-1176, M/sql/rpl_reporting.cc:171-172)."""
+    body = ("Worker 1 failed executing transaction 'ANONYMOUS' at source log binlog.000002, end_log_pos 1189; "
+            + body)
+    return "Replica SQL for channel '': %s%s Error_code: MY-%06d" % (body, '' if body.endswith('.') else ',', errno)
+
+
+def mariadb_applier(body, errno, seq, connection=None):
+    """MariaDB's applier line: "%s %s: %s%s %s%sInternal MariaDB error code: %d"
+    with "Slave", "SQL" and "Gtid %u-%u-%llu" (Ma/sql/rpl_reporting.cc:72-77,
+    Ma/sql/rpl_rli.cc:2446-2455), after "Master '%.*s': " for a named
+    connection (Ma/sql/log.cc:11924-11934, ER_MASTER_LOG_PREFIX)."""
+    tag = "Master '%s': " % connection if connection else ''
+    return "%sSlave SQL: %s%s Gtid 0-1-%d, Internal MariaDB error code: %d" % (
+        tag, body, '' if body.endswith('.') else ',', seq, errno)
+
+
+class TestCredentialProjection(LogCase):
+    """FXSEC-CE C3: both servers write the applier error, failed statement
+    included, to the error log. Entries, By code samples, the text output and
+    the API answer (Copy and the CSV, .log and JSON exports are built from
+    entries) never show a password; ordinary lines read back unchanged."""
+
+    def assert_no_secret(self, report):
+        self.assertTrue(report['available'])
+        self.assertNotIn(SECRET, json.dumps(report, ensure_ascii=False))
+        self.assertNotIn(SECRET, m.format_text(report))
+
+    def message(self, report, needle):
+        found = [entry['message'] for entry in report['entries'] if needle in entry['message']]
+        self.assertEqual(len(found), 1, needle)
+        return found[0]
+
+    def mysql_conn(self):
+        conn = LogConn()
+        # 8.4 binary logs CREATE USER as IDENTIFIED WITH <plugin> AS <hash>
+        # (M/sql/sql_rewrite.cc:66, :813); a source that logs it as typed
+        # (MariaDB, M/sql/sql_acl.cc) sends IDENTIFIED BY.
+        self.lines = {
+            'created': mysql_applier(query_error("Operation CREATE USER failed for 'u'@'%'", 'shop',
+                                                 "CREATE USER 'u'@'%' IDENTIFIED BY '" + SECRET + "'"), 1396),
+            'hashed': mysql_applier(query_error("Operation CREATE USER failed for 'v'@'%'", '',
+                                                "CREATE USER 'v'@'%' IDENTIFIED WITH 'caching_sha2_password' AS '"
+                                                + SECRET + "' REQUIRE NONE"), 1396),
+            'echo': mysql_applier(query_error(ECHO_1064 % 'MySQL', 'shop',
+                                              "ALTER USER u IDENTIFIED BY '" + SECRET + "' ACCOUNT LOCK"), 1064),
+            'plain': mysql_applier(query_error("Duplicate entry '5' for key 't.PRIMARY'", 'shop',
+                                               'INSERT INTO t VALUES (5)'), 1062),
+            # Any other line goes through dbops.redact (synthetic text).
+            'other': "Statement quoted by a plugin: ALTER USER u IDENTIFIED BY '" + SECRET + "' ACCOUNT LOCK",
+        }
+        # Client-range numbers are logged as ER_RPL_REPLICA_ERROR_INFO_FROM_DA
+        # (MY-010584, M/sql/rpl_reporting.cc:178-181).
+        conn.rows += [
+            ['2026-10-19 20:27:01.000000', 9, 'Error', 'MY-010584', 'Repl', self.lines['created']],
+            ['2026-10-19 20:27:02.000000', 9, 'Error', 'MY-010584', 'Repl',
+             json.dumps({'msg': self.lines['hashed'], 'err_code': 10584})],
+            ['2026-10-19 20:27:03.000000', 9, 'Error', 'MY-010584', 'Repl', self.lines['echo']],
+            ['2026-10-19 20:27:04.000000', 9, 'Error', 'MY-010584', 'Repl', self.lines['plain']],
+            ['2026-10-19 20:27:05.000000', 9, 'Warning', 'MY-000004', 'Server', self.lines['other']],
+        ]
+        return conn
+
+    def test_mysql_84_applier_lines_hide_the_password(self):
+        report = self.report(self.mysql_conn())
+        self.assert_no_secret(report)
+        messages = [entry['message'] for entry in report['entries']]
+        # The statement carried a credential (IDENTIFIED BY, and the AS hash
+        # of the JSON sink's line): the server's prefix and suffix around the
+        # number and TEXT_HIDDEN, whatever the error number.
+        self.assertEqual([text for text in messages if 'MY-001396' in text],
+                         ["Replica SQL for channel '': ERROR 1396: %s Error_code: MY-001396" % TEXT_HIDDEN] * 2)
+        # The echo starts at the password.
+        self.assertEqual(self.message(report, 'MY-001064'),
+                         "Replica SQL for channel '': ERROR 1064: %s Error_code: MY-001064" % TEXT_HIDDEN)
+        # Not an applier line: the statement shows, redacted.
+        self.assertEqual(self.message(report, 'quoted by a plugin'),
+                         "Statement quoted by a plugin: ALTER USER u IDENTIFIED BY '[redacted]' ACCOUNT LOCK")
+        # Ordinary lines read back unchanged.
+        self.assertEqual(self.message(report, 'Duplicate entry'), self.lines['plain'])
+        self.assertEqual(self.message(report, 'a note'), 'a note')
+        self.assertEqual(self.message(report, 'current error'), 'current error\ncontinued')
+        samples = [code['sample'] for code in report['codes'] if code['error_code'] == 'MY-010584']
+        self.assertEqual(len(samples), 1)
+        self.assertNotIn(SECRET, samples[0])
+
+    def test_mysql_api_answer_holds_no_password(self):
+        workspace = mock.Mock()
+        workspace.store.connection_with_saved_password.side_effect = lambda c: dict(c, password='saved-secret')
+        with mock.patch('myflames.connector.MySQLConnection', FakeFactory(self.mysql_conn())):
+            report = ui.api_response('/api/live/error-log', {'connection': {'host': '127.0.0.1', 'port': 3306,
+                                                                           'user': 'root', 'profile_id': 'saved'}},
+                                     workspace)
+        self.assert_no_secret(report)
+        self.assertIn(self.lines['plain'], [entry['message'] for entry in report['entries']])
+
+    def maria_report(self, extra):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        path = os.path.join(self.temp.name, 'host.err')
+        with open(path, 'w', encoding='utf-8', newline='') as handle:
+            handle.write(MARIA_LOG + extra)
+        hostname = mock.patch.object(m.socket, 'gethostname', return_value='server.example.test')
+        hostname.start()
+        self.addCleanup(hostname.stop)
+        return self.report(LogConn(maria=True, path=path, datadir=self.temp.name))
+
+    def test_mariadb_applier_lines_hide_the_password(self):
+        created = mariadb_applier(query_error("Operation CREATE USER failed for 'u'@'%'", 'shop',
+                                              "CREATE USER u IDENTIFIED BY '" + SECRET + "'"), 1396, 42)
+        echo = mariadb_applier(query_error(ECHO_1064 % 'MariaDB', 'shop',
+                                           "ALTER USER u IDENTIFIED BY '" + SECRET + "' ACCOUNT LOCK"), 1064, 43, 'east')
+        multiline = mariadb_applier(query_error("Operation CREATE USER failed for 'w'@'%'", 'shop',
+                                                "CREATE USER w\nIDENTIFIED BY '" + SECRET + "'"), 1396, 44)
+        plain = mariadb_applier(query_error("Duplicate entry '5' for key 'PRIMARY'", 'shop',
+                                            'INSERT INTO t VALUES (5)'), 1062, 45)
+        # The whole line is cut at 1,023 bytes (Ma/sql/log.cc:11990-11994),
+        # here before its error number.
+        cut = ("Slave SQL: " + query_error(ECHO_1064 % 'MariaDB', 'shop',
+                                           "CREATE USER x IDENTIFIED BY '" + SECRET + "' COMMENT '" + 'c' * 1200))
+        cut = cut.encode('utf-8')[:1023].decode('utf-8')
+        aborted = ("Error running query, slave SQL thread aborted. Fix the problem, and restart the slave SQL "
+                   "thread with \"SLAVE START\". We stopped at log 'mariadb-bin.000001' position 1234; GTID "
+                   "position '0-1-41'")
+        lines = [created, echo, multiline, plain, cut, aborted]
+        report = self.maria_report(''.join('2026-10-19 20:27:%02d 12 [ERROR] %s\n' % (n, line)
+                                           for n, line in enumerate(lines)))
+        self.assert_no_secret(report)
+        # The statement carried a credential: the server's prefix and suffix
+        # (cut off before redaction, so the GTID and number stay) around the
+        # number and TEXT_HIDDEN.
+        self.assertEqual(self.message(report, 'Gtid 0-1-42'),
+                         'Slave SQL: ERROR 1396: %s Gtid 0-1-42, Internal MariaDB error code: 1396' % TEXT_HIDDEN)
+        self.assertEqual(self.message(report, 'Gtid 0-1-43'),
+                         "Master 'east': Slave SQL: ERROR 1064: %s Gtid 0-1-43, Internal MariaDB error code: 1064"
+                         % TEXT_HIDDEN)
+        self.assertEqual(self.message(report, 'Gtid 0-1-44'),
+                         'Slave SQL: ERROR 1396: %s Gtid 0-1-44, Internal MariaDB error code: 1396' % TEXT_HIDDEN)
+        # No error number left: TEXT_HIDDEN alone.
+        cut_shown = [e['message'] for e in report['entries'] if e['logged'] == '2026-10-19 20:27:04']
+        self.assertEqual(cut_shown, ['Slave SQL: ' + TEXT_HIDDEN])
+        # Ordinary lines read back unchanged; levels and grouping come from the raw lines.
+        self.assertEqual(self.message(report, 'Duplicate entry'), plain)
+        self.assertEqual(self.message(report, 'Error running query'), aborted)
+        self.assertEqual(self.message(report, 'InnoDB: example failure'), 'InnoDB: example failure\nstack line')
+        self.assertEqual(report['counts_current_run']['error'], 1 + len(lines))
+        for code in report['codes']:
+            self.assertNotIn(SECRET, code['sample'])
+
+    def test_mariadb_condition_lines_hide_the_password(self):
+        # FXSEC-R2 R3: after the applier line a stopped applier logs every
+        # condition of its diagnostics area, the text again without its
+        # statement: "Slave: %s Error_code: %d" (Ma/sql/slave.cc:5111) and
+        # "Slave (additional info): %s Error_code: %d" (:5093), after
+        # "Master '<name>': " for a named connection (Ma/sql/log.cc:11924-11934).
+        wrong = "Variable 'default_password_lifetime' can't be set to the value of '" + SECRET + "'"
+        echo = ECHO_1064 % 'MariaDB'
+        applier = mariadb_applier(query_error(echo, 'shop', "ALTER USER u IDENTIFIED BY '" + SECRET + "' ACCOUNT LOCK"),
+                                  1064, 43)
+        aborted = ("Error running query, slave SQL thread aborted. Fix the problem, and restart the slave SQL "
+                   "thread with \"SLAVE START\". We stopped at log 'mariadb-bin.000001' position 1234; GTID "
+                   "position '0-1-41'")
+        ordinary = "Slave: Duplicate entry '5' for key 'PRIMARY' Error_code: 1062"
+        lines = [('ERROR', applier), ('Warning', 'Slave: %s Error_code: 1064' % echo), ('ERROR', aborted),
+                 ('Warning', 'Slave: %s Error_code: 1231' % wrong),
+                 ('ERROR', 'Slave (additional info): %s Error_code: 1064' % echo),
+                 ('Warning', "Master 'east': Slave: %s Error_code: 1064" % echo),
+                 ('Warning', ordinary),
+                 ('Note', "Slave: connected to master 'repl@src:3306',replication resumed in log 'mariadb-bin.000001' "
+                          "at position 4")]
+        report = self.maria_report(''.join('2026-10-19 20:27:%02d 12 [%s] %s\n' % (n, level, line)
+                                           for n, (level, line) in enumerate(lines)))
+        self.assert_no_secret(report)
+        shown = {entry['logged'][-2:]: entry['message'] for entry in report['entries']
+                 if entry['logged'].startswith('2026-10-19 20:27:')}
+        self.assertEqual(shown['01'], 'Slave: ERROR 1064: %s Error_code: 1064' % TEXT_HIDDEN)
+        self.assertEqual(shown['03'], 'Slave: ERROR 1231: %s Error_code: 1231' % TEXT_HIDDEN)
+        self.assertEqual(shown['04'], 'Slave (additional info): ERROR 1064: %s Error_code: 1064' % TEXT_HIDDEN)
+        self.assertEqual(shown['05'], "Master 'east': Slave: ERROR 1064: %s Error_code: 1064" % TEXT_HIDDEN)
+        # Ordinary condition and replication lines read back unchanged.
+        self.assertEqual(shown['02'], aborted)
+        self.assertEqual(shown['06'], ordinary)
+        self.assertEqual(shown['07'], lines[7][1])
+        for code in report['codes']:
+            self.assertNotIn(SECRET, code['sample'])
+
+    def test_mysql_condition_lines_hide_the_password(self):
+        # FXSEC-R2 R3: MySQL's pair, "Replica: %s Error_code: MY-%06d"
+        # (ER_RPL_REPLICA_ERROR_INFO_FROM_DA, M/sql/rpl_replica.cc:7055,
+        # M/share/messages_to_error_log.txt:1812-1813; "Slave: " before
+        # 8.0.26) and "Replica (additional info): ..." (:7039, :1809-1810).
+        wrong = "Variable 'default_password_lifetime' can't be set to the value of '" + SECRET + "'"
+        echo = ECHO_1064 % 'MySQL'
+        statement = query_error(echo, 'shop', "ALTER USER u IDENTIFIED BY '" + SECRET + "' ACCOUNT LOCK")
+        ordinary = "Replica: Duplicate entry '5' for key 't.PRIMARY' Error_code: MY-001062"
+        conn = LogConn()
+        conn.rows += [
+            ['2026-10-19 20:27:01.000000', 9, 'Error', 'MY-010584', 'Repl', mysql_applier(statement, 1064)],
+            ['2026-10-19 20:27:02.000000', 9, 'Warning', 'MY-010584', 'Repl', 'Replica: %s Error_code: MY-001064' % echo],
+            ['2026-10-19 20:27:03.000000', 9, 'Warning', 'MY-010584', 'Repl', 'Replica: %s Error_code: MY-001231' % wrong],
+            ['2026-10-19 20:27:04.000000', 9, 'Error', 'MY-010583', 'Repl',
+             'Replica (additional info): %s Error_code: MY-001064' % statement],
+            ['2026-10-19 20:27:05.000000', 9, 'Warning', 'MY-010584', 'Repl', 'Slave: %s Error_code: MY-001064' % echo],
+            ['2026-10-19 20:27:06.000000', 9, 'Warning', 'MY-010584', 'Repl', ordinary],
+        ]
+        report = self.report(conn)
+        self.assert_no_secret(report)
+        shown = {entry['logged'][17:19]: entry['message'] for entry in report['entries']
+                 if entry['logged'].startswith('2026-10-19 20:27:')}
+        self.assertEqual(shown['02'], 'Replica: ERROR 1064: %s Error_code: MY-001064' % TEXT_HIDDEN)
+        self.assertEqual(shown['03'], 'Replica: ERROR 1231: %s Error_code: MY-001231' % TEXT_HIDDEN)
+        self.assertEqual(shown['04'], 'Replica (additional info): ERROR 1064: %s Error_code: MY-001064' % TEXT_HIDDEN)
+        self.assertEqual(shown['05'], 'Slave: ERROR 1064: %s Error_code: MY-001064' % TEXT_HIDDEN)
+        self.assertEqual(shown['06'], ordinary)
+        samples = [code['sample'] for code in report['codes'] if code['error_code'] in ('MY-010584', 'MY-010583')]
+        self.assertTrue(samples)
+        for sample in samples:
+            self.assertNotIn(SECRET, sample)
 
 
 if __name__ == '__main__':

@@ -1,8 +1,10 @@
 {
  "schema_version": "replication-1.0",
  "engine": "mariadb",
+ "flavor": "mariadb",
+ "server_product": "MariaDB",
  "server_version": "11.8.9-MariaDB-ubu2404-log",
- "captured_at": "2026-10-20T18:49:30.514977+00:00",
+ "captured_at": "2026-12-06T17:32:59.004626+00:00",
  "uptime_s": 156,
  "available": true,
  "message": null,
@@ -30,7 +32,14 @@
  },
  "settings": {
   "read_only": "OFF",
-  "parallel_threads": 0
+  "parallel_threads": 0,
+  "server_identity": {
+   "server_id": "1",
+   "hostname": "fixture-db",
+   "port": "3306",
+   "version": "11.8.9-MariaDB-ubu2404-log",
+   "server_uid": "AQEBAQEBAQEBAQEBAQEBAQEBAQE="
+  }
  },
  "global_skip_counter": 0,
  "channels": [
@@ -103,6 +112,8 @@
     "version": "11.8.9-MariaDB-ubu2404-log",
     "version_comment": "mariadb.org binary distribution",
     "engine": "mariadb",
+    "flavor": "mariadb",
+    "product": "MariaDB",
     "provenance": "saved_connection",
     "label": "from the saved connection Source 11.8",
     "profile_id": "p-maria",
@@ -119,9 +130,12 @@
    "status": "problem",
    "status_why": [
     "The receiver (IO thread) is not running."
-   ]
+   ],
+   "failure": null
   }
  ],
+ "group_replication_channels": [],
+ "cluster_hint": null,
  "capabilities": {
   "status": true,
   "performance_schema": false,
@@ -141,5 +155,20 @@
   "unknown": 0,
   "failed": 0,
   "lag_max_s": null
+ },
+ "connection_group": {
+  "name": "source-tests",
+  "read": [
+   {
+    "id": "p-maria",
+    "name": "Source 11.8",
+    "type": "production",
+    "outcome": "read",
+    "message": ""
+   }
+  ],
+  "suggestions": [],
+  "join": [],
+  "suggested_name": "127.0.0.1 replication"
  }
 }

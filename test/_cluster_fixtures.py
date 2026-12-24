@@ -39,8 +39,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
-from myflames.connector import ConnectorError  # noqa: E402
+from myflames.connector import ConnectorError, PartialReadError  # noqa: E402
 from _perf_replay import ReplayConn, _Refused, batch  # noqa: E402
+
+
+class _StatementReadError(PartialReadError):
+    """A client-shaped fixture refusal that survives scenario deepcopy."""
+    def __init__(self, message, stdout=''):
+        super(_StatementReadError, self).__init__(message, stdout)
 
 
 def refused(message):
@@ -204,7 +210,7 @@ def recorded(name, edit=None):
         for statement in statements[2:-1]:
             if statement in markers:
                 result.append(batch([[statement[len("SELECT '"):-1]]]))
-            elif statement == cluster._CS_ROUTERS_SQL:
+            elif statement in (cluster._CS_ROUTERS_SQL, cluster._CS_CLUSTER_OPTIONS_SQL):
                 # No captured server belonged to a ClusterSet.
                 result.append('')
             elif statement in projections:
@@ -433,9 +439,10 @@ DERIVED = {
     "pxc-8.4-member-primary": ("pxc-8.4-healthy", _pxc_member("PRIMARY")),
     "pxc-8.4-maintenance": ("pxc-8.4-healthy", _pxc_maint),
     # Galera Cluster for MySQL (Codership): a MySQL server with a wsrep
-    # provider that is not Percona XtraDB Cluster.
+    # provider that is not Percona XtraDB Cluster; Codership 8.0/8.4 exposes
+    # global wsrep_on (sys_vars.cc Sys_wsrep_on SESSION_VAR, verified live 8.0.42).
     "galera-mysql-8.4-healthy": ("pxc-8.4-healthy", lambda data: editor((VARIABLES, pairs(
-        version_comment="MySQL Community Server - GPL, wsrep_26.22")))),
+        version_comment="MySQL Community Server - GPL, wsrep_26.22", wsrep_on="ON")))),
     # The address list as other deployments write it: node IPs (MariaDB's
     # basic example), FQDNs against a short host name, a seed list naming one
     # peer, a single DNS service name (Kubernetes headless service).
@@ -658,8 +665,8 @@ SCENARIOS = {
     "galera-11.8-denied": {
         "variables": _mariadb_vars(wsrep_on="ON", wsrep_provider="/usr/lib/galera/libgalera_smm.so",
                                    wsrep_cluster_address="gcomm://a,b,c"),
-        "status_error": ConnectorError("mysql client exited 1: ERROR 1227 (42000) at line 1: Access denied; you "
-                                       "need (at least one of) the PROCESS privilege(s) for this operation"),
+        "status_error": _StatementReadError("mysql client exited 1: ERROR 1227 (42000) at line 1: Access denied; you "
+                                         "need (at least one of) the PROCESS privilege(s) for this operation", ""),
     },
 }
 
@@ -774,11 +781,45 @@ class ScenarioConn(object):
             # A standalone server has information_schema even if a synthetic
             # scenario omits its empty metadata-schema result.
             return ''
-        if body.startswith("SELECT r.router_id, r.clusterset_id"):
+        if body.startswith("SELECT r.router_id, r.clusterset_id, r.cluster_id, r.router_name"):
             routers = sc.get("clusterset_routers", [])
             if isinstance(routers, Exception):
                 raise routers
             return batch(routers)
+        if body.startswith("SELECT r.router_id, r.clusterset_id, r.cluster_id, r.attributes->"):
+            routers = sc.get("guideline_routers")
+            if isinstance(routers, Exception):
+                raise routers
+            if routers is None:
+                base = sc.get("clusterset_routers", [])
+                if isinstance(base, Exception):
+                    raise base
+                routers = [[r[0], r[1], r[2], None, None, None, None, None, None] for r in base]
+            return batch(routers)
+        if body.startswith("SELECT instance_id, cluster_id, mysql_server_uuid, CONCAT('=', label)"):
+            insts = sc.get("guideline_instances")
+            if isinstance(insts, Exception):
+                raise insts
+            if insts is None:
+                base = sc.get("tables", {}).get("mysql_innodb_cluster_metadata.v2_instances", [])
+                if isinstance(base, Exception):
+                    raise base
+                insts = [[r[0], r[1], r[3], ("=" + str(r[2])) if r[2] is not None else None,
+                          r[5], None, json.dumps(r[6]) if len(r) > 6 and r[6] is not None else None]
+                         for r in base]
+            return batch(insts)
+        if body == "SELECT cluster_id, router_options FROM mysql_innodb_cluster_metadata.v2_clusters":
+            tables = dict(sc.get("tables", {}))
+            tables.update(sc.get("extra", {}))
+            if "mysql_innodb_cluster_metadata.v2_clusters" in tables:
+                ans = tables["mysql_innodb_cluster_metadata.v2_clusters"]
+                if isinstance(ans, Exception):
+                    raise ans
+                return batch(ans)
+            groups = tables.get("mysql_innodb_cluster_metadata.v2_gr_clusters", [])
+            if isinstance(groups, Exception):
+                raise groups
+            return batch([[r[0], None] for r in groups])
         if body.startswith("SELECT 'myflames_grants_begin'"):
             from _grants_fixtures import grants_batch
             return grants_batch(ADMIN_GRANTS, version=self.version)
@@ -847,7 +888,9 @@ def install_clusterset_batch_replay():
     def answer(conn, body):
         markers = ('__myflames_clusterset_version__', '__myflames_clusterset_membership__',
                    '__myflames_clusterset_instances__', '__myflames_clusterset_groups__',
-                   '__myflames_clusterset_routers__')
+                   '__myflames_clusterset_routers__', '__myflames_clusterset_cluster_options__',
+                   '__myflames_clusterset_guideline_instances__', '__myflames_clusterset_guideline_routers__',
+                   '__myflames_clusterset_guidelines__')
         for marker in markers:
             if body.strip() == "SELECT '%s'" % marker:
                 return batch([[marker]])
@@ -886,7 +929,11 @@ def install_clusterset_batch_replay():
                 try:
                     output.append(answer(conn, statement))
                 except ConnectorError as exc:
-                    if statement == m._CS_ROUTERS_SQL and 'ERROR 1142' in str(exc) and 'at line' not in str(exc):
+                    if (statement in (m._CS_ROUTERS_SQL, m._CS_CLUSTER_OPTIONS_SQL,
+                                      m._CS_GUIDELINE_INSTANCES_SQL, m._CS_GUIDELINE_ROUTERS_SQL,
+                                      m._CS_ROUTING_GUIDELINES_SQL)
+                            and ('ERROR 1142' in str(exc) or 'ERROR 1146' in str(exc))
+                            and 'at line' not in str(exc)):
                         raise ConnectorError('%s at line %d' % (exc, index + 1))
                     raise
             return ''.join(output)
@@ -925,6 +972,136 @@ def clusterset_peer(cid="cid-2", prefix="mf-dr", start=30, scenario_name="ic-8.4
     for index, row in enumerate(members):
         row[1], row[2] = instances[index][3], "%s-%d" % (prefix, index + 1)
     return ScenarioConn(scenario)
+
+
+def _galera_prefix_refusal(exc):
+    """A denied prefix has no completed marker and no usable identity stdout."""
+    from myflames.reviewed_writes import failed_read_login
+    if isinstance(exc, PartialReadError) and failed_read_login(exc):
+        return exc
+    message = re.sub(r'\bat line \d+:', 'at line 2:', str(exc))
+    if not re.search(r'\bat line 2:', message):
+        message = re.sub(r'(ERROR\s+\d+(?:\s+\([^)]*\))?):', r'\1 at line 2:', message)
+    shaped = PartialReadError(message, '')
+    return exc if failed_read_login(shaped) else shaped
+
+
+def galera_evidence_values(conn):
+    """Return this fake server's identity, applying its variable/status edits.
+
+    server_uid is an explicit synthetic supplement to older MariaDB captures,
+    not evidence recorded live. Missing fields removed by an edit stay missing.
+    """
+    from myflames import cluster as m, dbops
+    from _reviewed_replay import SERVER_UID
+    if isinstance(conn, ScenarioConn):
+        sc = conn.scenario
+        if sc.get('status_error'):
+            raise _galera_prefix_refusal(sc['status_error'])
+        values = {k: str(v) for k, v in sc.get('variables', {}).items()
+                  if k in dbops._EVIDENCE_VARIABLES and v is not None}
+        values.update({k: str(v) for k, v in sc.get('status', {}).items()
+                       if k in dbops._EVIDENCE_STATUS and v is not None})
+        return values
+    cluster_preflight_sql = m.CLUSTER_TAG + m._preflight_variables_sql()
+    current_wsrep = m.CLUSTER_TAG + m.WSREP_STATUS_SQL
+    maria = 'mariadb' in (conn.version or '').lower()
+    values = {}
+    var_answers = conn.answers.get(cluster_preflight_sql)
+    if var_answers:
+        text = var_answers[0]
+        if maria and '\nserver_uid\t' not in '\n' + text:
+            text = set_pairs(text, {'server_uid': SERVER_UID})
+        if conn.edit is not None:
+            text = conn.edit(cluster_preflight_sql, text, 0)
+        if isinstance(text, _Refused):
+            raise _galera_prefix_refusal(ConnectorError(str(text)))
+        for row in parse(text):
+            if len(row) >= 2 and row[0] in dbops._EVIDENCE_VARIABLES:
+                values[row[0]] = row[1]
+    wsrep_answers = conn.answers.get(current_wsrep)
+    if wsrep_answers:
+        text = wsrep_answers[0]
+        if conn.edit is not None:
+            text = conn.edit(current_wsrep, text, 0)
+        if isinstance(text, _Refused):
+            raise _galera_prefix_refusal(ConnectorError(str(text)))
+        for row in parse(text):
+            if len(row) >= 2 and row[0] in dbops._EVIDENCE_STATUS:
+                values[row[0]] = row[1]
+    return values
+
+
+def install_galera_evidence_replay():
+    """Replay escape-free WSREP_STATUS_SQL and TargetEvidenceConnection packets
+    against historical cluster recordings and synthetic ScenarioConn fixtures."""
+    global recorded
+    from myflames import cluster as m
+    from _reviewed_replay import evidence_body, evidence_call, evidence_options
+
+    original_recorded = recorded
+    if getattr(original_recorded, '_galera_evidence_replay', False):
+        return
+
+    legacy_wsrep = m.CLUSTER_TAG + "SHOW GLOBAL STATUS WHERE Variable_name LIKE 'wsrep\\_%'"
+    current_wsrep = m.CLUSTER_TAG + m.WSREP_STATUS_SQL
+
+    def recorded(name, edit=None):
+        conn, data = original_recorded(name, edit=edit)
+        if legacy_wsrep in conn.answers and current_wsrep not in conn.answers:
+            conn.aliases[current_wsrep] = legacy_wsrep
+            conn.answers[current_wsrep] = conn.answers[legacy_wsrep]
+        inner_run = conn.run
+
+        @evidence_options
+        def run(sql, extra_flags=None, timeout=None):
+            body, marker = evidence_body(sql)
+            if marker is None:
+                return inner_run(sql, extra_flags=extra_flags, timeout=timeout)
+            flags = [flag for flag in (extra_flags or []) if flag != '--skip-reconnect']
+            if conn.error is not None:
+                conn.calls.append((sql, list(extra_flags or [])))
+                raise conn.error
+            try:
+                values = galera_evidence_values(conn)
+            except ConnectorError:
+                conn.calls.append((sql, list(extra_flags or [])))
+                raise
+
+            def answer():
+                start = len(conn.calls)
+                try:
+                    return inner_run(body, extra_flags=flags, timeout=timeout)
+                finally:
+                    if len(conn.calls) > start:
+                        conn.calls[-1] = (sql, list(extra_flags or []))
+
+            return evidence_call(answer, marker, values, xml='--xml' in flags,
+                                 preserve_login_errors=True)
+
+        conn.run = run
+        return conn, data
+
+    recorded._galera_evidence_replay = True
+
+    original_scenario_run = ScenarioConn.run
+
+    @evidence_options
+    def scenario_run(self, sql, extra_flags=None, timeout=None):
+        body, marker = evidence_body(sql)
+        if marker is None:
+            return original_scenario_run(self, sql, extra_flags=extra_flags, timeout=timeout)
+        self.calls.append((sql, list(extra_flags or [])))
+        self.timeouts.append(timeout)
+        values = galera_evidence_values(self)
+        inner_body = body.split('*/ ', 1)[1] if body.startswith('/*') else body
+        return evidence_call(lambda: self._answer(inner_body), marker, values,
+                             xml='--xml' in (extra_flags or []), preserve_login_errors=True)
+
+    ScenarioConn.run = scenario_run
+
+
+install_galera_evidence_replay()
 
 
 def conn(name):

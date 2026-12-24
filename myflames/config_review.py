@@ -10,7 +10,7 @@ engine-specific name is simply absent; ``SELECT @@x`` would fail), a few
 Schema off; ``information_schema.SYSTEM_VARIABLES`` on MariaDB), and the
 InnoDB tablespace sizes (needs PROCESS). Nothing is changed: suggested
 statements are text for the user to run, each with why and a caveat. Changing
-a setting is variables.py (``myflames config set``, the inspector's Change),
+a setting is variables.py (the inspector's Change),
 one confirmed statement at a time; each setting carries ``dynamic`` from
 :func:`variables.static_dynamic` so the inspector can label it.
 
@@ -208,7 +208,7 @@ RULES = {
 # ---- sampling (talks to the server) ------------------------------------------
 
 
-def config_report(conn, parameters=False):
+def config_report(conn, parameters=False, secret_values=None):
     """Return ``config-1.0``, optionally with the bulk parameter catalog. Reads only."""
     reader = Reader(conn, CONFIG_TAG)
     notes = []
@@ -252,7 +252,8 @@ def config_report(conn, parameters=False):
     report = compute_config(server, status, raw, notes)
     if parameters:
         from .parameters import read_parameters
-        report["parameters"] = read_parameters(reader, server, report["notes"], report["checks"])
+        private = {"secret_values": secret_values} if secret_values is not None else {}
+        report["parameters"] = read_parameters(reader, server, report["notes"], report["checks"], **private)
     return report
 
 # ---- arithmetic (pure) ----------------------------------------------------------
@@ -299,16 +300,24 @@ class _Config(object):
         """{name, value, display, default, set_by} for one variable (None if absent)."""
         if name not in self.v:
             return None
+        from . import dbops
         default = defaults_for(self.engine, self.server.version_tuple).get(name)
         source, live_default = self.sources.get(name, (None, None))
         if live_default is not None and self.engine == "mariadb":
             default = live_default
-        out = {"name": name, "value": self.v.get(name), "display": _display(name, self.v.get(name)),
-               "default": _display(name, default) if default is not None else None,
+        raw_val = self.v.get(name)
+        is_sensitive = dbops.sensitive(name) or (alias is not None and dbops.sensitive(alias))
+        out = {"name": name,
+               "value": dbops.REDACTED if (is_sensitive and raw_val is not None) else raw_val,
+               "display": dbops.REDACTED if (is_sensitive and raw_val is not None) else _display(name, raw_val),
+               "default": (dbops.REDACTED if (is_sensitive and default is not None)
+                           else _display(name, default) if default is not None else None),
                "set_by": _set_by(source),
                # Whether it can change while the server runs (variables.py: source-verified
                # map, None when unknown). The Change sheet reads the server before acting.
                "dynamic": static_dynamic(self.engine, name, self.server.version_tuple)}
+        if is_sensitive:
+            out["sensitive"] = True
         if alias:
             out["alias"] = alias
         return out
@@ -893,8 +902,9 @@ def compute_config(server, status, raw, notes=None):
                  "FLUSH STATUS on MySQL and MariaDB 11.4 or older, and with FLUSH GLOBAL STATUS on MariaDB 11.5 "
                  "and later, which also resets the temporary-table and tables-opened counts.")
     notes.append("Statuses are rules of thumb, not verdicts; each check says which rule it uses. The review never "
-                 "changes a setting: read a suggestion's caveat first, then change it yourself or with Change "
-                 "(myflames config set), which shows the exact statement and asks before sending it.")
+                 "changes a setting: read a suggestion's caveat first, then change it yourself or with "
+                 "'Change this parameter…' in the Parameters view, which shows the exact statement and asks "
+                 "before sending it.")
     report = base_report(SCHEMA_VERSION, server)
     report.update({"summary": summary, "groups": [{"key": k, "label": l} for k, l in GROUPS], "checks": checks,
                    "notes": notes})
@@ -905,7 +915,7 @@ def at_or_worse(report, level):
     floor = SEVERITY[level]
     return [c for c in report["checks"] if SEVERITY.get(c["status"], -1) >= floor]
 
-# ---- text output for the CLI -------------------------------------------------------
+# ---- text output ------------------------------------------------------------
 
 _MARK = {"ok": "ok", "watch": "WATCH", "problem": "PROBLEM", "info": "-", "unknown": "?"}
 

@@ -14,7 +14,7 @@ import { chooseConnection, connectionOption, openRefreshMenu } from "./chrome-he
 // connection switch, MariaDB connections, and 390 px.
 import assert from "node:assert/strict";
 import path from "node:path";
-import { assertPrivilege as assertPrivilegeState, privilegeAnswer, load, open, pause } from "./perf-harness.mjs";
+import { assertPrivilege as assertPrivilegeState, privilegeAnswer, load, open, pause, useDefaultConnection } from "./perf-harness.mjs";
 
 // Older live recordings predate receiver coverage and reviewed loop targets.
 // Add explicitly synthetic coverage and target identity, keeping recorded SQL.
@@ -41,6 +41,19 @@ function withReceiverGuard(report, enabled) {
       : { server_uuid: "11111111-2222-3333-4444-555555555555" };
   }
   return next;
+}
+
+function reText(value) {
+  return new RegExp(String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+}
+
+function assertFailureInspector(textValue, failure) {
+  assert.match(textValue, reText(`Error${failure.errno} at ${failure.timestamp}`));
+  if (failure.worker_id !== null && failure.worker_id !== undefined) {
+    assert.match(textValue, reText(`Worker${failure.worker_id}`));
+  }
+  if (failure.reason) assert.match(textValue, reText(`Reason${failure.reason}`));
+  if (failure.table) assert.match(textValue, reText(`Table${failure.table}`));
 }
 
 // Retain the shared semantic/focus checks, then check the touch-visible feedback.
@@ -236,6 +249,9 @@ try {
   // A view that is not on screen reads nothing at startup (ViewOnScreenContext, viewOnScreen.ts).
   await pause(500);
   assert.equal(state.seen.length, 0, "Replication reads nothing while its place is not on screen");
+  // The reload returned the untouched default form: Use it on Home, as a person
+  // does, so the connection's privileges are read (the focus refreshes below).
+  await useDefaultConnection(page);
   // Opening the view reads once (auto-load); the first answer is the denied one.
   await h.view("replication");
   // The Topology tab is the default; the table-based checks below use Channels.
@@ -278,11 +294,12 @@ try {
   await h.refresh();
   await page.waitForFunction((v) => /group_replication_applier/.test(document.querySelector(`${v} .view-empty`)?.textContent || ""), {}, view);
   assert.match(await text(`${view} .view-empty`), /^Not a replica.*no asynchronous channel/s);
-  assert.equal(await text(`${view} .view-empty button`), "Open Cluster");
+  assert.equal(await text(`${view} .view-empty button`), "Open in Topology");
   assert.ok(await page.$(`${replicationItem}.is-muted`), "a group member is not a replica in the sidebar");
-  // Open Cluster goes to the Cluster place (its read is refused by this suite's mock).
+  // Open in Topology goes to Topology on its Cluster tab (the Cluster place moved there) (its read is refused by this suite's mock).
   await page.click(`${view} .view-empty button`);
-  await page.waitForSelector('.main-nav button[data-place="cluster"][aria-current=page]');
+  await page.waitForSelector('.main-nav button[data-place="topology"][aria-current=page]');
+  await page.waitForSelector('.server-view[data-view="cluster"]', { visible: true });
   await h.view("replication");
   await page.waitForSelector(`${view} .view-empty`, { visible: true });
 
@@ -348,7 +365,7 @@ try {
   const inspector = await h.inspector();
   assert.match(inspector, /\(default\)Problem/);
   assert.match(inspector, /SQL threadNo/);
-  assert.match(inspector, /Error 1062 at 261015 16:11:00/);
+  assertFailureInspector(inspector, error.channels[0].failure);
   assert.match(inspector, /Tableshop\.t/);
   assert.match(inspector, /Failing GTID7256d98a-c8b1-11f1-be59-aa9276ea306a:13/);
   assert.match(inspector, /Heartbeat interval30 s/);
@@ -546,10 +563,11 @@ try {
   const archiveSwitchOpt = await connectionOption(page, "Archive");
   await chooseConnection(page, archiveSwitchOpt);
   await page.waitForFunction(() => /archive\.test/.test(document.querySelector(".window-toolbar .picker-target")?.textContent || ""));
-  await page.waitForSelector(`${view} .ops-note`, { visible: true });
+  await page.waitForSelector(`${view}[data-other-connection=true]`);
+  await page.waitForSelector(`${view}.is-other-hidden .ops-note`, { visible: true });
   const unsavedNote = (await text(`${view} .ops-note`)).trim();
-  assert.match(unsavedNote, /which is not in a connection group\. Switch back to .* to check or stop it\./,
-    "unsaved out-of-scope loop shows 'not in a connection group' note");
+  assert.match(unsavedNote, /which is not in a topology\. Switch back to .* to check or stop it\./,
+    "unsaved out-of-scope loop shows 'not in a topology' note");
   assert.doesNotMatch(unsavedNote, /no longer/, "unsaved connection never says 'no longer'");
   assert.equal(await page.$$eval(`${view} .ops-note button, ${view} .ops-note a`, (els) => els.length), 0,
     "unsaved out-of-scope note has no buttons or links");
@@ -588,6 +606,7 @@ try {
   await h.refresh();
   await channelsTab();
   await waitRow("");
+  await page.focus(`${view} .ops-loop[data-loop=running] button`);
   await api("/api/profiles/save", {
     id: replica.id,
     value: { name: "Replica", host: "replica.test", port: 3306, user: "dba", database: "", ssl_mode: "PREFERRED", ssl_ca: "", type: "production" },
@@ -596,7 +615,9 @@ try {
   await page.waitForSelector('.window-statusbar [data-status="safety"].is-production');
   // The report is from the earlier key: greyed until refreshed; the loop is read again and stays stoppable.
   await page.waitForFunction((v) => [...document.querySelectorAll(v)].some((e) => e.offsetParent && e.hasAttribute("data-other-connection")), {}, view);
-  await page.waitForSelector(`${view} .ops-loop[data-loop=running] button`);
+  await page.waitForSelector(`${view}.is-other-hidden .ops-loop[data-loop=running] button`, { visible: true });
+  assert.equal(await page.evaluate(() => !!document.activeElement?.closest(".ops-loop")), true,
+    "hiding the old report preserves focus on the live loop control");
   const stops = calls(STOP).length;
   await page.$$eval(`${view} .ops-loop button`, (bs) => bs.find((b) => b.offsetParent && b.textContent === "Stop").click());
   await settle(STOP, stops + 1);
@@ -612,10 +633,16 @@ try {
   await chooseConnection(page, archiveOption);
   await page.waitForFunction((v) => [...document.querySelectorAll(v)].some((e) => e.offsetParent && e.hasAttribute("data-other-connection")), {}, view);
   assert.equal(await page.$(`${view} .ops-loop`), null, "the Replica loops are not shown for Archive");
+  assert.match(await text(`${view} .other-connection-empty`), /Not read on .* yet/);
+  await page.click(`${view} [data-action=other-connection-show]`);
   assert.match(await text(`${view} .other-connection`), /From .*refresh to load this server/);
   await h.select(row(""));
   assert.equal(await actionDisabled("Skip this transaction"), true);
   assert.equal(await actionDisabled("Skip until stopped"), true);
+  await page.click(`${row("")} td[data-col=name]`, { button: "right" });
+  await page.waitForSelector('.context-menu[role=menu]');
+  assert.match(await page.$eval('.context-menu [role=menuitem]', (e) => e.getAttribute('title') || e.textContent), /Refresh to use the connection in use/);
+  await page.keyboard.press("Escape");
   assert.equal(await page.$('.main-nav button[data-place="replication"] .count-badge, .main-nav button[data-place="replication"] .status-dot'), null, "no badge from another connection");
 
   // Server's Refresh all reads replication once and the Replication place
@@ -767,13 +794,17 @@ try {
   await waitRow("");
   await h.select(row(""));
   const behindInspector = await h.inspector();
-  assert.match(behindInspector, /SQL threadError 3030/);
-  assert.match(behindInspector, /Failed firstError 1062 \(worker 1\)/);
+  const behindFirstFailure = behind.channels[0].failure;
+  assertFailureInspector(behindInspector, behindFirstFailure);
+  assert.match(behindInspector, reText(`Status reports error 3030: worker ${behindFirstFailure.worker_id} failed first, and the 3030 worker only stopped behind it.`));
   assert.match(behindInspector, /Failing GTIDe5572236-c8c2-11f1-b861-9a23772a56c6:15/);
   await openSheet("Skip this transaction");
   assert.match(await text(`${sheet} .ops-commands code`), /SET GTID_NEXT = 'e5572236-c8c2-11f1-b861-9a23772a56c6:15'/);
   assert.doesNotMatch(await text(`${sheet} .ops-commands code`), /:16'/);
-  assert.match(await text(`${sheet} .inspector-fields`), /Error1062 on shop\.t/);
+  const behindPlanError = behind.channels[0].skip_plan.error;
+  const behindSheetFields = await text(`${sheet} .inspector-fields`);
+  assert.match(behindSheetFields, reText(`Error${behindPlanError.errno}: ${behindPlanError.reason} on ${behindPlanError.table}`));
+  assert.match(behindSheetFields, reText(`Worker${behindPlanError.worker_id}`));
   assert.match(await text(`${sheet} .ops-plan-note`), /3030/);
   await page.keyboard.press("Escape");
   await closedSheet();
@@ -991,6 +1022,489 @@ try {
   const addrText = await text(`${view} .upstream-tiers`);
   assert.match(addrText, /Matched by address/, "an address-only ProxySQL link is labelled as such");
   assert.doesNotMatch(addrText, /Verified/, "an address-only match never reads Verified");
+
+  // Multi-threaded worker failure (channel.failure and skip_plan.error): the
+  // inspector, Recovery table and skip review sheets show the worker's own
+  // reason, default database and failed statement instead of the coordinator summary.
+  const coordinatorSummary = "Coordinator stopped because there were error(s) in the worker(s). The most recent failure being: Worker 1 failed executing transaction '2eb40aff-d363-11ee-abc9-001e1e8f6574:148098871299' at master log mysql-bin.090021, end_log_pos 163086271. See error log and/or performance_schema.replication_applier_status_by_worker table for more details about this failure or others, if any.";
+  const workerStatement = "ALTER TABLE nextbilling.tbasr_client_prefix DROP PARTITION p20261127";
+  const workerMessage = `Worker 1 failed executing transaction '2eb40aff-d363-11ee-abc9-001e1e8f6574:148098871299' at master log mysql-bin.090021, end_log_pos 163086271; Error 'Error in list of partitions to DROP' on query. Default database: 'nextbilling'. Query: '${workerStatement}'`;
+  const workerFailure = {
+    errno: 1507,
+    message: workerMessage,
+    timestamp: "2026-12-06 11:53:25",
+    worker_id: 1,
+    reason: "Error in list of partitions to DROP",
+    database: "nextbilling",
+    statement: workerStatement,
+    statement_cut: false,
+    table: null,
+    end_log_pos: 163086271,
+    status_message: coordinatorSummary,
+  };
+  const workerReport = structuredClone(error);
+  const workerChannel = workerReport.channels[0];
+  workerChannel.sql.error = { errno: 1507, message: coordinatorSummary, timestamp: "261206 11:53:25", table: null, end_log_pos: 163086271 };
+  workerChannel.failure = structuredClone(workerFailure);
+  workerChannel.skip_plan.error = {
+    errno: 1507,
+    message: workerMessage,
+    timestamp: "2026-12-06 11:53:25",
+    table: null,
+    end_log_pos: 163086271,
+    worker_id: 1,
+    reason: "Error in list of partitions to DROP",
+    database: "nextbilling",
+    statement: workerStatement,
+    statement_cut: false,
+  };
+  state.fallback = { status: 200, body: workerReport };
+  await h.refresh();
+  await tab("Recovery");
+  await page.waitForFunction((v) => [...document.querySelectorAll(v)].some((e) => e.offsetParent && e.querySelector('[data-row-key="channel:"] td[data-col=error] .error-text')), {}, view);
+  const [[recText, recTitle]] = await visible('[data-row-key="channel:"] td[data-col=error] .error-text');
+  assert.ok(recText.startsWith("Error 1507: Error in list of partitions to DROP"), recText);
+  assert.equal(recTitle, workerStatement, "Recovery error tooltip holds the failed statement");
+
+  await h.select(row(""));
+  const liveFact = (name) => page.evaluate((label) => {
+    const shown = [...document.querySelectorAll(".view-inspector")].find((e) => e.getClientRects().length > 0);
+    const value = [...(shown?.querySelectorAll(".inspector-fields > div") || [])]
+      .find((e) => e.querySelector("dt")?.textContent === label)?.querySelector("dd");
+    return value?.textContent ?? null;
+  }, name);
+  const liveInspectorState = () => page.evaluate(() => {
+    const shown = [...document.querySelectorAll(".view-inspector")].find((e) => e.getClientRects().length > 0);
+    const block = shown?.querySelector(".replication-failure-block");
+    const details = shown?.querySelector("details.replication-status-message");
+    return {
+      text: shown?.textContent || "",
+      label: block?.querySelector(".replication-failure-label")?.textContent || null,
+      pre: block?.querySelector("pre.ops-pre")?.textContent || null,
+      hint: block?.querySelector(".hint")?.textContent || null,
+      disclosureOpen: details ? details.open : null,
+      disclosureSummary: details?.querySelector("summary")?.textContent?.trim() || null,
+      disclosurePre: details?.querySelector("pre.ops-pre")?.textContent || null,
+    };
+  });
+  assert.equal(await liveFact("Error"), "1507 at 2026-12-06 11:53:25");
+  assert.equal(await liveFact("Worker"), "1");
+  assert.equal(await liveFact("Reason"), "Error in list of partitions to DROP");
+  assert.equal(await liveFact("Default database"), "nextbilling");
+  const inspectorState = await liveInspectorState();
+  assert.equal(inspectorState.label, "Failed statement");
+  assert.equal(inspectorState.pre, workerStatement);
+  assert.equal(inspectorState.hint, null, "uncut statement shows no cut hint");
+  assert.equal(inspectorState.disclosureOpen, false, "Status message disclosure starts closed");
+  assert.equal(inspectorState.disclosureSummary, "Status message");
+  assert.equal(inspectorState.disclosurePre, coordinatorSummary);
+
+  // Skip this transaction sheet shows the reason, worker and failed statement before the drift warning.
+  const sheetFacts = () => page.$$eval(`${sheet} .inspector-fields > div`, (rows) =>
+    Object.fromEntries(rows.map((e) => [e.querySelector("dt")?.textContent, e.querySelector("dd")?.textContent])),
+  );
+  await openSheet("Skip this transaction");
+  const oneFacts = await sheetFacts();
+  assert.equal(oneFacts.Error, "1507: Error in list of partitions to DROP");
+  assert.equal(oneFacts.Worker, "1");
+  assert.equal(oneFacts["Default database"], "nextbilling");
+  const oneBlock = await page.$eval(sheet, (d) => {
+    const block = d.querySelector(".replication-failure-block");
+    const drift = d.querySelector(".ops-drift");
+    return {
+      label: block?.querySelector(".replication-failure-label")?.textContent,
+      pre: block?.querySelector("pre.ops-pre")?.textContent,
+      inCommands: !!block?.closest(".ops-commands"),
+      beforeDrift: !!(block && drift && (block.compareDocumentPosition(drift) & Node.DOCUMENT_POSITION_FOLLOWING)),
+    };
+  });
+  assert.deepEqual(oneBlock, { label: "Failed statement", pre: workerStatement, inCommands: false, beforeDrift: true });
+  let declines = calls(DECLINED).length;
+  await page.keyboard.press("Escape");
+  await closedSheet();
+  await settle(DECLINED, declines + 1);
+
+  // Skip until stopped sheet uses the reason in the Error row and the current error checkbox.
+  await openSheet("Skip until stopped");
+  const loopFacts = await sheetFacts();
+  assert.equal(loopFacts.Error, "1507: Error in list of partitions to DROP");
+  assert.equal(loopFacts.Worker, "1");
+  assert.equal(await text(`${sheet} .replication-failure-block pre.ops-pre`), workerStatement);
+  assert.equal(await page.$eval(`${sheet} .ops-drift + .ops-receiver-guard`, (e) => !!e), true);
+  const loopBoxes = await page.$$eval(`${sheet} .ops-loop-options input[type=checkbox]`, (els) => els.map((e) => [e.closest("label").textContent, e.checked]));
+  assert.deepEqual(loopBoxes, [
+    ["1062 Duplicate key", false],
+    ["1032 Row not found", false],
+    ["1452 Foreign key child row", false],
+    ["1507 Error in list of partitions to DROP", false],
+  ]);
+  declines = calls(DECLINED).length;
+  await page.keyboard.press("Escape");
+  await closedSheet();
+  await settle(DECLINED, declines + 1);
+
+  // A statement cut at 1,024 bytes shows the hint and wraps without horizontal overflow at 720 px.
+  const cutStatement = `ALTER TABLE nextbilling.tbasr_client_prefix DROP PARTITION ${"p20261127_".repeat(95)}`;
+  const cutReport = structuredClone(workerReport);
+  cutReport.channels[0].failure.statement = cutStatement;
+  cutReport.channels[0].failure.statement_cut = true;
+  cutReport.channels[0].skip_plan.error.statement = cutStatement;
+  cutReport.channels[0].skip_plan.error.statement_cut = true;
+  state.fallback = { status: 200, body: cutReport };
+  await h.refresh();
+  await waitRow("");
+  await page.waitForFunction(() => [...document.querySelectorAll(".view-inspector")]
+    .some((e) => e.getClientRects().length > 0 && /The server may have cut the end of this text\./.test(e.querySelector(".replication-failure-block .hint")?.textContent || "")));
+  assert.equal((await liveInspectorState()).hint, "The server may have cut the end of this text.");
+  await openSheet("Skip this transaction");
+  assert.equal(await text(`${sheet} .replication-failure-block .hint`), "The server may have cut the end of this text.");
+  declines = calls(DECLINED).length;
+  await page.keyboard.press("Escape");
+  await closedSheet();
+  await settle(DECLINED, declines + 1);
+  await page.setViewport({ width: 720, height: 800 });
+  await pause(150);
+  const narrowOverflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+  assert.ok(narrowOverflow <= 0, `horizontal scroll of ${narrowOverflow}px at 720 px with long cut statement`);
+  await page.setViewport({ width: 1440, height: 1000 });
+  await pause(150);
+
+  // A projected statement (server text through dbops.redact, failure.redacted):
+  // the credential shows as [redacted] with the Query editor's notice, in the
+  // inspector and the skip sheet. The unredacted statement above had no notice.
+  const redactedStatement = "CREATE USER u IDENTIFIED BY '[redacted]'";
+  const redactedReport = structuredClone(workerReport);
+  for (const shown of [redactedReport.channels[0].failure, redactedReport.channels[0].skip_plan.error]) {
+    Object.assign(shown, {
+      reason: "Operation CREATE USER failed for 'u'@'%'", statement: redactedStatement, statement_cut: false,
+      message: workerMessage.replace(/Error 'Error in list.*$/, `Error 'Operation CREATE USER failed for 'u'@'%'' on query. Default database: 'nextbilling'. Query: '${redactedStatement}`),
+      redacted: true,
+    });
+  }
+  state.fallback = { status: 200, body: redactedReport };
+  await h.refresh();
+  await waitRow("");
+  await page.waitForFunction(() => [...document.querySelectorAll(".view-inspector")]
+    .some((e) => e.getClientRects().length > 0 && e.querySelector(".replication-failure-block .replication-redacted")));
+  const redactedState = await liveInspectorState();
+  assert.equal(redactedState.pre, redactedStatement);
+  assert.equal(redactedState.hint, "Credentials in it were replaced by [redacted].", "a hidden value is said, not cut");
+  await openSheet("Skip this transaction");
+  assert.equal(await text(`${sheet} .replication-failure-block pre.ops-pre`), redactedStatement);
+  assert.equal(await text(`${sheet} .replication-failure-block .replication-redacted`), "Credentials in it were replaced by [redacted].");
+  declines = calls(DECLINED).length;
+  await page.keyboard.press("Escape");
+  await closedSheet();
+  await settle(DECLINED, declines + 1);
+
+  // Error 3030 with channel.failure: shows worker 1's failure, 3030 hint, full message (no statement) and closed status message.
+  const behindFailure = structuredClone(behind);
+  const behindCh = behindFailure.channels[0];
+  behindCh.failure = {
+    errno: 1062,
+    message: behindCh.worker.error.message,
+    timestamp: behindCh.worker.error.timestamp,
+    worker_id: 1,
+    reason: "Duplicate entry '30' for key 't.PRIMARY'",
+    database: null,
+    statement: null,
+    statement_cut: false,
+    table: "shop.t",
+    end_log_pos: 2793,
+    status_message: behindCh.sql.error.message,
+  };
+  behindCh.skip_plan.error = {
+    ...behindCh.skip_plan.error,
+    worker_id: 1,
+    reason: "Duplicate entry '30' for key 't.PRIMARY'",
+    database: null,
+    statement: null,
+    statement_cut: false,
+  };
+  state.fallback = { status: 200, body: behindFailure };
+  await h.refresh();
+  await waitRow("");
+  await page.waitForFunction(() => [...document.querySelectorAll(".view-inspector")]
+    .some((e) => e.getClientRects().length > 0 && /worker 1 failed first/.test(e.textContent || "")));
+  assert.equal(await liveFact("Error"), `1062 at ${behindCh.worker.error.timestamp}`);
+  assert.equal(await liveFact("Worker"), "1");
+  assert.equal(await liveFact("Reason"), "Duplicate entry '30' for key 't.PRIMARY'");
+  assert.equal(await liveFact("Table"), "shop.t");
+  const behindState = await liveInspectorState();
+  assert.equal(behindState.label, null, "non-statement error has no Failed statement label in inspector");
+  assert.equal(behindState.pre, behindCh.worker.error.message);
+  assert.equal(behindState.disclosureOpen, false);
+  await openSheet("Skip this transaction");
+  const behindSheetFacts = await sheetFacts();
+  assert.equal(behindSheetFacts.Error, "1062: Duplicate entry '30' for key 't.PRIMARY' on shop.t");
+  assert.equal(behindSheetFacts.Worker, "1");
+  assert.equal(await text(`${sheet} .replication-failure-block pre.ops-pre`), behindCh.worker.error.message);
+  declines = calls(DECLINED).length;
+  await page.keyboard.press("Escape");
+  await closedSheet();
+  await settle(DECLINED, declines + 1);
+
+  // Channels table row context menu: right click, Shift+F10, Escape focus return,
+  // healthy & blocked skip items, Skip this transaction… sheet parity, and Copy.
+  const ctx = ".context-menu[role=menu]";
+  const ctxItems = () => page.$$eval(`${ctx} [role=menuitem]`, (els) => els.map((e) => ({
+    label: (e.querySelector(".context-menu-text > span") || [...e.children].find((c) => !c.matches(".context-menu-icon, .context-menu-shortcut")))?.textContent?.trim(),
+    off: e.getAttribute("aria-disabled") === "true" || e.disabled,
+    nativeDisabled: e.disabled,
+    danger: e.classList.contains("is-danger"),
+    hint: e.querySelector(".context-menu-hint")?.textContent?.trim() || "",
+  })));
+  const ctxDividers = () => page.$$eval(`${ctx} [role=separator]`, (els) => els.length);
+  const ctxHeaderFacts = () => page.$eval(`${ctx}.has-facts .context-menu-header`, (e) => {
+    const kids = [...e.children];
+    return {
+      lines: kids.map((c) => c.textContent.trim()),
+      stacked: kids.length === 3 && kids[0].offsetTop < kids[1].offsetTop && kids[1].offsetTop < kids[2].offsetTop,
+    };
+  });
+  const clickCtxItem = async (label) => {
+    const items = await page.$$(`${ctx} [role=menuitem]`);
+    for (const item of items) {
+      const name = await item.evaluate((e) => (e.querySelector(".context-menu-text > span") ||
+        [...e.children].find((c) => !c.matches(".context-menu-icon, .context-menu-shortcut")))?.textContent?.trim());
+      if (name === label) return item.click();
+    }
+    throw new Error(`No menu item ${label}`);
+  };
+
+  // 1a. Default failing channel (empty channel name renders as (default) in header facts).
+  state.fallback = { status: 200, body: error };
+  await h.refresh();
+  await channelsTab();
+  await waitRow("");
+  await h.idle(view);
+  await page.click(`${row("")} td[data-col=name]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  assert.deepEqual(await ctxHeaderFacts(), {
+    lines: ["Channel (default)", "State I/O Yes · SQL No", "Lag Not available"],
+    stacked: true,
+  });
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".context-menu"));
+
+  // 1b. Named failing channel and healthy channel together (multi fixture).
+  state.fallback = { status: 200, body: multi };
+  await h.refresh();
+  await channelsTab();
+  await waitRow("ch80");
+  await h.idle(view);
+
+  await page.click(`${row("ch80")} td[data-col=name]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  const expectedFailingItems = [
+    { label: "Skip this transaction…", off: false, nativeDisabled: false, danger: true, hint: "" },
+    { label: "Skip until stopped…", off: false, nativeDisabled: false, danger: true, hint: "" },
+    { label: "Copy GTID or position", off: false, nativeDisabled: false, danger: false, hint: "" },
+    { label: "Copy last error", off: false, nativeDisabled: false, danger: false, hint: "" },
+    { label: "Copy channel name", off: false, nativeDisabled: false, danger: false, hint: "" },
+    { label: "Copy cell", off: false, nativeDisabled: false, danger: false, hint: "" },
+  ];
+  assert.deepEqual(await ctxItems(), expectedFailingItems);
+  assert.deepEqual(await page.$$eval(`${ctx} .context-menu-icon`, (els) => els.map((e) => e.textContent.trim()).filter(Boolean)), [], "icons never render literal names");
+  assert.equal(await ctxDividers(), 2);
+  assert.deepEqual(await ctxHeaderFacts(), {
+    lines: ["Channel ch80", "State I/O Yes · SQL No", "Lag Not available"],
+    stacked: true,
+  });
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".context-menu"));
+
+  // 2. Shift+F10 on a focused row opens the same menu; Escape closes and returns focus.
+  for (let attempt = 0; attempt < 20; attempt++) {
+    await page.focus(row("ch80"));
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    if (await page.$eval(row("ch80"), (e) => document.activeElement === e)) break;
+  }
+  assert.equal(await page.$eval(row("ch80"), (e) => document.activeElement === e), true, "row ch80 keeps focus");
+  await page.keyboard.down("Shift");
+  await page.keyboard.press("F10");
+  await page.keyboard.up("Shift");
+  await page.waitForSelector(ctx);
+  assert.deepEqual(await ctxItems(), expectedFailingItems);
+  assert.deepEqual(await ctxHeaderFacts(), {
+    lines: ["Channel ch80", "State I/O Yes · SQL No", "Lag Not available"],
+    stacked: true,
+  });
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".context-menu"));
+  await page.waitForFunction((s) => document.activeElement?.matches(s), {}, row("ch80"));
+
+  // 3a. Healthy channel: both skip items disabled with the unavailability reason; Copy last error disabled.
+  await page.click(`${row("")} td[data-col=name]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  assert.deepEqual(await ctxHeaderFacts(), {
+    lines: ["Channel (default)", "State I/O Yes · SQL Yes", "Lag 0 s"],
+    stacked: true,
+  });
+  const healthyMenu = await ctxItems();
+  assert.deepEqual(healthyMenu.slice(0, 2), [
+    { label: "Skip this transaction…", off: true, nativeDisabled: false, danger: true, hint: "Nothing to skip: the applier reports no error." },
+    { label: "Skip until stopped…", off: true, nativeDisabled: false, danger: true, hint: "Nothing to skip: the applier reports no error." },
+  ]);
+  assert.deepEqual(healthyMenu.find((i) => i.label === "Copy last error"),
+    { label: "Copy last error", off: true, nativeDisabled: false, danger: false, hint: "No error reported for this channel." });
+  const readsBeforeDisabledClick = state.seen.length;
+  await clickCtxItem("Skip this transaction…");
+  await pause(100);
+  assert.ok(await page.$(ctx), "disabled menu item keeps the menu open");
+  assert.equal(await page.$(sheet), null, "disabled menu item opens no sheet");
+  assert.equal(state.seen.length, readsBeforeDisabledClick, "disabled menu item sends no read");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".context-menu"));
+
+  // 3b. Blocked failing channel: both skip items share the inspector buttons' gate reason.
+  await h.setPrivileges({ skip_gtid: privilegeAnswer("denied", "REPLICATION_SLAVE_ADMIN") });
+  await h.select(row("ch80"));
+  await page.waitForFunction(() => {
+    const btns = [...document.querySelectorAll('.view-inspector [data-privilege-action="skip_gtid"]')];
+    return btns.length === 2 && btns.every((b) => b.dataset.privilegeState === "denied");
+  });
+  const inspectorGateReasons = await page.$$eval('.view-inspector [data-privilege-action="skip_gtid"]',
+    (els) => els.map((e) => e.getAttribute("data-why-reason") || e.title || ""));
+  await page.click(`${row("ch80")} td[data-col=name]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  const blockedMenu = await ctxItems();
+  assert.deepEqual(blockedMenu.slice(0, 2).map((i) => [i.off, i.nativeDisabled, i.hint]), [
+    [true, false, inspectorGateReasons[0]],
+    [true, false, inspectorGateReasons[1]],
+  ]);
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".context-menu"));
+
+  // 4. Skip this transaction… from the menu opens the same ConfirmSheet as the inspector button;
+  // Cancel sends nothing and records declined.
+  await h.setPrivileges({ skip_gtid: privilegeAnswer("allowed") });
+  await page.waitForFunction(() => {
+    const btns = [...document.querySelectorAll('.view-inspector [data-privilege-action="skip_gtid"]')];
+    return btns.length === 2 && btns.every((b) => b.dataset.privilegeState === "allowed");
+  });
+  declines = calls(DECLINED).length;
+  await openSheet("Skip this transaction");
+  const buttonSheetTitle = await text(`${sheet} h2`);
+  const buttonSheetSql = await text(`${sheet} .ops-commands code`);
+  await page.click(cancelButton);
+  await closedSheet();
+  await settle(DECLINED, declines + 1);
+
+  const readsBeforeMenuSkip = state.seen.length;
+  const skipsBeforeMenuSkip = calls(SKIP).length;
+  declines = calls(DECLINED).length;
+  await page.click(`${row("ch80")} td[data-col=name]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  await clickCtxItem("Skip this transaction…");
+  await page.waitForSelector(sheet);
+  assert.equal(state.seen.length, readsBeforeMenuSkip + 1, "menu Skip reads the failure again before opening ConfirmSheet");
+  assert.equal(await text(`${sheet} h2`), buttonSheetTitle);
+  assert.equal(await text(`${sheet} .ops-commands code`), buttonSheetSql);
+  assert.equal(await page.evaluate(() => document.activeElement?.textContent), "Cancel");
+  await page.click(cancelButton);
+  await closedSheet();
+  await settle(DECLINED, declines + 1);
+  assert.equal(calls(SKIP).length, skipsBeforeMenuSkip, "Canceling menu Skip sends nothing");
+  await page.waitForFunction((s) => document.activeElement?.matches(s), {}, row("ch80"));
+  await h.setPrivileges({});
+
+  // 5. Copy last error and Copy GTID or position copy the expected values.
+  await page.evaluate(() => {
+    window.__replicationCopied = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: async (value) => { window.__replicationCopied.push(value); } },
+    });
+  });
+  await page.click(`${row("ch80")} td[data-col=name]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  await clickCtxItem("Copy last error");
+  await page.waitForFunction(() => !document.querySelector(".context-menu") && window.__replicationCopied.length === 1);
+  assert.equal(await page.evaluate(() => window.__replicationCopied[0]), "1062: Duplicate entry '60' for key 't.PRIMARY'");
+
+  await page.click(`${row("ch80")} td[data-col=name]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  await clickCtxItem("Copy GTID or position");
+  await page.waitForFunction(() => !document.querySelector(".context-menu") && window.__replicationCopied.length === 2);
+  assert.equal(await page.evaluate(() => window.__replicationCopied[1]), "72de0ef8-c8b1-11f1-9ec5-5695642bff44:15");
+
+  await page.click(`${row("")} td[data-col=name]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  await clickCtxItem("Copy GTID or position");
+  await page.waitForFunction(() => !document.querySelector(".context-menu") && window.__replicationCopied.length === 3);
+  assert.equal(await page.evaluate(() => window.__replicationCopied[2]), "binlog.000003:3720");
+
+  await page.click(`${row("ch80")} td[data-col=name]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  await clickCtxItem("Copy channel name");
+  await page.waitForFunction(() => !document.querySelector(".context-menu") && window.__replicationCopied.length === 4);
+  assert.equal(await page.evaluate(() => window.__replicationCopied[3]), "ch80");
+
+  await page.click(`${row("")} td[data-col=name]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  await clickCtxItem("Copy channel name");
+  await page.waitForFunction(() => window.__replicationCopied.length === 5);
+  assert.equal(await page.evaluate(() => window.__replicationCopied[4]), "(default)");
+
+  // The menu and inspector use the same checking reason while the fresh read is in flight.
+  await h.select(row("ch80"));
+  let releaseChecking;
+  const checkingWait = new Promise((resolve) => { releaseChecking = resolve; });
+  state.queue.push({ status: 200, body: multi, wait: checkingWait });
+  await page.evaluate(() => [...document.querySelectorAll('.view-inspector button')].find((b) => b.textContent.includes('Skip this transaction'))?.click());
+  await page.waitForFunction(() => [...document.querySelectorAll('.view-inspector button')].some((b) => b.textContent.includes('Checking…')));
+  const checkingReasons = await page.$$eval('.view-inspector [data-privilege-action="skip_gtid"]', (els) => els.map((e) => e.title));
+  await page.$eval(`${row("ch80")} td[data-col=name]`, (cell) => cell.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, button: 2, clientX: 200, clientY: 200 })));
+  await page.waitForSelector(ctx);
+  assert.deepEqual((await ctxItems()).slice(0, 2).map((i) => [i.off, i.hint]), checkingReasons.map((reason) => [true, reason]));
+  assert.deepEqual(checkingReasons, Array(2).fill("Checking the failed transaction…"));
+  await page.keyboard.press("Escape");
+  await tab("Recovery");
+  assert.equal(await page.$eval(`${row("ch80")} [data-privilege-action="skip_gtid"]`, (e) => e.title), "Checking the failed transaction…");
+  assert.equal(await page.$eval(`${row("ch80")} [data-privilege-action="skip_gtid"]`, (e) => e.getAttribute("aria-disabled")), "true");
+  releaseChecking();
+  await page.waitForSelector(sheet);
+  await page.click(cancelButton);
+  await closedSheet();
+  await channelsTab();
+
+  // Group Replication stays blocked even when a report carries an available plan.
+  const group = structuredClone(multi);
+  group.channels[1] = { ...group.channels[1], kind: "group_replication" };
+  state.fallback = { status: 200, body: group };
+  await h.refresh();
+  await waitRow("ch80");
+  await h.idle(view);
+  await page.click(`${row("ch80")} td[data-col=name]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  assert.deepEqual((await ctxItems()).slice(0, 2).map((i) => [i.off, i.hint]),
+    Array(2).fill([true, "Group Replication channels are not judged and cannot be skipped here."]));
+  await page.keyboard.press("Escape");
+
+  const noPosition = structuredClone(multi);
+  noPosition.channels[1].failing_gtid = null;
+  noPosition.channels[1].position = {};
+  state.fallback = { status: 200, body: noPosition };
+  await h.refresh();
+  await waitRow("ch80");
+  await h.idle(view);
+  await page.click(`${row("ch80")} td[data-col=name]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  assert.deepEqual((await ctxItems()).find((i) => i.label === "Copy GTID or position"),
+    { label: "Copy GTID or position", off: true, nativeDisabled: false, danger: false, hint: "No GTID or position reported." });
+  await page.keyboard.press("Escape");
+
+  state.fallback = { status: 200, body: maria };
+  await h.refresh();
+  await waitRow("src1");
+  await h.idle(view);
+  await page.click(`${row("src1")} td[data-col=name]`, { button: "right" });
+  await page.waitForSelector(ctx);
+  assert.equal((await ctxHeaderFacts()).lines[0], "Connection src1");
+  await clickCtxItem("Copy connection name");
+  await page.waitForFunction(() => window.__replicationCopied.length === 6);
+  assert.equal(await page.evaluate(() => window.__replicationCopied[5]), "src1");
 
   assert.deepEqual(h.errors, []);
   console.log("replication: ok");

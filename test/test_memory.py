@@ -386,7 +386,7 @@ class MemoryTests(unittest.TestCase):
             'memory/sql/NET::buff', 'memory/performance_schema/threads', 'memory/vendor/a', 'memory/sql/JOIN_CACHE_x')
         case = memory._CATEGORY_CASE
         with contextlib.closing(sqlite3.connect(':memory:')) as db:
-            # LEFT is a keyword to older SQLite (Python 3.7's): register MySQL's
+            # LEFT is a keyword to older SQLite versions: register MySQL's
             # LEFT() under another name and call it by that name.
             db.create_function('MYSQL_LEFT', 2, lambda text, n: text[:n])
             for name in names:

@@ -3,7 +3,6 @@ Programmatic API: render EXPLAIN ANALYZE JSON to SVG by type.
 Used by HTTP APIs (e.g. releem_flames) without subprocess.
 """
 import re
-import warnings
 
 from .parser import (
     parse_explain,
@@ -38,7 +37,6 @@ def render_explain(
 
     :param json_text: Raw JSON string (EXPLAIN ANALYZE FORMAT=JSON output).
     :param output_type: One of "flamegraph", "bargraph", "diagram", "workbench", "tree".
-        "treemap" is a deprecated alias for "bargraph".
     :param title: Chart title.
     :param width: SVG width (default 1800 for flamegraph, 1200 for others).
     :param height: Frame height for flamegraph only (default 32).
@@ -47,17 +45,12 @@ def render_explain(
     :param no_enhance: Flamegraph only: disable detailed tooltips.
     :return: SVG string.
     """
-    if output_type == "treemap":
-        warnings.warn(
-            "output_type='treemap' is deprecated; the treemap view was removed. "
-            "Rendering the bar chart instead.",
-            DeprecationWarning, stacklevel=2,
-        )
-        output_type = "bargraph"
     if width is None:
         width = 1200 if output_type in ("bargraph", "diagram", "workbench", "tree") else 1800
 
     root = parse_explain(json_text)
+    if root.get("engine") == "duckdb" and title == "MySQL Query Plan":
+        title = "DuckDB Query Plan"
     max_time = root["total_time"]
     use_microseconds = max_time > 0 and max_time < 1
     unit = "µs" if use_microseconds else "ms"
@@ -65,7 +58,8 @@ def render_explain(
     analysis = analyze_plan(root)
     try:
         raw_data = load_explain_json(json_text)
-        query_text = (raw_data.get("query") or "").strip()
+        raw_query = raw_data.get("query") if isinstance(raw_data, dict) else ""
+        query_text = raw_query.strip() if isinstance(raw_query, str) else ""
     except Exception:
         query_text = ""
     if query_text:

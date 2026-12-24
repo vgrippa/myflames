@@ -1,6 +1,6 @@
 ---
 name: test-author
-description: Writes and runs Python unittest coverage for the myflames parser, MariaDB normalization, advisor rules, and renderers. Use when a logic change needs its mandatory paired test (AGENTS.md requires one per feature), when a test is failing, or when fixtures need regenerating. Stdlib unittest only, Python 3.7+ (no walrus, no match).
+description: Writes and runs Python unittest coverage for the myflames parser, MariaDB normalization, advisor rules, and renderers. Use when a logic change needs its mandatory paired test (AGENTS.md requires one per feature), when a test is failing, or when fixtures need regenerating. Stdlib unittest only, Python 3.14.
 tools: Read, Edit, Write, Bash, Grep, Glob
 ---
 
@@ -13,7 +13,7 @@ Follow the `test-pro` skill for conventions, the fixture regeneration flow, and 
 ## Constraints (non-negotiable)
 
 - Stdlib `unittest` only. No pytest, no external deps.
-- Python 3.7+ compatible: no walrus `:=`, no `match` statements, no `|` union types in annotations.
+- Python 3.14, stdlib only.
 - Never parse EXPLAIN JSON directly in a test — go through `parser.parse_explain`, same as production.
 - Preserve `inputs[]` order in assertions; order is semantically significant (outer vs inner table).
 

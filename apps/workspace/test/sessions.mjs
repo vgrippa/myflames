@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { killReviewed } from "./chrome-helpers.mjs";
-import { assertPrivilege, privilegeAnswer, load, open, pause, SERVER_GROUPS, WORKLOAD_GROUPS } from "./perf-harness.mjs";
+import { assertPrivilege, privilegeAnswer, load, open, pause, useDefaultConnection, SERVER_GROUPS, WORKLOAD_GROUPS } from "./perf-harness.mjs";
 
 const active = await load("sessions-mysql-8.4-active.json");
 const all = await load("sessions-mysql-8.4.json");
@@ -83,7 +83,7 @@ const h = await open("/api/live/sessions", "sessions", {
   "/api/live/instruments": { status: 200, body: instruments },
   // A cancelled Kill is recorded in the audit trail as declined.
   "/api/audit/declined": { status: 200, body: { audit_id: "a1", status: "declined" } },
-}, { list: "docked", stampReport: "taken_at" });
+}, { list: "docked", stampReport: "taken_at", useConnection: true });
 const { page, state, button, text, texts } = h;
 state.fallback = { status: 200, body: active };
 const view = ".server-view[data-view=sessions]";
@@ -353,7 +353,16 @@ try {
   await page.locator(".sheet-actions ::-p-text(Cancel)").click();
   await page.waitForFunction(() => !document.querySelector("dialog.kill-dialog"));
   while (declined().length < 2) await pause(25);
-  assert.deepEqual(declined()[1], declined()[0], "Cancel records the same declined attempt");
+  // Each decline hands back the review it cancels (a fresh review per opening);
+  // everything else is the same declined attempt.
+  const { review_token: escapedToken, ...escapedAttempt } = declined()[0];
+  const { review_token: cancelledToken, ...cancelledAttempt } = declined()[1];
+  assert.deepEqual(cancelledAttempt, escapedAttempt, "Cancel records the same declined attempt");
+  // A decline sent before its review arrived carries no token; the review
+  // that arrives afterwards goes back through /api/review/revoke instead.
+  for (const token of [escapedToken, cancelledToken]) {
+    if (token !== undefined) assert.match(token, /^[A-Za-z0-9_-]{43}$/, "a decline hands back its review token");
+  }
   const reads = state.seen.length;
   await page.click('.view-inspector [aria-label="Kill: connection 93"]');
   await page.waitForSelector("dialog.kill-dialog[open]");
@@ -780,6 +789,11 @@ try {
   await page.waitForSelector("#server-nav-sessions[aria-current=page]");
   assert.equal(await page.$eval(`${view} .segmented button[data-value=all]`, (e) => e.getAttribute("aria-pressed")), "true");
   assert.equal(await page.$eval(`${view} input[aria-label="Running at least (seconds)"]`, (e) => e.value), "30");
+  await page.waitForSelector(`${view} tbody tr`);
+  // The reload returned the untouched default form: Use it (on Home), as a
+  // person does, so the connection's privileges are read; then back to Sessions.
+  await useDefaultConnection(page);
+  await page.waitForSelector("#server-nav-sessions[aria-current=page]");
   await page.waitForSelector(`${view} tbody tr`);
 
   // Provider denials do not block Load/Refresh or hide actions. Own-user

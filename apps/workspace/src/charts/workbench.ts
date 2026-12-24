@@ -330,24 +330,56 @@ export function renderWorkbench(context: ViewContext): ViewInstance {
   resize?.observe(root);
   const unbindSearch = bindSearch(search, status, items.map(({ element, node }) => ({ element, text: node.details_text })));
 
+  const onNodeContextMenu = typeof context.options.onNodeContextMenu === "function"
+    ? (context.options.onNodeContextMenu as (detail: { id: string; x: number; y: number; opener: Element }) => void)
+    : null;
   const byId = new Map<string, SVGGElement>();
   const cleanups: Array<() => void> = [];
   for (const { element, node } of items) {
     byId.set(node.id, element);
     selection.register(node.id, element);
-    const click = (event: Event) => {
+    const pointerDown = (event: PointerEvent) => {
+      // A right click (or macOS Ctrl+click) opens the operator menu and must not start a pan.
+      if (event.button !== 0 || event.ctrlKey) event.stopPropagation();
+    };
+    const click = (event: MouseEvent) => {
+      if (event.button !== 0 || event.ctrlKey) return;
       // A drag that started on a card pans; it must not select.
       if (zoom.dragged()) { event.preventDefault(); return; }
       selection.select(node.id, true);
     };
+    const openMenu = (event: MouseEvent | KeyboardEvent) => {
+      if (!onNodeContextMenu) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const rect = element.getBoundingClientRect();
+      const pointer = "clientX" in event && (event.clientX || event.clientY);
+      onNodeContextMenu({
+        id: node.id,
+        x: pointer ? event.clientX : rect.left + Math.min(24, rect.width / 2),
+        y: pointer ? event.clientY : rect.bottom + 4,
+        opener: element,
+      });
+    };
     const key = (event: KeyboardEvent) => {
+      if (onNodeContextMenu && (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10"))) {
+        openMenu(event);
+        return;
+      }
       if (event.key !== "Enter" && event.key !== " ") return;
       event.preventDefault();
       selection.select(node.id, true);
     };
+    element.addEventListener("pointerdown", pointerDown);
     element.addEventListener("click", click);
     element.addEventListener("keydown", key);
-    cleanups.push(() => { element.removeEventListener("click", click); element.removeEventListener("keydown", key); });
+    if (onNodeContextMenu) element.addEventListener("contextmenu", openMenu);
+    cleanups.push(() => {
+      element.removeEventListener("pointerdown", pointerDown);
+      element.removeEventListener("click", click);
+      element.removeEventListener("keydown", key);
+      if (onNodeContextMenu) element.removeEventListener("contextmenu", openMenu);
+    });
   }
   let selected: SVGGElement | null = null;
   selection.listen((id) => {

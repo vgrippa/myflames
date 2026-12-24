@@ -36,7 +36,8 @@ fi
 
 # Install both lockfiles on every release, including resume. The settings
 # smokes attach to Electron, so workspace dependencies need no browser download.
-# Package lifecycle scripts must not inherit signing or publishing credentials.
+# Package lifecycle scripts and the Python build steps must not inherit signing
+# or publishing credentials.
 without_signing_credentials() {
   env -u APPLE_API_KEY -u APPLE_API_KEY_ID -u APPLE_API_ISSUER \
     -u APPLE_KEYCHAIN_PROFILE -u APPLE_ID -u APPLE_APP_SPECIFIC_PASSWORD \
@@ -54,8 +55,8 @@ without_signing_credentials env NODE_ENV=production python3 scripts/release_stat
 if [ "$resume" = --resume ] && python3 scripts/release_state.py manifest-check --root "$root"; then
   echo "release-mac: resuming with the verified backend build manifest"
 else
-  "$build_python" scripts/release_state.py venv --root "$root" --venv "$MYFLAMES_DESKTOP_BUILD_VENV"
-  python3 scripts/release_state.py run --label 'building the backend' -- \
+  without_signing_credentials "$build_python" scripts/release_state.py venv --root "$root" --venv "$MYFLAMES_DESKTOP_BUILD_VENV"
+  without_signing_credentials python3 scripts/release_state.py run --label 'building the backend' -- \
     "$MYFLAMES_DESKTOP_BUILD_VENV/bin/python" scripts/build-backend.py
 fi
 # Recheck the exact commit and cleanliness after provisioning/building, too.

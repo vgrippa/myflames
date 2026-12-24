@@ -20,7 +20,7 @@
    "version_comment": "mysql",
    "hostname": "recipient",
    "server_id": "2",
-   "server_uuid": "recipient",
+   "server_uuid": "f0a21f52-239c-5f2e-9350-ee842089e12d",
    "port": "3306",
    "datadir": "/server/data/",
    "socket": "/server/mysql.sock",
@@ -37,7 +37,7 @@
    "gtid_executed": "a:1-2"
   },
   "identity": {
-   "server_uuid": "recipient",
+   "server_uuid": "f0a21f52-239c-5f2e-9350-ee842089e12d",
    "server_id": "2",
    "hostname": "recipient",
    "port": "3306",
@@ -48,9 +48,9 @@
  },
  "connection_key": "[\"\",\"127.0.0.1\",3306,\"operator\",\"\",\"\"]",
  "tool": {
-  "available": true,
-  "deprecated": false,
+  "name": "mysql",
   "path": "/Users/dba/maintenance/bin/mysql",
+  "realpath": "/Users/dba/maintenance/bin/mysql",
   "version": "mysql Ver 8.4.3",
   "version_tuple": [
    8,
@@ -58,28 +58,26 @@
    3
   ],
   "engine": "mysql",
-  "download_url": "https://dev.mysql.com/downloads/mysql/",
-  "update": {
-   "status": "not_checked",
-   "latest_version": null,
-   "checked_at": null,
-   "source_url": "https://dev.mysql.com/downloads/mysql/",
-   "message": "Update check not requested."
-  },
-  "name": "mysql"
+  "installation": "mysql:/Users/dba/maintenance/bin",
+  "origin": "path",
+  "origin_label": "On PATH",
+  "reason": null,
+  "warning": null,
+  "available": true,
+  "deprecated": false
  },
  "target": "127.0.0.1:3306",
  "commands": [
-  "mysql --defaults-file=<0600 file> --binary-mode --comments < /Users/dba/maintenance/backup/dump.sql"
+  "mysql --defaults-file=<0600 file> --local-infile=0 --batch --skip-column-names --unbuffered --comments --binary-mode < /Users/dba/maintenance/backup/dump.sql"
  ],
  "checks": [
   {
    "directory": "/Users/dba/maintenance",
    "required_bytes": 1122,
-   "available_bytes": 462165499904,
+   "available_bytes": 436699967488,
    "check": "staging_space",
    "status": "passed",
-   "reason": "Private restore snapshot in /Users/dba/maintenance requires 1122 bytes; 462165499904 bytes available."
+   "reason": "Private restore snapshot in /Users/dba/maintenance requires 1122 bytes; 436699967488 bytes available."
   },
   {
    "check": "source_identity",
@@ -101,10 +99,11 @@
  ],
  "warnings": [
   "Restore executes DDL and DML and can overwrite data. It cannot be undone.",
-  "SQL dumps can address other schemas; selecting a default schema is not a sandbox."
+  "SQL dumps can address other schemas; selecting a default schema is not a sandbox.",
+  "The displayed SQL restore command uses POSIX shell syntax."
  ],
  "ready": true,
- "binding": "1fbe3622132a58e710d6c8efd83f7bfca5fa0910f49c56ef7867e27a154d71b1",
+ "binding": "479c8b26d45669938d8b6116312da85a675fde961c9b624f799ab57035dbab09",
  "manifest": {
   "schema_version": "lifecycle-manifest-1.0",
   "source": {
@@ -117,7 +116,7 @@
     "version_comment": "mysql",
     "hostname": "donor",
     "server_id": "1",
-    "server_uuid": "donor",
+    "server_uuid": "9cddbfbc-9158-56d8-a2c5-b3eaa8d0d642",
     "port": "3306",
     "datadir": "/server/data/",
     "socket": "/server/mysql.sock",
@@ -134,7 +133,7 @@
     "gtid_executed": "a:1-2"
    },
    "identity": {
-    "server_uuid": "donor",
+    "server_uuid": "9cddbfbc-9158-56d8-a2c5-b3eaa8d0d642",
     "server_id": "1",
     "hostname": "donor",
     "port": "3306",
@@ -150,9 +149,9 @@
    "tables": []
   },
   "tool": {
-   "available": true,
-   "deprecated": false,
+   "name": "mysqldump",
    "path": "/Users/dba/maintenance/bin/mysqldump",
+   "realpath": "/Users/dba/maintenance/bin/mysqldump",
    "version": "mysqldump Ver 8.4.3",
    "version_tuple": [
     8,
@@ -160,15 +159,19 @@
     3
    ],
    "engine": "mysql",
-   "download_url": "https://dev.mysql.com/downloads/mysql/",
-   "update": {
-    "status": "not_checked",
-    "latest_version": null,
-    "checked_at": null,
-    "source_url": "https://dev.mysql.com/downloads/mysql/",
-    "message": "Update check not requested."
-   },
-   "name": "mysqldump"
+   "installation": "mysql:/Users/dba/maintenance/bin",
+   "origin": "path",
+   "origin_label": "On PATH",
+   "reason": null,
+   "warning": null,
+   "available": true,
+   "deprecated": false
+  },
+  "schema_defaults": {
+   "app": {
+    "character_set": "utf8mb4",
+    "collation": "utf8mb4_0900_ai_ci"
+   }
   },
   "options": {
    "consistent": true,
@@ -192,8 +195,8 @@
     "app"
    ]
   },
-  "started_at": "2026-10-31T12:48:04.558511+00:00",
-  "finished_at": "2026-10-31T12:48:04.616467+00:00",
+  "started_at": "2026-12-06T20:13:51.337733+00:00",
+  "finished_at": "2026-12-06T20:13:51.401886+00:00",
   "files": [
    {
     "path": "dump.sql",
@@ -252,6 +255,10 @@
   ],
   "complete": true
  },
- "manifest_hash": "2c2773b1e116e5a98d6b4c907bd5a94997704b52ab6d3fc07f8b4326c0d44eb5",
+ "manifest_hash": "ff354eb6bdb3e0ec095a154dd61141107171c4060b14b5f0e35e6d5c5366c1c1",
+ "create_database": null,
+ "sql_scan": {},
+ "remap_allowed": false,
+ "remap_reason": "This dump creates its own databases (CREATE DATABASE and USE), so it restores into them; choose As in the dump.",
  "required_acknowledgement": null
 }

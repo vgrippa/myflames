@@ -13,8 +13,8 @@ import sqlite3
 import sys
 import threading
 import time
+from collections import OrderedDict
 from http.cookies import CookieError, SimpleCookie
-import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -36,6 +36,97 @@ MAX_BODY = 12 * 1024 * 1024
 # A session snapshot may reach SESSION_MAX_BYTES (64 MiB) plus request framing.
 MAX_SESSION_BODY = 65 * 1024 * 1024
 VIEWS = ("flamegraph", "diagram", "tree", "bargraph", "workbench")
+# Strict policy for the workspace page. All scripts and workers load from
+# 'self' (no inline scripts, no eval, no blob: workers). Style elements and
+# attributes keep 'unsafe-inline' because the launch-refusal fallback,
+# CodeMirror's style-mod, Mermaid and native SVG charts inject dynamic styles
+# at runtime; external CSS exfiltration is blocked by default-src 'none',
+# img-src, font-src and connect-src.
+CONTENT_SECURITY_POLICY = (
+    "default-src 'none'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "font-src 'self'; "
+    "connect-src 'self'; "
+    "frame-src 'self'; "
+    "worker-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'none'; "
+    "frame-ancestors 'none'; "
+    "form-action 'none'"
+)
+MAX_PREVIEW_BYTES = 4 * 1024 * 1024
+MAX_PREVIEW_TOTAL_BYTES = 16 * 1024 * 1024
+MAX_PREVIEWS = 16
+_PREVIEW_TOKEN = re.compile(r"[A-Za-z0-9_-]{32,64}")
+# Sandboxed preview policies for Learn lessons, fallback charts and baseline
+# comparisons. Served over HTTP so the iframe gets its own CSP instead of
+# inheriting the workspace's script-src 'self', while the HTTP sandbox
+# directive (no allow-same-origin) keeps an opaque origin even if opened
+# directly, and frame-ancestors 'self' limits embedding to this workspace.
+PREVIEW_CSP_MODES = {
+    "comparison": (
+        "sandbox allow-scripts; "
+        "default-src 'none'; "
+        "script-src 'unsafe-inline'; "
+        "style-src 'unsafe-inline'; "
+        "img-src data:; "
+        "font-src data:; "
+        "connect-src 'none'; "
+        "form-action 'none'; "
+        "base-uri 'none'; "
+        "frame-ancestors 'self'"
+    ),
+    "interactive": (
+        "sandbox allow-scripts allow-downloads allow-modals; "
+        "default-src 'none'; "
+        "script-src 'unsafe-inline'; "
+        "style-src 'unsafe-inline'; "
+        "img-src data:; "
+        "font-src data:; "
+        "connect-src 'none'; "
+        "form-action 'none'; "
+        "base-uri 'none'; "
+        "frame-ancestors 'self'"
+    ),
+}
+WORKER_CONTENT_SECURITY_POLICY = "default-src 'none'"
+
+#: Bundled asset names only: drive-qualified names (D:x.js), alternate data
+#: streams (app.js:s.js) and device names (CON.js) never reach the filesystem.
+_ASSET_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_ASSET_TYPES = {".js": "text/javascript", ".css": "text/css", ".json": "application/json",
+                ".jpeg": "image/jpeg", ".png": "image/png", ".svg": "image/svg+xml",
+                ".woff2": "font/woff2"}
+#: Windows opens these device names with any extension, from any folder.
+_WINDOWS_DEVICE_NAMES = frozenset({"CON", "PRN", "AUX", "NUL"}
+                                  | {"COM%d" % number for number in range(1, 10)}
+                                  | {"LPT%d" % number for number in range(1, 10)})
+
+
+def _asset_candidate(name):
+    """The bundled asset *name* resolves to, or None.
+
+    Request text is never joined into a path unchecked: on Windows pathlib
+    drops the base when a segment names a drive, so /assets/D:secret.json
+    would serve D:secret.json without authentication. Only plain names,
+    never device names, that resolve to a real file directly inside the
+    assets folder are served.
+    """
+    if not name or not _ASSET_NAME.fullmatch(name):
+        return None
+    if name.split(".", 1)[0].upper() in _WINDOWS_DEVICE_NAMES:
+        return None
+    asset_dir = ASSET_DIR / "assets"
+    candidate = asset_dir / name
+    try:
+        resolved, folder = candidate.resolve(), asset_dir.resolve()
+    except OSError:
+        return None
+    if resolved.parent != folder or resolved.suffix not in _ASSET_TYPES or not resolved.is_file():
+        return None
+    return resolved
 
 
 def _operators(root):
@@ -114,8 +205,12 @@ def _discover_response(path, payload, workspace=None):
         discover.check_digest_tables(payload.get("schema"), payload.get("text"))
     if path == "/api/live/slow-log":
         from .slow_queries import check_request
+        from .slowlog_api import _boolean, _saved_id, cache_store
         check_request(payload.get("from"), payload.get("to"), payload.get("order") or "total",
-                      payload.get("limit", 50), payload.get("user"), payload.get("database"))
+                      payload.get("limit", 50), payload.get("user"), payload.get("database"), payload.get("quick"))
+        use_cache, refresh = _boolean(payload, "cache"), _boolean(payload, "refresh")
+        table_cache = cache_store(workspace) if use_cache else None
+        profile_id = _saved_id(payload.get("connection"), workspace.store) if use_cache else None
     if path == "/api/live/sessions/history":
         from .sessions import check_history_id
         check_history_id(payload.get("id"))
@@ -126,13 +221,16 @@ def _discover_response(path, payload, workspace=None):
     elif path == "/api/live/explain-connection":
         # MariaDB waits up to 30 s for the target thread to answer SHOW EXPLAIN.
         options["query_timeout"] = 40
+    elif path == "/api/live/slow-log":
+        # Let the server's 120 s execution limit report the stopped read.
+        options["query_timeout"] = 130
     elif path in ("/api/live/indexes", "/api/live/tables", "/api/live/report", "/api/live/extensions"):
         # A server-wide information_schema.STATISTICS read is slow on MariaDB.
         options["query_timeout"] = 60
     elif path in ("/api/live/io", "/api/live/config", "/api/live/innodb", "/api/live/error-log", "/api/live/cluster",
                   "/api/live/proxysql", "/api/live/proxysql/digests", "/api/live/readyset",
                   "/api/live/readyset/explain-cache", "/api/live/readyset/export-caches",
-                  "/api/live/watch/capture", "/api/live/digest-tables", "/api/live/slow-log"):
+                  "/api/live/watch/capture", "/api/live/digest-tables"):
         options["query_timeout"] = 30
     if path in ("/api/live/indexes", "/api/live/tables", "/api/live/report"):
         # schemas: a list (the picker), or the older single schema; none means
@@ -161,7 +259,8 @@ def _discover_response(path, payload, workspace=None):
                 from .slow_queries import slow_log_table_report
                 return slow_log_table_report(conn, payload.get("from"), payload.get("to"), payload.get("user"),
                                              payload.get("database"), payload.get("order") or "total",
-                                             payload.get("limit", 50))
+                                             payload.get("limit", 50), quick=payload.get("quick"),
+                                             cache=table_cache, refresh=refresh, profile_id=profile_id)
             if path == "/api/live/digest-tables":
                 return discover.digest_tables(conn, payload.get("schema"), payload.get("text"))
             if path == "/api/live/digest-histogram":
@@ -259,9 +358,7 @@ def _discover_response(path, payload, workspace=None):
                 return _kill_sheet_report(conn, lock_report, payload.get("limit", 500),
                                           waits_only=payload.get("waits_only") is True)
             if path == "/api/live/health":
-                from .health import DEFAULT_INTERVAL, health_report
-                return health_report(conn, payload.get("interval", DEFAULT_INTERVAL),
-                                     with_identity=payload.get("with_identity") is True)
+                return _health_host_response(conn, payload, workspace)
             if path == "/api/live/watch":
                 from .watch import DEFAULT_LIMIT, watch_report
                 return watch_report(conn, payload.get("limit", DEFAULT_LIMIT))
@@ -298,7 +395,20 @@ def _discover_response(path, payload, workspace=None):
                                  all_instances=payload.get("all_instances", False))
             if path == "/api/live/config":
                 from .config_review import config_report
-                return config_report(conn, parameters=True)
+                secret_values = {}
+                report = config_report(conn, parameters=True, secret_values=secret_values)
+                # Fail closed: without a workspace store or literal False the values stay hidden.
+                store = getattr(workspace, 'store', None)
+                prefs = store.ui_preferences() if store is not None else None
+                value = prefs.get('hide_secret_parameter_values', True) if isinstance(prefs, dict) else True
+                hide_secrets = value is not False
+                for item in (report.get("parameters") or {}).get("items") or []:
+                    if isinstance(item, dict) and item.get("sensitive"):
+                        _remember_sensitive_variable(workspace, payload.get("connection"), item.get("name"))
+                        if not hide_secrets and item['name'] in secret_values:
+                            item['value'] = secret_values[item['name']]
+                report['secrets_shown'] = not hide_secrets
+                return report
             if path == "/api/live/instruments":
                 from .ps_instruments import instruments_report
                 return instruments_report(conn)
@@ -325,7 +435,8 @@ def _report_response(payload, options, schemas, workspace=None):
 
     def work():
         with _group_guarded_connection(options, connection, getattr(workspace, "store", None)) as conn:
-            return report_module.analysis_report(conn, interval, schemas=schemas, require_choice_above=limit)
+            return report_module.analysis_report(conn, interval, schemas=schemas, require_choice_above=limit,
+                                                 host=_report_host(conn, connection, workspace))
     try:
         return _single_flight_read("/api/live/report", payload, workspace, work,
                                    options=options, exclusive=True)
@@ -336,7 +447,7 @@ def _report_response(payload, options, schemas, workspace=None):
 def _single_flight_read(path, payload, workspace, work, options=None, exclusive=False):
     """Share only identical reads within one workspace and consent snapshot.
 
-    Resolve ordinary view credentials before this call. Topology instead
+    Resolve ordinary view credentials before this call. The Topology place instead
     binds the stored credential references (rotated on every password save),
     leaving secret lookup behind its per-member consent checks.
     Every request field participates,
@@ -357,7 +468,7 @@ def _single_flight_read(path, payload, workspace, work, options=None, exclusive=
     guard = None
     if live_guard is not None:
         if current is None:
-            raise ProfileReadError("This saved connection is outside the current connection group.")
+            raise ProfileReadError("This saved connection is outside the current topology.")
         consent = (current.get("group"), current.get("group_generation"))
 
         def guard():
@@ -367,12 +478,13 @@ def _single_flight_read(path, payload, workspace, work, options=None, exclusive=
             live_guard()
             _profiles, fresh = request_profiles(store, connection)
             if fresh is None or (fresh.get("group"), fresh.get("group_generation")) != consent:
-                raise ProfileReadError("The connection group changed. Refresh before reading it again.")
+                raise ProfileReadError("The topology changed. Refresh before reading it again.")
 
         guard()
     peers = members(profiles, current)
     credentials = []
-    if path == "/api/live/topology":
+    if path in ("/api/live/topology", "/api/live/cluster/peers", "/api/live/cluster/window",
+                "/api/live/cluster/recovery/collect") and current is not None:
         from .workspace_store import _same_endpoint, _stored_ref
         # Public profile projections deliberately omit secret_ref. Read only
         # private metadata here, never the vault/keychain password. A save
@@ -382,7 +494,7 @@ def _single_flight_read(path, payload, workspace, work, options=None, exclusive=
             if (not isinstance(stored, dict) or not _same_endpoint(profile, stored)
                     or stored.get("group") != profile.get("group")
                     or stored.get("group_generation") != profile.get("group_generation")):
-                raise ProfileReadError("The connection group changed. Refresh before reading it again.")
+                raise ProfileReadError("The topology changed. Refresh before reading it again.")
             credentials.append((profile["id"], stored.get("remember_password"),
                                 stored.get("secret_backend"), _stored_ref(profile["id"], stored)))
     scope = report_module.request_fingerprint([current, peers, credentials])
@@ -430,7 +542,13 @@ def _reraise_redacted(exc, password):
     text = str(exc)
     scrubbed = redact(text, password)
     if scrubbed != text:
-        raise type(exc)(scrubbed)
+        rebuilt = type(exc)(scrubbed)
+        # Classifiers read these from the raised error (for example
+        # galera_peers._server_answered); rebuilding must not drop them.
+        for name in ('read_failure', 'server_error_code'):
+            if hasattr(exc, name):
+                setattr(rebuilt, name, getattr(exc, name))
+        raise rebuilt
     raise exc
 
 
@@ -456,6 +574,97 @@ def _review_tokens(workspace):
         return registry
 
 
+class _SensitiveVariableRegistry(object):
+    """Bounded in-memory memory of server-reported sensitive variable names per connection and review token."""
+
+    def __init__(self, max_connections=128, max_names_per_conn=512, max_tokens=512):
+        self._lock = threading.Lock()
+        self._by_conn = OrderedDict()
+        self._tokens = OrderedDict()
+        self._max_connections = max_connections
+        self._max_names_per_conn = max_names_per_conn
+        self._max_tokens = max_tokens
+
+    def remember_name(self, conn_key, name):
+        if not conn_key or not isinstance(name, str) or not name:
+            return
+        key = name.lower()
+        with self._lock:
+            names = self._by_conn.get(conn_key)
+            if names is None:
+                while len(self._by_conn) >= self._max_connections:
+                    self._by_conn.popitem(last=False)
+                names = OrderedDict()
+                self._by_conn[conn_key] = names
+            else:
+                self._by_conn.move_to_end(conn_key)
+            if key in names:
+                names.move_to_end(key)
+            else:
+                while len(names) >= self._max_names_per_conn:
+                    names.popitem(last=False)
+                names[key] = True
+
+    def remember_token(self, token, name=None):
+        if not isinstance(token, str) or not 0 < len(token) <= 128:
+            return
+        with self._lock:
+            if token in self._tokens:
+                self._tokens.move_to_end(token)
+            else:
+                while len(self._tokens) >= self._max_tokens:
+                    self._tokens.popitem(last=False)
+                self._tokens[token] = (name or "").lower()
+
+    def is_sensitive(self, conn_key, name, tokens=()):
+        key = (name or "").lower()
+        with self._lock:
+            for token in tokens:
+                if isinstance(token, str) and token in self._tokens:
+                    return True
+            if conn_key and key:
+                names = self._by_conn.get(conn_key)
+                if names and key in names:
+                    return True
+        return False
+
+
+def _sensitive_variables(workspace):
+    if workspace is None:
+        return None
+    with _REVIEW_TOKENS_LOCK:
+        registry = getattr(workspace, "sensitive_variables", None)
+        if registry is None:
+            registry = workspace.sensitive_variables = _SensitiveVariableRegistry()
+        return registry
+
+
+def _sensitive_connection_key(connection):
+    if not isinstance(connection, dict):
+        return ""
+    from . import dbops
+    return dbops.connection_identity(connection, {"type": dbops.DEFAULT_CONNECTION_TYPE, "read_only": False})
+
+
+def _remember_sensitive_variable(workspace, connection, name):
+    registry = _sensitive_variables(workspace)
+    if registry is not None:
+        registry.remember_name(_sensitive_connection_key(connection), name)
+
+
+def _remember_sensitive_token(workspace, token, name=None):
+    registry = _sensitive_variables(workspace)
+    if registry is not None:
+        registry.remember_token(token, name)
+
+
+def _is_remembered_sensitive_variable(workspace, connection, name, tokens=()):
+    registry = _sensitive_variables(workspace)
+    if registry is None:
+        return False
+    return registry.is_sensitive(_sensitive_connection_key(connection), name, tokens)
+
+
 def _review_identity(connection, workspace):
     from . import dbops
     safety = dbops.connection_safety(_request_profile(connection, workspace.store), connection,
@@ -475,12 +684,13 @@ def _group_guarded_connection(options, connection, store, identity=None):
     return conn
 
 
-def _group_login_refusal(audit, statements, exc, target=None, packet_unsent=False):
+def _group_login_refusal(audit, statements, exc, target=None, packet_unsent=False, passwords=()):
     """Only a packet's owner can assert that its pending write never started.
 
     A job/session may already have sent work when a later helper login loses
     consent. Keep its row for the owner and audit only that refused login,
-    without copying the owner's statements or its separately redacted secrets.
+    without copying the owner's statements. Redact all secrets held by the
+    owner, including both clone endpoints, from this helper's diagnostic too.
     """
     if not packet_unsent:
         from . import dbops
@@ -489,17 +699,25 @@ def _group_login_refusal(audit, statements, exc, target=None, packet_unsent=Fals
                                    password=audit.password, policy=audit.policy)
         refusal.server(audit.engine, audit.server_version)
         audit, statements = refusal, []
+    message = str(exc)
+    if passwords:
+        from .lifecycle import _safe
+        secrets = tuple(passwords) + (audit.password,)
+        statements, message, target = _safe(statements, secrets), _safe(message, secrets), _safe(target, secrets)
     if audit.pending:
-        return audit.complete_unsent("refused", statements, outcome="changed", message=str(exc))
-    return audit.outcome(statements, "refused", outcome="changed", message=str(exc), target=target)
+        return audit.complete_unsent("refused", statements, outcome="changed", message=message)
+    return audit.outcome(statements, "refused", outcome="changed", message=message, target=target)
 
 
-def _group_guarded_options(options, connection, store, identity=None, audit=None, statements=(), target=None):
+def _group_guarded_options(options, connection, store, identity=None, audit=None, statements=(), target=None,
+                           passwords=()):
     """Carry trusted consent to clients owned by jobs and persistent sessions.
 
     The private hook is added after validating request fields, never accepted
     from JSON or written to a client option file. Audit rejected logins
     separately: this hook cannot know whether its owner's work already ran.
+    Keep the passwords collection live: a later credential lookup may add
+    another endpoint's secret before any of these login hooks runs.
     """
     from .accounts_api import _group_login_guard
     from .connection_groups import ProfileReadError
@@ -512,7 +730,7 @@ def _group_guarded_options(options, connection, store, identity=None, audit=None
             guard()
         except ProfileReadError as exc:
             if audit is not None:
-                _group_login_refusal(audit, statements, exc, target)
+                _group_login_refusal(audit, statements, exc, target, passwords=passwords)
             raise
 
     return dict(options, _login_guard=checked)
@@ -640,7 +858,7 @@ def _bulk_kill_response(payload, workspace):
     from .live import connection_options
     from .connector import MySQLConnection
     from .locks import (KILL_TAG, kill_session, _confirmed, _kill_context,
-                        _kill_batch_after, _after_view, _kill_message)
+                        _kill_batch_after, _after_view, _redact_after, _kill_message)
     details = _bulk_kill_review_details(payload)
     targets, mode = details["targets"], details["mode"]
     connection = payload.get("connection")
@@ -714,9 +932,10 @@ def _bulk_kill_response(payload, workspace):
                 if accepted:
                     snapshot = _kill_batch_after(conn, context, [row["connection_id"] for row, _, _ in accepted])
                     for row, res, audit in accepted:
-                        row["after"] = _after_view(snapshot.get(row["connection_id"])) if snapshot is not None else None
+                        raw_after = _after_view(snapshot.get(row["connection_id"]), redact=False) if snapshot is not None else None
+                        row["after"] = _redact_after(raw_after)
                         row["message"] = _kill_message(mode, row["connection_id"], res.get("target"),
-                                                       row["after"])
+                                                       raw_after)
             finally:
                 # An interrupted after-read cannot turn an accepted KILL into a failed send.
                 for row, _res, audit in accepted:
@@ -787,10 +1006,18 @@ def _table_columns_response(payload, workspace=None):
         return {"schema": schema, "table": table, "columns": cols}
 
 
-def _declined_response(payload, store):
-    """Record that the person cancelled a write's confirmation sheet: nothing
-    was sent. The statements are the ones the sheet showed (redacted)."""
+def _review_revoke_response(payload, workspace):
+    """Abandon a review without reading profiles or writing an audit row."""
+    return {"revoked": _review_tokens(workspace).revoke(payload.get("review_token"))}
+
+
+def _declined_response(payload, store, review_tokens=None):
+    """Cancel a confirmation and record its reviewed statements (redacted)."""
+    token = payload.get("review_token")
+    revoked = review_tokens.revoke(token) if review_tokens is not None else False
     from . import dbops
+    if "declined" in payload and not isinstance(payload["declined"], bool):
+        raise ValueError("declined must be a boolean.")
     operation, statements = payload.get("operation"), payload.get("statements")
     if not isinstance(operation, str) or not 0 < len(operation) <= 100:
         raise ValueError("Name the operation that was declined.")
@@ -800,6 +1027,18 @@ def _declined_response(payload, store):
     target = payload.get("target")
     if target is not None and not isinstance(target, dict):
         raise ValueError("target must be an object.")
+    if target is not None:
+        # Check containers iteratively before JSON encoding or recursive audit
+        # redaction, so deeply nested input produces a validation error.
+        pending = [(target, 1)]
+        while pending:
+            value, depth = pending.pop()
+            if depth > 32:
+                raise ValueError("target must not be nested more than 32 levels.")
+            children = value.values() if isinstance(value, dict) else value
+            pending.extend((child, depth + 1) for child in children if isinstance(child, (dict, list)))
+        if len(json.dumps(target, ensure_ascii=False, allow_nan=False)) > 20000:
+            raise ValueError("target JSON must not exceed 20,000 characters.")
     connection = payload.get("connection") if isinstance(payload.get("connection"), dict) else {}
     safety = dbops.connection_safety(_request_profile(connection, store), connection)
     password = connection.get("password") if isinstance(connection.get("password"), str) else None
@@ -808,22 +1047,25 @@ def _declined_response(payload, store):
     reason = payload.get("reason")
     refusals = {"policy_changed": "The connection or its write policy changed after the review; nothing was sent.",
                 "policy_unknown": "The saved connections could not be read before sending; nothing was sent."}
-    if reason is not None and reason not in refusals:
+    if reason is not None and (not isinstance(reason, str) or reason not in refusals):
         raise ValueError("reason must be policy_changed or policy_unknown.")
     status = "refused" if reason else "declined"
+    message = refusals[reason] if reason else "Cancelled in the confirmation; nothing was sent."
+    if not reason and isinstance(token, str) and 0 < len(token) <= 128 and not revoked:
+        message = ("Cancelled. This review had already been used or had expired, "
+                   "so check the change's result before retrying.")
     audit_id = dbops.record_outcome(store, operation, statements, "ui", status, outcome=reason or "declined",
-                                    message=refusals[reason] if reason else
-                                    "Cancelled in the confirmation; nothing was sent.",
+                                    message=message,
                                     connection={k: connection.get(k) for k in ("host", "port", "user", "ssh_host", "ssh_user", "ssh_port")},
                                     safety=safety, target=target, password=password)
-    return {"audit_id": audit_id, "status": status}
+    return {"audit_id": audit_id, "status": status, "message": message}
 
 
-def _audit_response(path, payload, store):
+def _audit_response(path, payload, store, workspace=None):
     """The audit trail of server writes (dbops.py): list, export, settings, declined."""
     from . import dbops
     if path == "/api/audit/declined":
-        return _declined_response(payload, store)
+        return _declined_response(payload, store, _review_tokens(workspace) if workspace is not None else None)
     since, server = payload.get("since_days"), payload.get("server") or None
     status = payload.get("status") or None
     if path == "/api/audit/object":
@@ -913,11 +1155,11 @@ def _lifecycle_donor(payload, workspace, passwords, plan=None, audit=None):
         options["_saved_password"] = True
     identity = dbops.connection_identity(donor, safety)
     options = _group_guarded_options(options, donor, workspace.store, identity, audit,
-                                      (plan or {}).get("commands", []))
+                                      (plan or {}).get("commands", []), passwords=passwords)
     # A donor login is also part of the active member's request consent.
     active_options = _group_guarded_options({}, active, workspace.store,
                                             _review_identity(active, workspace), audit,
-                                            (plan or {}).get("commands", []))
+                                            (plan or {}).get("commands", []), passwords=passwords)
     if active_options.get("_login_guard") is not None:
         donor_guard = options.get("_login_guard")
         def consent():
@@ -939,6 +1181,28 @@ def _lifecycle_list(value, label):
     if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
         raise ValueError("%s must be a list of names." % label)
     return value
+
+
+def _lifecycle_folders(payload):
+    """The prepare request with its local folders as full paths.
+
+    A dump's output folder, a restore's dump folder and its staging folder
+    come from a text field or Browse. A relative one ("dumps", ".\\dumps",
+    "C:dumps", "\\dumps") would resolve against the backend's own working
+    folder (the app's resources folder in the packaged Windows app), so the
+    workspace refuses it here, before the connection, the plan or any file
+    is touched (lifecycle.full_folder_path). The clone's data directory
+    belongs to the recipient server's host and has its own check.
+    """
+    from . import lifecycle as lc
+    operation = payload.get("operation")
+    if operation not in ("dump", "restore"):
+        return payload
+    out = dict(payload)
+    out["directory"] = lc.full_folder_path(payload.get("directory"), required=operation == "dump")
+    if operation == "restore" and payload.get("staging_directory"):
+        out["staging_directory"] = lc.full_folder_path(payload["staging_directory"])
+    return out
 
 
 def _lifecycle_prepare(payload, options, workspace, passwords, audit=None):
@@ -987,6 +1251,10 @@ def _lifecycle_start(payload, workspace):
         raise ValueError("Choose dump, restore or clone.")
     if not isinstance(plan, dict) or plan.get("operation") != operation:
         raise ValueError("Send the plan the preflight returned for this operation.")
+    request = plan.get("request") if isinstance(plan.get("request"), dict) else {}
+    if any(request.get(key) and not lc.is_full_path(request[key]) for key in ("directory", "staging_directory")):
+        # A preflight always names full paths; anything else was not one.
+        raise ValueError(lc.FULL_PATH_MESSAGE)
     statements = plan.get("commands")
     if not isinstance(statements, list) or not 0 < len(statements) <= 20 or \
             any(not isinstance(text, str) or len(text) > 200000 for text in statements):
@@ -1021,7 +1289,8 @@ def _lifecycle_start(payload, workspace):
         passwords.append((filled.get("connection") or {}).get("password"))
         options = _lifecycle_connection(filled.get("connection"), safety)
         options = _group_guarded_options(options, connection, workspace.store,
-                                          dbops.connection_identity(plain, safety), audit, statements)
+                                          dbops.connection_identity(plain, safety), audit, statements,
+                                          passwords=passwords)
         audit.password = options.get("password")
         audit.connection = {k: options.get(k) for k in ("host", "port", "user", "ssh_host", "ssh_user", "ssh_port")}
         kwargs = dict(confirmed=confirmed, typed_target=payload.get("typed_target"), audit=audit, safety=safety,
@@ -1255,12 +1524,16 @@ def _lifecycle_response(path, payload, workspace):
     if path == "/api/lifecycle/dump-info":
         if set(payload) - {"directory"}:
             raise ValueError("Dump folder facts accept only a directory.")
-        return lc.dump_info(payload.get("directory"))
+        return lc.dump_info(lc.full_folder_path(payload.get("directory"), required=False))
     if path == "/api/lifecycle/tools" and not isinstance(payload.get("connection"), dict):
         return _dump_tool_capabilities(lc.detect_tools(check_updates=payload.get("check_updates") is True))
     if path in ("/api/lifecycle/upgrade-check", "/api/lifecycle/prepare") and payload.get("config_path") is not None:
-        raise ValueError("config_path is not accepted over HTTP; use the CLI --config-path option.")
+        raise ValueError("config_path is not accepted over HTTP.")
+    if path == "/api/lifecycle/prepare":
+        payload = _lifecycle_folders(payload)
     connection = payload.get("connection")
+    if connection is not None and not isinstance(connection, dict):
+        raise ValueError("connection must be an object.")
     passwords = [connection.get("password")] if isinstance(connection, dict) else []
     if isinstance(payload.get("donor"), dict):
         passwords.append(payload["donor"].get("password"))
@@ -1274,7 +1547,8 @@ def _lifecycle_response(path, payload, workspace):
             consent_audit = dbops.AuditTrail(workspace.store, 'lifecycle_preflight', 'ui',
                                            connection=connection, safety=safety, password=options.get('password'))
         options = _group_guarded_options(options, connection, workspace.store,
-                                          dbops.connection_identity(connection, safety), consent_audit, [path])
+                                          dbops.connection_identity(connection, safety), consent_audit, [path],
+                                          passwords=passwords)
         if path == "/api/lifecycle/tools":
             try:
                 with lc._connect(lc.LifecycleConnection, options) as conn:
@@ -1287,7 +1561,9 @@ def _lifecycle_response(path, payload, workspace):
                     "code": "client-missing", "error": lc._safe(str(exc), passwords)})
             tools = _dump_tool_capabilities(lc.detect_tools(server=server,
                 check_updates=payload.get("check_updates") is True))
-            return dict(tools, server={k: server[k] for k in ("engine", "version")},
+            # flavor lets the workspace withhold MySQL fallback targets from
+            # VillageSQL and AliSQL while upgrade targets load or fail.
+            return dict(tools, server={k: server[k] for k in ("engine", "version", "flavor") if k in server},
                         offered=lc.offered_tools(server, tools))
         if path == "/api/lifecycle/upgrade-targets":
             from . import upgrade_targets
@@ -1696,7 +1972,7 @@ def _replication_response(path, payload, workspace):
 # Endpoints that open a database connection. Each accepts connection.profile_id
 # so a remembered password is filled in on the server, for that request only.
 #: Read-only live server views answered by _discover_response.
-_SERVER_VIEW_PATHS = ("/api/live/sessions/history", "/api/live/index-suggestion", "/api/live/top", "/api/live/slow-log", "/api/live/running", "/api/live/sessions", "/api/live/ddl-progress", "/api/live/locks",
+_SERVER_VIEW_PATHS = ("/api/live/duckdb-profile/prepare", "/api/live/sessions/history", "/api/live/index-suggestion", "/api/live/top", "/api/live/slow-log", "/api/live/running", "/api/live/sessions", "/api/live/ddl-progress", "/api/live/locks",
                       "/api/live/innodb", "/api/live/error-log", "/api/live/cluster", "/api/live/health",
                       "/api/live/watch", "/api/live/watch/capture",
                       "/api/live/memory", "/api/live/waits", "/api/live/indexes", "/api/live/tables", "/api/live/schemas",
@@ -1820,6 +2096,16 @@ _ACTION_WRITE_PATHS = ("/api/live/cluster/action",
 _ACTION_PATHS = tuple(_ACTION_KINDS)
 _WRITE_PATHS = _WRITE_PATHS + _ACTION_WRITE_PATHS
 _CONNECTION_PATHS = _CONNECTION_PATHS + _ACTION_PATHS
+# Recovery bypasses _CONNECTION_PATHS: stopped-node evidence must work while
+# the active SQL node is down. Saved endpoint, group generation and complete
+# consent-scope checks replace the active-login pre-check, including at login.
+_CLUSTER_RECOVERY_PATHS = tuple("/api/live/cluster/recovery/" + operation for operation in
+                                ("node", "collect", "evidence", "commands", "review", "run", "cancel"))
+# run changes server state and owns risky policy, review-token and audit checks.
+_WRITE_PATHS = _WRITE_PATHS + ("/api/live/cluster/recovery/run",)
+# node saves only local metadata, like SSH connection saves. collect reads;
+# evidence, commands and review change only the local recovery session/store.
+# cancel is an outcome path below: interrupting a command cannot prove it stopped.
 #: Import CSV (csv_import_api.py): choose or open a file, inspect it, plan
 #: and apply an import, its progress and Stop. Plan reads the server with the
 #: saved password; apply is a write: the policy runs first (Read-only refuses,
@@ -1829,6 +2115,22 @@ _CONNECTION_PATHS = _CONNECTION_PATHS + _ACTION_PATHS
 from .ui_routes import CSV_IMPORT_PATHS as _CSV_IMPORT_PATHS, CSV_IMPORT_WRITE_PATHS as _CSV_IMPORT_WRITE_PATHS
 from .ui_routes import SLOW_LOG_PATHS as _SLOW_LOG_PATHS
 _WRITE_PATHS = _WRITE_PATHS + _CSV_IMPORT_WRITE_PATHS
+# Remote management reads and local link metadata bypass database write policy
+# and _CONNECTION_PATHS: _remote_response fills credentials only after
+# validating the saved link, group consent and endpoint.
+from .remote_service import PATHS as _REMOTE_PATHS
+from .remote_trace import PATHS as _REMOTE_TRACE_PATHS
+_WRITE_PATHS = _WRITE_PATHS + ("/api/remote/trace/run",)
+#: Remote management actions (remote_actions.py for the three service actions,
+#: remote_cluster_actions.py for the Galera and InnoDB Cluster actions). plan reads
+#: the host and issues a one-use review token; run is a risky host write that owns
+#: policy, token and audit checks; cancel and acknowledge act on this node's claim.
+_REMOTE_ACTION_OPERATIONS = ("plan", "run", "cancel", "acknowledge")
+_REMOTE_ACTION_PATHS = tuple("/api/remote/action/" + operation for operation in _REMOTE_ACTION_OPERATIONS)
+_WRITE_PATHS = _WRITE_PATHS + ("/api/remote/action/run",)
+#: Cluster action ids are routed by this fixed set, never by anything the client sends
+#: as a module, command or unit; the Phase 2 ids live in remote_actions.ACTIONS.
+_REMOTE_CLUSTER_ACTIONS = ("galera_bootstrap", "galera_rejoin", "galera_rolling_restart", "ic_restart_member")
 #: Files uses SSH credentials in its own endpoint-bound namespace. These
 #: host-level file operations are independent of database write policy.
 _SSH_CONNECTION_PATHS = ("/api/ssh/connections/list", "/api/ssh/connections/save",
@@ -1848,7 +2150,11 @@ _ACTION_PROGRESS_PATH = "/api/live/action/progress"
 # their existing lifetime. The handler also checks _WRITE_PATHS defensively.
 _CANCELLABLE_READ_PATHS = (_SERVER_VIEW_PATHS + _REPLICATION_READ_PATHS + _CATALOG_PATHS
                          + _TABLE_COLUMNS_PATHS + _OBJECT_SEARCH_PATHS + _VARIABLE_READ_PATHS
-                         + ("/api/live/topology", "/api/live/readiness"))
+                         + ("/api/live/topology", "/api/live/cluster/peers", "/api/live/cluster/window",
+                            "/api/live/cluster/recovery/collect",
+                            "/api/live/readiness",
+                            "/api/remote/service", "/api/remote/check",
+                            "/api/remote/action/plan"))
 _ACTION_PROGRESS_LOCK = threading.Lock()
 #: Maximum database names returned by /api/connection/test.
 _TEST_DATABASES_LIMIT = 1000
@@ -1912,6 +2218,12 @@ def _connection_test_details(conn, options, password):
     }
     if identity["flavor"] == "villagesql":
         result["server_base"] = identity["base"]
+    # Optional: a server slow to answer SHOW GLOBAL STATUS must not hold up the
+    # result, so the read gets 5 seconds and is then reported as unknown.
+    reader = getattr(conn, "duckdb_facet", None)
+    facet = reader(version, comment, timeout=5) if reader else None
+    if facet is not None:
+        result["duckdb"] = facet
     if databases_error:
         result["databases_error"] = databases_error
     from .ssh_tunnel import through_text
@@ -1985,14 +2297,31 @@ def _member_live_facts(conn):
 
 
 def _connect_response(payload, workspace):
-    """Open a connection group as one Group connection (POST /api/connect).
+    """Open a topology as one connection (POST /api/connect).
 
     The group's current members are read from the store (consent is the
     store, re-read on every request). The active member is the request's
     ``active_member_profile_id`` when it is a current member, else the member
     the stored topology identity marks primary or source, else the first
-    member. The reply is the usual connection discovery for the active member
-    plus ``group_connection``: the effective safety (the strictest member
+    member. With ``allow_unreachable: true`` (Topology's Cluster actions, which
+    work from saved connections and must reach a cluster whose nodes are
+    stopped), an active member the client cannot reach or log in to (a
+    ConnectorError or OSError) does not fail the request; a missing saved
+    password, a consent refusal or a member outside the topology (ValueError)
+    still raises. A missing or unusable client (ClientMissingError, including
+    ClientAuthPluginError, also as a wrapper's cause) never opens the topology
+    as one where no member answered: it raises at once without
+    ``probe_members``; with it the other members are tried first (an
+    authentication plugin can be one account's alone), a member that answers
+    becomes active and the failing one is reported unreachable, and the
+    original error raises when none of them answered.
+    With ``probe_members`` the first member (in saved order) that
+    answered becomes the active member; when none answered the topology opens
+    with no discovery fields and the probed members ``reachable: false``,
+    after the original active member's consent is checked once more (a member
+    that left the topology meanwhile fails the request). The
+    reply is the usual connection discovery for the active member plus
+    ``group_connection``: the effective safety (the strictest member
     type; read-only stays each member's own), the primary member, and one
     entry per member with its store name and endpoint. Live facts
     (server_uuid, role, state, reachable) are separate fields, always read
@@ -2009,8 +2338,9 @@ def _connect_response(payload, workspace):
     store = workspace.store
     group_name = connection_groups.validate_group(payload.get("group_name"))
     if not group_name:
-        raise ValueError("Name the connection group to open.")
+        raise ValueError("Name the topology to open.")
     probe = payload.get("probe_members") is True
+    allow_unreachable = payload.get("allow_unreachable") is True
     requested = payload.get("active_member_profile_id")
     if requested is not None and (not isinstance(requested, str) or not 0 < len(requested) <= 200):
         raise ValueError("Invalid active_member_profile_id.")
@@ -2018,12 +2348,12 @@ def _connect_response(payload, workspace):
                 if isinstance(p, dict) and isinstance(p.get("id"), str)]
     members = [p for p in profiles if (p.get("group") or "") == group_name]
     if not members:
-        raise ValueError("No saved connection belongs to this connection group.")
+        raise ValueError("No saved connection belongs to this topology.")
     active = None
     if requested is not None:
         active = next((p for p in members if p["id"] == requested), None)
         if active is None:
-            raise ValueError("That saved connection is not a member of this connection group.")
+            raise ValueError("That saved connection is not a member of this topology.")
     primary = connection_groups.group_primary(members)
     if active is None:
         active = primary or members[0]
@@ -2033,16 +2363,53 @@ def _connect_response(payload, workspace):
     active_route = dict({k: active.get(k) for k in ENDPOINT_FIELDS}, profile_id=active["id"], group_name=group_name)
     active_guard = _group_login_guard(store, active_route)
 
+    pending_identity = {}
+
     def open_member(profile, with_facts):
+        observation = connection_groups.begin_read(store, profile).get('_topology_observation')
         with open_group_member(store, group_name, profile, active_guard) as opened:
             conn, options = opened
-            return _connection_test_report(conn, options, options.get("password")), \
-                _member_live_facts(conn) if with_facts else None
+            report = _connection_test_report(conn, options, options.get("password"))
+            facts = _member_live_facts(conn) if with_facts else None
+            # Optional metadata uses the same bound identity reader as Map;
+            # a failed observation must leave the previous facts untouched.
+            try:
+                from . import topology_links
+                deadline = time.monotonic() + topology_links.PROFILE_BUDGET_S
+                remaining = lambda: deadline - time.monotonic()
+                bounded = topology_links._ProbeBudgetConnection(conn, remaining)
+                probe = topology_links._probe_connection(bounded, profile, remaining, identity_only=True)
+                bounded.check()
+                conn._login_guard()
+                pending_identity[profile['id']] = (probe, observation, conn._login_guard)
+            except Exception:
+                # Like finish_read, optional metadata never fails discovery.
+                pass
+            conn._login_guard()
+            return report, facts
 
-    discovery, active_facts = open_member(active, True)
-    facts_by_id = {active["id"]: active_facts}
-    reachable = {active["id"]: True}
     others = [p for p in members if p["id"] != active["id"]]
+    client_error = None
+    try:
+        discovery, active_facts = open_member(active, True)
+    except (ConnectorError, OSError) as exc:
+        if not allow_unreachable:
+            raise
+        # A client problem, also when a wrapper carries it as the cause, never
+        # opens the topology as "no member answered". It may be this member's
+        # alone (its account needs an authentication plugin the client lacks),
+        # so with probe_members the other members are tried first; it is
+        # raised when none of them answers.
+        if client_missing_error(exc) is not None:
+            if not (probe and others):
+                raise
+            client_error = exc
+        # Cluster actions on a stopped cluster: the members' saved connections
+        # are what its commands use, so the topology opens without this member.
+        discovery, active_facts = None, None
+    facts_by_id = {active["id"]: active_facts}
+    reachable = {active["id"]: discovery is not None}
+    reports = {}
     if probe and others:
         from concurrent.futures import ThreadPoolExecutor
         registry = request_secrets.current()
@@ -2050,7 +2417,8 @@ def _connect_response(payload, workspace):
         def probe_one(profile):
             with request_secrets.scope(registry):
                 try:
-                    _report, facts = open_member(profile, True)
+                    report, facts = open_member(profile, True)
+                    reports[profile["id"]] = report
                     return profile["id"], facts, True
                 except Exception as exc:
                     if not isinstance(exc, (ConnectorError, ValueError, OSError)):
@@ -2063,6 +2431,48 @@ def _connect_response(payload, workspace):
             for pid, facts, ok in pool.map(probe_one, others[:max(0, _CONNECT_PROBE_BUDGET - 1)]):
                 facts_by_id[pid] = facts
                 reachable[pid] = ok
+    # All probes finish before alias election. No routed or duplicate profile
+    # acquires backend identity, even when its read completed first.
+    eligible = []
+    for profile in members:
+        pending = pending_identity.get(profile['id'])
+        if not pending:
+            continue
+        data, observation, member_guard = pending
+        try:
+            active_guard()
+            member_guard()
+            if profile['id'] != active['id']:
+                fresh = store.get('profile', profile['id'])
+                if not fresh or not fresh.get('remember_password'):
+                    continue
+            eligible.append((profile, data, observation, member_guard))
+        except Exception:
+            pass
+    probes = [item[1] for item in eligible]
+    for profile, data, observation, member_guard in eligible:
+        try:
+            active_guard()
+            member_guard()
+            connection_groups.publish_identity(store, profile, data, profiles=members,
+                probes=probes, observation=observation, active=active,
+                require_password=profile['id'] != active['id'])
+        except Exception:
+            pass
+    if discovery is None:
+        # The first member (in saved order) that answered the probe becomes the
+        # active member; its probe login already holds the discovery report.
+        fallback = next((p for p in others if reachable.get(p["id"]) and p["id"] in reports), None)
+        if fallback is not None:
+            active, discovery = fallback, reports[fallback["id"]]
+        elif client_error is not None:
+            raise client_error
+        else:
+            # No member answered: the reply still names the original active
+            # member, so its consent must hold now (a member that left the
+            # topology while every login failed is never reported active).
+            active_guard()
+            discovery = {}
     entries = []
     for profile in members:
         identity = profile.get("topology_identity") or {}
@@ -2163,9 +2573,19 @@ def _client_settings_response(path, payload, workspace):
     if workspace is None:
         raise ValueError("This operation requires a running workspace.")
     choosing = path == '/api/client/tools/choose'
-    allowed = {'engine', 'path', 'connection'} if choosing else {'refresh', 'connection'}
+    allowed = ({'engine', 'path', 'connection', 'read_server'} if choosing
+               else {'refresh', 'connection', 'read_server'})
     if set(payload) - allowed:
         raise _ClientChoiceError('Unexpected client tools setting.')
+    if 'read_server' in payload and not isinstance(payload['read_server'], bool):
+        raise _ClientChoiceError('Send read_server as true or false.')
+    # A request that will sign in is checked before it changes anything: a saved
+    # password goes only to its own endpoint, and the fields must be valid. A
+    # refused request leaves the stored client choice as it was.
+    reading = 'connection' in payload and payload.get('read_server') is True
+    if reading:
+        filled = _with_saved_password(payload, workspace)
+        options = _lifecycle_connection(filled.get('connection'))
     if choosing:
         if 'path' not in payload or 'engine' not in payload:
             raise _ClientChoiceError('Choose an engine and client tools path, or null for Automatic.')
@@ -2199,20 +2619,37 @@ def _client_settings_response(path, payload, workspace):
                   skipped=[dict(path=entry['path'], reason=entry['reason']) for entry in discovered['skipped']],
                   choice={e: dict(path=choices[e], installation=keys[e], error=errors[e]) for e in keys})
     if 'connection' in payload:
-        from . import lifecycle as lc
-        filled = _with_saved_password(payload, workspace)
-        options = _lifecycle_connection(filled.get('connection'))
-        passwords = [(filled.get('connection') or {}).get('password')]
-        result.update(server=None, server_error=None)
-        try:
-            with lc._connect(lc.LifecycleConnection, options) as conn:
-                server = lc.read_server(conn, options)
-                client_tools.remember_server(client_tools.endpoint_key(options), server['engine'], server['version'])
-            result['server'] = {k: server[k] for k in ('engine', 'version', 'product')}
-        except (ConnectorError, ValueError, OSError) as exc:
-            missing = connector.client_missing_error(exc)
-            result['server_error'] = dict(code=missing.code if missing else 'server-read',
-                                         error=lc._safe(str(missing or exc), passwords))
+        # Opening the dialog must never sign in by itself: the user did not
+        # choose that login, and an unwanted one has real costs. It can lock
+        # an account that uses FAILED_LOGIN_ATTEMPTS and PASSWORD_LOCK_TIME
+        # (MariaDB: max_password_errors), connection_control delays it where
+        # installed, it writes Access denied lines to the error log and the
+        # audit log, and it counts in Aborted_connects. (It does not count
+        # toward max_connect_errors: only handshake errors do, and loopback
+        # addresses skip the host cache.) Only a click that sends
+        # read_server: true reads the server; without it the server is the
+        # one a session the user opened already identified, else it is not
+        # read and the roles are chosen without server facts.
+        result.update(server=None, server_error=None, server_read='not-read')
+        if reading:
+            from . import lifecycle as lc
+            passwords = [(filled.get('connection') or {}).get('password')]
+            result['server_read'] = 'read'
+            try:
+                with lc._connect(lc.LifecycleConnection, options) as conn:
+                    server = lc.read_server(conn, options)
+                    client_tools.remember_server(client_tools.endpoint_key(options),
+                                                 server['engine'], server['version'])
+                result['server'] = {k: server[k] for k in ('engine', 'version', 'product')}
+            except (ConnectorError, ValueError, OSError) as exc:
+                missing = connector.client_missing_error(exc)
+                result['server_error'] = dict(code=missing.code if missing else 'server-read',
+                                             error=lc._safe(str(missing or exc), passwords))
+        else:
+            # No saved password is read for a lookup: the endpoint does not depend on it.
+            known = client_tools.known_server(_lifecycle_connection(payload.get('connection')))
+            if known is not None:
+                result.update(server=known, server_read='remembered')
         used = client_tools.select(discovered, result['server'], keys)
         used.pop('server', None)
         for role in ('client', 'dump', 'load', 'backup', 'shell'):
@@ -2299,6 +2736,27 @@ def _accounts_response(path, payload, workspace):
             editor_session.invalidate_privileges(workspace)
 
 
+def _duckdb_profile_response(payload, workspace=None):
+    """Read-only preparation; the returned SQL goes to the editor for review."""
+    from . import duckdb_profile, dbops
+    from .live import connection_options
+    connection = payload.get("connection")
+    store = getattr(workspace, "store", None)
+    options = connection_options(connection)
+    options["query_timeout"] = 30
+    safety = dbops.connection_safety(_request_profile(connection, store), connection, store=store)
+    conn = None
+    try:
+        with _group_guarded_connection(options, connection, store) as conn:
+            return duckdb_profile.prepare(conn, payload.get("schema"), payload.get("query"),
+                                          read_only=safety["read_only"])
+    except ConnectorError as exc:
+        reason = duckdb_profile._error(ConnectorError(dbops.redact(str(exc), options.get("password"))), conn)
+        return {"available": False, "reason": reason, "route": None, "statement": None, "tables": []}
+    except ValueError as exc:
+        _reraise_redacted(exc, options.get("password"))
+
+
 def _catalog_response(payload, path="/api/live/catalog", workspace=None):
     """catalog-1.0 for the schema browser, or table-structure-1.0 for Table
     structure; the password never reaches an error."""
@@ -2345,25 +2803,64 @@ def _variable_policy(name, mode, connection, store):
 
 def _variable_response(path, payload, workspace):
     """Server variables (variables.py): read one, plan a change (reads only),
-    or apply one confirmed change. Every request opens one connection."""
-    from . import dbops, variables
+    or apply one confirmed change."""
+    from . import variables
     from .live import connection_options
-    from .connector import MySQLConnection
     if path == "/api/live/variable/apply":
         return _variable_apply(payload, workspace)
+    if path == "/api/live/variable/plan":
+        return _variable_plan(payload, workspace)
     name = variables.check_name(payload.get("name"))
-    mode = variables.check_mode(payload.get("mode", "global")) if path == "/api/live/variable/plan" else None
-    if mode and mode != "reset_persist" and "value" not in payload:
+    options = connection_options(payload.get("connection"))
+    options["query_timeout"] = 30
+    try:
+        with _group_guarded_connection(options, payload.get("connection"), workspace.store) as conn:
+            result = variables.read_variable(conn, name)
+            if result.get("sensitive"):
+                _remember_sensitive_variable(workspace, payload.get("connection"), name)
+            return result
+    except (ValueError, ConnectorError) as exc:
+        from . import dbops
+        if getattr(exc, "sensitive_variable", False) or dbops.is_sensitive_observer_error(exc):
+            _remember_sensitive_variable(workspace, payload.get("connection"), name)
+        _reraise_redacted(exc, options.get("password"))
+
+
+_SECRET_SESSION_REASON = (
+    "myflames does not put secret values in a Query tab, which is saved on this computer. "
+    "Run SET SESSION in your own client.")
+
+
+def _variable_plan(payload, workspace):
+    """Plan a workspace change, refusing secret SQL before a Query tab handoff."""
+    from . import dbops, variables
+    from .live import connection_options
+    name = variables.check_name(payload.get("name"))
+    mode = variables.check_mode(payload.get("mode", "global"))
+    if mode == "session" and dbops.sensitive(name):
+        # The workspace saves Query tabs. Other apply paths use their own
+        # connections, so this restriction belongs only at this boundary.
+        return {"schema_version": variables.PLAN_SCHEMA, "name": name, "mode": mode,
+                "sensitive": True, "status": "refused", "statement": None, "expect": None,
+                "problems": [{"code": "mode_unavailable", "message": _SECRET_SESSION_REASON}]}
+    if mode != "reset_persist" and "value" not in payload:
         raise ValueError("Send the new value for %s (JSON null means SQL NULL)." % name)
     options = connection_options(payload.get("connection"))
     options["query_timeout"] = 30
     try:
         with _group_guarded_connection(options, payload.get("connection"), workspace.store) as conn:
-            if path == "/api/live/variable":
-                return variables.read_variable(conn, name)
             plan = variables.plan_change(conn, name, payload.get("value"), mode)
     except (ValueError, ConnectorError) as exc:
+        if getattr(exc, "sensitive_variable", False) or dbops.is_sensitive_observer_error(exc):
+            _remember_sensitive_variable(workspace, payload.get("connection"), name)
         _reraise_redacted(exc, options.get("password"))
+    plan_is_sensitive = variables._plan_sensitive(plan)
+    if plan_is_sensitive:
+        _remember_sensitive_variable(workspace, payload.get("connection"), name)
+    if mode == "session" and plan_is_sensitive:
+        return {"schema_version": variables.PLAN_SCHEMA, "name": name, "mode": mode,
+                "sensitive": True, "status": "refused", "statement": None, "expect": None,
+                "problems": [{"code": "mode_unavailable", "message": _SECRET_SESSION_REASON}]}
     safety, decision = _variable_policy(name, mode, payload.get("connection"), workspace.store)
     if plan.get("expect") is not None:
         plan["expect"]["connection_identity"] = dbops.connection_identity(payload.get("connection"), safety)
@@ -2374,7 +2871,10 @@ def _variable_response(path, payload, workspace):
         details = {"name": name, "mode": mode, "requested": plan["requested"], "expect": dict(plan["expect"])}
         # Keep the token beside expect so every single and batch confirmation
         # carries it, without exposing a second way to authorize this write.
-        plan["expect"]["review_token"] = _review_tokens(workspace).issue("variable", identity, details)
+        token = _review_tokens(workspace).issue("variable", identity, details)
+        plan["expect"]["review_token"] = token
+        if plan_is_sensitive:
+            _remember_sensitive_token(workspace, token, name)
     return plan
 
 
@@ -2385,9 +2885,27 @@ def _variable_apply(payload, workspace):
     confirmed: true); on a read-only connection nothing is opened. Only then
     is the saved password filled. The change is re-planned from a fresh read
     and refused unless it matches ``expect``. Every attempt is audited."""
+    raw_expect = payload.get("expect")
+    request_tokens = tuple(
+        token for token in (raw_expect.get("review_token") if isinstance(raw_expect, dict) else None,
+                            payload.get("review_token"))
+        if isinstance(token, str) and 0 < len(token) <= 128
+    )
+    if "declined" in payload and payload["declined"] is not False:
+        # Even a malformed cancellation must drop every supplied credential
+        # before validation, policy lookup or a locked store can interrupt it.
+        seen = set()
+        missing_review = False
+        for token in request_tokens:
+            if token not in seen:
+                seen.add(token)
+                revoked = _review_tokens(workspace).revoke(token)
+                missing_review = missing_review or not revoked
     from . import dbops, param_compare, variables
     from .live import connection_options
     from .connector import MySQLConnection
+    if "declined" in payload and not isinstance(payload["declined"], bool):
+        raise ValueError("declined must be a boolean.")
     name = variables.check_name(payload.get("name"))
     mode = variables.check_mode(payload.get("mode"))
     value = payload.get("value")
@@ -2400,7 +2918,10 @@ def _variable_apply(payload, workspace):
                              connection={k: plain.get(k) for k in ("host", "port", "user", "ssh_host", "ssh_user", "ssh_port")}, safety=safety,
                              password=plain.get("password") if isinstance(plain.get("password"), str) else None,
                              policy=dbops.policy_summary(decision))
-    if param_compare.sensitive(name):
+    is_sensitive = (param_compare.sensitive(name) or bool(payload.get("sensitive"))
+                    or (isinstance(raw_expect, dict) and "value_bindings" in raw_expect)
+                    or _is_remembered_sensitive_variable(workspace, connection, name, request_tokens))
+    if is_sensitive:
         audit = variables._SensitiveAudit(audit)
     request = {"name": name, "mode": mode, "requested": None if mode == "reset_persist" else value}
     if payload.get("declined") is True:
@@ -2409,24 +2930,39 @@ def _variable_apply(payload, workspace):
         reviewed = payload.get("reviewed_statement")
         if reviewed is not None and (not isinstance(reviewed, str) or len(reviewed) > variables.MAX_VALUE_LENGTH * 3):
             raise ValueError("The reviewed statement must be text or null.")
-        target = dict(payload.get("expect") or {}, **request)
+        expect = payload.get("expect")
+        if expect is not None and not isinstance(expect, dict):
+            raise ValueError("expect must be an object.")
+        target = dict(expect or {}, **request)
         target.pop("review_token", None)
-        result = variables.unsent_result(name, mode, request["requested"], "declined", "Nothing was sent.")
-        result["audit_id"] = audit.outcome([variables.TAG + reviewed] if reviewed else [], "declined",
+        message = ("Cancelled. This review had already been used or had expired, "
+                   "so check the change's result before retrying.") if missing_review else "Nothing was sent."
+        result = variables.unsent_result(name, mode, request["requested"], "declined", message,
+                                         outcome="declined_stale" if missing_review else None,
+                                         sensitive=is_sensitive)
+        statements = [variables.TAG + reviewed] if reviewed else []
+        if missing_review and isinstance(audit, variables._SensitiveAudit):
+            # Preserve the fixed, value-free warning while applying the same
+            # statement and target redaction as the sensitive audit wrapper.
+            statements = [dbops.REDACTED for _ in statements]
+            target = audit._safe(target)
+            audit = audit.audit
+        result["audit_id"] = audit.outcome(statements, "declined",
                                            outcome="declined", message=result["message"], target=target)
         return result
     expect = dict(variables.check_expect(payload.get("expect"), name, mode))
     token = expect.pop("review_token", None)  # Review credentials never enter the audit trail.
     blocked = dbops.gate(decision, confirmed=payload.get("confirmed") is True)
     if blocked:
-        result = variables.unsent_result(name, mode, request["requested"], blocked[0], blocked[1])
+        result = variables.unsent_result(name, mode, request["requested"], blocked[0], blocked[1],
+                                         sensitive=is_sensitive)
         result["audit_id"] = audit.outcome([variables.TAG + expect["statement"]], "refused",
                                            outcome="read_only" if blocked[0] == "refused" else blocked[0],
                                            message=blocked[1], target=expect)
         return result
     if expect.get("connection_identity") != dbops.connection_identity(connection, safety):
         message = "The connection changed since you reviewed the plan, so nothing was sent. Review it again."
-        result = variables.unsent_result(name, mode, request["requested"], "refused", message)
+        result = variables.unsent_result(name, mode, request["requested"], "refused", message, sensitive=is_sensitive)
         result["audit_id"] = audit.outcome([variables.TAG + expect["statement"]], "refused",
                                            outcome="changed", message=message, target=expect)
         return result
@@ -2435,7 +2971,8 @@ def _variable_apply(payload, workspace):
     try:
         consume = _review_tokens(workspace).consumer(token, "variable", identity, details)
     except ValueError as exc:
-        result = variables.unsent_result(name, mode, request["requested"], "refused", str(exc))
+        result = variables.unsent_result(name, mode, request["requested"], "refused", str(exc),
+                                         sensitive=is_sensitive)
         result["audit_id"] = audit.outcome([variables.TAG + expect["statement"]], "refused",
                                            outcome="review_changed", message=result["message"], target=expect)
         return result
@@ -2454,20 +2991,34 @@ def _variable_apply(payload, workspace):
         audit.connection = {k: options.get(k) for k in ("host", "port", "user", "ssh_host", "ssh_user", "ssh_port")}
         with _group_guarded_connection(options, connection, workspace.store,
                                        dbops.connection_identity(connection, safety)) as conn:
-            return variables.apply_change(conn, request, expect, decision=decision, confirmed=True, audit=audit,
-                                          before_send=before_send)
+            result = variables.apply_change(conn, request, expect, decision=decision, confirmed=True, audit=audit,
+                                            before_send=before_send)
+            if variables._plan_sensitive(result, expect):
+                _remember_sensitive_variable(workspace, connection, name)
+            return result
     except ProfileReadError as exc:
-        result = variables.unsent_result(name, mode, request["requested"], "refused", str(exc))
+        if getattr(exc, "sensitive_variable", False) or dbops.is_sensitive_observer_error(exc):
+            is_sensitive = True
+            _remember_sensitive_variable(workspace, connection, name)
+            if not isinstance(audit, variables._SensitiveAudit):
+                audit = variables._SensitiveAudit(audit)
+        result = variables.unsent_result(name, mode, request["requested"], "refused", str(exc),
+                                         sensitive=is_sensitive)
         result["audit_id"] = _group_login_refusal(audit, [variables.TAG + expect["statement"]], exc, expect,
                                                    packet_unsent=True)
         return result
     except (ValueError, ConnectorError) as exc:
+        if getattr(exc, "sensitive_variable", False) or dbops.is_sensitive_observer_error(exc):
+            is_sensitive = True
+            _remember_sensitive_variable(workspace, connection, name)
+            if not isinstance(audit, variables._SensitiveAudit):
+                audit = variables._SensitiveAudit(audit)
         audit.fail(exc, [variables.TAG + expect["statement"]])
-        if param_compare.sensitive(name) and getattr(exc, "variable_write_unknown", False):
+        if is_sensitive and getattr(exc, "variable_write_unknown", False):
             # Preserve uncertainty through HTTP: a 400 would label this as a
             # known refusal in the single-variable and batch result panels.
-            return variables._result(request, "unknown", str(exc), outcome="unknown", audit_id=audit.id,
-                                     statement=expect["statement"], sent=[expect["statement"]])
+            return variables._result(dict(request, sensitive=True), "unknown", str(exc), outcome="unknown",
+                                     audit_id=audit.id, statement=expect["statement"], sent=[expect["statement"]])
         _reraise_redacted(exc, password)
 
 
@@ -2488,7 +3039,7 @@ def _topology_variable_response(path, payload, workspace):
     if (not isinstance(connection, dict) or set(connection) - fields or
             not isinstance(connection.get('group_name'), str) or not connection['group_name'] or
             not isinstance(connection.get('profile_id'), str) or not 0 < len(connection['profile_id']) <= 200):
-        raise ValueError('A rolling change requires a current Group connection with saved credentials.')
+        raise ValueError('A rolling change requires a current topology with saved credentials.')
     for key, value in connection.items():
         if key in ('port', 'ssh_port'):
             if value is not None and (type(value) is not int or not 0 <= value <= 65535):
@@ -2512,11 +3063,11 @@ def _topology_variable_response(path, payload, workspace):
     _connection_facts(payload, workspace.store)
     _profiles, current = connection_groups.request_profiles(workspace.store, connection)
     if current is None:
-        raise ValueError('This saved connection is outside the current connection group.')
+        raise ValueError('This saved connection is outside the current topology.')
     topology_change.share_progress(workspace.store, _action_progress(workspace))
     if operation == 'plan':
         if connection.get('read_only') is True:
-            raise ValueError('This Group connection is Read-only. No connections were opened.')
+            raise ValueError('This topology is Read-only. No connections were opened.')
         return topology_change.plan(workspace.store, connection['group_name'], current['id'],
             payload['name'], payload['value'], payload['mode'], payload['member_ids'],
             active_endpoint=topology_change._endpoint(current), group_generation=current.get('group_generation'))
@@ -2554,14 +3105,14 @@ def _action_plan(kind, module, conn, payload, target=None, group_checks=None):
     return module.plan_action(report, payload.get("action"), payload.get("target"), payload.get("value"))
 
 
-def _action_target(payload, connection, kind, store):
+def _action_target(payload, connection, kind, store, *, active_snapshot=None):
     """The group member a cluster action targets, checked against the store.
 
     A target other than the active member exists only inside a group
     connection: the request must name ``group_name``, and the active member
     and the target must both be current members of that group (consent is the
     store, read at every call). ProxySQL and Readyset actions take no target.
-    An omitted target on a Group connection means its active saved member.
+    An omitted target on a topology means its active saved member.
     Returns the target's stored profile, or None outside Group routing.
     """
     explicit = "target_profile_id" in payload
@@ -2581,15 +3132,17 @@ def _action_target(payload, connection, kind, store):
         except ValueError:
             group = None
     if not group:
-        raise ValueError("Acting on another member requires the connection group it belongs to.")
+        raise ValueError("Acting on another member requires the topology it belongs to.")
     from .connection_groups import request_profiles
     _, active = request_profiles(store, connection)
     target = store.get("profile", target_profile_id)
     if (not isinstance(active, dict) or (active.get("group") or "") != group or
             not isinstance(target, dict) or (target.get("group") or "") != group):
-        raise ValueError("The target server is not in the active connection group.")
+        raise ValueError("The target server is not in the active topology.")
     if target_profile_id != active.get("id") and not target.get("remember_password"):
         raise ValueError("The target server has no saved password. Save its password before reviewing a cluster action.")
+    if active_snapshot is not None:
+        active_snapshot.update(active)
     return target
 
 
@@ -2642,28 +3195,19 @@ def _action_response(path, payload, workspace):
     progress = None
     if reviewed is not None:
         timeout, idle_timeout = module.ACTION_TIMEOUT, None
-        if kind == "cluster" and reviewed.get("via") == "mysqlsh":
-            # Clone reviews carry longer limits than ordinary Shell actions.
+        if kind == "cluster":
+            # Maintenance and clone reviews carry their own send limits.
             # Progress starts before token validation, so accept only integer
             # durations here; execution still uses the fresh, bound plan.
-            timeout = reviewed.get("timeout_s", module.SHELL_TIMEOUT)
+            default_timeout = module.SHELL_TIMEOUT if reviewed.get("via") == "mysqlsh" else module.ACTION_TIMEOUT
+            timeout = reviewed.get("timeout_s", default_timeout)
             if type(timeout) is not int or timeout <= 0:
-                timeout = module.SHELL_TIMEOUT
+                timeout = default_timeout
             proposed_idle = reviewed.get("idle_timeout_s")
-            if type(proposed_idle) is int and 0 < proposed_idle <= timeout:
+            if reviewed.get("via") == "mysqlsh" and type(proposed_idle) is int and 0 < proposed_idle <= timeout:
                 idle_timeout = proposed_idle
         progress = _action_progress(workspace).start(payload.get("progress_id"), len(statements),
                                                      timeout, idle_timeout=idle_timeout)
-
-    def action_verdict(plan):
-        # This one fixed AdminAPI expression is read-only. Arbitrary Shell code and
-        # all other actions retain the risky policy floor. The complete plan
-        # and its derived guard still need a valid token and fresh match.
-        calls = plan.get("statements") or []
-        if (kind == "cluster" and plan.get("action") == "check_clusterset" and
-                calls == [module._shell_check_clusterset(module.SHELL_MIN_VERSION)]):
-            return {"kind": "read", "category": "read", "reasons": [], "statements": calls}
-        return reviewed_writes.worst_kind(calls)
 
     try:
         def make_audit(route, safety, decision):
@@ -2674,7 +3218,8 @@ def _action_response(path, payload, workspace):
                                    else None, policy=dbops.policy_summary(decision))
 
         try:
-            target_profile = _action_target(payload, plain, kind, workspace.store)
+            active_profile = {} if planning else None
+            target_profile = _action_target(payload, plain, kind, workspace.store, active_snapshot=active_profile)
         except ValueError as exc:
             if planning:
                 raise
@@ -2684,7 +3229,7 @@ def _action_response(path, payload, workspace):
             target = workspace.store.get("profile", target_id) if isinstance(target_id, str) and len(target_id) <= 200 else None
             route = dict(target, group_name=plain.get("group_name")) if isinstance(target, dict) else plain
             safety = dbops.connection_safety(target, route, store=workspace.store)
-            decision = dbops.decide(action_verdict(reviewed), safety["type"], safety["read_only"],
+            decision = dbops.decide(reviewed_writes.plan_verdict(kind, reviewed), safety["type"], safety["read_only"],
                                     safety.get("profile_name"))
             audit = make_audit(route, safety, decision)
             out = reviewed_writes.result(module.ACTION_SCHEMA_VERSION, reviewed)
@@ -2700,19 +3245,55 @@ def _action_response(path, payload, workspace):
         safety = dbops.connection_safety(target_profile if routed else _request_profile(connection, workspace.store), route,
                                          store=workspace.store)
         identity = dbops.connection_identity(plain, safety)
+        requested_action = payload.get("action") if planning else reviewed["action"]
+        bootstrap_group = (kind == "cluster" and isinstance(requested_action, str)
+                           and requested_action.split(":", 1)[0] == "bootstrap_pc"
+                           and bool(route.get("group_name")))
+        action_connection = None
 
         def group_checks():
+            from . import connection_groups
             from .connection_groups import GroupScope
             from .replication import profile_opener
-            current = workspace.store.get("profile", target_profile["id"])
-            profiles = workspace.store.list("profile")
+            if bootstrap_group:
+                _group, profiles, _members, current = connection_groups.read_group_members(
+                    workspace.store, route["group_name"], target_profile["id"], target_profile,
+                    target_profile.get("group_generation"), read_name="Cluster")
+            else:
+                current = workspace.store.get("profile", target_profile["id"])
+                profiles = workspace.store.list("profile")
             scope = GroupScope(profiles, current)
             opener = profile_opener(workspace.store, current["id"], current,
                                     group_name=route["group_name"], connection=route)
-            return {"group_name": route["group_name"], "group_profiles": profiles,
-                    "current_profile": current, "read_options": {
-                        "profiles": scope.profiles, "open_profile": scope.opener(opener),
-                        "current_profile_id": current["id"], "current_profile": current}}
+            checks = {"group_name": route["group_name"], "group_profiles": profiles,
+                      "current_profile": current, "read_options": {
+                          "profiles": scope.profiles, "open_profile": scope.opener(opener),
+                          "current_profile_id": current["id"], "current_profile": current}}
+            if bootstrap_group:
+                # The callable is invoked once while planning and again by
+                # execution's fresh plan. It cannot join an earlier view read
+                # or borrow that view's active connection or observations.
+                def bootstrap_peers():
+                    from . import galera_peers
+                    if action_connection is None:
+                        raise ValueError("The Cluster action has no active connection for its peer comparison.")
+
+                    def consent():
+                        current_target()
+                        connection_groups.read_group_members(
+                            workspace.store, route["group_name"], target_profile["id"], target_profile,
+                            target_profile.get("group_generation"), read_name="Cluster")
+
+                    consent()
+                    result = galera_peers.read_peers(
+                        workspace.store, route["group_name"], target_profile["id"], target_profile,
+                        target_profile.get("group_generation"), None, consent, action_connection,
+                        recovery=True)
+                    consent()
+                    return result["peers"]
+
+                checks["bootstrap_peers"] = bootstrap_peers
+            return checks
 
         candidate_expected = (expect or {}).get("replica_candidate")
         candidate_action = payload.get("action") if planning else reviewed["action"]
@@ -2730,7 +3311,7 @@ def _action_response(path, payload, workspace):
             current = workspace.store.get("profile", target_profile["id"]) if routed else None
             if (not routed or not candidate or not current or not route.get("group_name") or
                     candidate.get("group") != route["group_name"] or current.get("group") != route["group_name"]):
-                raise reviewed_writes.Refusal("The standalone saved connection is no longer in the active group. "
+                raise reviewed_writes.Refusal("The standalone saved connection is no longer in the active topology. "
                                               "Nothing was sent. Refresh and review again.", "changed")
             bound = candidate_binding(candidate)
             if bound["read_only"]:
@@ -2798,18 +3379,66 @@ def _action_response(path, payload, workspace):
                 from .clusterset_execution import supervise_shell
                 supervisor = getattr(workspace, "lifecycle", None) if kind == "cluster" else None
                 with guarded_connection(options) as conn, supervise_shell(conn, supervisor, None):
+                    action_connection = conn
                     plan = _action_plan(kind, module, conn, payload, target=binding,
-                                        group_checks=group_checks if routed else None)
+                                        group_checks=group_checks if routed or bootstrap_group else None)
+                    if routed:
+                        from .connection_groups import routing_evidence
+                        from .perf_common import Reader
+                        from .topology_links import _DB_VARS_SQL
+                        # Bind routing evidence to one node and compare it with
+                        # the node just reviewed before publishing anything.
+                        bound = dbops.TargetEvidenceConnection(conn)
+                        values = Reader(bound, module.CLUSTER_TAG).pairs(_DB_VARS_SQL)
+                        target_probe = dict(routing_evidence(bound, values), profile_id=target_profile["id"],
+                                            **plan["expect"]["target"]["server_identity"])
+                        bound.check()
+                        live_identity = plan["expect"]["target"]["server_identity"]
+                        observed = dict(server_uuid=values.get("server_uuid"),
+                                        wsrep_node_uuid=(bound.variables or {}).get("wsrep_gcomm_uuid"))
+                        if any(observed.get(key) != value for key, value in live_identity.items()):
+                            raise ValueError("The target server's identity changed. Nothing was sent. "
+                                             "Try reviewing the action again.")
+                action_connection = None
                 candidate_expected = (plan.get("expect") or {}).get("replica_candidate")
                 if routed:
                     current_target()
                     live_identity = plan["expect"]["target"]["server_identity"]
+                    from .connection_groups import publish_identity
+                    save_refusal = ("Could not save the target server's identity. Nothing was sent. "
+                                    "Try reviewing the action again.")
                     try:
-                        workspace.store.record_topology_identity(target_profile["id"], live_identity,
-                                                                  expected=target_profile, observation=observation)
+                        profiles = workspace.store.list("profile")
                     except Exception:
-                        raise ValueError("Could not save the target server's identity. Nothing was sent. "
-                                         "Try reviewing the action again.") from None
+                        raise ValueError(save_refusal) from None
+                    publication = dict(profiles=profiles, identity=live_identity, observation=observation,
+                                       active=active_profile,
+                                       require_password=target_profile["id"] != active_profile["id"])
+                    if target_probe.get("routed") is True:
+                        publish_identity(workspace.store, target_profile, target_probe, **publication)
+                        raise ValueError("This connection goes through MySQL Router. Nothing was sent. "
+                                         "Review node actions on a saved connection to the node itself.")
+                    # Saved claims are conflicts, not live election evidence.
+                    # They have no routing or endpoint facts and cannot lose to
+                    # the target's live hints. This check opens no other member.
+                    conflict = next((p for p in profiles
+                        if p["id"] != target_profile["id"] and p.get("group") == target_profile.get("group")
+                        and any(target_probe.get(key) and target_probe[key] ==
+                                (p.get("topology_identity") or {}).get(key)
+                                for key in ("server_uuid", "wsrep_node_uuid"))), None)
+                    if conflict:
+                        raise ValueError("%s already identifies this server. Nothing was sent. Review the action there."
+                                         % (conflict.get("name") or conflict["id"]))
+                    try:
+                        published = publish_identity(workspace.store, target_profile, target_probe,
+                                                     **publication)
+                        stored = workspace.store.get("profile", target_profile["id"])
+                        if not published or not stored or any(
+                                (stored.get("topology_identity") or {}).get(key) != value
+                                for key, value in live_identity.items()):
+                            raise ValueError("Target identity was not published.")
+                    except Exception:
+                        raise ValueError(save_refusal) from None
                     # Persist the actual node identity before issuing the token, so
                     # apply can rebuild the whole binding before looking up a secret.
                     binding = dict(binding, server_identity=live_identity)
@@ -2817,14 +3446,14 @@ def _action_response(path, payload, workspace):
                     current_target()
             except (ValueError, ConnectorError) as exc:
                 _reraise_redacted(exc, options.get("password"))
-            decision = dbops.decide(action_verdict(plan), safety["type"], safety["read_only"],
+            decision = dbops.decide(reviewed_writes.plan_verdict(kind, plan), safety["type"], safety["read_only"],
                                     safety.get("profile_name"))
             plan["policy"] = {k: decision.get(k) for k in ("action", "tone", "title", "text", "connection_type",
                                                            "read_only")}
             plan["review_token"] = _review_tokens(workspace).issue(_ACTION_OPERATION[kind], identity,
                                                                    reviewed_writes.review_details(plan))
             return plan
-        decision = dbops.decide(action_verdict(reviewed), safety["type"], safety["read_only"],
+        decision = dbops.decide(reviewed_writes.plan_verdict(kind, reviewed), safety["type"], safety["read_only"],
                                 safety.get("profile_name"))
         audit = make_audit(route, safety, decision)
         out = reviewed_writes.result(module.ACTION_SCHEMA_VERSION, reviewed)
@@ -2851,7 +3480,7 @@ def _action_response(path, payload, workspace):
             now = dbops.connection_safety(_action_target(payload, plain, kind, workspace.store) if routed else
                                           _request_profile(connection, workspace.store), route, store=workspace.store)
             if dbops.connection_identity(plain, now) != identity or dbops.gate(dbops.decide(
-                    action_verdict(reviewed), now["type"], now["read_only"], now.get("profile_name")),
+                    reviewed_writes.plan_verdict(kind, reviewed), now["type"], now["read_only"], now.get("profile_name")),
                     confirmed=True):
                 raise reviewed_writes.Refusal("The connection's write policy changed after the review, so nothing was "
                                               "sent. Review the change again.", "policy_changed")
@@ -2862,7 +3491,10 @@ def _action_response(path, payload, workspace):
             password = audit.password = options.get("password")
             audit.connection = {k: options.get(k) for k in ("host", "port", "user", "ssh_host", "ssh_user", "ssh_port")}
             with guarded_connection(options) as conn:
-                extra = {"target": current_target, "group_checks": group_checks} if routed else {}
+                action_connection = conn
+                extra = {"target": current_target} if routed else {}
+                if routed or bootstrap_group:
+                    extra["group_checks"] = group_checks
                 from .clusterset_execution import supervise_shell
                 supervisor = (getattr(workspace, "lifecycle", None)
                               if kind == "cluster" and (
@@ -2872,6 +3504,7 @@ def _action_response(path, payload, workspace):
                 with supervise_shell(conn, supervisor, audit):
                     result = module.execute_action(conn, reviewed, audit=audit, typed=typed, before_send=before_send,
                                                    progress=progress, **extra)
+            action_connection = None
             result["policy"] = out["policy"]
             return result
         except KeyboardInterrupt as exc:
@@ -2907,19 +3540,23 @@ def _with_saved_password(payload, workspace):
 
 
 def _profile_group_response(path, payload, store):
-    """Save or delete a connection group as one object; responses never contain a password."""
+    """Save or delete a topology as one object; responses never contain a password."""
     if path == "/api/profiles/groups/save":
-        if set(payload) - {"name", "profile_ids", "previous_name"}:
-            raise ValueError("Unexpected connection group field.")
+        if set(payload) - {"name", "profile_ids", "previous_name", "ssh_ids"}:
+            raise ValueError("Unexpected topology field.")
         if "name" not in payload or "profile_ids" not in payload:
-            raise ValueError("Send name and profile_ids to save a connection group.")
+            raise ValueError("Send name and profile_ids to save a topology.")
+        if "ssh_ids" in payload and not isinstance(payload["ssh_ids"], list):
+            # Absent keeps the SSH members; null is not a way to say so.
+            raise ValueError("Send ssh_ids as a list of saved SSH connection IDs.")
         return store.save_connection_group(
-            payload.get("name"), payload.get("profile_ids"), payload.get("previous_name"))
+            payload.get("name"), payload.get("profile_ids"), payload.get("previous_name"),
+            payload.get("ssh_ids"))
     if path == "/api/profiles/groups/delete":
         if set(payload) - {"name"}:
-            raise ValueError("Unexpected connection group field.")
+            raise ValueError("Unexpected topology field.")
         if "name" not in payload:
-            raise ValueError("Send the connection group name to delete.")
+            raise ValueError("Send the topology name to delete.")
         return store.delete_connection_group(payload.get("name"))
     raise ValueError("Unknown workspace operation.")
 
@@ -2997,7 +3634,7 @@ def _session_capture_response(payload, workspace):
     No fresh connection is opened and no request password is resolved.
     """
     from . import editor_session as editor
-    from .live import LiveJob, normalize_capture
+    from .live import ALISQL_DUCKDB_PLAN_ERROR, LiveJob, normalize_capture
     tab = editor._tab_id({"tab_id": payload.get("session_tab")})
     _, identity, _, _ = editor._connection_facts(payload, workspace.store)
     session = editor._session_for(editor._registry(workspace), tab, identity)
@@ -3006,7 +3643,12 @@ def _session_capture_response(payload, workspace):
     job = LiveJob(payload)
     if job.repeat != 1 or job.trace:
         raise ValueError("In-session plans support one run without optimizer trace.")
-    raw = session.run_plan(job.query, job.mode, timeout=job.timeout)
+    try:
+        raw = session.run_plan(job.query, job.mode, timeout=job.timeout)
+    except editor.EditorError as exc:
+        if str(exc) == ALISQL_DUCKDB_PLAN_ERROR:
+            exc.capture_query = job.query
+        raise
     _, root, _, _ = _plan({"plan": raw})
     details = root.get("details") or {}
     total = root["total_time"] if job.mode == "analyze" and details.get("actual_last_row_ms") is not None else None
@@ -3035,11 +3677,458 @@ def _session_capture_response(payload, workspace):
     return {"id": job.id, "state": job.state}
 
 
+def _remote_trace_response(path, payload, workspace):
+    """Reject extra/missing keys before looking up any host or credential."""
+    from . import remote_actions, remote_trace
+    remote_trace.validate_request(path, payload)
+    if workspace is None:
+        raise ValueError('This operation requires a running workspace.')
+    try:
+        return remote_trace.response(path, payload, workspace)
+    except remote_actions.RemoteActionRefusal as exc:
+        secrets = request_secrets.values()
+        raise remote_actions.RemoteActionRefusal(
+            remote_trace._redact_text(str(exc), secrets), code=exc.code,
+            fix=remote_trace._redact_text(exc.fix, secrets) if exc.fix is not None else None,
+            sudoers_line=remote_trace._redact_text(exc.sudoers_line, secrets) if exc.sudoers_line is not None else None
+        ) from None
+    except (ValueError, ConnectorError) as exc:
+        raise ValueError(remote_trace._redact_text(str(exc), request_secrets.values())) from None
+
+
+def _host_secrets(conn, connection, target, workspace):
+    """Collect the SSH secret and SQL password of this connection for redaction."""
+    from . import remote_service, ssh_connections
+    found = []
+
+    def add(value):
+        if isinstance(value, str) and value and value not in found:
+            found.append(value)
+
+    add(getattr(conn, 'password', None))
+    if isinstance(connection, dict):
+        add(connection.get('password'))
+    for value in request_secrets.values():
+        add(value)
+    if workspace is not None and getattr(workspace, 'store', None) is not None:
+        if isinstance(connection, dict) and connection.get('profile_id'):
+            try:
+                filled = workspace.store.connection_with_saved_password(connection)
+                add(filled.get('password'))
+            except Exception:
+                pass
+        ssh = target.get('ssh') if isinstance(target, dict) else None
+        if ssh is None and isinstance(connection, dict) and connection.get('profile_id'):
+            try:
+                link = workspace.store.remote_access_effective(connection['profile_id'])
+                if link and link.get('ssh_connection_id'):
+                    ssh = ssh_connections.get(workspace.store, link['ssh_connection_id'])
+            except Exception:
+                ssh = None
+        if ssh is not None:
+            try:
+                add(remote_service._secret(ssh))
+            except Exception:
+                pass
+    return tuple(found)
+
+
+def _host_attach(conn, connection, workspace):
+    """The proved target of an already open SSH session, for automatic reads.
+
+    Returns ``(target, pid, paths, start_time)``, or None when no session or
+    in-session proof exists. A cache lookup only (never a sign-in). Raises
+    ValueError (or ConnectorError) when the link, the proof or the process
+    does not hold.
+    """
+    import copy
+    from . import host_metrics, remote_actions, remote_trace
+    profile_id = connection.get('profile_id')
+    if workspace is None or not profile_id:
+        return None
+    with host_metrics.session_for(workspace.store, profile_id) as remote:
+        if remote is None:
+            return None
+        target = remote_trace._target(workspace, connection)
+        with remote_trace._LOCK:
+            cached = copy.deepcopy(remote_trace._registry(workspace)['proofs'].get(profile_id))
+        if (not isinstance(cached, dict)
+                or cached.get('link_core') != target['link_core']
+                or cached.get('trust') != target['trust']
+                or cached.get('identity') != target['identity']
+                or not isinstance(cached.get('proof'), dict)
+                or cached['proof'].get('status') != 'proved'
+                or cached['proof'].get('pid') is None
+                or cached['proof'].get('start_time') is None):
+            return None
+        pid = remote_trace._refresh_pid(conn, cached['proof'])
+        if pid is None or pid != cached['proof']['pid']:
+            raise ValueError('The proved process changed. Read host again.')
+        try:
+            start_time = remote_trace._start_time(remote, pid)
+        except remote_actions.RemoteActionRefusal as exc:
+            if exc.code == 'pid_unreadable':
+                raise ValueError('The proved process changed. Read host again.') from None
+            raise
+        if start_time != cached['proof']['start_time']:
+            raise ValueError('The proved process changed. Read host again.')
+        paths = remote_trace._paths(conn)
+        return target, pid, paths, start_time
+
+
+def _host_second_sample(conn, workspace, attached, profile_id):
+    """The closing host sample under its own look-only lease, after rechecking
+    that the same process still runs."""
+    import copy
+    from . import host_metrics, remote_trace
+    target, pid, paths, start_time = attached
+
+    def check_process(remote):
+        remote_trace._current(workspace, target)
+        with remote_trace._LOCK:
+            cached = copy.deepcopy(remote_trace._registry(workspace)['proofs'].get(profile_id))
+        proof = cached.get('proof') if isinstance(cached, dict) else None
+        current_pid = remote_trace._refresh_pid(conn, proof)
+        if current_pid != pid or remote_trace._start_time(remote, pid) != start_time:
+            raise ValueError('The database process changed between host samples.')
+
+    with host_metrics.session_for(workspace.store, profile_id) as remote:
+        if remote is None:
+            raise ValueError('The SSH session closed. Read host to open it again.')
+        check_process(remote)
+        sample = host_metrics.take_sample(remote, pid, paths=paths)
+        check_process(remote)
+        return sample
+
+
+def _status_rates(first, second, restarted=False):
+    """Per-second SQL status rates over two Health samples (host cross-checks)."""
+    from . import remote_trace
+    return {} if restarted else remote_trace._status_rates(first, second)
+
+
+def _report_host(conn, connection, workspace):
+    """Host input for the Full analysis report, which never opens SSH.
+
+    None when the connection has no Remote management link (the checklist's
+    OS line stays "not checked"); a ``no_session`` stub when no proved
+    session is open; otherwise a callable that report.analysis_report calls
+    after its views, so the host window spans the report's own windows.
+    """
+    from . import health, host_metrics, host_rules, remote_trace
+    profile_id = connection.get('profile_id')
+    if workspace is None or not profile_id:
+        return None
+    try:
+        if not workspace.store.remote_access_effective(profile_id):
+            return None
+    except ValueError:
+        return None
+    unavailable = {'state': 'no_session', 'reason': 'Read host to open its SSH session.',
+                   'link': 'remote-management'}
+    attached = None
+    try:
+        attached = _host_attach(conn, connection, workspace)
+        if attached is None:
+            return unavailable
+        variables = remote_trace._sql_variables(conn)
+        sql_first = health.take_sample(conn)
+        with host_metrics.session_for(workspace.store, profile_id) as remote:
+            if remote is None:
+                raise ValueError('The SSH session closed. Read host to open it again.')
+            host_first = host_metrics.take_sample(remote, attached[1], paths=attached[2])
+    except (ValueError, ConnectorError) as exc:
+        secrets = _host_secrets(conn, connection, attached[0] if attached else None, workspace)
+        return dict(unavailable, reason=remote_trace._redact_text(str(exc), secrets))
+
+    def finish(_runs):
+        secrets = _host_secrets(conn, connection, attached[0], workspace)
+        try:
+            sql_second = health.take_sample(conn)
+            host_second = _host_second_sample(conn, workspace, attached, profile_id)
+            sql = {'variables': variables, 'status': sql_second['status'],
+                   'status_rates': _status_rates(sql_first, sql_second)}
+            family = host_rules.host_family(host_metrics.compare(host_first, host_second), sql)
+            shown = remote_trace._redact_value(family, secrets)
+            remote_trace._restore_host_family_facts(shown, family)
+            return {'family': shown}
+        except (ValueError, ConnectorError) as exc:
+            return dict(unavailable, reason=remote_trace._redact_text(str(exc), secrets))
+    return finish
+
+
+def _health_host_response(conn, payload, workspace):
+    """Share Health's sample window with an already open, proved SSH host.
+
+    This path never calls a session opener or galera_host.run. An in-session
+    proof and current endpoint/key/link are required, even for Files sessions.
+    """
+    from . import health, host_metrics, host_rules, remote_trace
+    interval = health._check_interval(payload.get('interval', health.DEFAULT_INTERVAL))
+    with_identity = payload.get('with_identity') is True
+    connection = payload.get('connection') or {}
+    profile_id = connection.get('profile_id')
+    unavailable = {'state': 'no_session', 'reason': 'Read host to open its SSH session.',
+                   'link': 'remote-management'}
+    attached = None
+    try:
+        attached = _host_attach(conn, connection, workspace)
+    except (ValueError, ConnectorError) as exc:
+        secrets = _host_secrets(conn, connection, None, workspace)
+        unavailable['reason'] = remote_trace._redact_text(str(exc), secrets)
+    host_ready = attached is not None
+    if not host_ready:
+        report = health.health_report(conn, interval, with_identity=with_identity)
+        report['host'] = unavailable
+        return report
+
+    # Reuse Health's readers, arithmetic and identity rules. Sampling the host
+    # does not add a second sleep window or launch a background read.
+    read_cancel.check()
+    if with_identity:
+        first = health.take_sample(conn, with_identity=True, include_variables=True)
+        variables = first['variables']
+    else:
+        variables = health.read_variables(conn)
+        first = health.take_sample(conn)
+    host_first = None
+    try:
+        with host_metrics.session_for(workspace.store, profile_id) as remote:
+            if remote is None:
+                unavailable['reason'] = 'The SSH session closed. Read host to open it again.'
+            else:
+                host_first = host_metrics.take_sample(remote, attached[1], paths=attached[2])
+    except (ValueError, ConnectorError) as exc:
+        secrets = _host_secrets(conn, connection, attached[0], workspace)
+        unavailable['reason'] = remote_trace._redact_text(str(exc), secrets)
+    remaining = interval - (time.monotonic() - first['t'])
+    if remaining > 0:
+        read_cancel.wait(remaining)
+    read_cancel.check()
+    second = health.take_sample(conn, with_identity=with_identity)
+    report = health.compute_health(first, second, variables, interval)
+    if with_identity:
+        a, b = first['reading_server'], second['reading_server']
+        if a.get('verified') and b.get('verified'):
+            if a['server_key'] != b['server_key'] or a['server']['version'] != b['server']['version']:
+                raise ValueError('The server changed between Health samples. Refresh to sample again.')
+            report['reading_server'] = b
+        else:
+            report['reading_server'] = {'verified': False, 'error':
+                'The server identity could not be verified for both Health samples. Refresh to sample again.'}
+        report['notes'][-1] = ('Statuses are rules of thumb, not verdicts; each metric and diagnostic says which '
+                              "rule it uses. Each window includes this tool's status and identity checks and "
+                              'their connections.')
+    report['host'] = unavailable
+    if host_first is not None:
+        secrets = _host_secrets(conn, connection, attached[0], workspace)
+        try:
+            host_second = _host_second_sample(conn, workspace, attached, profile_id)
+            # Health reads its own few variables; the host checks need more.
+            variables = remote_trace._sql_variables(conn, variables)
+            rates = _status_rates(first, second, restarted=bool(report.get('restarted')))
+            family = host_rules.host_family(host_metrics.compare(host_first, host_second),
+                                            {'variables': variables, 'status': second['status'],
+                                             'status_rates': rates})
+            report['host'] = remote_trace._redact_value(family, secrets)
+            remote_trace._restore_host_family_facts(report['host'], family)
+        except (ValueError, ConnectorError) as exc:
+            unavailable['reason'] = remote_trace._redact_text(str(exc), secrets)
+    return report
+
+
+def _remote_response(path, payload, workspace):
+    """Exact Remote management requests; local metadata never opens a server."""
+    from . import connection_groups, dbops, remote_service
+    from .accounts_api import _group_login_guard
+    from .live import connection_options
+    from .workspace_store import ENDPOINT_FIELDS, _remote_key, remote_unit
+    fields = {
+        '/api/remote/access/list': set(),
+        '/api/remote/access/get': {'profile_id'},
+        '/api/remote/access/save': {'profile_id', 'ssh_connection_id', 'unit', 'expect_revision'},
+        '/api/remote/access/delete': {'profile_id', 'expect_revision'},
+        '/api/remote/service': {'connection'},
+        '/api/remote/check': {'profile_id'},
+    }
+    if set(payload) != fields[path]:
+        if not fields[path]:
+            raise ValueError('The Remote management list takes no fields.')
+        raise ValueError('Send exactly these Remote management fields: ' + ', '.join(sorted(fields[path])) + '.')
+    store = workspace.store
+    if path == '/api/remote/access/list':
+        # Saved links and their state only: no secret, host key or server read.
+        return {'links': store.remote_access_links(), 'galera_nodes': store.galera_node_links()}
+    if path == '/api/remote/service':
+        connection = payload['connection']
+        if not isinstance(connection, dict):
+            raise ValueError('Enter connection settings.')
+        profile_id = connection.get('profile_id')
+        if profile_id == '':
+            profile_id = None
+        if profile_id is not None:
+            _remote_key(profile_id)
+        if connection.get('group_name') is not None:
+            _profiles, profile = connection_groups.request_profiles(store, connection, strict=True)
+            if profile is None:
+                raise ProfileReadError('This saved connection is outside the current topology.')
+        report = remote_service.base_report(store, profile_id)
+        if report['state'] != 'ready':
+            return report
+        if connection.get('group_name') is None:
+            _profiles, profile = connection_groups.request_profiles(store, connection, strict=True)
+            if profile is None:
+                # Never borrow a saved host link for an edited or different route.
+                report.update(state='invalid_link', reason='The connection in use differs from the saved endpoint. Save the connection and SSH link again.')
+                return report
+    else:
+        profile_id = payload['profile_id']
+        _remote_key(profile_id)
+        profile = store.get('profile', profile_id)
+        if profile is None:
+            raise ValueError('No saved database connection has that profile ID.')
+        connection = {key: profile[key] for key in ENDPOINT_FIELDS + ('database',) if key in profile}
+        connection['profile_id'] = profile_id
+        if path == '/api/remote/access/get':
+            return {'access': remote_service.access(store, profile_id),
+                    'suggestions': remote_service.suggestions(store, profile)}
+        if path in ('/api/remote/access/save', '/api/remote/access/delete'):
+            if path.endswith('/save'):
+                # Validate before recording user input in the secret-free audit.
+                remote_unit(payload['unit'])
+                if payload['ssh_connection_id'] is not None:
+                    from .ssh_connections import identifier
+                    identifier(payload['ssh_connection_id'])
+            safety = dbops.connection_safety(profile, connection, store=store)
+            audit = dbops.AuditTrail(store, 'remote_access', 'ui', connection=connection, safety=safety)
+            target = {'profile_id': profile_id, 'scope': 'local_metadata'}
+            if path.endswith('/save'):
+                target.update(ssh_connection_id=payload['ssh_connection_id'], unit=payload['unit'])
+            else:
+                previous = store.remote_access_get(profile_id) or {}
+                target.update(ssh_connection_id=previous.get('ssh_connection_id'), unit=previous.get('unit'))
+            audit.attempt([], target=target)
+            try:
+                if path.endswith('/save'):
+                    store.remote_access_save(profile_id, {'ssh_connection_id': payload['ssh_connection_id'],
+                                                         'unit': payload['unit']}, payload['expect_revision'])
+                    result = {'access': remote_service.access(store, profile_id)}
+                else:
+                    result = store.remote_access_delete(profile_id, payload['expect_revision'])
+            except BaseException as exc:
+                audit.complete('error', outcome='error', message=str(exc))
+                raise
+            audit.complete('ok', outcome='saved' if path.endswith('/save') else 'deleted')
+            return result
+        report = remote_service.base_report(store, profile_id)
+        if report['state'] != 'ready':
+            return report
+    # Reuse the Server view's credential fill and per-login group consent for
+    # the actual selected member. Check uses exactly one saved-profile SQL
+    # context and never tries other members or SSH suggestions.
+    read_cancel.check()
+    request = _with_saved_password({'connection': connection}, workspace)
+    connection = request['connection']
+    options = connection_options(connection)
+    options.update(query_timeout=20, connect_timeout=20)
+    guard = _group_login_guard(store, connection)
+    try:
+        with _group_guarded_connection(options, connection, store) as conn:
+            return remote_service.read_service(store, profile_id, conn, guard=guard,
+                                               database_password=options.get('password'))
+    except (ValueError, ConnectorError) as exc:
+        _reraise_redacted(exc, options.get('password'))
+
+
+def _remote_action_cluster_module():
+    """Import the Phase 3 module on first use; its absence refuses, never guesses."""
+    try:
+        from . import remote_cluster_actions
+    except ImportError:
+        from .remote_actions import RemoteActionRefusal
+        raise RemoteActionRefusal("Cluster host actions are not available in this build.",
+                                  code="unavailable") from None
+    return remote_cluster_actions
+
+
+def _cancel_remote_cluster_run(payload, workspace):
+    """Cancel a Phase 3 run scoped to this workspace and the caller's profile or topology key."""
+    from . import cluster_recovery, remote_actions
+    connection = payload["connection"]
+    profile_id = payload["profile_id"]
+    progress_id = payload["progress_id"]
+    group_name = connection.get("group_name")
+    store_path = os.path.abspath(str(workspace.store.path))
+    caller = remote_actions._owner_key(connection, profile_id, group_name)
+    profile_key = remote_actions._run_key(workspace, profile_id)
+    topology_key = ((store_path, "remote_cluster_topology", group_name.strip())
+                    if isinstance(group_name, str) and group_name.strip() else None)
+    with cluster_recovery._RUN_LOCK:
+        for key, active in cluster_recovery._RUNS.items():
+            if not (isinstance(key, tuple) and key and key[0] == store_path):
+                continue
+            if active.get("kind") != remote_actions.CLUSTER_OPERATION:
+                continue
+            is_topology_entry = len(key) >= 2 and key[1] == "remote_cluster_topology"
+            if is_topology_entry:
+                if key != topology_key:
+                    continue
+            elif key != profile_key and active.get("profile_id") != profile_id:
+                continue
+            if active.get("progress_id") != progress_id or active.get("owner") != caller:
+                raise remote_actions.RemoteActionRefusal(
+                    "This cluster action belongs to another connection or request.", code="not_owner")
+            active["event"].set()
+            return {"cancelled": True}
+    return {"cancelled": False}
+
+
+def _remote_action_response(path, payload, workspace):
+    """Authenticated dispatch for /api/remote/action/*.
+
+    The outer keys are checked here before any module, store or secret is
+    touched. The client names an action id and an opaque review token only: the
+    server builds every argv at plan, the token binds it, and run never
+    re-plans or changes a command.
+    """
+    from . import remote_actions
+    refusal = remote_actions.RemoteActionRefusal
+    operation = path[len("/api/remote/action/"):]
+    fields = {"plan": remote_actions.PLAN_FIELDS, "run": remote_actions.RUN_FIELDS,
+              "cancel": remote_actions.CANCEL_FIELDS, "acknowledge": remote_actions.ACK_FIELDS}[operation]
+    if set(payload) != fields:
+        raise refusal("Send exactly these remote action fields: %s." % ", ".join(sorted(fields)),
+                      code="invalid_request")
+    if operation in ("plan", "run"):
+        action = payload["action"]
+        cluster = isinstance(action, str) and action in _REMOTE_CLUSTER_ACTIONS
+        if not (isinstance(action, str) and (cluster or action in remote_actions.ACTIONS)):
+            raise refusal("Unknown remote action.", code="invalid_action")
+        module = _remote_action_cluster_module() if cluster else remote_actions
+        return getattr(module, operation)(payload, workspace)
+    if operation == "cancel":
+        result = remote_actions.cancel(payload, workspace)
+        if not result.get("cancelled"):
+            result = _cancel_remote_cluster_run(payload, workspace)
+        return result
+    return remote_actions.acknowledge(payload, workspace)
+
+
 @request_secrets.scoped
 def api_response(path, payload, workspace=None):
     if not isinstance(payload, dict):
         raise ValueError("Expected a JSON request object.")
     request_secrets.capture_many(_secret_values(payload))
+    if path in _REMOTE_TRACE_PATHS:
+        return _remote_trace_response(path, payload, workspace)
+    if path in _REMOTE_PATHS:
+        if workspace is None:
+            raise ValueError("This operation requires a running workspace.")
+        return _remote_response(path, payload, workspace)
+    if path in _REMOTE_ACTION_PATHS:
+        if workspace is None:
+            raise ValueError("This operation requires a running workspace.")
+        return _remote_action_response(path, payload, workspace)
     if path == "/api/connections/import":
         from .connection_import import response
         return response(payload)
@@ -3055,7 +4144,7 @@ def api_response(path, payload, workspace=None):
         from .editor_session import _connection_facts
         connection = payload.get("connection")
         if not isinstance(connection, dict) or not connection.get("group_name"):
-            raise ValueError("This saved connection is outside the current connection group.")
+            raise ValueError("This saved connection is outside the current topology.")
         section = payload.get("section")
         if not isinstance(section, str) or section not in topology_group.SECTIONS:
             raise ValueError("Choose a topology section: map, members, parameters, accounts or plugins.")
@@ -3063,10 +4152,108 @@ def api_response(path, payload, workspace=None):
         _connection_facts(payload, workspace.store)
         _profiles, current = connection_groups.request_profiles(workspace.store, connection)
         if current is None:
-            raise ValueError("This saved connection is outside the current connection group.")
+            raise ValueError("This saved connection is outside the current topology.")
         return _single_flight_read(path, payload, workspace, lambda: topology_group.read_group(
             workspace.store, connection["group_name"], section, current["id"],
             expected_current=current, expected_generation=current.get("group_generation")))
+    if path in _CLUSTER_RECOVERY_PATHS:
+        if workspace is None:
+            raise ValueError("This operation requires a running workspace.")
+        from . import cluster_recovery
+        return cluster_recovery.response(path, payload, workspace)
+    if path == "/api/live/cluster/peers":
+        if workspace is None:
+            raise ValueError("This operation requires a running workspace.")
+        from . import cluster, connection_groups, galera_peers, replication
+        from .editor_session import _connection_facts
+        from .live import connection_options
+        connection = payload.get("connection")
+        if not isinstance(connection, dict) or not connection.get("group_name"):
+            raise ValueError("This saved connection is outside the current topology.")
+        # Group consent precedes credentials, including the active password.
+        _connection_facts(payload, workspace.store)
+        _profiles, current = connection_groups.request_profiles(workspace.store, connection)
+        if current is None:
+            raise ValueError("This saved connection is outside the current topology.")
+        request = {"connection": connection}
+
+        def read_cluster_peers():
+            # Retain the dispatch snapshot across the single-flight boundary.
+            connection_groups.read_group_members(
+                workspace.store, connection["group_name"], current["id"], current,
+                current.get("group_generation"), read_name="Cluster")
+            filled = _with_saved_password(request, workspace)
+            options = connection_options(filled["connection"])
+            options.update(query_timeout=galera_peers.QUERY_SECONDS,
+                           connect_timeout=galera_peers.QUERY_SECONDS)
+            try:
+                with _group_guarded_connection(options, connection, workspace.store) as conn:
+                    # No saved-profile opener and no observation token: the
+                    # active report is built here from this connection alone
+                    # and never persisted or routed.
+                    report = cluster.read_status(
+                        conn, reached_host=replication.reached_host(options),
+                        current_profile_id=current["id"])
+                    if not report.get("available") or report.get("kind") not in ("galera", "pxc"):
+                        return {"schema": galera_peers.SCHEMA_VERSION, "available": False,
+                                "message":
+                                "This connection has no available Galera or Percona XtraDB Cluster report."}
+                    if getattr(report, "_galera_bound", False) is not True:
+                        return {"schema": galera_peers.SCHEMA_VERSION, "available": False,
+                                "message": getattr(report, "_galera_unbound_reason", None) or
+                                cluster._GALERA_UNBOUND_NOTE}
+                    result = galera_peers.read_peers(
+                        workspace.store, connection["group_name"], current["id"], current,
+                        current.get("group_generation"), report, conn._login_guard, conn)
+                    result.update(available=True, kind=report["kind"], active_profile_id=current["id"])
+                    return result
+            except (ValueError, ConnectorError) as exc:
+                _reraise_redacted(exc, options.get("password"))
+
+        return _single_flight_read(path, request, workspace, read_cluster_peers)
+    if path == "/api/live/cluster/window":
+        if workspace is None:
+            raise ValueError("This operation requires a running workspace.")
+        from . import connection_groups, galera_window
+        from .editor_session import _connection_facts
+        from .live import connection_options
+        # Validate group consent before secret lookup, while allowing an
+        # ordinary saved or unsaved connection to sample its active node.
+        _connection_facts(payload, workspace.store)
+        connection = payload["connection"]
+        _profiles, current = connection_groups.request_profiles(workspace.store, connection)
+        grouped = connection.get("group_name") is not None
+        if grouped and current is None:
+            raise ValueError("This saved connection is outside the current topology.")
+        interval = payload.get("interval_s", galera_window.DEFAULT_INTERVAL)
+        if isinstance(interval, bool) or not isinstance(interval, int):
+            interval = galera_window.DEFAULT_INTERVAL
+        interval = max(galera_window.MIN_INTERVAL, min(galera_window.MAX_INTERVAL, interval))
+        request = {"connection": connection, "interval_s": interval}
+
+        def read_cluster_window():
+            if grouped:
+                # Carry the dispatch snapshot across the single-flight boundary.
+                # This reads saved metadata only; it never opens another member.
+                connection_groups.read_group_members(
+                    workspace.store, connection["group_name"], current["id"], current,
+                    current.get("group_generation"), read_name="Cluster")
+            filled = _with_saved_password(request, workspace)
+            options = connection_options(filled["connection"])
+            try:
+                with _group_guarded_connection(options, connection, workspace.store) as conn:
+                    result = galera_window.sample_window(conn, interval)
+                    if getattr(result, "_available", False) is not True:
+                        return {"schema": galera_window.SCHEMA_VERSION, "available": False,
+                                "message": getattr(result, "_unavailable_message", None) or
+                                galera_window.IDENTITY_UNAVAILABLE}
+                    superseded = getattr(galera_window, "superseded_findings", None)
+                    result.update(available=True, supersedes=superseded(result) if superseded is not None else [])
+                    return result
+            except (ValueError, ConnectorError) as exc:
+                _reraise_redacted(exc, options.get("password"))
+
+        return _single_flight_read(path, request, workspace, read_cluster_window)
     if path in _TOPOLOGY_CHANGE_PATHS:
         if workspace is None:
             raise ValueError("This operation requires a running workspace.")
@@ -3074,6 +4261,9 @@ def api_response(path, payload, workspace=None):
     if path == "/api/analysis/prepare-query":
         from .analysis_query import prepare
         return prepare(payload.get("query"))
+    if path == "/api/plan/duckdb-profile":
+        from .duckdb_profile import profile_from_result
+        return {"plan": profile_from_result(payload.get("text"))}
     if path.startswith("/api/session/"):
         if workspace is None:
             raise ValueError("This operation requires a running workspace.")
@@ -3081,7 +4271,11 @@ def api_response(path, payload, workspace=None):
     if path.startswith("/api/audit/"):
         if workspace is None:
             raise ValueError("This operation requires a running workspace.")
-        return _audit_response(path, payload, workspace.store)
+        return _audit_response(path, payload, workspace.store, workspace)
+    if path == "/api/review/revoke":
+        if workspace is None:
+            raise ValueError("This operation requires a running workspace.")
+        return _review_revoke_response(payload, workspace)
     if path in _SLOW_LOG_PATHS:
         # Query digest's Slow log file source: files on this computer, no server.
         if workspace is None:
@@ -3269,6 +4463,8 @@ def api_response(path, payload, workspace=None):
             from . import topology_change
             return topology_change.share_progress(workspace.store, _action_progress(workspace)).get(
                 payload.get('progress_id'))
+        if path == "/api/live/duckdb-profile/prepare":
+            return _duckdb_profile_response(payload, workspace)
         if path in _SERVER_VIEW_PATHS:
             if path in _SINGLE_FLIGHT_READ_PATHS:
                 return _single_flight_read(path, payload, workspace,
@@ -3298,6 +4494,10 @@ def api_response(path, payload, workspace=None):
                 raise ValueError("Only the 2D lesson view is available.")
             return {"html": render_lesson(key)}
         raise ValueError("Unknown Teach endpoint.")
+    if path == "/api/preview":
+        if workspace is None or not hasattr(workspace, "register_preview"):
+            raise ValueError("Preview storage is not available.")
+        return {"url": workspace.register_preview(payload.get("html"), payload.get("mode", "comparison"))}
     if path == "/api/report/export":
         return _export_response(payload)
     if path == "/api/compare":
@@ -3356,14 +4556,14 @@ def api_response(path, payload, workspace=None):
                 validate_sidecar(original)
                 if hidden:
                     from .plan_privacy import hide_analysis_literals, plan_literal_labels
-                    original = hide_analysis_literals(original, plan_literal_labels(root))
+                    original = hide_analysis_literals(original, plan_literal_labels(root), engine=engine)
                 return {"analysis": original}
             if hidden:
                 from .parser import hide_plan_json_literals, parse_explain
-                from .plan_privacy import hide_literals
+                from .plan_privacy import hide_literals, hide_duckdb_literals
                 text = hide_plan_json_literals(text)
                 root = parse_explain(text)
-                query = hide_literals(query)
+                query = hide_duckdb_literals(query) if engine == "duckdb" else hide_literals(query)
             return {"analysis": build_sidecar(root, analyze_plan(root), query_raw=query)}
         return {"html": render_html_report(text, view_type=view, query_text=query, hide_literals=hidden)}
     if path == "/api/render":
@@ -3417,6 +4617,7 @@ class WorkspaceServer(ThreadingHTTPServer):
         from .workspace_store import WorkspaceStore
         from .live import LiveJobs
         self.store = WorkspaceStore(store_path)
+        from . import slow_log_cache  # Register profile cleanup before any slow-log request.
         from . import connector
         self.store.migrate_client_choices()
         connector.set_client_choices({e: self.store.client_choice(e) for e in ('mysql', 'mariadb')})
@@ -3451,10 +4652,20 @@ class WorkspaceServer(ThreadingHTTPServer):
         self.session_secret = secrets.token_urlsafe(32)
         self.cookie_name = "myflames_" + secrets.token_hex(12)
         self.bootstrap_secret = secrets.token_urlsafe(32)
-        self.bootstrap_deadline = time.monotonic() + 30 * 60
+        from .review_tokens import ExpiryWindow
+        self.bootstrap_deadline = ExpiryWindow(30 * 60)
         self.bootstrap_lock = threading.Lock()
         self._worker_slots = threading.BoundedSemaphore(self.MAX_REQUEST_WORKERS)
         self._refusal_drain_slots = threading.BoundedSemaphore(self.MAX_REFUSAL_DRAINS)
+        # Connections still reading their request, or writing an answer before
+        # any authentication succeeded, oldest first. When the pool is full,
+        # the oldest of these is closed so the new connection gets its worker
+        # instead of a 503.
+        self._pending_lock = threading.Lock()
+        self._pending = {}
+        self._previews_lock = threading.Lock()
+        self._previews = {}
+        self._previews_bytes = 0
         super().__init__(("127.0.0.1", port), WorkspaceHandler)
         self.origin = "http://127.0.0.1:%s" % self.server_address[1]
         self.launch_url = self.origin + "/#launch=" + self.bootstrap_secret
@@ -3477,20 +4688,95 @@ class WorkspaceServer(ThreadingHTTPServer):
         # ThreadingHTTPServer otherwise creates an unbounded number of threads
         # before the handler can reject an unauthenticated slow client.
         if not self._worker_slots.acquire(blocking=False):
-            self._refuse_request(request)
-            return
+            # A connection that has not sent its request must not hold a
+            # worker while real requests wait: close the oldest one still
+            # reading its request (or writing an unauthenticated answer) and
+            # take its slot as its thread lets it go.
+            if (not self._reap_oldest_pending() or
+                    not self._worker_slots.acquire(timeout=1)):
+                self._refuse_request(request)
+                return
         try:
             super().process_request(request, client_address)
         except BaseException:
             self._worker_slots.release()
             raise
 
+    def _reap_oldest_pending(self):
+        """Close the oldest connection still reading its request.
+
+        Its handler thread ends the read with EOF (or the write with an
+        error) and releases its worker slot. Tests that build a bare server
+        have no registry, which reads as an empty one.
+        """
+        lock = getattr(self, "_pending_lock", None)
+        if lock is None:
+            return False
+        with lock:
+            if not self._pending:
+                return False
+            request = next(iter(self._pending))
+            self._pending.pop(request, None)
+        try:
+            request.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            request.close()
+        except OSError:
+            pass
+        return True
+
+    def _end_request_read(self, connection):
+        """Leave the reap registry: the request is read and authenticated."""
+        with self._pending_lock:
+            self._pending.pop(connection, None)
+
+    def register_preview(self, html_text, mode="comparison"):
+        """Store a bounded sandboxed HTML preview and return its local URL."""
+        if not isinstance(html_text, str) or not html_text:
+            raise ValueError("Preview HTML must be a non-empty string.")
+        if not isinstance(mode, str) or mode not in PREVIEW_CSP_MODES:
+            raise ValueError("Choose a supported preview mode.")
+        data = html_text.encode("utf-8")
+        if len(data) > MAX_PREVIEW_BYTES:
+            raise ValueError("Preview HTML exceeds the 4 MiB size limit.")
+        token = secrets.token_urlsafe(32)
+        with self._previews_lock:
+            while self._previews and (
+                    len(self._previews) >= MAX_PREVIEWS or
+                    self._previews_bytes + len(data) > MAX_PREVIEW_TOTAL_BYTES):
+                oldest = next(iter(self._previews))
+                old_data, _ = self._previews.pop(oldest)
+                self._previews_bytes -= len(old_data)
+            self._previews[token] = (data, mode)
+            self._previews_bytes += len(data)
+        return "/preview/" + token
+
+    def get_preview(self, token):
+        """Return (html_bytes, mode) for a registered preview token, or None."""
+        if not isinstance(token, str) or not _PREVIEW_TOKEN.fullmatch(token):
+            return None
+        encoded = token.encode("ascii")
+        with self._previews_lock:
+            for key, entry in self._previews.items():
+                if secrets.compare_digest(key.encode("ascii"), encoded):
+                    return entry
+        return None
+
+    def handle_error(self, request, client_address):
+        # socketserver's default handle_error writes the full traceback,
+        # including the handler exception's chained context, which can hold
+        # request credentials, to stderr. Log the error itself, redacted.
+        _log_transport_error(sys.exc_info())
+
     def _refuse_request(self, request):
         try:
             # This runs on the accept loop. Even sending the small response
             # must not wait for a client that is not reading its socket.
             request.settimeout(0)
-            request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+            request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n"
+                            b"Cross-Origin-Resource-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\n\r\n")
             request.shutdown(socket.SHUT_WR)
         except OSError:
             self.shutdown_request(request)
@@ -3532,9 +4818,17 @@ class WorkspaceServer(ThreadingHTTPServer):
                 self._refusal_drain_slots.release()
 
     def process_request_thread(self, request, client_address):
+        # Bare servers in unit tests have no reap registry.
+        lock = getattr(self, "_pending_lock", None)
+        if lock is not None:
+            with lock:
+                self._pending[request] = time.monotonic()
         try:
             super().process_request_thread(request, client_address)
         finally:
+            if lock is not None:
+                with lock:
+                    self._pending.pop(request, None)
             self._worker_slots.release()
 
     def server_close(self):
@@ -3557,6 +4851,16 @@ class WorkspaceServer(ThreadingHTTPServer):
             lifecycle = getattr(self, "lifecycle", None)
             if lifecycle is not None:
                 lifecycle.shutdown()
+            from . import remote_trace
+            remote_trace.shutdown(self)
+            # Stop running Galera SSH recovery commands and mark spawned runs
+            # Outcome unknown before the backend exits. Never let a failure
+            # here skip closing the editor, jobs or lifecycle tools.
+            try:
+                from . import cluster_recovery
+                cluster_recovery.shutdown(self)
+            except Exception:
+                pass
             # Stop tool process groups before giving the optional downloader
             # a bounded cleanup window within the desktop supervisor's grace.
             from . import managed_shell
@@ -3584,6 +4888,11 @@ class WorkspaceServer(ThreadingHTTPServer):
             warmup = getattr(self, "_tools_warmup", None)
             if warmup is not None:
                 warmup.join(self.TOOLS_WARMUP_WAIT_SECONDS)
+            previews_lock = getattr(self, "_previews_lock", None)
+            if previews_lock is not None:
+                with previews_lock:
+                    self._previews.clear()
+                    self._previews_bytes = 0
             super().server_close()
 
 
@@ -3687,7 +4996,8 @@ _PLAN_PATHS = ("/api/analyze", "/api/render", "/api/report", "/api/compare")
 _SQL_OUTCOME_PATHS = _WRITE_PATHS + ("/api/table-data/apply", "/api/table-data/cancel", "/api/table-data/close",
                                      "/api/editor/rollback", "/api/editor/stop", "/api/editor/close",
                                      "/api/editor/use", "/api/lifecycle/cancel", "/api/live/cancel",
-                                     "/api/import/csv/stop")
+                                     "/api/live/cluster/recovery/cancel", "/api/remote/action/cancel",
+                                     "/api/import/csv/stop", "/api/remote/trace/cancel")
 
 
 def _unexpected_error_message(path):
@@ -3695,10 +5005,10 @@ def _unexpected_error_message(path):
     if path in _SQL_OUTCOME_PATHS:
         return "The request could not be completed. Its outcome is unknown. Check the server state before trying again."
     if path in _PLAN_PATHS:
-        return "Could not render this plan. Try another view or the CLI."
+        return "Could not render this plan. Try another view."
     if path.startswith("/api/live/"):
-        return "Could not read this from the server. Try Refresh or the CLI."
-    return "Could not complete the request. Try again or use the CLI."
+        return "Could not read this from the server. Try Refresh."
+    return "Could not complete the request. Try again."
 
 
 #: A message that already says what failed ("Could not read the server
@@ -3736,7 +5046,7 @@ def _secret_values(value, found=None, depth=0):
         return found
     if isinstance(value, dict):
         for key, item in value.items():
-            if isinstance(key, str) and ("password" in key.lower() or key.lower() == "secret") and isinstance(item, str) and item:
+            if isinstance(key, str) and ("password" in key.lower() or key.lower() in ("secret", "passphrase")) and isinstance(item, str) and item:
                 found.add(item)
             else:
                 _secret_values(item, found, depth + 1)
@@ -3744,6 +5054,23 @@ def _secret_values(value, found=None, depth=0):
         for item in value:
             _secret_values(item, found, depth + 1)
     return found
+
+
+def _content_length(headers):
+    """The request's Content-Length as decimal digits only.
+
+    int() also accepts "1_0", "+2" and surrounding spaces; those raise
+    ValueError here, the same answer as any other non-numeric length.
+    """
+    value = headers.get("Content-Length", "0")
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,9}", value):
+        raise ValueError("Content-Length must be a decimal number.")
+    return int(value)
+
+
+#: C0 controls other than tab and newline, and DEL: exception text is server
+#: and user text, and must not move a terminal's cursor or ring its bell.
+_LOG_CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
 
 def _log_unexpected_error(path, exc_info, payload=None):
@@ -3754,11 +5081,58 @@ def _log_unexpected_error(path, exc_info, payload=None):
     diagnostics must never read the store, even if group consent has changed.
     """
     import traceback
-    from .dbops import redact
+    from .dbops import redact, sensitive
+    from .variables import check_name
+
+    def _is_sensitive_var_name(raw):
+        if not isinstance(raw, str):
+            return False
+        try:
+            return sensitive(check_name(raw))
+        except ValueError:
+            return sensitive(raw.strip())
+
     try:
         text = "".join(traceback.format_exception(*exc_info))
+        secrets = _secret_values(payload) | request_secrets.values()
+        pending = [(payload, 0)]
+        while pending:
+            node, depth = pending.pop()
+            if depth > 12:
+                continue
+            if isinstance(node, dict):
+                name = node.get("name")
+                expect = node.get("expect") if isinstance(node.get("expect"), dict) else None
+                variable = node.get("variable") if isinstance(node.get("variable"), dict) else None
+                plan = node.get("plan") if isinstance(node.get("plan"), dict) else None
+                is_secret_var = (
+                    _is_sensitive_var_name(name)
+                    or bool(node.get("sensitive"))
+                    or (expect is not None and ("value_bindings" in expect or bool(expect.get("sensitive"))))
+                    or (variable is not None and (
+                        bool(variable.get("sensitive"))
+                        or _is_sensitive_var_name(variable.get("name"))
+                    ))
+                    or (plan is not None and bool(plan.get("sensitive")))
+                )
+                if is_secret_var:
+                    for field in ("value", "requested"):
+                        for container in (node, expect):
+                            if isinstance(container, dict):
+                                val = container.get(field)
+                                if isinstance(val, str) and val:
+                                    secrets.add(val)
+                                elif isinstance(val, (int, float)) and not isinstance(val, bool) and len(str(val)) >= 4:
+                                    secrets.add(str(val))
+                for item in node.values():
+                    if isinstance(item, (dict, list, tuple)):
+                        pending.append((item, depth + 1))
+            elif isinstance(node, (list, tuple)):
+                for item in node:
+                    if isinstance(item, (dict, list, tuple)):
+                        pending.append((item, depth + 1))
         variants = set()
-        for secret in _secret_values(payload) | request_secrets.values():
+        for secret in secrets:
             # Also as it reads inside a repr or JSON text of the exception.
             variants.update((secret, repr(secret)[1:-1], json.dumps(secret)[1:-1]))
         for secret in sorted(variants, key=len, reverse=True):
@@ -3768,15 +5142,37 @@ def _log_unexpected_error(path, exc_info, payload=None):
         text = redact(text)
         if len(text) > 64 * 1024:
             text = text[:64 * 1024] + "\n[traceback truncated]\n"
-        sys.stderr.write("myflames: unexpected error in POST %s\n%s" % (path, text))
+        text = _LOG_CONTROLS.sub("?", text)
+        sys.stderr.write("myflames: unexpected error in POST %s\n%s" % (_LOG_CONTROLS.sub("?", str(path)), text))
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
+def _log_transport_error(exc_info):
+    """One redacted stderr line for a request's transport-level failure.
+
+    Unlike _log_unexpected_error this never formats the traceback: a handler
+    exception's chained context can hold credential text, and by the time
+    socketserver reports the failure the request's redaction scope has closed.
+    """
+    from .dbops import redact
+    try:
+        exc_type, exc, _traceback = exc_info
+        text = redact("%s: %s" % (getattr(exc_type, "__name__", str(exc_type)), exc))
+        if len(text) > 4096:
+            text = text[:4096] + " [truncated]"
+        sys.stderr.write("myflames: request transport error: %s\n" % _LOG_CONTROLS.sub("?", text))
         sys.stderr.flush()
     except Exception:
         pass
 
 
 class WorkspaceHandler(BaseHTTPRequestHandler):
-    # StreamRequestHandler.setup applies this before reading request headers.
-    timeout = 30
+    # Total request-head deadline and, after parsing, the socket timeout for
+    # the response write, so a client that stops reading cannot hold the
+    # worker for longer than this either.
+    timeout = 5
     BODY_TIMEOUT = 15
 
     def setup(self):
@@ -3804,7 +5200,32 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
         # Plan text, filenames, and tokens must not end up in access logs.
         pass
 
-    def _send(self, status, body, content_type="application/json; charset=utf-8", cookie=None):
+    def send_response(self, code, message=None):
+        # Never the stdlib Server banner naming the Python runtime.
+        self.log_request(code)
+        self.send_response_only(code, message)
+        self.send_header("Date", self.date_time_string())
+
+    def end_headers(self):
+        # Security headers on every answer, including the stdlib error pages
+        # (400, 414, 431, 501) that never pass through _send.
+        buffered = getattr(self, "_headers_buffer", [])
+        present = {line.split(b":", 1)[0].strip().lower() for line in buffered}
+        if any(line.lower().startswith(b"content-type: text/html") for line in buffered) and \
+                b"content-security-policy" not in present:
+            self.send_header("Content-Security-Policy", CONTENT_SECURITY_POLICY)
+        for key, name, value in (
+                (b"cache-control", "Cache-Control", "no-store"),
+                (b"x-content-type-options", "X-Content-Type-Options", "nosniff"),
+                (b"x-frame-options", "X-Frame-Options", "DENY"),
+                (b"referrer-policy", "Referrer-Policy", "no-referrer"),
+                (b"cross-origin-resource-policy", "Cross-Origin-Resource-Policy", "same-origin")):
+            if key not in present:
+                self.send_header(name, value)
+        super().end_headers()
+
+    def _send(self, status, body, content_type="application/json; charset=utf-8", cookie=None,
+              csp=None, frame_options="DENY"):
         if isinstance(body, dict):
             body = json.dumps(body, allow_nan=False).encode("utf-8")
         elif isinstance(body, str):
@@ -3814,12 +5235,26 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Frame-Options", frame_options)
         self.send_header("Referrer-Policy", "no-referrer")
+        if csp is not None:
+            self.send_header("Content-Security-Policy", csp)
+        elif content_type.startswith("text/html"):
+            self.send_header("Content-Security-Policy", CONTENT_SECURITY_POLICY)
         if cookie is not None:
             self.send_header("Set-Cookie", cookie)
         self.end_headers()
         self.wfile.write(body)
+
+    def _send_error(self, status, body):
+        # An error answer to a client that already went away ends quietly,
+        # like the 200 path, instead of surfacing the transport error as an
+        # unexpected failure.
+        try:
+            self._send(status, body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError,
+                TimeoutError, socket.timeout):
+            self.close_connection = True
 
     def _local_request(self):
         # Host checking also prevents DNS rebinding. No wildcard bind or CORS.
@@ -3834,6 +5269,14 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if not self._local_request():
+            return
+        # Fetch metadata hardens the unauthenticated static answers: a web
+        # page on another origin (or the same host on another port) must not
+        # learn this server exists by loading one of them. Requests without
+        # Sec-Fetch-Site (the desktop shell may not send it) keep working.
+        headers = getattr(self, "headers", None) or {}
+        if headers.get("Sec-Fetch-Site") in ("cross-site", "same-site"):
+            self._send(403, {"error": "Cross-site requests are not allowed."})
             return
         path = urlsplit(self.path).path
         if path == "/":
@@ -3860,14 +5303,26 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
             index = index.replace('<div id="root"></div>', '<div id="root">' + _LAUNCH_REFUSAL_HTML + '</div>')
             self._send(200, index, "text/html; charset=utf-8")
             return
-        # Only flat bundled assets are exposed, never arbitrary local files.
-        name = path[len("/assets/"):] if path.startswith("/assets/") else ""
-        if name and "/" not in name and "\\" not in name and name not in (".", ".."):
-            asset = ASSET_DIR / "assets" / name
-            types = {".js": "text/javascript", ".css": "text/css", ".json": "application/json", ".jpeg": "image/jpeg", ".png": "image/png", ".svg": "image/svg+xml", ".woff2": "font/woff2"}
-            if asset.is_file() and asset.suffix in types:
-                self._send(200, asset.read_bytes(), types[asset.suffix] + "; charset=utf-8")
+        if path.startswith("/preview/"):
+            if headers.get("Sec-Fetch-Dest") != "iframe" or headers.get("Sec-Fetch-Site") != "same-origin":
+                self._send(403, {"error": "Previews may only be loaded in a workspace frame."})
                 return
+            preview = self.server.get_preview(path[len("/preview/"):])
+            if preview is not None:
+                data, mode = preview
+                self._send(200, data, "text/html; charset=utf-8",
+                           csp=PREVIEW_CSP_MODES[mode], frame_options="SAMEORIGIN")
+                return
+            self._send(404, {"error": "Not found."})
+            return
+        # Only exact members of the bundled assets folder are exposed, never
+        # request text joined into a path (_asset_candidate).
+        name = path[len("/assets/"):] if path.startswith("/assets/") else ""
+        asset = _asset_candidate(name)
+        if asset is not None:
+            asset_csp = WORKER_CONTENT_SECURITY_POLICY if asset.name.lower() == "find-worker.js" else None
+            self._send(200, asset.read_bytes(), _ASSET_TYPES[asset.suffix] + "; charset=utf-8", csp=asset_csp)
+            return
         self._send(404, {"error": "Not found."})
 
     def _read_body(self, size):
@@ -3910,7 +5365,7 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
             self._send(415, {"error": "Send application/json."})
             return
         try:
-            size = int(self.headers.get("Content-Length", "0"))
+            size = _content_length(self.headers)
             if not 0 < size <= 1024 or self.headers.get("Transfer-Encoding"):
                 self._send(413, {"error": "Invalid authentication request size."})
                 return
@@ -3933,7 +5388,7 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
         secret = payload.get("secret", "")
         with self.server.bootstrap_lock:
             accepted = bool(self.server.bootstrap_secret and
-                            time.monotonic() <= self.server.bootstrap_deadline and
+                            self.server.bootstrap_deadline.valid() and
                             secrets.compare_digest(secret.encode("utf-8", "replace"),
                                                    self.server.bootstrap_secret.encode("ascii")))
             if accepted:
@@ -3988,6 +5443,13 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                 watcher.join()
             self.connection.settimeout(timeout)
 
+    def _end_request_read(self):
+        # In-memory request adapters have no reap registry.
+        end = getattr(self.server, "_end_request_read", None)
+        connection = getattr(self, "connection", None)
+        if end is not None and connection is not None:
+            end(connection)
+
     @request_secrets.scoped
     def do_POST(self):
         if not self._local_request():
@@ -3999,15 +5461,21 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
         if not self._authenticated() or not secrets.compare_digest(token.encode("utf-8"), self.server.token.encode("ascii")):
             self._send(403, {"error": "Session expired. Open the launch URL printed by myflames ui."})
             return
+        # The request is authenticated: it keeps its worker through endpoint
+        # work. Overload reaping may close only connections that never reached
+        # this point (a request still being read or an unauthenticated answer
+        # still being written).
+        self._end_request_read()
         if self.path not in ("/api/analyze", "/api/render", "/api/report", "/api/compare",
-                             "/api/teach/catalog", "/api/teach/lesson",
+                             "/api/teach/catalog", "/api/teach/lesson", "/api/preview",
                              "/api/investigations/list", "/api/investigations/get", "/api/investigations/save", "/api/investigations/delete",
                              "/api/profiles/list", "/api/profiles/save", "/api/profiles/delete", "/api/profiles/group",
                              "/api/profiles/groups/save", "/api/profiles/groups/delete",
                              "/api/profiles/forget-password", "/api/ssh/hosts",
                              "/api/live/start", "/api/live/status", "/api/live/cancel", "/api/connection/test",
                              "/api/connect",
-                             "/api/live/topology", "/api/live/index-suggestion", "/api/live/top", "/api/live/slow-log", "/api/live/digest-histogram", "/api/live/digest-tables",
+                             "/api/live/topology", "/api/live/cluster/peers", "/api/live/cluster/window",
+                             "/api/live/index-suggestion", "/api/live/top", "/api/live/slow-log", "/api/live/digest-histogram", "/api/live/digest-tables",
                              "/api/live/running", "/api/live/sessions", "/api/live/sessions/history", "/api/live/ddl-progress",
                              "/api/live/locks", "/api/live/innodb", "/api/live/error-log", "/api/live/cluster", "/api/live/proxysql",
                              "/api/live/kill", "/api/live/kill/prepare",
@@ -4022,7 +5490,7 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                              "/api/session/load", "/api/session/save", "/api/session/clear",
                              "/api/session/settings",
                              "/api/audit/list", "/api/audit/export", "/api/audit/settings",
-                             "/api/audit/declined", "/api/audit/object",
+                             "/api/audit/declined", "/api/audit/object", "/api/review/revoke",
                              "/api/table-data/open", "/api/table-data/prepare", "/api/table-data/apply",
                              "/api/table-data/decline", "/api/table-data/status", "/api/table-data/cancel", "/api/table-data/close",
                              "/api/editor/open", "/api/editor/run", "/api/editor/status", "/api/editor/preview",
@@ -4031,10 +5499,11 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                              "/api/editor/use", "/api/editor/file/open", "/api/editor/file/save",
                              "/api/editor/saved/list", "/api/editor/saved/save", "/api/editor/saved/rename",
                              "/api/editor/saved/move", "/api/editor/saved/delete",
-                             "/api/analysis/prepare-query") + _LIFECYCLE_PATHS \
+                             "/api/analysis/prepare-query", "/api/plan/duckdb-profile",
+                             "/api/live/duckdb-profile/prepare") + _LIFECYCLE_PATHS \
                 + _REPLICATION_PATHS + _CATALOG_PATHS + _OBJECT_SEARCH_PATHS + _VARIABLE_PATHS + _TOPOLOGY_CHANGE_PATHS + _ACTION_PATHS + _ACCOUNT_PATHS + _DIAGRAM_PATHS + _SCHEMA_VERSION_PATHS + _COMPARE_PATHS + _APP_UPDATE_PATHS \
                 + _CLIENT_PATHS + _MANAGED_SHELL_PATHS + _NEWS_PATHS + _SETTINGS_PATHS + _PARAM_VERSION_PATHS + _CSV_IMPORT_PATHS + _SLOW_LOG_PATHS \
-                + _SSH_CONNECTION_PATHS + _FILES_PATHS + ("/api/live/readiness", "/api/connections/import") \
+                + _SSH_CONNECTION_PATHS + _FILES_PATHS + _CLUSTER_RECOVERY_PATHS + _REMOTE_PATHS + _REMOTE_ACTION_PATHS + _REMOTE_TRACE_PATHS + ("/api/live/readiness", "/api/connections/import") \
                 + _BASELINE_PATHS \
                 + (_ACTION_PROGRESS_PATH, "/api/live/proxysql/digests", "/api/live/readyset",
                    "/api/live/readyset/explain-cache", "/api/live/readyset/export-caches"):
@@ -4043,14 +5512,14 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
         if self.headers.get_content_type() != "application/json":
             self._send(415, {"error": "Send application/json."})
             return
-        from .workspace_store import SessionConflict, SessionTooLarge
+        from .workspace_store import SessionConflict, SessionTooLarge, RemoteAccessConflict
         from .editor_session import EditorError
         session = self.path == "/api/session/save"
         large = session or self.path in _SCHEMA_VERSION_LARGE
         payload = None
         sending = False
         try:
-            size = int(self.headers.get("Content-Length", "0"))
+            size = _content_length(self.headers)
             if not 0 < size <= (MAX_SESSION_BODY if large else MAX_BODY) or self.headers.get("Transfer-Encoding"):
                 self._send(413, {"error": "The workspace is larger than 64 MiB. Remove some plans so it can be saved."
                                  if session and size > 0 else "Request must be between 1 byte and %s."
@@ -4068,21 +5537,51 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                 result = self._cancellable_read(payload)
             else:
                 result = api_response(self.path, payload, self.server)
+            if self.path in _SQL_OUTCOME_PATHS and isinstance(result, dict):
+                # Check the encoding before the send phase: the statement
+                # already ran, so an unencodable result (a NaN) is an unknown
+                # outcome (500), never a 400 refusal. Outcome answers are small.
+                try:
+                    json.dumps(result, allow_nan=False)
+                except (TypeError, ValueError):
+                    _log_unexpected_error(self.path, sys.exc_info(), payload)
+                    self._send_error(500, {"error": _unexpected_error_message(self.path)})
+                    return
             sending = True
             self._send(200, result)
         except read_cancel.CancelledRead:
             # The caller has gone away. No response and no error/fallback read.
             self.close_connection = True
             return
+        except RemoteAccessConflict as exc:
+            self._send_error(409, {"error": str(exc), "code": "revision_changed"})
         except SessionConflict as exc:
-            self._send(409, {"error": str(exc), "code": "session_conflict", "revision": exc.revision})
+            self._send_error(409, {"error": str(exc), "code": "session_conflict", "revision": exc.revision})
         except SessionTooLarge as exc:
-            self._send(413, {"error": str(exc), "code": "session_too_large"})
+            self._send_error(413, {"error": str(exc), "code": "session_too_large"})
         except EditorError as exc:
             # busy, identity_mismatch, too_many_sessions, no_session, ...
-            self._send(409 if exc.code in ("busy", "identity_mismatch", "too_many_sessions") else 400,
-                       {"error": str(exc), "code": exc.code})
+            error = {"error": str(exc), "code": exc.code}
+            if getattr(exc, "details", None):
+                error["details"] = request_error_text(exc.details, prefix=False)[:1500]
+            if self.path == "/api/live/start" and isinstance(getattr(exc, "capture_query", None), str):
+                error["query"] = exc.capture_query
+            self._send_error(409 if exc.code in ("busy", "identity_mismatch", "too_many_sessions") else 400,
+                             error)
         except Exception as exc:
+            if self.path in _REMOTE_ACTION_PATHS + _REMOTE_TRACE_PATHS:
+                from .remote_actions import RemoteActionRefusal
+                if isinstance(exc, RemoteActionRefusal):
+                    # A refusal sent nothing to the host and issued no token. The code
+                    # and fix let the sheet explain it; none of them carries a secret.
+                    self._send_error(400, exc.to_error_dict())
+                    return
+            if self.path in ('/api/live/cluster/recovery/run', '/api/remote/action/run'):
+                from .cluster_recovery import RunOutcomeUnknown
+                if isinstance(exc, RunOutcomeUnknown):
+                    self._send_error(500, {'error': str(exc), 'status': 'unknown', 'outcome': 'unknown',
+                                           'audit_id': exc.audit_id, 'progress_id': exc.progress_id})
+                    return
             if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError,
                                 TimeoutError, socket.timeout)) and (sending or payload is None):
                 # The 200 response send already began, or the client went away
@@ -4098,20 +5597,20 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                 exc, (ConnectorError, ValueError))
                 else None)
             if missing is not None:
-                self._send(400, {"error": str(missing), "code": missing.code})
+                self._send_error(400, {"error": str(missing), "code": missing.code})
             elif isinstance(reason, str) and reason:
-                self._send(400, {"error": request_error_text(exc, prefix=False), "code": reason})
+                self._send_error(400, {"error": request_error_text(exc, prefix=False), "code": reason})
             elif isinstance(exc, ValueError):
-                self._send(400, {"error": request_error_text(exc)})
+                self._send_error(400, {"error": request_error_text(exc)})
             elif isinstance(exc, ConnectorError):
-                self._send(400, {"error": request_error_text(exc, prefix=False)})
+                self._send_error(400, {"error": request_error_text(exc, prefix=False)})
             elif self.path in _SQL_OUTCOME_PATHS:
                 # An internal error can follow a successful SQL send (for
                 # example during read-back). Only explicit refusals above
                 # establish a 4xx outcome; an unexpected write failure is
                 # uncertain, including malformed-field exception types.
                 _log_unexpected_error(self.path, sys.exc_info(), payload)
-                self._send(500, {"error": _unexpected_error_message(self.path)})
+                self._send_error(500, {"error": _unexpected_error_message(self.path)})
             elif isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError,
                                   TimeoutError, socket.timeout)):
                 self.close_connection = True
@@ -4121,16 +5620,16 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                 # or using their expected type. Preserve the 400 contract,
                 # while logging redacted diagnostics for possible code bugs.
                 _log_unexpected_error(self.path, sys.exc_info(), payload)
-                self._send(400, {"error": _unexpected_error_message(self.path)})
+                self._send_error(400, {"error": _unexpected_error_message(self.path)})
             else:
                 _log_unexpected_error(self.path, sys.exc_info(), payload)
-                self._send(500, {"error": _unexpected_error_message(self.path)})
+                self._send_error(500, {"error": _unexpected_error_message(self.path)})
 
 
 def cmd_ui(argv):
     parser = argparse.ArgumentParser(
         prog="myflames ui",
-        description="Open the local Performance workspace in your browser (deprecated; use the desktop application).",
+        description="Run the local backend of the myflames desktop workspace.",
         epilog="The workspace (open plans, query tabs, connection settings without passwords, "
                "and the current screen) is autosaved to ~/.myflames/workspace.sqlite3 and "
                "restored on the next launch. Turn this off in the UI under Settings, "
@@ -4138,7 +5637,7 @@ def cmd_ui(argv):
     parser.add_argument("--port", type=int, default=0, metavar="PORT",
                         help="Listen on this local port (default: choose an available port).")
     parser.add_argument("--no-browser", action="store_true",
-                        help="Print the local URL without opening a browser.")
+                        help="Kept for the desktop launch command; the backend never opens a browser.")
     parser.add_argument("--no-restore", action="store_true",
                         help="Start with a clean workspace for this launch. The saved session "
                              "is kept for the next launch, and this launch does not autosave.")
@@ -4166,15 +5665,7 @@ def cmd_ui(argv):
     except OSError as exc:
         parser.exit(2, "Cannot start the UI: %s. Try --port 0.\n" % exc)
     with server:
-        if not os.environ.get("MYFLAMES_DESKTOP_DATA"):
-            sys.stderr.write("warning: 'myflames ui' (browser workspace) is deprecated; use the standalone desktop application (myflames.app).\n")
         sys.stderr.write("myflames UI: %s\nPress Ctrl+C to stop.\n" % server.launch_url)
-        if not args.no_browser:
-            try:
-                if not webbrowser.open(server.launch_url):
-                    sys.stderr.write("Open the URL above in your browser.\n")
-            except webbrowser.Error:
-                sys.stderr.write("Open the URL above in your browser.\n")
         try:
             server.serve_forever()
         except KeyboardInterrupt:

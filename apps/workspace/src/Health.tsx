@@ -1,4 +1,4 @@
-import { villageSQLLabel } from "./serverIdentity";
+import { namedProductLabel } from "./serverIdentity";
 import { setUiPreference, useUiPreferences } from "./uiPreferences";
 // Server > Health: two SHOW GLOBAL STATUS samples a few seconds apart
 // (health-1.0 from myflames/health.py). One summary line and the server facts,
@@ -48,14 +48,11 @@ import {
   GroupedList,
   GroupedRow,
   InspectorSection,
-  MetricTile,
   NumberField,
   Popover,
   Select,
-  Sparkline,
   StatusPill,
   SummaryLine,
-  TileGrid,
   ToolbarSelect,
   ViewLayout,
   ViewStatus,
@@ -63,12 +60,11 @@ import {
   errorText,
   isIdentifier,
   toneRank,
-  trendRange,
   useAction,
   type InspectorContent,
   type Selection,
-  type TrendPoint,
 } from "./kit";
+import { MetricTile, Sparkline, TileGrid, trendRange, type TrendPoint } from "./tiles";
 import "./health.css";
 
 /** Automatic refresh choices (seconds); -1 follows the sampling window. */
@@ -352,7 +348,7 @@ function count(value: number) {
   });
 }
 
-function bytes(value: number) {
+function bytes(value: number): [string, string] {
   const units: [number, string][] = [
     [2 ** 40, "TiB"],
     [2 ** 30, "GiB"],
@@ -366,8 +362,11 @@ function bytes(value: number) {
 /** The tile's value and unit, kept apart so the unit can be styled. */
 export function healthValue(metric: HealthMetric): [string, string] {
   const { value, unit } = metric;
-  if (value === null || value === undefined) return ["—", ""];
+  if (value === null || value === undefined) {
+    return [metric.status !== "unknown" && metric.detail ? metric.detail : "—", ""];
+  }
   if (unit === "%") return [value.toFixed(1), "%"];
+  if (unit === "bytes" || unit === "B") return bytes(value);
   if (unit === "B/s") {
     const [n, u] = bytes(value);
     return [n, `${u}/s`];
@@ -1003,6 +1002,11 @@ export function HealthView({
   const engine = report ? report.server_product || (report.engine === "mariadb" ? "MariaDB" : "MySQL") : "";
   // Problems first, then watch, then the rest (stable within a status).
   const diagnostics = [...(report?.diagnostics ?? [])].sort((a, b) => toneRank(a.status) - toneRank(b.status));
+  // The Host family (host_rules): its checks, or why the host was not read.
+  const hostLine = report?.host;
+  const hostFamily = hostLine && "family" in hostLine ? hostLine : null;
+  const hostNoSession = hostLine && "state" in hostLine ? hostLine : null;
+  const hostDiagnostics = [...(hostFamily?.diagnostics ?? [])].sort((a, b) => toneRank(a.status) - toneRank(b.status));
   const byGroup = report
     ? report.groups
         .map((g) => ({ ...g, metrics: report.metrics.filter((m) => m.group === g.key) }))
@@ -1038,7 +1042,9 @@ export function HealthView({
     </InspectorSection>
   );
   if (report && type === "diag") {
-    const x = report.diagnostics?.find((v) => v.key === name);
+    const x = name.startsWith("host:")
+      ? hostDiagnostics.find((v) => v.key === name.slice(5))
+      : report.diagnostics?.find((v) => v.key === name);
     if (x) {
       const trend = x.trend;
       const link = behind && x.link?.view === "top" ? null : x.link;
@@ -1194,10 +1200,10 @@ export function HealthView({
       info={
         <>
           <p>
-            Two samples of SHOW GLOBAL STATUS a few seconds apart: diagnostics (is the buffer pool full or still
-            warming, does the redo log fit the write rate) and the key rates, each with a rule of thumb.
+            Two SHOW GLOBAL STATUS samples: diagnostics (buffer pool, redo rate) and key rates, each a rule of thumb.
+            Select a row or tile for its rule. Performance Schema is not needed.
           </p>
-          <p>Statuses are rules of thumb, not verdicts. Select a row or a tile for what it measures and its rule. Performance Schema is not needed.</p>
+          <p>With an open SSH session, Host adds the database host's own CPU, memory, disks and network. Lower pressure is better.</p>
         </>
       }
       controls={
@@ -1445,7 +1451,7 @@ export function HealthView({
               </button>
             }
           >
-            Samples SHOW GLOBAL STATUS twice, {interval} s apart. It only reads.
+            Two SHOW GLOBAL STATUS samples ({interval} s).
           </EmptyState>
         )}
         {report && s && (
@@ -1470,7 +1476,7 @@ export function HealthView({
             <FactStrip
               label="Server"
               facts={[
-                ["Server", villageSQLLabel(report.server_version, report.server_base, report.server_product) || `${engine} ${report.server_version || "?"}`],
+                ["Server", namedProductLabel(report.server_version, report.server_base, report.server_product) || `${engine} ${report.server_version || "?"}`],
                 ["Host", stale ? memory.label : `${connection.host}:${connection.port}`],
                 ["Uptime", uptime(report.uptime_s)],
                 ...(report.server.buffer_pool_bytes !== null
@@ -1545,6 +1551,36 @@ export function HealthView({
                   />
                 ))}
               </GroupedList>
+            )}
+            {hostFamily && hostDiagnostics.length > 0 && (
+              <GroupedList
+                id="health-host-h"
+                title="Host"
+                className="health-diagnostics health-host"
+              >
+                {hostDiagnostics.map((x) => (
+                  <GroupedRow
+                    key={x.key}
+                    rowKey={`diag:host:${x.key}`}
+                    selection={selection}
+                    tone={x.status as HealthStatus}
+                    toneLabel={diagnosticLabel(x)}
+                    label={x.title}
+                    value={<span title={x.headline}>{x.headline}</span>}
+                    attrs={{ "data-diagnostic": `host:${x.key}` }}
+                    className="health-diag"
+                    wrap
+                  />
+                ))}
+              </GroupedList>
+            )}
+            {hostNoSession && (
+              <section className="health-host-note" data-host-state="no_session" aria-label="Host">
+                <p className="hint">
+                  Host: not read.{hostNoSession.reason ? ` ${hostNoSession.reason}` : ""}{" "}
+                  <button type="button" className="text-button" data-action="open-host" onClick={() => onOpenView("host")}>Open Host</button>
+                </p>
+              </section>
             )}
             {byGroup.map((group) => (
               <section key={group.key} className="tile-section health-group" aria-labelledby={`health-${group.key}`}>

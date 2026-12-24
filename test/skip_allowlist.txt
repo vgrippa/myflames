@@ -2,6 +2,16 @@
 ^Windows Credential Manager exists only on Windows$
 # Windows job-object coverage runs only on Windows (test_ssh_tunnel).
 ^job objects are Windows$
+# The SSH tunnel's listener check reads the real Windows TCP listener table only on Windows (test_windows_ssh).
+^Windows only: reads the real TCP listener table$
+# The real ssh.exe and profile under the desktop backend's environment run only on Windows (test_windows_env).
+^Windows only: runs Windows OpenSSH and the chooser environment on Windows$
+# Windows long-path coverage of the managed MySQL Shell runs only on Windows (test_windows_long_paths).
+^Windows long-path coverage runs only on Windows$
+# The Windows-default (LongPathsEnabled=0) case skips where the machine sets 1; the lab checks it (test_windows_long_paths).
+^LongPathsEnabled is 1 on this machine; the lab checks the Windows default \(0\)$
+# Junction and link coverage of the MySQL Shell tree walk needs a runner that can create directory links (test_windows_long_paths).
+^this Windows runner cannot create the directory link the test needs$
 # The opt-in SSH/SFTP lab must be started explicitly (test_files_live).
 ^set MYFLAMES_SSH_LAB \(scripts/ssh-lab\.sh up\) to run the live SFTP tests$
 # The opt-in local sshd tests require MYFLAMES_SSH_LIVE=1 (test_ssh_tunnel).
@@ -27,5 +37,11 @@
 ^Workspace npm dependencies are needed to bundle the actual TypeScript helper$
 # Source checkouts do not track the optional workspace build.
 ^Workspace assets are not built; run `npm ci` and `npm run build` in apps/workspace$
-# Real MySQL Shell runs need mysqlsh, which CI runners do not install (test_lifecycle_errors).
+# Real MySQL Shell runs need mysqlsh, which CI runners do not install (test_lifecycle_errors, test_connector_integration).
 ^mysqlsh is not installed$
+# The live MySQL Shell session-marker test runs against MySQL servers only; the MariaDB class skips it (test_connector_integration).
+^MySQL Shell is offered for MySQL servers only$
+# The process-group reaping check reads /proc, so it runs only on Linux (test_lifecycle).
+^reads /proc$
+# The private-folder letter-case check needs a case-insensitive volume (macOS default); Linux CI is case sensitive (test_file_picker).
+^case-sensitive volume$

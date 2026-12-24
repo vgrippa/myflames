@@ -6,12 +6,15 @@ from .connector import ConnectorError
 
 
 @contextmanager
-def open_group_member(store, group_name, profile, active_guard, options_override=None):
+def open_group_member(store, group_name, profile, active_guard, options_override=None,
+                      client_selection_hint=None):
     """Yield (connection, options) with both members' consent checked at login.
 
     The caller supplies a store snapshot, never request-supplied credentials
     or endpoints. The connector calls the guard again after transport setup.
     Only query and connect timeouts may override the saved options.
+    An optional server-built client hint avoids an extra discovery login. It
+    only selects a local client, never establishes the peer's server identity.
     """
     if options_override is not None and (not isinstance(options_override, dict)
             or set(options_override) - {'query_timeout', 'connect_timeout'}):
@@ -39,10 +42,13 @@ def open_group_member(store, group_name, profile, active_guard, options_override
                 or not _same_endpoint(current, profile)
                 or current.get("group_generation") != profile.get("group_generation")):
             raise connection_groups.ProfileReadError(
-                "This saved connection is outside the current connection group.")
+                "This saved connection is outside the current topology.")
 
     try:
-        conn = MySQLConnection(**options)
+        client_options = dict(options)
+        if client_selection_hint is not None:
+            client_options['client_selection_hint'] = client_selection_hint
+        conn = MySQLConnection(**client_options)
         conn._login_guard = login_guard
         conn._group_login_started = False
         with conn:

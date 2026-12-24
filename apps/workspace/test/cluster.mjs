@@ -12,17 +12,40 @@
 // sidebar item that looks disabled but stays focusable, an account that
 // cannot read, connection binding (another connection's report greyed, the
 // sidebar back to normal), Refresh, Refresh all feeding the place, keyboard,
-// and the 720 px window.
+// and the 720 px window. The whole-cluster view on a Group connection
+// (galera-peers-1.0: peer rows on the cards, the Nodes table and the
+// inspector, the per-connection list, the tone the summary folds in), the
+// health window (galera-window-1.0: the "Last N s" block, its findings
+// superseding the report's, the busy and unavailable lines, markup abuse
+// cases) and the triggers of both reads.
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { chooseConnection, connectionOption, openConnectionPicker, openRefreshMenu } from "./chrome-helpers.mjs";
+import os from "node:os";
+import { chooseConnection, connectionOption, layoutMatrix, openConnectionPicker, openRefreshMenu } from "./chrome-helpers.mjs";
 import { load, open, pause } from "./perf-harness.mjs";
 
-const csShots = fileURLToPath(new URL("../../../local/cs-shots/", import.meta.url));
+const csShots = path.join(process.env.PERF_SHOTS || os.tmpdir(), "cluster", "cs-shots");
 mkdirSync(csShots, { recursive: true });
+const peerShots = path.join(process.env.PERF_SHOTS || os.tmpdir(), "cluster", "screens");
+mkdirSync(peerShots, { recursive: true });
+const int2Shots = path.join(process.env.PERF_SHOTS || os.tmpdir(), "cluster", "galera/int2/shots");
+mkdirSync(int2Shots, { recursive: true });
+const l5Shots = path.join(process.env.PERF_SHOTS || os.tmpdir(), "cluster", "galera/int2/shots-l5");
+mkdirSync(l5Shots, { recursive: true });
+const l5bShots = path.join(process.env.PERF_SHOTS || os.tmpdir(), "cluster", "galera/int2/shots-l5b");
+mkdirSync(l5bShots, { recursive: true });
+const fx5Shots = path.join(process.env.PERF_SHOTS || os.tmpdir(), "cluster", "galera/int2/shots-fx5");
+mkdirSync(fx5Shots, { recursive: true });
+const secShots = path.join(process.env.PERF_SHOTS || os.tmpdir(), "cluster", "galera/int2/shots-sec");
+mkdirSync(secShots, { recursive: true });
+const laneHShots = path.join(process.env.PERF_SHOTS || os.tmpdir(), "cluster", "cluster-recovery");
+mkdirSync(laneHShots, { recursive: true });
+const sec2Shots = path.join(process.env.PERF_SHOTS || os.tmpdir(), "cluster", "galera/int2/shots-sec2");
+mkdirSync(sec2Shots, { recursive: true });
+const rmUiclShots = path.join(process.env.PERF_SHOTS || os.tmpdir(), "cluster", "rel371/shots-rmuicl");
+mkdirSync(rmUiclShots, { recursive: true });
 
 const R = {};
 for (const name of ["galera-11.8-healthy", "galera-11.8-donor", "galera-11.8-two-of-three", "galera-11.8-non-primary", "pxc-8.4-healthy",
@@ -32,16 +55,128 @@ for (const name of ["galera-11.8-healthy", "galera-11.8-donor", "galera-11.8-two
   "galera-11.8-wsrep-off", "ic-8.4-read-replica", "ic-8.4-read-replica-local", "plan-switchover", "result-switchover",
   "progress-sending", "ic-8.4-clusterset-primary", "ic-8.4-clusterset-replica", "ic-8.4-clusterset-replica-channel-off",
   "ic-8.4-clusterset-invalidated", "ic-8.4-read-replica-clusterset",
-  "ic-8.4-clusterset-primary-fenced", "ic-8.4-clusterset-primary-no-quorum"]) R[name] = await load(`cluster-${name}.json`);
+  "ic-8.4-clusterset-primary-fenced", "ic-8.4-clusterset-primary-no-quorum",
+  "window-galera-ok", "window-galera-busy"]) R[name] = await load(`cluster-${name}.json`);
 
 const view = '.server-view[data-view="cluster"]';
-const nav = '.main-nav button[data-place="cluster"]';
+// The Cluster place moved into Topology: the sidebar marker is on the Topology item,
+// and openClusterTab() reaches the cluster view (the Cluster tab on a Group connection).
+const nav = '.main-nav button[data-place="topology"]';
 const plans = [];
 const sends = [];
 const declined = [];
 const connectCalls = [];
+const peerCalls = [];
+// The whole-cluster read of the galera group, armed per case (body, delay).
+const peersMock = { body: null, delay: 0 };
+const windowCalls = [];
+// The health window of the connected Galera or PXC node (galera-window-1.0),
+// armed per case (body, delay).
+const windowMock = { body: null, delay: 0 };
+// The Recovery advisor endpoints (galera-recovery-1.0), built in parallel in
+// the backend; mocked here from the shared contract. Every call is recorded:
+// none must happen on Cluster open (collect only on a click). Each handler
+// rejects a request field the server does not accept (the accepted sets of
+// myflames/cluster_recovery.py), so a client drift fails this suite.
+const recoveryCalls = [];
+const recoveryMock = { collect: null, collectDelay: 0, evidence: null, evidenceDelay: 0, evidenceError: null, commands: null, review: null, reviewError: null, run: null, runDelay: 0, runError: null, runUnknown: null, nodeError: null };
+// The accepted request fields per endpoint (cluster_recovery.py _fields and
+// _evidence): a drift in the client is refused here like the server refuses it.
+const RECOVERY_ACCEPTED = {
+  collect: { required: ["connection"], optional: ["session"] },
+  evidence: { required: ["session", "node", "kind"], optional: ["text", "facts"] },
+  commands: { required: ["session", "node"], optional: [] },
+  review: { required: ["session", "node", "row_id"], optional: [] },
+  run: { required: ["session", "node", "row_id", "token", "typed"], optional: [] },
+  cancel: { required: ["session", "node"], optional: [] },
+  node: { required: ["connection", "profile_id", "ssh_connection_id", "sftp_state_dir", "sudo"], optional: [] },
+};
+const RECOVERY_PASTES = new Set(["grastate_paste", "gvwstate_paste", "recovery_paste"]);
+const RECOVERY_KINDS = new Set([...RECOVERY_PASTES, "stopped", "install", "still_off", "inventory_complete", "ack", "outcome_unknown"]);
+function recoveryFieldError(kind, body) {
+  const spec = RECOVERY_ACCEPTED[kind];
+  const allowed = new Set([...spec.required, ...spec.optional]);
+  for (const key of Object.keys(body || {})) if (!allowed.has(key)) return `Send only the required recovery fields: ${[...allowed].sort().join(", ")}; got ${key}.`;
+  for (const key of spec.required) if (!(key in (body || {}))) return `Missing recovery field: ${key}.`;
+  if (kind === "evidence") {
+    if (!RECOVERY_KINDS.has(body.kind)) return "Unknown recovery evidence kind.";
+    const extra = Object.keys(body).filter((k) => !["session", "node", "kind"].includes(k)).sort();
+    const expected = RECOVERY_PASTES.has(body.kind) ? ["text"] : body.kind === "install" ? ["facts"] : [];
+    if (extra.join(",") !== expected.join(",")) return "Send only the text or installation facts required for this evidence kind.";
+  }
+  return null;
+}
+// The reviewed action's result, armed per case (body, delay).
+const actionMock = { body: null, delay: 1500 };
+// Filled with the saved ids of the galera group profiles before they connect.
+const galeraIds = {};
+// Filled with the saved ids of the recovery group profiles before they connect.
+const recoveryIds = {};
+const unreadIds = {};
+const galeraRoIds = {};
 let planDelay = 0;
+// Topology "production" without its DR member (a member that left the
+// topology after a history stop read it), armed per case.
+const productionMock = { withoutRemote: false };
+const remoteCalls = { accessList: 0, plan: [], run: [], cancel: [], acknowledge: [], revoke: [] };
+const remoteMock = {
+  links: [],
+  planReply: null,
+  runHandler: null,
+  ackReply: { status: 200, body: { acknowledged: true, audit_id: 901 } },
+  progressReply: null,
+};
+const sshMock = {
+  connections: [
+    { id: "ssh-1", name: "galera-1 ssh", host: "192.168.80.12", port: 22, user: "ops", auth: "agent", key_path: "", has_secret: false, remote_dir: "", local_dir: "", updated: "2026-11-28T10:00:00Z" },
+    { id: "ssh-2", name: "galera-2 ssh", host: "192.168.80.13", port: 22, user: "ops", auth: "agent", key_path: "", has_secret: false, remote_dir: "", local_dir: "", updated: "2026-11-28T10:00:00Z" },
+  ],
+};
+// Seed the galera and recovery topologies with their saved Galera identities
+// (what myflames records after a Cluster read), so Topology's Cluster actions
+// tab and Recovery advisor recognize their cluster kind even when every node is down.
+// The unread topology has no saved identity: a stopped cluster never read.
+const galeraClusterUuid = R["galera-11.8-healthy"].cluster.uuid;
+const galeraClusterName = R["galera-11.8-healthy"].cluster.name;
+const galeraNodeUuids = Object.fromEntries(R["galera-11.8-healthy"].members.map((m) => [m.name, m.uuid]));
+const clusterSeed = `from myflames.workspace_store import WorkspaceStore
+import json, sys
+s = WorkspaceStore(sys.argv[1]); ids = {}
+def add(name, host, group, identity, read_only=False):
+    p = s.save('profile', dict(name=name, host=host, port=3306, user='dba', database='', ssl_mode='PREFERRED', ssl_ca='', read_only=read_only, group=group))
+    if identity:
+        s.record_topology_identity(p['id'], identity)
+    ids[name] = p['id']
+for name, host, nuuid in [
+    ('galera-1', '192.168.80.12', ${JSON.stringify(galeraNodeUuids["galera-1"])}),
+    ('galera-2', '192.168.80.13', ${JSON.stringify(galeraNodeUuids["galera-2"])}),
+    ('galera-3', '192.168.80.14', ${JSON.stringify(galeraNodeUuids["galera-3"])}),
+]:
+    add(name, host, 'galera', {'cluster_kind': 'galera', 'wsrep_cluster_uuid': ${JSON.stringify(galeraClusterUuid)}, 'cluster_name': ${JSON.stringify(galeraClusterName)}, 'wsrep_node_uuid': nuuid})
+for name, host, nuuid in [
+    ('rec-1', '192.168.90.12', '9b0f4a2c-7d31-4e85-91a6-2c4f8b0d1001'),
+    ('rec-2', '192.168.90.13', '9b0f4a2c-7d31-4e85-91a6-2c4f8b0d1002'),
+]:
+    add(name, host, 'recovery', {'cluster_kind': 'galera', 'wsrep_cluster_uuid': '9b0f4a2c-7d31-4e85-91a6-2c4f8b0d1003', 'cluster_name': 'recovery', 'wsrep_node_uuid': nuuid})
+for name, host in [('unread-1', '192.168.91.12'), ('unread-2', '192.168.91.13')]:
+    add(name, host, 'unread', None)
+for name, host, nuuid in [
+    ('galera-ro-1', '192.168.92.12', '9b0f4a2c-7d31-4e85-91a6-2c4f8b0d2001'),
+    ('galera-ro-2', '192.168.92.13', '9b0f4a2c-7d31-4e85-91a6-2c4f8b0d2002'),
+]:
+    add(name, host, 'galera-ro', {'cluster_kind': 'galera', 'wsrep_cluster_uuid': '9b0f4a2c-7d31-4e85-91a6-2c4f8b0d2003', 'cluster_name': 'galera-ro', 'wsrep_node_uuid': nuuid}, read_only=True)
+for n in (1, 2, 3):
+    add('resume-%d' % n, '192.168.93.%d' % n, 'resume',
+        {'cluster_kind': 'galera', 'wsrep_cluster_uuid': '9b0f4a2c-7d31-4e85-91a6-2c4f8b0d3100',
+         'wsrep_node_uuid': '9b0f4a2c-7d31-4e85-91a6-2c4f8b0d300%d' % n, 'last_state': 'Synced', 'last_role': 'node'} if n < 3 else None)
+print(json.dumps(ids))
+`;
+const topologyCalls = [];
+let resumeMapReply = null;
 const h = await open("/api/live/cluster", "cluster", {
+  // Changed: a Group connection of unknown kind opens Topology on Map, which reads /api/live/topology;
+  // answered with a fast 400 so the real backend never logs in to the fixture hosts.
+  "/api/live/topology": (body) => { topologyCalls.push(body); if (resumeMapReply && body.connection?.group_name === "resume") return resumeMapReply; return { status: 400, body: { error: "The topology map is not armed in this suite." } }; },
   "/api/live/cluster/plan": (body) => {
     plans.push(body);
     const plan = body.action === "check_clusterset" ? {
@@ -51,20 +186,199 @@ const h = await open("/api/live/cluster", "cluster", {
     } : R["plan-switchover"];
     return { status: 200, body: plan, delay: planDelay };
   },
-  "/api/live/cluster/action": (body) => { sends.push(body); return { status: 200, body: R["result-switchover"], delay: 1500 }; },
-  "/api/live/action/progress": () => ({ status: 200, body: R["progress-sending"] }),
+  "/api/live/cluster/action": (body) => { sends.push(body); return { status: 200, body: actionMock.body || R["result-switchover"], delay: actionMock.delay }; },
+  // The backend endpoint is written in parallel; mocked here from the shared
+  // contract (galera-peers-1.0).
+  "/api/live/cluster/peers": (body) => {
+    peerCalls.push(body);
+    return peersMock.body
+      ? { status: 200, body: peersMock.body, delay: peersMock.delay }
+      : { status: 400, body: { error: "The peers answer is not armed in this case." } };
+  },
+  // The backend endpoint is written in parallel; mocked here from the shared
+  // contract (galera-window-1.0; the bodies are computed by the real
+  // myflames/galera_window.py from the recorded wsrep status rows).
+  "/api/live/cluster/window": (body) => {
+    windowCalls.push(body);
+    return windowMock.body
+      ? { status: 200, body: windowMock.body, delay: windowMock.delay }
+      : { status: 400, body: { error: "The window answer is not armed in this case." } };
+  },
+  "/api/live/cluster/recovery/collect": (body) => {
+    recoveryCalls.push({ kind: "collect", body });
+    const bad = recoveryFieldError("collect", body);
+    if (bad) return { status: 400, body: { error: bad } };
+    return recoveryMock.collect
+      ? { status: 200, body: recoveryMock.collect, delay: recoveryMock.collectDelay }
+      : { status: 400, body: { error: "The recovery collect answer is not armed in this case." } };
+  },
+  "/api/live/cluster/recovery/evidence": (body) => {
+    recoveryCalls.push({ kind: "evidence", body });
+    const bad = recoveryFieldError("evidence", body);
+    if (bad) return { status: 400, body: { error: bad } };
+    if (recoveryMock.evidenceError) return { status: 400, body: { error: recoveryMock.evidenceError } };
+    return recoveryMock.evidence
+      ? { status: 200, body: recoveryMock.evidence, delay: recoveryMock.evidenceDelay }
+      : { status: 400, body: { error: "The recovery evidence answer is not armed in this case." } };
+  },
+  "/api/live/cluster/recovery/commands": (body) => {
+    recoveryCalls.push({ kind: "commands", body });
+    const bad = recoveryFieldError("commands", body);
+    if (bad) return { status: 400, body: { error: bad } };
+    return recoveryMock.commands
+      ? { status: 200, body: recoveryMock.commands }
+      : { status: 400, body: { error: "The commands answer is not armed in this case." } };
+  },
+  "/api/live/cluster/recovery/review": (body) => {
+    recoveryCalls.push({ kind: "review", body });
+    const bad = recoveryFieldError("review", body);
+    if (bad) return { status: 400, body: { error: bad } };
+    if (recoveryMock.reviewError) return { status: 400, body: { error: recoveryMock.reviewError } };
+    return recoveryMock.review
+      ? { status: 200, body: recoveryMock.review }
+      : { status: 400, body: { error: "The review answer is not armed in this case." } };
+  },
+  "/api/live/cluster/recovery/run": (body) => {
+    recoveryCalls.push({ kind: "run", body });
+    const bad = recoveryFieldError("run", body);
+    if (bad) return { status: 400, body: { error: bad } };
+    if (recoveryMock.runError) return { status: 400, body: { error: recoveryMock.runError } };
+    // The server's RunOutcomeUnknown answer (myflames/ui.py): HTTP 500 with
+    // outcome "unknown", for example a parse failure after SSH started.
+    if (recoveryMock.runUnknown) return { status: 500, body: { error: recoveryMock.runUnknown, status: "unknown", outcome: "unknown",
+      audit_id: "37e2f9bcf8b24af296799cd5c000f18e", progress_id: "196d7d995666b7765309b0de04ad1ef5" } };
+    return recoveryMock.run
+      ? { status: 200, body: recoveryMock.run, delay: recoveryMock.runDelay }
+      : { status: 400, body: { error: "The run answer is not armed in this case." } };
+  },
+  "/api/live/cluster/recovery/cancel": (body) => {
+    recoveryCalls.push({ kind: "cancel", body });
+    const bad = recoveryFieldError("cancel", body);
+    if (bad) return { status: 400, body: { error: bad } };
+    return { status: 200, body: { schema: "galera-recovery-1.0", session: body.session || null, node: body.node || null, cancelled: true } };
+  },
+  "/api/live/cluster/recovery/node": (body) => {
+    recoveryCalls.push({ kind: "node", body });
+    const bad = recoveryFieldError("node", body);
+    if (bad) return { status: 400, body: { error: bad } };
+    if (recoveryMock.nodeError) return { status: 400, body: { error: recoveryMock.nodeError } };
+    return { status: 200, body: { schema: "galera-recovery-1.0", node: {
+      node: body.profile_id || null, profile_id: body.profile_id || null, name: body.profile_id || "node",
+      ssh_connection_id: body.ssh_connection_id || null, sftp_state_dir: body.sftp_state_dir || null,
+      sudo: !!body.sudo, revision: 1,
+      ssh: body.ssh_connection_id ? "linked" : "none",
+      ssh_reason: body.ssh_connection_id ? null : "No SSH connection: while this server is stopped, myflames cannot read its grastate.dat or gvwstate.dat, and cannot run recovery or start commands on it. You can paste their output instead.",
+      limits: [] } } };
+  },
+  // The saved SSH connections the Node access table offers: local store data,
+  // never a login.
+  "/api/ssh/connections/list": () => ({ status: 200, body: {
+    connections: sshMock.connections, known_hosts_file: "/tmp/known_hosts" } }),
+  "/api/remote/access/list": () => {
+    remoteCalls.accessList += 1;
+    return { status: 200, body: { links: remoteMock.links, galera_nodes: [] } };
+  },
+  "/api/review/revoke": (body) => {
+    remoteCalls.revoke.push(body);
+    return { status: 200, body: { revoked: true } };
+  },
+  "/api/remote/action/plan": (body) => {
+    remoteCalls.plan.push(body);
+    return remoteMock.planReply
+      ? remoteMock.planReply(body)
+      : { status: 400, body: { error: "No remote plan mock armed.", code: "not_mocked" } };
+  },
+  "/api/remote/action/run": (body, request) => {
+    remoteCalls.run.push(body);
+    if (!remoteMock.runHandler) {
+      return { status: 400, body: { error: "No remote run mock armed.", code: "not_mocked" } };
+    }
+    return typeof remoteMock.runHandler === "function"
+      ? remoteMock.runHandler(body, request)
+      : remoteMock.runHandler;
+  },
+  "/api/remote/action/cancel": (body) => {
+    remoteCalls.cancel.push(body);
+    return { status: 200, body: { cancelled: true, progress_id: body.progress_id } };
+  },
+  "/api/remote/action/acknowledge": (body) => {
+    remoteCalls.acknowledge.push(body);
+    return typeof remoteMock.ackReply === "function" ? remoteMock.ackReply(body) : remoteMock.ackReply;
+  },
+  "/api/live/action/progress": (body) =>
+    remoteMock.progressReply
+      ? (typeof remoteMock.progressReply === "function" ? remoteMock.progressReply(body) : remoteMock.progressReply)
+      : ({ status: 200, body: R["progress-sending"] }),
   "/api/audit/declined": (body) => { declined.push(body); return { status: 200, body: { audit_id: "x", status: "declined" } }; },
   // The ClusterSet fixture's routes name the members of group "production":
-  // "local" (Local member, mf-ic-1) and "remote" (DR member, mf-dr-1).
+  // "local" (Local member, mf-ic-1) and "remote" (DR member, mf-dr-1). The
+  // galera group's members are the three nodes of the galera-11.8 fixtures.
   "/api/connect": (body) => {
     connectCalls.push(body);
     const name = typeof body.group_name === "string" ? body.group_name.trim() : "";
-    if (name !== "production") return { status: 400, body: { error: "No saved connection belongs to this connection group." } };
     const member = (id, profileName, host, role) => ({
       profile_id: id, profile_name: profileName, host, port: 3306,
       safety: { type: "production", read_only: false },
       server_uuid: null, role, state: null, reachable: true,
     });
+    if (name === "resume") return { status: 200, body: {
+      version: "11.8.9", engine: "mariadb", flavor: "mariadb", product: "MariaDB", databases: [], schemas: [],
+      group_connection: { group_name: "resume", effective_safety: { type: "production", read_only: false },
+        active_member_profile_id: h.seeded["resume-1"], primary_profile_id: null,
+        members: [1, 2, 3].map((n) => ({ ...member(h.seeded[`resume-${n}`], `resume-${n}`, `192.168.93.${n}`, n === 1 ? "node" : null), reachable: n === 1 })) },
+    } };
+    if (name === "galera") return { status: 200, body: {
+      version: "11.8.9", engine: "mariadb", flavor: "mariadb", product: "MariaDB",
+      databases: [], schemas: [],
+      group_connection: {
+        group_name: "galera",
+        effective_safety: { type: "production", read_only: false },
+        active_member_profile_id: body.active_member_profile_id || galeraIds["galera-1"],
+        primary_profile_id: null,
+        members: [member(galeraIds["galera-1"], "galera-1", "192.168.80.12", null),
+          member(galeraIds["galera-2"], "galera-2", "192.168.80.13", null),
+          member(galeraIds["galera-3"], "galera-3", "192.168.80.14", null)],
+      },
+    } };
+    if (name === "recovery") return { status: 200, body: {
+      version: "11.8.9", engine: "mariadb", flavor: "mariadb", product: "MariaDB",
+      databases: [], schemas: [],
+      group_connection: {
+        group_name: "recovery",
+        effective_safety: { type: "production", read_only: false },
+        active_member_profile_id: body.active_member_profile_id || recoveryIds["rec-1"],
+        primary_profile_id: null,
+        members: [member(recoveryIds["rec-1"], "rec-1", "192.168.90.12", null),
+          member(recoveryIds["rec-2"], "rec-2", "192.168.90.13", null)],
+      },
+    } };
+    if (name === "unread") return { status: 200, body: {
+      version: "11.8.9", engine: "mariadb", flavor: "mariadb", product: "MariaDB",
+      databases: [], schemas: [],
+      group_connection: {
+        group_name: "unread",
+        effective_safety: { type: "production", read_only: false },
+        active_member_profile_id: body.active_member_profile_id || unreadIds["unread-1"],
+        primary_profile_id: null,
+        members: [member(unreadIds["unread-1"], "unread-1", "192.168.91.12", null),
+          member(unreadIds["unread-2"], "unread-2", "192.168.91.13", null)],
+      },
+    } };
+    if (name === "galera-ro") return { status: 200, body: {
+      version: "11.8.9", engine: "mariadb", flavor: "mariadb", product: "MariaDB",
+      databases: [], schemas: [],
+      group_connection: {
+        group_name: "galera-ro",
+        effective_safety: { type: "production", read_only: true },
+        active_member_profile_id: body.active_member_profile_id || galeraRoIds["galera-ro-1"],
+        primary_profile_id: null,
+        members: [
+          { ...member(galeraRoIds["galera-ro-1"], "galera-ro-1", "192.168.92.12", null), safety: { type: "production", read_only: true } },
+          { ...member(galeraRoIds["galera-ro-2"], "galera-ro-2", "192.168.92.13", null), safety: { type: "production", read_only: true } },
+        ],
+      },
+    } };
+    if (name !== "production") return { status: 400, body: { error: "No saved connection belongs to this topology." } };
     return { status: 200, body: {
       version: "8.4.3", engine: "mysql", flavor: "mysql", product: "MySQL",
       databases: [], schemas: [],
@@ -73,11 +387,12 @@ const h = await open("/api/live/cluster", "cluster", {
         effective_safety: { type: "production", read_only: false },
         active_member_profile_id: "local",
         primary_profile_id: "local",
-        members: [member("local", "Local member", "mf-ic-1", "PRIMARY"), member("remote", "DR member", "mf-dr-1", "SECONDARY")],
+        members: [member("local", "Local member", "mf-ic-1", "PRIMARY"), member("remote", "DR member", "mf-dr-1", "SECONDARY")]
+          .filter((m) => !productionMock.withoutRemote || m.profile_id !== "remote"),
       },
     } };
   },
-});
+}, { seed: clusterSeed });
 const { page, state } = h;
 const api = (route, body) =>
   page.evaluate(async (r, b) => {
@@ -201,6 +516,9 @@ async function assertNoChromeOverlap(msgSelector, contextLabel) {
   }
 }
 async function refreshTo(report, { preservePopover = false } = {}) {
+  // Changed: Refresh acts on the visible Topology tab, so a Group connection must be on its Cluster tab.
+  const clusterTab = await page.$('[aria-label="Topology sections"] button[data-value="cluster"][aria-pressed="false"]');
+  if (clusterTab) { await clusterTab.click(); await page.waitForSelector(view, { visible: true }); await pause(150); }
   const before = state.seen.length;
   await answer(report);
   if (preservePopover) {
@@ -219,8 +537,20 @@ async function tab(label) {
   await page.evaluate((label, sel) => [...document.querySelectorAll(`${sel} .segmented button`)].find((b) => b.textContent.trim().startsWith(label)).click(), label, view);
   await pause(200);
 }
+async function openClusterTab() {
+  const shown = await page.evaluate(() => [...document.querySelectorAll(".topology-place")].some((e) => e.getClientRects().length > 0));
+  if (!shown) await page.click(nav);
+  await page.waitForFunction(() => [...document.querySelectorAll(".topology-place")].some((e) => e.getClientRects().length > 0));
+  const cluster = await page.$('[aria-label="Topology sections"] button[data-value="cluster"]');
+  if (cluster && (await cluster.evaluate((b) => b.getAttribute("aria-pressed"))) !== "true") await cluster.click();
+  await page.waitForSelector(view, { visible: true });
+}
 async function backToList() {
-  const back = await page.$(".view-inspector.is-detail .detail-back");
+  const backs = await page.$$(".view-inspector.is-detail .detail-back");
+  let back;
+  for (const button of backs) {
+    if (await button.evaluate(e => e.getClientRects().length > 0)) { back = button; break; }
+  }
   if (back) { await back.click(); await page.waitForFunction(() => !document.querySelector(".view-inspector.is-detail")); }
 }
 
@@ -235,26 +565,31 @@ try {
   // Group connection for the routed zoom.
   await api("/api/profiles/save", { value: { name: "DR member", host: "mf-dr-1", port: 3306, user: "dba", database: "", ssl_mode: "PREFERRED", ssl_ca: "", group: "production" } });
   await api("/api/profiles/save", { value: { name: "Read-only", host: "readonly.test", port: 3306, user: "dba", database: "", ssl_mode: "PREFERRED", ssl_ca: "", read_only: true } });
+  // Loner has no group (the advisor's absence on an individual connection);
+  // galera-1..3 and rec-1..2 are seeded above with their saved Galera identities.
+  await api("/api/profiles/save", { value: { name: "Loner", host: "loner.test", port: 3306, user: "dba", database: "", ssl_mode: "PREFERRED", ssl_ca: "" } });
   await page.reload({ waitUntil: "networkidle0" });
 
   // Session hydration can finish after networkidle under parallel browser load.
   await page.waitForSelector(nav, { visible: true });
   // The place sits right after Replication and reads nothing until it is on screen.
   const places = await page.$$eval(".main-nav button[data-place]", (els) => els.map((e) => e.dataset.place));
-  assert.equal(places[places.indexOf("replication") + 1], "cluster", `Cluster follows Replication: ${places}`);
-  assert.equal(await page.$eval(nav, (b) => (b.childNodes[1]?.textContent || "").trim()), "Cluster");
+  // Changed: there is no Cluster place any more; its item became Topology (which precedes Replication).
+  assert.ok(!places.includes("cluster"), `no Cluster place in the sidebar: ${places}`);
+  assert.equal(places[places.indexOf("replication") - 1], "topology", `Topology precedes Replication: ${places}`);
+  assert.equal(await page.$eval(nav, (b) => (b.childNodes[1]?.textContent || "").trim()), "Topology");
   assert.equal(await page.$eval(nav, (b) => b.dataset.muted || ""), "", "before the first read the item looks normal");
   await pause(400);
   assert.equal(state.seen.length, 0, "nothing is read before the place is opened");
 
   // InnoDB Cluster: one read on open, the summary, tiles, the topology.
   await answer(R["ic-8.4-healthy"]);
-  await page.click(nav);
+  await openClusterTab();
   await page.waitForSelector(`${view} .cluster-topology`);
   assert.equal(state.seen.length, 1, "opening the place reads once");
   assert.ok(state.seen[0].connection, "the read carries the connection in use");
   assert.match((await visible(`${view} .summary-line`))[0], /MySQL InnoDB Cluster mfcluster · 3 of 3 members ONLINE · single-primary/);
-  assert.deepEqual(await visible(`${view} .segmented button`), ["Topology", "Members", "Routers1"]);
+  assert.deepEqual(await visible(`${view} .segmented button`), ["Overview", "Members", "Routers1"]);
   const tiles = await visible(`${view} .tile-label`);
   assert.deepEqual(tiles, ["Quorum", "Members", "This member", "Mode"]);
   const cards = await page.$$eval(`${view} .cluster-members .cluster-card`, (els) => els.map((e) => ({
@@ -291,7 +626,7 @@ try {
   assert.equal(await stemMotion(), "none", "system reduced motion overrides playback");
   await page.emulateMediaFeatures([{ name: "prefers-reduced-motion", value: "no-preference" }]);
   assert.equal(await stemMotion(), "topology-membership");
-  const info = await h.popover("About Cluster");
+  const info = await h.popover("About Topology");
   assert.match(info, /does not measure traffic or throughput/);
   assert.match(info, /Opening it reads; nothing changes/);
   assert.match(info, /asks first, and is recorded in the Audit log/);
@@ -301,8 +636,8 @@ try {
   assert.notEqual(await page.$eval(`${view} .summary-line .status-pill.is-ok .status-dot`, (d) => getComputedStyle(d).display), "none");
   // d06: OK member cards draw a green dot instead of a checkmark.
   assert.equal(await page.$eval(`${view} .cluster-mark.is-ok .cluster-shape`, (d) => getComputedStyle(d).borderRadius), "50%");
-  // d19.2: window footer shows server version in Cluster.
-  assert.match(await page.$eval(".window-statusbar", (el) => el.textContent || ""), /MySQL 8\.4/);
+  // d19.2: window footer shows server version in the cluster view (Topology's status scope is cluster: there).
+  assert.match(await page.$eval(".window-statusbar", (el) => el.textContent || ""), /MySQL 8\.4/, "the footer shows the server version");
   // A name equal to its address is announced once.
   assert.ok(cards.every((c) => c.label.split("mf-ic-").length === 2), JSON.stringify(cards.map((c) => c.label)));
   await shot("cluster-ic-topology.png");
@@ -396,27 +731,29 @@ try {
     await page.waitForFunction((sel) => !document.querySelector(sel), {}, openWhy);
   }
 
-  // W2: shared popover coordination with About Cluster. Opening About Cluster
+  // W2: shared popover coordination with About Topology. Opening About Topology
   // while a disabled message is open closes the message, and Escape closes
-  // About Cluster; opening a disabled message while About Cluster is open
-  // closes About Cluster.
-  await page.focus(thirdWhyButton);
+  // About Topology; opening a disabled message while About Topology is open
+  // closes About Topology.
+  // Focus can move to an opening dialog on a slow runner: focus until it sticks.
+  await page.waitForFunction((sel) => { const b = document.querySelector(sel); b?.focus(); return !!b && document.activeElement === b; }, {}, thirdWhyButton);
   await page.keyboard.press("Enter");
   await page.waitForSelector(openWhy, { visible: true });
-  await page.click(`${view} button[aria-label="About Cluster"]`);
-  await page.waitForSelector('[role=dialog][aria-label="About Cluster"]', { visible: true });
-  assert.equal(await page.$(openWhy), null, "opening About Cluster closes the older disabled-action message");
+  await page.click(`${view} button[aria-label="About Topology"]`);
+  await page.waitForSelector('[role=dialog][aria-label="About Topology"]', { visible: true });
+  assert.equal(await page.$(openWhy), null, "opening About Topology closes the older disabled-action message");
   await page.keyboard.press("Escape");
-  await page.waitForFunction(() => !document.querySelector('[role=dialog][aria-label="About Cluster"]'));
-  assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("aria-label")), "About Cluster",
-    "Escape closes About Cluster and returns focus to its button");
-  await page.click(`${view} button[aria-label="About Cluster"]`);
-  await page.waitForSelector('[role=dialog][aria-label="About Cluster"]', { visible: true });
-  await page.focus(thirdWhyButton);
+  await page.waitForFunction(() => !document.querySelector('[role=dialog][aria-label="About Topology"]'));
+  assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("aria-label")), "About Topology",
+    "Escape closes About Topology and returns focus to its button");
+  await page.click(`${view} button[aria-label="About Topology"]`);
+  await page.waitForSelector('[role=dialog][aria-label="About Topology"]', { visible: true });
+  // Focus can move to an opening dialog on a slow runner: focus until it sticks.
+  await page.waitForFunction((sel) => { const b = document.querySelector(sel); b?.focus(); return !!b && document.activeElement === b; }, {}, thirdWhyButton);
   await page.keyboard.press("Enter");
   await page.waitForSelector(openWhy, { visible: true });
-  await page.waitForFunction(() => !document.querySelector('[role=dialog][aria-label="About Cluster"]'));
-  assert.equal(await page.$('[role=dialog][aria-label="About Cluster"]'), null, "opening a disabled-action message closes About Cluster");
+  await page.waitForFunction(() => !document.querySelector('[role=dialog][aria-label="About Topology"]'));
+  assert.equal(await page.$('[role=dialog][aria-label="About Topology"]'), null, "opening a disabled-action message closes About Topology");
   await page.keyboard.press("Escape");
   await page.waitForFunction((sel) => !document.querySelector(sel), {}, openWhy);
 
@@ -445,7 +782,7 @@ try {
   });
   assert.equal(escRecorded.length, 1, "first Escape after Cmd+[ reaches the document un-eaten");
   assert.equal(escRecorded[0].defaultPrevented, false, "hidden WhyDisabled does not preventDefault on Escape");
-  await page.click(nav);
+  await openClusterTab();
   await page.waitForSelector(`${nav}.active`);
   await page.waitForSelector(`${view} .cluster-topology`, { visible: true });
 
@@ -520,14 +857,14 @@ try {
   await tab("Routers");
   await page.waitForSelector(`${routersTable} thead th[data-col]`);
   assert.ok((await columnKeys(routersTable)).includes("version"), "Routers keep their own Version column");
-  await tab("Topology");
+  await tab("Overview");
   await tab("Members");
   assert.ok(!(await columnKeys(membersTable)).includes("version"), "the Members layout survives a visit to Topology");
   const savedColumns = await h.savedSlow((s) => (s.columns_v1?.["cluster.members"]?.hidden || []).includes("version"));
   assert.equal(savedColumns.state.query_lab.slow.columns_v1["cluster.routers"], undefined, "Routers have no layout of their own yet");
   await page.reload({ waitUntil: "networkidle0" });
   await answer(R["ic-8.4-healthy"]);
-  await page.click(nav);
+  await openClusterTab();
   await page.waitForSelector(`${view} .cluster-topology`);
   await tab("Members");
   await page.waitForSelector(`${membersTable} thead th[data-col]`);
@@ -539,7 +876,7 @@ try {
   await page.waitForFunction(() => !document.querySelector('[role=dialog][aria-label^="Columns of"]'));
   assert.ok((await columnKeys(membersTable)).includes("version"), "Reset columns shows Version again");
   await h.savedSlow((s) => !s.columns_v1?.["cluster.members"]);
-  await tab("Topology");
+  await tab("Overview");
 
   // Routers table and its inspector.
   await tab("Routers");
@@ -556,13 +893,13 @@ try {
   await tab("Members");
   const secondary = R["ic-8.4-healthy"].members.find((m) => m.key === R["plan-switchover"].member_key);
   await h.select(`${view} tr[data-row-key="${secondary.key}"]`);
-  const memberButtons = await page.$$eval(".view-inspector .review-actions > button", (els) => els.map((e) => e.textContent.trim()));
+  const memberButtons = await page.$$eval(".view-inspector .inspector-actions-bar .review-actions > button", (els) => els.map((e) => e.textContent.trim()));
   assert.deepEqual(memberButtons, secondary.actions.map((a) => a.label));
   assert.ok(memberButtons.includes("Make primary…"), memberButtons.join());
   // The member page lists every member action the backend offers, always: on
   // this secondary connection Make primary is enabled, Start Group Replication
   // stays visible, focusable and disabled with its reason as its description.
-  const onSecondary = await page.$$eval(".view-inspector .review-actions > button", (els) => els.map((e) => ({
+  const onSecondary = await page.$$eval(".view-inspector .inspector-actions-bar .review-actions > button", (els) => els.map((e) => ({
     label: e.textContent.trim(), disabled: e.getAttribute("aria-disabled") === "true", tab: e.tabIndex,
     reason: (document.getElementById(e.getAttribute("aria-describedby") || "")?.textContent || "").replace(/\s+/g, " ").trim() })));
   const secondaryEnabled = Object.fromEntries(onSecondary.map((a) => [a.label, !a.disabled]));
@@ -813,8 +1150,8 @@ try {
   assert.equal(plans.length, plansBeforeGrant, "the action with the missing privilege still plans nothing");
   await backToList();
   // No Management tab: the sections stay the cluster's.
-  assert.deepEqual(await visible(`${view} .segmented button`), ["Topology", "Members", "Routers1"]);
-  await tab("Topology");
+  assert.deepEqual(await visible(`${view} .segmented button`), ["Overview", "Members", "Routers1"]);
+  await tab("Overview");
 
   // A degraded group: the unreachable member is drawn apart (dashed edge,
   // broken link, warning mark and the word), and findings name it.
@@ -876,7 +1213,7 @@ try {
   // the secondary connection, with different enabled states and visible reasons.
   const primaryMember = R["ic-8.4-degraded"].members.find((m) => m.local);
   await h.select(`${view} tr[data-row-key="${primaryMember.key}"]`);
-  const onPrimary = await page.$$eval(".view-inspector .review-actions > button", (els) => els.map((e) => ({
+  const onPrimary = await page.$$eval(".view-inspector .inspector-actions-bar .review-actions > button", (els) => els.map((e) => ({
     label: e.textContent.trim(), disabled: e.getAttribute("aria-disabled") === "true", tab: e.tabIndex,
     reason: (document.getElementById(e.getAttribute("aria-describedby") || "")?.textContent || "").replace(/\s+/g, " ").trim() })));
   assert.deepEqual(onPrimary.map((a) => a.label), Object.keys(secondaryEnabled), "primary and secondary connections list the same member actions");
@@ -894,7 +1231,7 @@ try {
   await backToList();
 
   // No quorum, a MISSING instance, this member OFFLINE.
-  await tab("Topology");
+  await tab("Overview");
   await refreshTo(R["ic-8.4-no-quorum"]);
   assert.ok(await page.$(`${view} .cluster-bus.is-broken`), "the group line is broken without quorum");
   assert.match(await h.text(`${view} .cluster-bus-label`), /no quorum/);
@@ -923,7 +1260,7 @@ try {
   // The router check-in is this member's frozen copy.
   await tab("Routers");
   assert.match((await visible(`${view} tbody tr`))[0], /this member's copy/);
-  await tab("Topology");
+  await tab("Overview");
   // From a group member, the read replica hangs apart from the group line.
   await refreshTo(R["ic-8.4-read-replica"]);
   const replica = await page.$eval(`${view} .cluster-card.is-replica`, (e) => ({
@@ -946,20 +1283,33 @@ try {
   const csShot = (file) => page.screenshot({ path: path.join(csShots, file), fullPage: false });
   const csCards = () => page.$$eval(`${view} .clusterset-map .clusterset-cluster`, (els) => els.map((e) => ({
     name: e.dataset.cluster, local: e.classList.contains("is-local"), text: (e.innerText || e.textContent).replace(/\s+/g, " ") })));
+  // Zooming out may retain the source map from another connection. Reveal
+  // that report explicitly; the current zoom controls need no reveal.
+  const revealRetainedReport = async () => {
+    if (!await page.$(`${view}[data-other-hidden=true]`)) return;
+    await page.waitForSelector(`${view} .other-connection-empty`, { visible: true });
+    assert.equal(await page.$$eval(`${view} .clusterset-map`,
+      (els) => els.filter((e) => e.getClientRects().length).length), 0,
+    "the retained ClusterSet report stays hidden until revealed");
+    await page.click(`${view} [data-action=other-connection-show]`);
+    await page.waitForSelector(`${view}[data-other-hidden=true]`, { hidden: true });
+  };
   const openCluster = async (name, how) => {
     const sel = `${view} .clusterset-cluster[data-cluster="${name}"]`;
     if (how === "button") await page.click(`${sel} .clusterset-open`);
     else if (how === "double") await page.evaluate((s) => document.querySelector(s)
       .dispatchEvent(new MouseEvent("dblclick", { bubbles: true })), sel);
     else { await page.focus(sel); await page.keyboard.press("Enter"); }
-    await page.waitForSelector(`${view} .clusterset-breadcrumb`, { visible: true });
+    await page.waitForSelector(`${view} .clusterset-breadcrumb`);
     await pause(250);
+    await page.waitForSelector(`${view} .clusterset-breadcrumb`, { visible: true });
   };
   const zoomOut = async (how) => {
     if (how === "button") await page.click(`${view} .clusterset-zoom-out`);
     else { await page.keyboard.down(MOD); await page.keyboard.press("ArrowUp"); await page.keyboard.up(MOD); await pause(100); }
-    await page.waitForSelector(`${view} .clusterset-map`, { visible: true });
     await pause(250);
+    await revealRetainedReport();
+    await page.waitForSelector(`${view} .clusterset-map`, { visible: true });
   };
   const pressZoomOut = async () => {
     await page.keyboard.down(MOD); await page.keyboard.press("ArrowUp"); await page.keyboard.up(MOD);
@@ -995,7 +1345,7 @@ try {
     const peerReadFamilies = new Set(["set_primary_cluster", "force_primary_cluster", "rejoin_cluster", "repair_cluster",
       "remove_cluster", "remove_cluster_keep", "create_replica_cluster"]);
     const gated = (a) => a.enabled && (peerReadFamilies.has(a.id.split(":")[0]) || (!a.target?.self && a.target?.profile_id))
-      ? { ...a, enabled: false, why_not: "only an open Group connection may use" } : a;
+      ? { ...a, enabled: false, why_not: "only an open topology may use" } : a;
     const gatedEntries = entries.map(gated);
     const expected = gatedEntries.filter((a) => !a.id.startsWith("remove_cluster_keep:")).map((a) => {
       if (!a.id.startsWith("remove_cluster:")) return a;
@@ -1093,13 +1443,13 @@ try {
   await tab("Members");
   assert.equal((await visible(`${view} tbody tr`)).length, 3, "the Members tab shows the zoomed cluster");
   await zoomOut("button");
-  assert.equal(await page.$eval(`${view} .segmented [aria-pressed="true"]`, (b) => b.textContent.trim()), "Topology",
+  assert.equal(await page.$eval(`${view} .segmented [aria-pressed="true"]`, (b) => b.textContent.trim()), "Overview",
     "zoom out from Members returns to the Topology map");
   await openCluster("mfcluster", "button");
   await tab("Routers");
   assert.match((await visible(`${view} tbody tr`))[0], /mf-ic-router/);
   await zoomOut("keyboard");
-  assert.equal(await page.$eval(`${view} .segmented [aria-pressed="true"]`, (b) => b.textContent.trim()), "Topology",
+  assert.equal(await page.$eval(`${view} .segmented [aria-pressed="true"]`, (b) => b.textContent.trim()), "Overview",
     "the shortcut from Routers returns to the Topology map");
   await openCluster("mfcluster", "button");
   // The selection survives a zoom out and back in (the inspector is the
@@ -1159,7 +1509,7 @@ try {
   await page.click('.main-nav button[data-place="home"]');
   await page.waitForSelector(view, { hidden: true });
   await page.evaluate(() => document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", metaKey: true, ctrlKey: true, bubbles: true })));
-  await page.click(nav);
+  await openClusterTab();
   await page.waitForSelector(view, { visible: true });
   assert.ok(await page.$(`${view} .clusterset-breadcrumb`), "the shortcut does not change a hidden Cluster place");
   await page.evaluate(() => {
@@ -1203,12 +1553,15 @@ try {
   // which connection it uses. No myflames:cluster-zoom event fires.
   await page.evaluate(() => { window.__zooms = []; window.addEventListener("myflames:cluster-zoom", (e) => window.__zooms.push(e.detail.profileId)); });
   await openConnectionPicker(page);
-  await page.click('button[aria-label="Open group connection production"]');
-  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Group connection production"));
+  await page.click('button[aria-label="Open topology production"]');
+  await page.waitForFunction(() => document.querySelector('.window-statusbar')?.textContent.includes("Topology production ·"));
+  await openClusterTab(); // Changed: a Group connection opens Topology, so choose the Cluster tab
+  await pause(300);
   // The group opens on its active member ("local"); Refresh makes its report
-  // the current one, and the set map renders again.
+  // the current one, and the set map renders again. Changed: the Group connection
+  // opens Topology (Map or Cluster tab), so the Cluster tab is chosen first (above).
   await refreshTo(R["ic-8.4-clusterset-primary"]);
-  assert.equal(state.seen.at(-1).connection.profile_id, "local", "the Group connection reads its active member");
+  assert.equal(state.seen.at(-1).connection.profile_id, "local", "the topology reads its active member");
   assert.equal(state.seen.at(-1).connection.group_name, "production");
   // Synthetic routed response: unlike the overview, its local topology and
   // catalog belong to drcluster. A report from the old connection is never
@@ -1228,6 +1581,8 @@ try {
   const finishFirstZoom = holdZoomRead(routedDr);
   await openCluster("drcluster", "button");
   assert.deepEqual(await page.evaluate(() => window.__zooms), [], "no myflames:cluster-zoom event: the zoom uses the member routing");
+  await page.waitForSelector(`${view}.is-other-hidden .clusterset-pending`, { visible: true });
+  await page.waitForSelector(`${view}.is-other-hidden .clusterset-zoom-out`, { visible: true });
   assert.match(await h.text(`${view} .clusterset-pending`), /Reading drcluster through DR member/);
   assert.equal(await page.$(`${view} .summary-line`), null, "a pending route shows no old cluster summary");
   assert.equal(await page.$(`${view} .cluster-actions`), null, "a pending route shows no old cluster actions");
@@ -1238,7 +1593,7 @@ try {
   assert.equal(routedRead.profile_id, "remote", "the zoomed cluster is read through its route's saved connection");
   assert.equal(routedRead.group_name, "production");
   assert.equal(routedRead.host, "mf-dr-1");
-  await page.waitForFunction(() => (document.querySelector(".nav-member-note")?.textContent || "").includes("Using DR member from group production."));
+  await page.waitForFunction(() => (document.querySelector(".nav-member-note")?.textContent || "").includes("Using DR member from topology production."));
   // The mock answers that member's report: the pending status clears and the
   // zoomed view renders it.
   finishFirstZoom();
@@ -1299,6 +1654,9 @@ try {
   await openCluster("drcluster", "button");
   await page.waitForFunction((sel) => document.querySelector(`${sel} .clusterset-pending`)?.textContent.includes("was not read"), {}, view);
   assert.match(await h.text(`${view} .clusterset-crumb`), /› drcluster/);
+  await page.waitForSelector(`${view} .clusterset-pending`, { visible: true });
+  await page.waitForSelector(`${view} .clusterset-zoom-out`, { visible: true });
+  await page.waitForSelector(`${view} .view-status-error`, { visible: true });
   assert.equal(await page.$(`${view} .cluster-topology`), null, "an unreadable route never wipes the map with an unrelated report");
   await zoomOut("button");
   assert.equal((await csCards()).length, 2);
@@ -1338,6 +1696,156 @@ try {
   // Back to a plain connection for the rest of the suite.
   await pause(200);
 
+  // Back and Forward restore the member each Topology · Cluster stop read, and
+  // read it once. A routed zoom moves the Cluster tab from the active member
+  // to the route's member (two adjacent stops); Back shows the first member's
+  // own report again, never the zoomed member's greyed until Refresh, and
+  // Forward the zoomed member's. Each read goes through the topology in use.
+  // Helpers of the history cases below (Back and Forward on Topology · Cluster).
+  const backKey = async () => { await page.keyboard.down(MOD); await page.keyboard.press("["); await page.keyboard.up(MOD); };
+  const forwardKey = async () => { await page.keyboard.down(MOD); await page.keyboard.press("]"); await page.keyboard.up(MOD); };
+  const readsSince = (from) => state.seen.slice(from).map((b) => `${b.connection.group_name || ""}/${b.connection.profile_id || b.connection.host}`);
+  const localCluster = () => page.$$eval(`${view} .clusterset-map .clusterset-cluster.is-local`, (els) => els.map((e) => e.dataset.cluster));
+  const greyed = () => page.$eval(view, (e) => e.dataset.otherConnection === "true");
+  const memberNote = () => page.$eval(".nav-member-note", (e) => e.textContent).catch(() => "");
+  // The view's loading line (its own read, or the shell's restore read: one line).
+  const restoreBusy = () => page.$(`${view} .view-status .capture-status`);
+  const loadingLines = () => page.$$eval(`${view} .capture-status`, (els) => els.map((e) => e.textContent.replace(/\s+/g, " ").trim()));
+  // The view on screen shows this cluster as the local one, read on the
+  // connection in use (not greyed), with no read on its way.
+  const showsLocal = (name) => page.waitForFunction((sel, n) => {
+    const v = [...document.querySelectorAll(sel)].find((e) => e.getClientRects().length > 0);
+    return !!v && v.dataset.otherConnection !== "true" && !v.querySelector(".spinner")
+      && v.querySelector(".clusterset-map .clusterset-cluster.is-local")?.dataset.cluster === n;
+  }, {}, view, name);
+  {
+    await answer(R["ic-8.4-clusterset-primary"]);
+    const openStart = state.seen.length;
+    await openConnectionPicker(page);
+    await page.click('button[aria-label="Open topology production"]');
+    await page.waitForFunction(() => document.querySelector('.window-statusbar')?.textContent.includes("Topology production ·"));
+    await openClusterTab();
+    await showsLocal("mfcluster");
+    assert.deepEqual(readsSince(openStart), ["production/local"], "opening the Cluster tab reads the active member once");
+    const zoomStart = state.seen.length;
+    state.queue.push({ status: 200, body: routedDr });
+    await openCluster("drcluster", "button");
+    await waitForZoomRead("drcluster");
+    assert.deepEqual(readsSince(zoomStart), ["production/remote"], "the routed zoom reads the route's member once");
+
+    // Back: the Cluster tab is on the active member again and reads it once,
+    // with a busy line until the answer, which is shown as this connection's.
+    const backStart = state.seen.length;
+    const finishBack = holdZoomRead(R["ic-8.4-clusterset-primary"]);
+    await backKey();
+    for (let i = 0; i < 100 && state.seen.length === backStart; i++) await pause(20);
+    assert.deepEqual(readsSince(backStart), ["production/local"], "Back reads the restored member, not leaving the other member's report greyed");
+    await page.waitForFunction((sel) => !!document.querySelector(`${sel} .view-status .capture-status`), {}, view);
+    const backLines = await loadingLines();
+    assert.ok(backLines.length === 1 && backLines[0].startsWith("Reading the cluster…"), `one loading line, in the view's own status: ${backLines}`);
+    assert.equal(await page.$(`${view} .clusterset-breadcrumb`), null, "Back leaves the zoom");
+    finishBack();
+    await showsLocal("mfcluster");
+    assert.deepEqual(readsSince(backStart), ["production/local"], "Back reads the restored member once");
+    assert.equal(await restoreBusy(), null, "the busy line ends with the read");
+    assert.doesNotMatch(await memberNote(), /DR member/, "the top bar no longer names the zoomed member");
+
+    // Forward: the zoomed member again, read once.
+    const forwardStart = state.seen.length;
+    state.queue.push({ status: 200, body: routedDr });
+    await forwardKey();
+    await showsLocal("drcluster");
+    assert.deepEqual(readsSince(forwardStart), ["production/remote"], "Forward reads the restored member once");
+    assert.match(await memberNote(), /Using DR member from topology production\./);
+
+    // Both stops are still there: Back and Forward again, and nothing past the last one.
+    const againStart = state.seen.length;
+    await backKey();
+    await showsLocal("mfcluster");
+    state.queue.push({ status: 200, body: routedDr });
+    await forwardKey();
+    await showsLocal("drcluster");
+    assert.deepEqual(readsSince(againStart), ["production/local", "production/remote"], "history kept both stops");
+    const endStart = state.seen.length;
+    await forwardKey();
+    await pause(400);
+    assert.deepEqual(readsSince(endStart), [], "Forward past the last stop reads nothing");
+    assert.deepEqual(await localCluster(), ["drcluster"]);
+
+    // A late answer: Forward to the zoomed member, then Back before its read
+    // answers. The read stops with its busy line, the active member's report
+    // (already this member's) is shown without a read, and the late reply
+    // never lands.
+    await backKey();
+    await showsLocal("mfcluster");
+    const lateStart = state.seen.length;
+    const finishLate = holdZoomRead(routedDr);
+    await forwardKey();
+    await page.waitForFunction((sel) => !!document.querySelector(`${sel} .view-status .capture-status`), {}, view);
+    assert.equal(await greyed(), true, "until it answers, the other member's report shows greyed under the busy line");
+    await backKey();
+    await showsLocal("mfcluster");
+    assert.equal(await restoreBusy(), null, "Back ends the busy line");
+    finishLate();
+    await pause(400);
+    assert.deepEqual(await localCluster(), ["mfcluster"], "the late reply for the other member never lands");
+    assert.equal(await greyed(), false);
+    assert.deepEqual(readsSince(lateStart), ["production/remote"], "returning to the member whose report is shown reads nothing");
+
+    // A stop whose member left the topology: the Cluster tab keeps the member
+    // in use, a notice says so, and nothing is read or switched.
+    state.queue.push({ status: 200, body: routedDr });
+    await forwardKey();
+    await showsLocal("drcluster");
+    productionMock.withoutRemote = true;
+    await openConnectionPicker(page);
+    // The topology in use is opened again from its row (Refresh topology).
+    await page.click('button[aria-label="Refresh topology production"]');
+    await page.waitForFunction(() => /not in this topology any more/.test(document.querySelector(".nav-member-note")?.textContent || ""));
+    const goneStart = state.seen.length;
+    await backKey();
+    await page.waitForFunction(() => [...document.querySelectorAll(".notice")].some((e) => /no longer in this topology/.test(e.textContent)));
+    assert.ok((await page.$$eval(".notice", (els) => els.map((e) => e.textContent))).some((t) =>
+      t.includes("Topology · Cluster · DR member: that member is no longer in this topology. Nothing was switched: the Cluster tab keeps its current member.")));
+    await pause(400);
+    assert.deepEqual(readsSince(goneStart), [], "a removed member is neither switched to nor read");
+    assert.doesNotMatch(await memberNote(), /Using DR member/);
+    assert.equal(await restoreBusy(), null);
+    productionMock.withoutRemote = false;
+
+    // Another topology: a stop of production switches nothing and reads no
+    // member of production (the Cluster tab reads the topology in use).
+    await openConnectionPicker(page);
+    for (const n of ["galera-1", "galera-2", "galera-3"]) galeraIds[n] = await connectionOption(page, n);
+    await page.click('.window-toolbar button[aria-label="Open topology galera"]');
+    await page.waitForFunction(() => /galera/.test(document.querySelector(".window-toolbar .connection-pill")?.textContent || ""));
+    await pause(400);
+    const switchStart = state.seen.length;
+    await backKey();
+    await page.waitForFunction(() => [...document.querySelectorAll(".notice")].some((e) =>
+      /^Topology · Cluster · DR member was open on .*production.*; this window is on .*galera.*\. Nothing was switched: views read the connection in use\./.test(e.textContent.trim())));
+    await pause(400);
+    assert.ok(readsSince(switchStart).every((r) => r.startsWith("galera/")), `no member of production is read: ${readsSince(switchStart)}`);
+    assert.match(await page.$eval(".window-toolbar .connection-pill", (e) => e.textContent), /galera/, "the connection in use is kept");
+    assert.equal(await restoreBusy(), null);
+
+    // A single server: Back to its Topology restores no member and reads nothing more.
+    await chooseConnection(page, await connectionOption(page, "Solo"));
+    await page.waitForFunction((sel) => { const v = [...document.querySelectorAll(sel)].find((e) => e.getClientRects().length > 0);
+      return !!v && !v.querySelector(".spinner") && v.dataset.otherConnection !== "true"; }, {}, view);
+    assert.equal(state.seen.at(-1).connection.host, "solo.test", "the single server's cluster view read it");
+    const singleStart = state.seen.length;
+    await page.click('.main-nav button[data-place="home"]');
+    await page.waitForFunction(() => document.querySelector('.main-nav button[data-place="home"]')?.getAttribute("aria-current") === "page");
+    await backKey();
+    await page.waitForFunction((sel) => [...document.querySelectorAll(sel)].some((e) => e.getClientRects().length > 0), {}, view);
+    await pause(400);
+    assert.deepEqual(readsSince(singleStart), [], "Back to a single server's Topology reads nothing more");
+    assert.equal(await greyed(), false);
+    assert.equal(await memberNote(), "");
+    assert.equal(await restoreBusy(), null);
+  }
+
   // A cluster without a route: the metadata members, every action disabled,
   // and the fix (the saved connection for one of its members, never a new one).
   const metaOnly = JSON.parse(JSON.stringify(R["ic-8.4-clusterset-primary"]));
@@ -1345,7 +1853,7 @@ try {
   metaDr.route = null;
   metaDr.read = "metadata_only";
   metaDr.status = "NOT_READ";
-  metaDr.status_reason = "No saved connection in this group was verified as a route into this cluster.";
+  metaDr.status_reason = "No saved connection in this topology was verified as a route into this cluster.";
   metaOnly.clusterset.status = "AVAILABLE";
   metaOnly.clusterset.status_reason = "The primary cluster is OK; at least one other cluster is not OK or was not read.";
   await refreshTo(metaOnly);
@@ -1370,7 +1878,7 @@ try {
   const metaRows = await visible(`${view} tbody tr`);
   assert.equal(metaRows.length, 3, "the Members tab lists the metadata members");
   assert.match(metaRows[0], /mf-dr-1:3306/);
-  await tab("Topology");
+  await tab("Overview");
   await zoomOut("button");
 
   // An individual (non-group) connection cannot follow a saved route: the
@@ -1383,7 +1891,7 @@ try {
   const readsBeforeSoloZoom = state.seen.length;
   await openCluster("drcluster", "button");
   assert.equal(await page.$(`${view} .clusterset-pending`), null, "an individual connection never waits on a routed read");
-  assert.equal(state.seen.length, readsBeforeSoloZoom, "no routed read starts without a Group connection");
+  assert.equal(state.seen.length, readsBeforeSoloZoom, "no routed read starts without a topology");
   assert.equal(await page.evaluate(() => window.__zooms.length), 0, "no zoom request the shell cannot honour");
   const soloMeta = await h.text(`${view} .clusterset-metadata-only`);
   assert.match(soloMeta, /Metadata only/);
@@ -1402,14 +1910,14 @@ try {
     reason: (document.getElementById(e.getAttribute("aria-describedby") || "")?.textContent || "").replace(/\s+/g, " ").trim() })))
     .then((all) => all.find((b) => b.label === gateLabel));
   assert.ok(gatedButton, `${gateLabel} is listed`);
-  assert.equal(gatedButton.disabled, true, "a route-requiring action is disabled without a Group connection");
-  assert.match(gatedButton.reason, /through their saved connections, which only an open Group connection may use\./);
-  assert.match(gatedButton.reason, /Open the server's connection group, then try again\./);
+  assert.equal(gatedButton.disabled, true, "a route-requiring action is disabled without a topology");
+  assert.match(gatedButton.reason, /through their saved connections, which only an open topology may use\./);
+  assert.match(gatedButton.reason, /Open the server's topology, then try again\./);
   const plansBeforeGate = plans.length;
   await page.evaluate((sel, text) => [...document.querySelectorAll(`${sel} .cluster-actions .review-actions > button`)]
     .find((b) => b.textContent.trim() === text).click(), view, gateLabel);
   await page.waitForSelector(`${view} .cluster-action-why:popover-open`, { visible: true });
-  assert.match(await h.text(`${view} .cluster-action-why:popover-open`), /only an open Group connection may use/);
+  assert.match(await h.text(`${view} .cluster-action-why:popover-open`), /only an open topology may use/);
   await page.keyboard.press("Escape");
   await page.waitForFunction((sel) => !document.querySelector(sel), {}, `${view} .cluster-action-why:popover-open`);
   assert.equal(plans.length, plansBeforeGate, "a route-gated action plans nothing");
@@ -1456,17 +1964,19 @@ try {
   await refreshTo(localFailover);
   const failoverButton = await page.$$eval(`${view} .cluster-actions .review-actions > button`, (els, text) =>
     els.find((e) => e.textContent.trim() === text)?.getAttribute("aria-disabled"), failover.label);
-  assert.equal(failoverButton, "true", "local failover still requires the Group connection's reachability checks");
-  // The same action is enabled again once the Group connection is active.
+  assert.equal(failoverButton, "true", "local failover still requires the topology's reachability checks");
+  // The same action is enabled again once the topology is active.
   await openConnectionPicker(page);
-  await page.click('button[aria-label="Open group connection production"]');
-  await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Group connection production"));
+  await page.click('button[aria-label="Open topology production"]');
+  await page.waitForFunction(() => document.querySelector('.window-statusbar')?.textContent.includes("Topology production ·"));
+  await openClusterTab(); // Changed: a Group connection opens Topology, so choose the Cluster tab
+  await pause(300);
   await refreshTo(R["ic-8.4-clusterset-replica"]);
   assert.equal(state.seen.at(-1).connection.group_name, "production");
   const ungated = await page.$$eval(`${view} .cluster-actions .review-actions > button`, (els) => els.map((e) => ({
     label: e.textContent.trim(), disabled: e.getAttribute("aria-disabled") === "true" })))
     .then((all) => all.find((b) => b.label === gateLabel));
-  assert.equal(ungated.disabled, false, "the Group connection carries the route the action needs");
+  assert.equal(ungated.disabled, false, "the topology carries the route the action needs");
   // Back to the plain connection for the rest of the suite.
   await chooseConnection(page, await connectionOption(page, "Solo"));
   await pause(200);
@@ -1650,10 +2160,12 @@ try {
   // small form before the review, and the plan request carries `parameters`
   // only when the form set them.
   const openFormGroup = async () => {
-    if (await page.$eval(".window-toolbar .connection-pill", (e) => e.textContent.includes("Group connection production"))) return;
+    if (await page.$eval(".window-statusbar", (e) => e.textContent.includes("Topology production ·"))) return;
     await openConnectionPicker(page);
-    await page.click('button[aria-label="Open group connection production"]');
-    await page.waitForFunction(() => document.querySelector(".window-toolbar .connection-pill")?.textContent.includes("Group connection production"));
+    await page.click('button[aria-label="Open topology production"]');
+    await page.waitForFunction(() => document.querySelector('.window-statusbar')?.textContent.includes("Topology production ·"));
+    await openClusterTab(); // Changed: a Group connection opens Topology, so choose the Cluster tab
+    await pause(300);
   };
   await openFormGroup();
   const csActionEntry = (id, label, extra = {}) => ({
@@ -1747,7 +2259,7 @@ try {
   await page.click(`${formSelector} .clusterset-choice[data-choice="keep"] .button`);
   await page.waitForFunction(() => /9\.0\.0/.test(document.querySelector("dialog.clusterset-form .why-disabled")?.textContent || ""));
   assert.equal(plans.length, plansBeforeForm, "a disabled choice plans nothing");
-  await page.$eval(formSelector, (d) => [...d.querySelectorAll(".sheet-buttons button")][0].click());
+  await page.click(`${formSelector} .dialog-heading [aria-label="Close"]`);
   await page.waitForFunction(() => !document.querySelector("dialog.clusterset-form[open]"));
 
   // Create replica cluster: the target comes from the offered catalog entries
@@ -1828,8 +2340,8 @@ try {
   await page.keyboard.press("Escape");
   const selectBehindForm = async (id) => {
     await page.$eval(".window-toolbar .connection-pill", (b) => b.click());
-    await page.waitForSelector('.window-toolbar select[aria-label="Connection"]');
-    await page.select('.window-toolbar select[aria-label="Connection"]', id);
+    await page.waitForSelector('.window-toolbar .picker-choice[data-profile-id]');
+    await page.$eval(`.window-toolbar .picker-choice[data-profile-id="${id}"]`, e => e.click());
     await page.waitForSelector(formSelector, { hidden: true });
     await page.keyboard.press("Escape");
   };
@@ -1917,7 +2429,7 @@ try {
 
   // Multi-primary Group Replication without metadata: every member PRIMARY, no Routers tab.
   await refreshTo(R["gr-8.4-multi-primary"]);
-  assert.deepEqual(await visible(`${view} .segmented button`), ["Topology", "Members"]);
+  assert.deepEqual(await visible(`${view} .segmented button`), ["Overview", "Members"]);
   assert.deepEqual(await visible(`${view} .cluster-members .cluster-role`), ["Primary", "Primary", "Primary"]);
   assert.match((await visible(`${view} .summary-line`))[0], /MySQL Group Replication · 3 of 3 members ONLINE · multi-primary/);
   // An enabled cluster-wide action plans from the overview band, for the group.
@@ -1953,7 +2465,7 @@ try {
   assert.match(await h.text(`${view} .cluster-bus-label`), /^Primary component · 3 nodes · tolerates 1 failure$/);
   await shot("cluster-galera-topology.png");
   // Galera says Node, not Member.
-  assert.deepEqual(await visible(`${view} .segmented button`), ["Topology", "Nodes"]);
+  assert.deepEqual(await visible(`${view} .segmented button`), ["Overview", "Nodes"]);
   await tab("Nodes");
   const galeraCols = await visible(`${view} thead th`);
   assert.ok(galeraCols[0].startsWith("Node"), galeraCols.join());
@@ -1981,13 +2493,22 @@ try {
   await page.waitForFunction(() => !document.querySelector(".view-inspector .cluster-action-why:popover-open"));
   assert.equal(await page.$(".view-inspector .cluster-action-why:popover-open"), null, "the message does not carry over to another connection");
   await backToList();
-  await tab("Topology");
+  await tab("Overview");
   await refreshTo(R["galera-11.8-donor"]);
   const donor = await page.$$eval(`${view} .cluster-card.is-local`, (els) => els.map((e) => ({ state: e.querySelector(".cluster-mark").textContent,
     watch: e.classList.contains("tone-watch"), flow: e.querySelector(".cluster-flow").textContent })));
   assert.deepEqual(donor, [{ state: "Donor/Desynced", watch: true, flow: "Receive queue 0 · send 0 · flow control paused 0%" }]);
+  // Selecting the node above opened the inspector, which hides the report pane.
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".cluster-view .view-main")?.hidden);
   // The finding names the measured cause.
-  await page.click(`${view} .cluster-findings li .cluster-finding-toggle`);
+  const findingToggles = await page.$$(`${view} .cluster-findings li .cluster-finding-toggle`);
+  let visibleFinding;
+  for (const button of findingToggles) {
+    if (await button.evaluate(e => e.getClientRects().length > 0)) { visibleFinding = button; break; }
+  }
+  assert.ok(visibleFinding, "the current report has a visible finding toggle");
+  await visibleFinding.click();
   assert.match(await h.text(`${view} .cluster-findings li .cluster-finding-text`), /^wsrep_desync is ON/);
   await refreshTo(R["galera-11.8-two-of-three"]);
   assert.match(await h.text(`${view} .cluster-bus-label`), /Primary component · 2 of 3 nodes/);
@@ -2021,11 +2542,22 @@ try {
   assert.match((await visible(`${view} .cluster-findings li .cluster-finding-title`))[0], /is Donor\/Desynced$/);
   await tab("Nodes");
   const pxcFit = await page.$eval(`${view} .data-table-wrap`, (w) => ({ client: w.clientWidth, scroll: w.scrollWidth }));
-  assert.ok(pxcFit.scroll <= pxcFit.client, `PXC table fits at 1440: ${JSON.stringify(pxcFit)}`);
-  await tab("Topology");
+  // Topology is a flush pane, as the Cluster place was: the Nodes table fits at 1440.
+  assert.ok(pxcFit.scroll <= pxcFit.client, `the PXC Nodes table fits at 1440: ${JSON.stringify(pxcFit)}`);
+  await tab("Overview");
   // A node down: the configured entry that is not in the component is named and drawn apart.
-  await refreshTo(R["pxc-8.4-two-of-three"]);
+  await refreshTo({ ...R["pxc-8.4-two-of-three"], connection_group: {
+    name: "pxc", read: [
+      { id: "pxc-3", name: "pxc-3", type: "development", outcome: "read", message: "" },
+      { id: "pxc-2", name: "pxc-2", type: "development", outcome: "not_reached",
+        message: "This node is not in the component in the current cluster read; it may be down or still joining." },
+    ], suggestions: [], join: [], suggested_name: "pxc",
+  } });
   assert.deepEqual(await visible(`${view} .cluster-card.is-placeholder .cluster-name`), ["mf-pxc-2"]);
+  assert.deepEqual(await visible(`${view} .connection-group-summary`), ["Topology pxc · read pxc-3"]);
+  assert.deepEqual(await visible(`${view} .connection-group-outcome`), [
+    "pxc-2 not reached: This node is not in the component in the current cluster read; it may be down or still joining.",
+  ]);
   await refreshTo(R["pxc-8.4-donor"]);
   assert.deepEqual(await visible(`${view} .cluster-card.is-local .cluster-mark`), ["Donor/Desynced"]);
   await shot("cluster-pxc-topology.png");
@@ -2077,15 +2609,15 @@ try {
   assert.match(calm, /^This server has no Galera provider, and Group Replication is not installed or not running\./);
   assert.equal(await page.$(`${view} .gate`), null, "not a warning");
   assert.equal(await page.$$eval(`${view} .segmented`, (els) => els.length), 0, "no sections without a cluster");
-  const muted = await page.$eval(nav, (b) => ({ muted: b.dataset.muted, title: b.title, cls: b.className, disabled: b.disabled,
-    tab: b.tabIndex, text: b.textContent }));
-  assert.equal(muted.muted, "true");
-  assert.equal(muted.title, "This connection is not part of a cluster");
+  // Changed: Topology is never muted. The cluster view says "Not part of a cluster" itself
+  // (above), and the sidebar item stays a normal, focusable item with no disabled look.
+  const muted = await page.$eval(nav, (b) => ({ muted: b.dataset.muted || "", title: b.title, disabled: b.disabled, tab: b.tabIndex }));
+  assert.equal(muted.muted, "", "Topology is never muted");
+  assert.notEqual(muted.title, "This connection is not part of a cluster");
   assert.equal(muted.disabled, false);
   assert.equal(muted.tab, 0);
-  assert.match(muted.text, /This connection is not part of a cluster/, "the reason reaches screen readers");
   await shot("cluster-not-a-cluster.png");
-  // Away from the place the item looks disabled (faint text and icon), yet Tab reaches it and Enter opens the place.
+  // Away from the place, Tab reaches the item and Enter opens Topology.
   await page.click('.main-nav button[data-place="home"]');
   await pause(300);
   const look = await page.$eval(nav, (b) => {
@@ -2094,31 +2626,13 @@ try {
     document.body.append(probe);
     const faint = getComputedStyle(probe).color;
     probe.remove();
-    return { color: getComputedStyle(b).color, faint, icon: getComputedStyle(b.querySelector("svg")).color };
+    return { color: getComputedStyle(b).color, faint };
   });
-  assert.equal(look.color, look.faint, "muted text");
-  assert.equal(look.icon, look.faint, "muted icon");
-  await shot("cluster-sidebar-muted-away.png");
-  await page.focus('.main-nav button[data-place="replication"]');
-  await page.keyboard.press("ArrowDown");
-  assert.equal(await page.evaluate(() => document.activeElement?.dataset.place), "cluster");
+  assert.notEqual(look.color, look.faint, "Topology never takes the muted text color");
+  await page.focus(nav);
   await page.keyboard.press("Enter");
   await page.waitForSelector(`${nav}.active`);
   await page.waitForFunction((sel) => !!document.querySelector(`${sel} .view-empty`)?.offsetParent, {}, view);
-  await page.mouse.move(900, 600);
-  await pause(200);
-  // On screen it still looks disabled: a neutral gray fill, never the accent, and the faint text.
-  const here = await page.$eval(nav, (b) => {
-    const probe = document.createElement("span");
-    probe.style.background = "var(--surface-hover)";
-    probe.style.color = "var(--ink-faint)";
-    document.body.append(probe);
-    const want = { bg: getComputedStyle(probe).backgroundColor, ink: getComputedStyle(probe).color };
-    probe.remove();
-    return { bg: getComputedStyle(b).backgroundColor, ink: getComputedStyle(b).color, want };
-  });
-  assert.deepEqual({ bg: here.bg, ink: here.ink }, here.want, "the open Cluster place keeps its disabled look");
-  await shot("cluster-sidebar-muted.png");
   await refreshTo(R["mariadb-11.8-standalone"]);
   assert.match(await h.text(`${view} .view-empty p`), /wsrep_on is OFF/);
 
@@ -2129,6 +2643,10 @@ try {
   const nodeA = await connectionOption(page, "Node A");
   await chooseConnection(page, nodeA);
   await page.waitForFunction((sel) => [...document.querySelectorAll(sel)].some((e) => e.offsetParent && e.hasAttribute("data-other-connection")), {}, view);
+  await page.waitForSelector(`${view} .other-connection-empty`, { visible: true });
+  assert.equal(await page.$eval(view, (e) => e.dataset.otherHidden), "true", "the retained report starts hidden");
+  await page.click(`${view} [data-action="other-connection-show"]`);
+  await page.waitForSelector(`${view} .other-connection`, { visible: true });
   assert.match(await h.text(`${view} .other-connection`), /From .*refresh to load this server/);
   // Another connection's report never marks a member "This connection".
   const stale = await page.evaluate((sel) => ({
@@ -2161,8 +2679,9 @@ try {
   assert.equal(state.seen.length, before, "switching while on screen keeps the old report until Refresh");
   await refreshTo(R["mysql-8.4-standalone"]);
   assert.equal(state.seen.at(-1).connection.host, "node-a.test");
-  assert.equal(await page.$eval(nav, (b) => b.dataset.muted), "true");
-  // Another connection: the Cluster item is normal again (not read yet).
+  // Changed: Topology is never muted (the view above says "Not part of a cluster").
+  assert.equal(await page.$eval(nav, (b) => b.dataset.muted || ""), "");
+  // Another connection: the Topology item is normal (not read yet).
   const solo = await connectionOption(page, "Solo");
   await chooseConnection(page, solo);
   await pause(300);
@@ -2172,7 +2691,7 @@ try {
   await pause(300);
   const reads = state.seen.length;
   await answer(R["pxc-8.4-healthy"]);
-  await page.click(nav);
+  await openClusterTab();
   await page.waitForFunction((sel) => /Percona XtraDB Cluster/.test(document.querySelector(`${sel} .summary-line`)?.textContent || ""), {}, view);
   assert.equal(state.seen.length, reads + 1, "opening with a report from another connection reads once");
   assert.equal(state.seen.at(-1).connection.host, "solo.test");
@@ -2182,7 +2701,7 @@ try {
   // A connection chosen in the picker checks its readiness (connection
   // readiness contract): that check is not a view read.
   assert.deepEqual(state.other.filter((o) => o.path.startsWith("/api/live/") && !o.path.startsWith("/api/live/cluster/")
-    && o.path !== "/api/live/action/progress" && o.path !== "/api/live/readiness").map((o) => o.path), [], "no other view read");
+    && o.path !== "/api/live/action/progress" && o.path !== "/api/live/readiness" && o.path !== "/api/live/topology").map((o) => o.path), [], "no other view read");
   // Server's Refresh all reads the cluster once, and the place shows that answer.
   await answer(R["mysql-8.4-standalone"]);
   const beforeAll = state.seen.length;
@@ -2192,11 +2711,68 @@ try {
   await page.click(".server-place [data-action=refresh-all]");
   await page.waitForFunction(() => !document.querySelector(".server-place .refresh-all-stop") && /refreshed/.test(document.querySelector(".server-place .refresh-all-status")?.textContent || ""), { timeout: 20000 });
   assert.equal(state.seen.length, beforeAll + 1, "Refresh all sends one cluster read");
-  assert.equal(await page.$eval(nav, (b) => b.dataset.muted), "true", "Refresh all tells the sidebar");
-  await page.click(nav);
+  // Changed: Topology is never muted; the cluster view shows "Not part of a cluster" instead (below).
+  assert.equal(await page.$eval(nav, (b) => b.dataset.muted || ""), "", "Topology is never muted");
+  await openClusterTab();
   await page.waitForFunction((sel) => !!document.querySelector(`${sel} .view-empty`)?.offsetParent, {}, view);
   await pause(300);
   assert.equal(state.seen.length, beforeAll + 1, "opening Cluster after Refresh all reads nothing more");
+
+  // Back joins a read of the restored member already on its way. Refresh all
+  // starts on the topology's active member and its reply is held; a routed
+  // zoom then reads the other member, a newer cluster read, so Refresh all's
+  // own answer is dropped as older (Server.tsx). Back to the active member
+  // waits on that same request (sharedRead: no second one is sent) with one
+  // loading line, and shows its answer as this connection's report.
+  {
+    await answer(R["ic-8.4-clusterset-primary"]);
+    await openConnectionPicker(page);
+    await page.click('button[aria-label="Open topology production"]');
+    await page.waitForFunction(() => document.querySelector('.window-statusbar')?.textContent.includes("Topology production ·"));
+    await openClusterTab();
+    await showsLocal("mfcluster");
+    const allStart = state.seen.length;
+    const finishAll = holdZoomRead(R["ic-8.4-clusterset-primary"]);
+    await h.server();
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await openRefreshMenu(page);
+    await page.click(".server-place [data-action=refresh-all]");
+    for (let i = 0; i < 250 && state.seen.length === allStart; i++) await pause(20);
+    assert.deepEqual(readsSince(allStart), ["production/local"], "Refresh all reads the Cluster tab's member, and its reply is held");
+    await openClusterTab();
+    await showsLocal("mfcluster");
+    const zoomStart = state.seen.length;
+    state.queue.push({ status: 200, body: routedDr });
+    await openCluster("drcluster", "button");
+    await waitForZoomRead("drcluster");
+    assert.deepEqual(readsSince(zoomStart), ["production/remote"], "the zoom's read of the other member completes");
+    const backStart = state.seen.length;
+    await backKey();
+    await page.waitForFunction(() => !document.querySelector(".nav-member-note")?.textContent.includes("DR member"));
+    await pause(400);
+    const lines = await loadingLines();
+    assert.deepEqual(readsSince(backStart), [], "Back sends no second request while Refresh all's is on its way");
+    finishAll();
+    let shown = null;
+    for (let i = 0; i < 100; i++) {
+      shown = { local: await localCluster(), greyed: await greyed() };
+      if (shown.local[0] === "mfcluster" && !shown.greyed) break;
+      await pause(30);
+    }
+    assert.deepEqual(shown, { local: ["mfcluster"], greyed: false }, "Back shows the restored member's report from the joined read");
+    assert.ok(lines.length === 1 && lines[0].startsWith("Reading the cluster…"), `one loading line while it waited: ${lines}`);
+    await showsLocal("mfcluster");
+    assert.deepEqual(readsSince(backStart), [], "the restored member was read by the one request in flight");
+    await page.waitForFunction(() => !document.querySelector(".server-place .refresh-all-stop"), { timeout: 20000 });
+    // Back to the single server for the rest of the suite.
+    await answer(R["mysql-8.4-standalone"]);
+    const soloStart = state.seen.length;
+    await chooseConnection(page, await connectionOption(page, "Solo"));
+    for (let i = 0; i < 100 && state.seen.length === soloStart; i++) await pause(20);
+    await page.waitForFunction((sel) => { const v = [...document.querySelectorAll(sel)].find((e) => e.getClientRects().length > 0);
+      return !!v && !v.querySelector(".spinner") && !!v.querySelector(".view-empty"); }, {}, view);
+    assert.equal(state.seen.at(-1).connection.host, "solo.test");
+  }
 
   // ProxySQL Admin connection: calm Not part of a cluster state with Open ProxySQL action and muted sidebar item.
   const proxyAdminReport = {
@@ -2209,11 +2785,11 @@ try {
   assert.equal(await h.text(`${view} .view-empty h3`), "Not part of a cluster");
   assert.equal(await h.text(`${view} .view-empty p`), "This connection is a ProxySQL Admin interface.");
   assert.equal(await h.text(`${view} .view-empty button.primary`), "Open ProxySQL");
-  assert.equal(await page.$eval(nav, (b) => b.dataset.muted), "true");
-  assert.equal(await page.$eval(nav, (b) => b.title), "This connection is not part of a cluster");
+  // Changed: never muted; the view's own state carries the message.
+  assert.equal(await page.$eval(nav, (b) => b.dataset.muted || ""), "");
   await page.click(`${view} .view-empty button.primary`);
   await page.waitForSelector('.main-nav button[data-place="proxysql"].active');
-  await page.click(nav);
+  await openClusterTab();
   await page.waitForSelector(`${nav}.active`);
 
   // A failed read keeps the last report greyed with its age, a short reason
@@ -2241,7 +2817,7 @@ try {
     await openRefreshMenu(page);
     await page.click(".server-place [data-action=refresh-all]");
     await page.waitForFunction(() => !document.querySelector(".server-place .refresh-all-stop") && /refreshed/.test(document.querySelector(".server-place .refresh-all-status")?.textContent || ""), { timeout: 20000 });
-    await page.click(nav);
+    await openClusterTab();
     await page.waitForFunction((sel) => !!document.querySelector(`${sel} .summary-line`)?.offsetParent, {}, view);
     await pause(200);
     return page.evaluate((sel) => ({ stale: document.querySelector(sel).classList.contains("is-stale"),
@@ -2328,6 +2904,25 @@ try {
   assert.equal(narrow.tabs, 3);
   assert.equal(narrow.frame, 0, "the cards wrap instead of running off the right edge");
   assert.ok(narrow.top < narrow.fold - 24, `the topology starts above the fold: ${JSON.stringify(narrow)}`);
+  // L3-U3: the summary tiles wrap to two short rows instead of clipping a
+  // tile mid-word ("This node S") in a sideways scrolling strip.
+  const tiles720 = await page.evaluate((sel) => {
+    const grid = document.querySelector(`${sel} .cluster-tiles .tile-grid`);
+    if (!grid) return null;
+    const g = grid.getBoundingClientRect();
+    return {
+      scroll: grid.scrollWidth - grid.clientWidth,
+      items: [...grid.querySelectorAll(".tile-item")].map((t) => {
+        const r = t.getBoundingClientRect();
+        return { label: t.querySelector(".tile-label")?.textContent, left: Math.round(r.left - g.left), right: Math.round(r.right - g.right) };
+      }),
+      valueClip: [...grid.querySelectorAll(".tile-value")].map((v) => v.scrollWidth - v.clientWidth),
+    };
+  }, view);
+  assert.ok(tiles720, "the tiles render at 720 px");
+  assert.ok(tiles720.scroll <= 1, `the tile grid does not scroll sideways at 720 px: ${tiles720.scroll}`);
+  assert.ok(tiles720.items.every((i) => i.left >= -1 && i.right <= 1), `every tile is fully inside the grid at 720 px: ${JSON.stringify(tiles720.items)}`);
+  assert.ok(tiles720.valueClip.every((c) => c <= 1), `no tile value clips at 720 px: ${tiles720.valueClip}`);
   // The action band wraps at 720x520, and a disabled action's open message
   // never covers the fixed status bar or a sticky toolbar (W6), in both real
   // appearances selected through the app's preference flow (W8, W9).
@@ -2418,7 +3013,7 @@ try {
     },
   };
   await refreshTo(multiTierCluster);
-  await tab("Topology");
+  await tab("Overview");
   await page.waitForSelector(`${view} .upstream-tiers`, { visible: true });
   const clusterTierText = await h.text(`${view} .upstream-tiers`);
   assert.match(clusterTierText, /ProxySQL routing tier/);
@@ -2478,7 +3073,7 @@ try {
     },
   };
   await refreshTo(strippedTiers);
-  await tab("Topology");
+  await tab("Overview");
   await page.waitForSelector(`${view} .upstream-tiers`, { visible: true });
   assert.equal(await page.$(`${view} .upstream-tiers .cluster-mark.is-ok`), null, "no upstream tier card has an OK mark without a reported state");
   assert.equal(await page.$(`${view} .upstream-tiers .tier-link.is-running`), null, "no upstream tier link runs without a reported state");
@@ -2499,7 +3094,7 @@ try {
     },
   };
   await refreshTo(errorTiers);
-  await tab("Topology");
+  await tab("Overview");
   await page.waitForSelector(`${view} .upstream-tiers`, { visible: true });
   assert.ok(await page.$(`${view} .upstream-tiers .tier-link.is-error`), "a reported replicator error draws the error link");
   assert.ok(
@@ -2519,13 +3114,2626 @@ try {
     },
   };
   await refreshTo(addrOnly);
-  await tab("Topology");
+  await tab("Overview");
   await page.waitForSelector(`${view} .upstream-tiers`, { visible: true });
   const addrText = await h.text(`${view} .upstream-tiers`);
   assert.match(addrText, /Matched by address/, "an address-only ProxySQL link is labelled as such");
   assert.doesNotMatch(addrText, /Verified/, "an address-only match never reads Verified");
   await refreshTo(multiTierCluster);
 
+  // ---- Whole-cluster view (galera-peers-1.0): on a Group connection whose
+  // report is Galera or PXC, the Cluster place reads every member through its
+  // own saved connection, at its own triggers only.
+  assert.deepEqual(peerCalls, [], "no peers read so far: individual connections and non-Galera reports never call the endpoint");
+  await openConnectionPicker(page);
+  for (const n of ["galera-1", "galera-2", "galera-3"]) galeraIds[n] = await connectionOption(page, n);
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".window-toolbar .picker-panel"));
+  // The Group connection opens from the picker's group row, never from a member.
+  const openGaleraGroup = async () => {
+    await openConnectionPicker(page);
+    await page.click('.window-toolbar button[aria-label="Open topology galera"]');
+    await page.waitForFunction(() => !document.querySelector(".window-toolbar .picker-panel"));
+    await page.waitForFunction(() => /galera/.test(document.querySelector(".window-toolbar .connection-pill")?.textContent || ""));
+    // Changed: a Group connection of unknown kind opens Topology on Map; when Topology is already on
+    // screen, choose the Cluster tab (from another place the caller opens it, so nothing is read early).
+    if (await page.evaluate(() => [...document.querySelectorAll(".topology-place")].some((e) => e.getClientRects().length > 0))) {
+      await openClusterTab();
+      await pause(300);
+    }
+  };
+  const [m1, m2, m3] = ["galera-1", "galera-2", "galera-3"].map((n) => R["galera-11.8-healthy"].members.find((m) => m.name === n));
+  // The report as the backend serves it on this Group connection: the group bar names it.
+  const galeraGroupReport = { ...R["galera-11.8-healthy"], connection_group: { name: "galera", read: [], suggestions: [], join: [] } };
+  // Metrics as the schema requires them (galera_peers._metrics): every key
+  // present, booleans, numbers and nulls exactly as its types say.
+  const peerMetrics = (over = {}) => ({
+    local_state: null, local_recv_queue: null, local_recv_queue_avg: null, local_send_queue: null,
+    local_send_queue_avg: null, flow_control_paused: null, flow_control_sent: null, flow_control_recv: null,
+    cert_deps_distance: null, local_cert_failures: null, local_bf_aborts: null, desync_count: null,
+    local_index: null, cluster_conf_id: null, cluster_weight: null, flow_control_paused_ns: null,
+    gmcast_segment: null, ready: null, connected: null, flow_control_active: null, local_state_comment: null,
+    evs_state: null, provider_version: null, cluster_state_uuid: null, local_state_uuid: null,
+    cluster_status: null, gcomm_uuid: null, evs_delayed: null, evs_repl_latency: null,
+    last_committed: null, local_cached_downto: null, ...over,
+  });
+  const peerRow = (profileName, over = {}) => ({
+    profile_id: galeraIds[profileName], profile_name: profileName, member_key: null, member_name: null, node_uuid: null,
+    duplicate_of: null, outcome: "failed", message: "This saved connection could not be read.", state: null,
+    cluster_status: null, last_committed: null, metrics: peerMetrics(), version: null, provider_version: null, desync: null,
+    read_at: null, behind: null, incomplete: [], findings: [], notes: [], ...over,
+  });
+  const peersAnswer = () => ({
+    schema: "galera-peers-1.0", available: true, read_at: "2026-11-28T18:05:00Z", kind: "galera",
+    active_profile_id: galeraIds["galera-1"],
+    peers: [
+      peerRow("galera-1", { outcome: "skipped_active", member_key: m1.key, member_name: "galera-1",
+        state: "Synced", desync: false, last_committed: 128800, version: "11.8.9",
+        message: "This saved connection is the connection in use; its state is in the report above." }),
+      peerRow("galera-2", { outcome: "read", member_key: m2.key, member_name: "galera-2", node_uuid: m2.uuid,
+        state: "Donor/Desynced", cluster_status: "Primary", desync: true, last_committed: 128799, version: "11.8.9", provider_version: "26.4.21",
+        metrics: peerMetrics({ local_recv_queue: 3, local_send_queue: 1, flow_control_paused: 0.02, local_cert_failures: 0 }),
+        read_at: "2026-11-28T18:04:59Z", message: "Read through this saved connection." }),
+      peerRow("galera-3", { outcome: "no_password", message: "No password is saved for this saved connection." }),
+    ],
+    findings: [{ id: "peer-desync", status: "watch", title: "galera-2 is desynced", text: "wsrep_desync is ON on galera-2, read on galera-2.", member: m2.key }],
+    notes: ["Each node's state read through its own saved connection."],
+  });
+  // Coming back to the group from Solo mounts a new cluster view in Topology, which reads the peers
+  // once on open, as the place's contract says (once per connection, after the report); the old
+  // Cluster place stayed mounted and its Refresh joined that open read. peerDup counts such open
+  // reads so the exact-count assertions below keep their meaning.
+  let peerDup = 0;
+  const waitPeerCalls = async (n, msg) => {
+    n += peerDup;
+    for (let i = 0; i < 150 && peerCalls.length < n; i++) await pause(20);
+    assert.equal(peerCalls.length, n, msg);
+  };
+  const waitWindowCalls = async (n, msg) => {
+    for (let i = 0; i < 150 && windowCalls.length < n; i++) await pause(20);
+    assert.equal(windowCalls.length, n, msg);
+  };
+
+  // (a) Opening Cluster on the group reads the peers once, after the report.
+  await page.click('.main-nav button[data-place="replication"]');
+  await page.waitForSelector('.server-view[data-view="replication"]', { visible: true });
+  await openGaleraGroup();
+  await answer(galeraGroupReport);
+  peersMock.body = peersAnswer();
+  windowMock.body = R["window-galera-busy"];
+  const seenBeforeOpen = state.seen.length;
+  const windowsBeforeOpen = windowCalls.length;
+  await openClusterTab();
+  await page.waitForSelector(`${view} .cluster-topology`);
+  assert.equal(state.seen.length, seenBeforeOpen + 1, "the open read asks for the report first");
+  await waitPeerCalls(1, "opening Cluster on the group reads the peers once");
+  assert.equal(peerCalls[0].connection.group_name, "galera", "the peers read carries the topology");
+  await page.waitForSelector(`${view} .cluster-peers`);
+  await pause(300);
+  assert.equal(peerCalls.length, 1, "the open read starts exactly one peers read");
+  // The health window measures once on open, after the report, on the same
+  // connection (no Group connection needed, never on a timer).
+  await waitWindowCalls(windowsBeforeOpen + 1, "opening Cluster measures the health window once");
+  assert.equal(windowCalls.at(-1).connection.group_name, "galera", "the window read carries the connection in use");
+  await page.waitForSelector(`${view} .cluster-window`);
+  await pause(300);
+  assert.equal(windowCalls.length, windowsBeforeOpen + 1, "the open read starts exactly one window read");
+
+  // A node with a peer row shows its own state, desync, last committed and
+  // version with "read on <profile>"; an unread node keeps "not read here".
+  const peerCards = await page.$$eval(`${view} .cluster-members .cluster-card`, (els) => els.map((e) => ({
+    name: e.querySelector(".cluster-name")?.textContent,
+    state: e.querySelector(".cluster-mark")?.textContent,
+    flow: e.querySelector(".cluster-flow")?.textContent || null,
+    meta: [...e.querySelectorAll(".cluster-meta")].map((m) => m.textContent) })));
+  const cardByName = Object.fromEntries(peerCards.map((c) => [c.name, c]));
+  assert.equal(cardByName["galera-1"].state, "Synced", "the connected node is unchanged");
+  assert.equal(cardByName["galera-2"].state, "Donor/Desynced", "a read node shows its own state");
+  assert.match(cardByName["galera-2"].flow, /Desync ON · last committed 128,799 · read on galera-2/);
+  assert.ok(cardByName["galera-2"].meta.includes("MariaDB 11.8.9"), `a read node shows its own version: ${cardByName["galera-2"].meta}`);
+  assert.equal(cardByName["galera-3"].state, "In the component · not read here", "an unread node keeps the component line");
+  assert.equal(cardByName["galera-3"].flow, null);
+  // The compact per-connection list: each outcome's message.
+  const peerList = await page.$$eval(`${view} .cluster-peers li`, (els) => els.map((e) => ({
+    name: e.querySelector(".cluster-peer-name")?.textContent, outcome: e.dataset.outcome, text: e.textContent })));
+  assert.deepEqual(peerList.map((r) => [r.name, r.outcome]),
+    [["galera-1", "skipped_active"], ["galera-2", "read"], ["galera-3", "no_password"]]);
+  assert.match(peerList[0].text, /connection in use/);
+  assert.match(peerList[2].text, /No password is saved/, "an unread connection says why");
+  // The response findings sit beside the Cluster findings, marked as read
+  // across the group.
+  const groupFindings = await h.text(`${view} .cluster-peer-findings`);
+  assert.match(groupFindings, /Read across the topology/);
+  assert.match(groupFindings, /galera-2 is desynced/);
+  // L3-U1: the summary tone folds the group findings in: the report is OK,
+  // the group read found a Watch (galera-2 desynced, plus the busy window).
+  await page.waitForSelector(`${view} .summary-line .status-pill.is-watch`);
+  // L3-U2: the Nodes tile counts every node read: the active node and each
+  // peer read through its own saved connection.
+  const tileHints = await page.$$eval(`${view} .cluster-tiles .metric-tile`, (els) => els.map((e) => ({
+    label: e.querySelector(".tile-label")?.textContent, hint: e.querySelector(".tile-hint")?.textContent || "" })));
+  assert.equal(tileHints.find((t) => t.label === "Nodes")?.hint, "2 of 3 nodes read", `the Nodes tile counts the group read: ${JSON.stringify(tileHints)}`);
+  // The health window's "Last N s" block: rates with the since-start values
+  // as context, the write-set cache IST estimate and the latency line.
+  const windowText = await h.text(`${view} .cluster-window`);
+  assert.match(windowText, /Last 5 s/);
+  assert.match(windowText, /Flow control paused\s*26% · since reset 0%/, `the window rate beside the since-reset value: ${windowText}`);
+  assert.match(windowText, /Applied write sets\s*50 \(10\/s\)/);
+  assert.match(windowText, /Replicated\s*25 \(5\/s\)/);
+  assert.match(windowText, /Received\s*28 \(5\.6\/s\)/);
+  assert.match(windowText, /Queues now\s*receive 4 · send 0/);
+  assert.match(windowText, /write-set cache/, "the IST estimate words the cache as write-set cache");
+  assert.doesNotMatch(windowText, /GCache/, "never GCache");
+  assert.match(windowText, /Replication latency \(the provider's own stats period\): avg <1 ms, max 1\.1 ms/);
+  // U-4: one "Last N s" section holds the metrics and the window's findings,
+  // so there is one "Last 5 s" label, not two headings.
+  const windowSectionText = await h.text(`${view} .cluster-window`);
+  assert.match(windowSectionText, /Last 5 s/);
+  const windowFindingText = await h.text(`${view} .cluster-window .cluster-window-findings`);
+  assert.match(windowFindingText, /Flow control paused replication in this window/);
+  assert.match(windowFindingText, /Certification failures in this window/);
+  assert.match(windowFindingText, /Brute-force aborts in this window/);
+  const lastLabels = await page.$$eval(`${view} .cluster-row-label`, (els) =>
+    els.filter((e) => /^(Read across the topology|Last )/.test(e.textContent)).map((e) => e.textContent));
+  assert.deepEqual(lastLabels.filter((t) => t.startsWith("Last ")), ["Last 5 s"], `one "Last N s" section: ${lastLabels}`);
+  assert.equal(await page.$(`${view} .cluster-window-findings > .cluster-row-label`), null, "the window findings have no second heading");
+  // U-1: the Flow control paused tile leads with the window value, since start
+  // as its second line.
+  const flowTile = await page.$$eval(`${view} .cluster-tiles .metric-tile`, (els) => {
+    const t = els.find((e) => e.querySelector(".tile-label")?.textContent === "Flow control paused");
+    return t ? { label: t.querySelector(".tile-label")?.textContent, value: t.querySelector(".tile-value")?.textContent,
+      hint: t.querySelector(".tile-hint")?.textContent } : null;
+  });
+  assert.deepEqual(flowTile, { label: "Flow control paused", value: "26% last 5 s", hint: "Since start 0% · receive queue 0" },
+    `U-1: the window value leads the tile: ${JSON.stringify(flowTile)}`);
+  // U-2: the IST headline is one plain sentence; the summary stays behind
+  // "How this is estimated".
+  const istLine = await page.$eval(`${view} .cluster-window-ist`, (p) => ({
+    headline: p.childNodes[0]?.textContent || "",
+    detail: p.querySelector(".cluster-window-ist-detail")?.textContent || "",
+    detailHidden: p.querySelector(".cluster-window-ist-detail")?.hidden ?? null,
+  }));
+  assert.match(istLine.headline, /^A node that leaves now can rejoin from this node's write-set cache without a full copy/);
+  assert.doesNotMatch(istLine.headline, /GCS|GCache/i, "the headline drops the GCS wording");
+  assert.equal(istLine.detailHidden, true, "the summary is on demand");
+  assert.match(istLine.detail, /GCS's IST safety gap/, "the summary keeps the detail");
+  await page.evaluate((sel) => document.querySelector(sel).click(), `${view} .cluster-window-ist .cluster-finding-toggle`);
+  await page.waitForFunction((sel) => document.querySelector(`${sel} .cluster-window-ist-detail`)?.hidden === false, {}, view);
+  const istToggle = await page.$eval(`${view} .cluster-window-ist .cluster-finding-toggle`, (b) => b.textContent);
+  assert.equal(istToggle, "Hide how this is estimated");
+  await page.evaluate((sel) => document.querySelector(sel).click(), `${view} .cluster-window-ist .cluster-finding-toggle`);
+  await page.waitForFunction((sel) => document.querySelector(`${sel} .cluster-window-ist-detail`)?.hidden === true, {}, view);
+  // T11: the Nodes table shows a peer-read node's own state, version and
+  // queues; an unread node keeps "In the component" and the dash cells.
+  await tab("Nodes");
+  const nodeCells = (key) => page.$$eval(`${view} .data-table tr[data-row-key="${key}"] td`, (els) => els.map((e) => e.textContent.replace(/\s+/g, " ").trim()));
+  const cells2 = await nodeCells(m2.key);
+  assert.match(cells2[1], /^Donor\/Desynced$/, `a read node's own state: ${cells2}`);
+  assert.match(cells2[3], /^MariaDB 11\.8\.9$/, `a read node's own version: ${cells2}`);
+  assert.deepEqual(cells2.slice(4), ["3", "1", "2%", "0"], `a read node's own queues, flow control and cert failures: ${cells2}`);
+  const cells3 = await nodeCells(m3.key);
+  assert.match(cells3[1], /In the component/, "an unread node keeps the component line");
+  assert.deepEqual(cells3.slice(4), ["—", "—", "—", "—"], `an unread node keeps the dash cells: ${cells3}`);
+  // The node inspector carries the peer read: state, cluster status, desync,
+  // last committed, provider version and where the read happened.
+  await page.click(`${view} .data-table tr[data-row-key="${m2.key}"]`);
+  await page.waitForFunction(() => [...document.querySelectorAll(".view-inspector .inspector-title")].some((e) => e.getClientRects().length > 0));
+  const peerInspector = await h.inspector();
+  assert.match(peerInspector, /Read on galera-2 through the topology/);
+  assert.match(peerInspector, /Cluster status\s*Primary/);
+  assert.match(peerInspector, /wsrep_desync\s*ON/);
+  assert.match(peerInspector, /Last committed seqno\s*128,799/);
+  assert.match(peerInspector, /Galera provider\s*26\.4\.21/);
+  assert.match(peerInspector, /This node's wsrep status · read on galera-2/);
+  assert.match(peerInspector, /Receive queue\s*3/, `the inspector shows the node's own queues: ${peerInspector.slice(0, 400)}`);
+  await backToList();
+  await tab("Overview");
+  await page.waitForSelector(`${view} .cluster-topology`);
+  await layoutMatrix(page, peerShots, "cluster-peers", { frame: `${view} .cluster-topology` });
+  await setTheme("system");
+  await page.setViewport({ width: 1440, height: 1000 });
+  await pause(250);
+  // The batch's shots: the Group connection's Galera view with the peers and
+  // the window, light and dark at 1440 and 720 px; the unread peer is in the
+  // map and in the per-connection list.
+  await layoutMatrix(page, int2Shots, "cluster-window", { frame: `${view} .cluster-topology` });
+  await layoutMatrix(page, int2Shots, "cluster-peers-unread", { frame: `${view} .cluster-peers` });
+  await setTheme("system");
+  await page.setViewport({ width: 1440, height: 1000 });
+  await pause(250);
+
+  // (b) Cluster's own Refresh reads the peers once more, after the report.
+  await h.refresh();
+  await page.waitForFunction((sel) => !document.querySelector(`${sel} .spinner`), {}, view);
+  await waitPeerCalls(2, "the place's own Refresh reads the peers once");
+  await page.waitForSelector(`${view} .cluster-peers`);
+  await pause(300);
+  assert.equal(peerCalls.length, 2, "Refresh starts exactly one peers read");
+
+  // The Server place's Refresh all supplies the report; it never starts the
+  // peers read, and reopening Cluster after it reads nothing again.
+  await h.server();
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await openRefreshMenu(page);
+  await page.click(".server-place [data-action=refresh-all]");
+  await page.waitForFunction(() => !document.querySelector(".server-place .refresh-all-stop") && /refreshed/.test(document.querySelector(".server-place .refresh-all-status")?.textContent || ""), { timeout: 20000 });
+  await pause(400);
+  assert.equal(peerCalls.length, 2, "Refresh all never reads the peers");
+  await openClusterTab();
+  await page.waitForSelector(`${view} .cluster-peers`);
+  await pause(300);
+  assert.equal(peerCalls.length, 2, "reopening after Refresh all does not read the peers again");
+
+  // A replacement node reusing a member key with another UUID is not joined
+  // to the old peer row: Refresh all changes the report (galera-2 has a new
+  // UUID), the kept peer row names the old one, so the card shows no peer
+  // read while the row stays in the per-connection list.
+  const replacedReport = { ...galeraGroupReport,
+    members: galeraGroupReport.members.map((m) => m.key === m2.key ? { ...m, uuid: "00000000-0000-0000-0000-00000000beef" } : m) };
+  await answer(replacedReport);
+  await h.server();
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await openRefreshMenu(page);
+  await page.click(".server-place [data-action=refresh-all]");
+  await page.waitForFunction(() => !document.querySelector(".server-place .refresh-all-stop") && /refreshed/.test(document.querySelector(".server-place .refresh-all-status")?.textContent || ""), { timeout: 20000 });
+  await pause(400);
+  assert.equal(peerCalls.length, 2, "Refresh all never reads the peers, even with a changed report");
+  await openClusterTab();
+  await page.waitForSelector(`${view} .cluster-peers`);
+  await pause(300);
+  const replacedCard = await page.$eval(`${view} .cluster-card[data-row-key="${m2.key}"]`, (e) => ({
+    mark: e.querySelector(".cluster-mark")?.textContent, flow: e.querySelector(".cluster-flow")?.textContent || null }));
+  assert.equal(replacedCard.mark, "In the component · not read here", "a peer row whose UUID does not match is not shown on the card");
+  assert.equal(replacedCard.flow, null, "no peer flow on the replacement node");
+  const replacedList = await page.$$eval(`${view} .cluster-peers li`, (els) => els.map((e) => ({
+    name: e.querySelector(".cluster-peer-name")?.textContent, outcome: e.dataset.outcome })));
+  assert.ok(replacedList.some((r) => r.name === "galera-2" && r.outcome === "read"), "the row stays in the per-connection list");
+
+  // Retry after a failed read reads the peers again, once.
+  state.fallback = { status: 400, body: { error: "mysql client exited 1: ERROR 2003 (HY000): Can't connect to MySQL server on '192.168.80.2' (61)" } };
+  await h.refresh();
+  await page.waitForFunction((sel) => document.querySelector(`${sel} .view-status .error`), {}, view);
+  await pause(200);
+  assert.equal(peerCalls.length, 2, "a failed report read does not read the peers");
+  await answer(galeraGroupReport);
+  await page.click(`${view} .view-status-retry`);
+  await page.waitForFunction((sel) => !document.querySelector(`${sel} .spinner`) && !document.querySelector(`${sel} .view-status .error`), {}, view);
+  await waitPeerCalls(3, "Retry reads the peers once");
+  await page.waitForSelector(`${view} .cluster-peers`);
+
+  // (c) A completed Cluster action reads the peers once, after its follow-up read.
+  await answer(galeraGroupReport);
+  await page.click(`${view} .cluster-card[data-row-key="${m1.key}"]`);
+  await page.waitForSelector(".view-inspector .review-actions button");
+  await page.evaluate(() => [...document.querySelectorAll(".view-inspector .review-actions > button")]
+    .find((b) => b.textContent.trim() === "Desync this node…").click());
+  await page.waitForSelector("dialog.action-review[open]", { visible: true });
+  const sendsBeforePeers = sends.length;
+  await page.click("dialog.action-review[open] .sheet-buttons button:last-child");
+  await page.waitForFunction(() => [...document.querySelectorAll("dialog.action-review[open] .sheet-buttons button")]
+    .some((b) => b.textContent.trim() === "Close"), { timeout: 20000 });
+  assert.equal(sends.length, sendsBeforePeers + 1, "the reviewed Desync was sent");
+  await page.waitForFunction((sel) => !document.querySelector(`${sel} .spinner`), {}, view);
+  await waitPeerCalls(4, "a completed Cluster action reads the peers once after its follow-up read");
+  await page.waitForSelector(`${view} .cluster-peers`);
+  await page.keyboard.press("Escape");
+  await pause(200);
+
+  // A refused Cluster action refreshes the report as usual but starts no
+  // peers read: only a completed success reads the peers after an action.
+  actionMock.body = { ...R["result-switchover"], status: "refused",
+    message: "The reviewed token is stale. Nothing was sent." };
+  await answer(galeraGroupReport);
+  await page.evaluate((sel, k) => document.querySelector(`${sel} .cluster-card[data-row-key="${k}"]`)?.click(), view, m1.key);
+  await page.waitForSelector(".view-inspector .review-actions button");
+  await page.evaluate(() => [...document.querySelectorAll(".view-inspector .review-actions > button")]
+    .find((b) => b.textContent.trim() === "Desync this node…").click());
+  await page.waitForSelector("dialog.action-review[open]", { visible: true });
+  const sendsBeforeRefused = sends.length;
+  await page.click("dialog.action-review[open] .sheet-buttons button:last-child");
+  await page.waitForFunction(() => [...document.querySelectorAll("dialog.action-review[open] .sheet-buttons button")]
+    .some((b) => b.textContent.trim() === "Close"), { timeout: 20000 });
+  assert.equal(sends.length, sendsBeforeRefused + 1, "the reviewed Desync was sent and answered refused");
+  assert.match(await h.text("dialog.action-review[open]"), /Nothing sent/);
+  await page.waitForFunction((sel) => !document.querySelector(`${sel} .spinner`), {}, view);
+  await pause(400);
+  assert.equal(peerCalls.length, 4, "a refused Cluster action starts no peers read");
+  await page.keyboard.press("Escape");
+  await pause(200);
+  actionMock.body = null;
+
+  // A connection change drops a peers answer that arrives late.
+  peersMock.delay = 1200;
+  await h.refresh();
+  await waitPeerCalls(5, "the slow peers read started");
+  await page.waitForSelector(`${view} .cluster-peers-status .cluster-peers-stop`, { visible: true });
+  assert.match(await h.text(`${view} .cluster-peers-status`), /Reading 3 topology members…/);
+  await chooseConnection(page, await connectionOption(page, "Solo"));
+  await pause(1600);
+  assert.equal(await page.$(`${view} .cluster-peers`), null, "the late answer is dropped after the switch");
+  assert.equal(await page.$(`${view} .cluster-peers-status`), null, "no busy line survives the switch");
+  peersMock.delay = 0;
+  // A non-group connection showing the same Galera report never reads peers.
+  await h.refresh();
+  await page.waitForFunction((sel) => !document.querySelector(`${sel} .spinner`), {}, view);
+  await pause(300);
+  assert.equal(peerCalls.length, 5, "a connection without a group never calls the endpoint");
+
+  // Stop ends the peers read with a reason, the late answer is dropped, and
+  // Read them starts one new read.
+  await answer(galeraGroupReport);
+  await openGaleraGroup();
+  await waitPeerCalls(6, "back on the group, opening the Cluster tab reads the peers once");
+  peerDup = 1;
+  await h.refresh();
+  await waitPeerCalls(6, "back on the group, Refresh reads the peers");
+  await page.waitForSelector(`${view} .cluster-peers`);
+  peersMock.delay = 1500;
+  await h.refresh();
+  await waitPeerCalls(7, "the slow peers read started again");
+  await page.waitForSelector(`${view} .cluster-peers-status .cluster-peers-stop`, { visible: true });
+  await page.click(`${view} .cluster-peers-stop`);
+  await page.waitForFunction((sel) => /Stopped/.test(document.querySelector(`${sel} .cluster-peers-status`)?.textContent || ""), {}, view);
+  await pause(1800);
+  assert.equal(await page.$(`${view} .cluster-peers`), null, "a stopped read shows no result from the late answer");
+  peersMock.delay = 0;
+  await page.evaluate((sel) => [...document.querySelectorAll(`${sel} .cluster-peers-status button`)]
+    .find((b) => b.textContent.trim() === "Read them")?.click(), view);
+  await waitPeerCalls(8, "Read them starts one new peers read");
+  await page.waitForSelector(`${view} .cluster-peers`);
+  await pause(300);
+  assert.equal(peerCalls.length, 8 + peerDup, "every peers trigger fired exactly once");
+
+  // A Refresh while a peer read is in flight cancels it and starts a fresh
+  // one: the superseded read is never retried and its late answer dropped.
+  await answer(galeraGroupReport);
+  peersMock.delay = 1500;
+  await h.refresh();
+  await waitPeerCalls(9, "the slow peers read started");
+  await page.waitForSelector(`${view} .cluster-peers-status .cluster-peers-stop`, { visible: true });
+  await h.refresh();
+  await waitPeerCalls(10, "a Refresh during a peer read cancels it and starts a fresh one");
+  await page.waitForSelector(`${view} .cluster-peers-status .cluster-peers-stop`, { visible: true });
+  peersMock.delay = 0;
+  await page.waitForSelector(`${view} .cluster-peers`);
+  await pause(400);
+  assert.equal(peerCalls.length, 10 + peerDup, "the superseded peer read is not retried");
+
+  // A completed Cluster action reads the peers even when its follow-up
+  // report read fails.
+  state.fallback = { status: 400, body: { error: "mysql client exited 1: ERROR 2003 (HY000): Can't connect to MySQL server on '192.168.80.2' (61)" } };
+  await page.evaluate((sel, k) => document.querySelector(`${sel} .cluster-card[data-row-key="${k}"]`)?.click(), view, m1.key);
+  await page.waitForSelector(".view-inspector .review-actions button");
+  await page.evaluate(() => [...document.querySelectorAll(".view-inspector .review-actions > button")]
+    .find((b) => b.textContent.trim() === "Desync this node…").click());
+  await page.waitForSelector("dialog.action-review[open]", { visible: true });
+  await page.click("dialog.action-review[open] .sheet-buttons button:last-child");
+  await page.waitForFunction(() => [...document.querySelectorAll("dialog.action-review[open] .sheet-buttons button")]
+    .some((b) => b.textContent.trim() === "Close"), { timeout: 20000 });
+  await waitPeerCalls(11, "a completed action reads the peers even when its follow-up report read fails");
+  await page.waitForSelector(`${view} .cluster-peers`);
+  await page.keyboard.press("Escape");
+  await pause(200);
+  await answer(galeraGroupReport);
+
+  // A peer row missing required fields has no verdict: unknown tone, and the
+  // card names the missing fields instead of a healthy mark.
+  peersMock.body = peersAnswer();
+  peersMock.body.peers[1] = peerRow("galera-2", { outcome: "read", member_key: m2.key, member_name: "galera-2", node_uuid: m2.uuid,
+    state: "Synced", desync: false, last_committed: 128800, version: "11.8.9", provider_version: "26.4.21",
+    read_at: "2026-11-28T18:06:00Z", incomplete: ["flow_control_paused", "local_recv_queue"],
+    message: "Read through this saved connection, but some wsrep status was missing." });
+  await h.refresh();
+  await waitPeerCalls(12, "Refresh reads the peers again");
+  await page.waitForSelector(`${view} .cluster-peers`);
+  const incompleteCard = await page.$eval(`${view} .cluster-card[data-row-key="${m2.key}"]`, (e) => ({
+    cls: e.className, mark: e.querySelector(".cluster-mark")?.textContent || "" }));
+  assert.ok(incompleteCard.cls.includes("tone-unknown"), `an incomplete peer read is not judged: ${incompleteCard.cls}`);
+  assert.match(incompleteCard.mark, /flow_control_paused/, "the card names the missing fields");
+  assert.doesNotMatch(incompleteCard.mark, /Synced/, "no healthy mark for an incomplete read");
+  assert.equal(peerCalls.length, 12 + peerDup, "every peers trigger fired exactly once");
+
+  // FX-5c: an invalid_identity row renders like an unread node: its message
+  // in the per-connection list, never a read, and the card and the Nodes tile
+  // keep the node unread.
+  peersMock.body = peersAnswer();
+  peersMock.body.peers[2] = peerRow("galera-3", { outcome: "invalid_identity",
+    message: "This server reported an identity myflames cannot check safely (for example an invalid version or an unusual host name), so nothing from it is shown." });
+  const peersBeforeInvalid = peerCalls.length;
+  await h.refresh();
+  await waitPeerCalls(peersBeforeInvalid + 1 - peerDup, "Refresh reads the peers again");
+  await page.waitForSelector(`${view} .cluster-peers`);
+  await pause(300);
+  const invalidList = await page.$$eval(`${view} .cluster-peers li`, (els) => els.map((e) => ({
+    name: e.querySelector(".cluster-peer-name")?.textContent, outcome: e.dataset.outcome, text: e.textContent })));
+  const invalidRow = invalidList.find((r) => r.name === "galera-3");
+  assert.equal(invalidRow?.outcome, "invalid_identity", "the row carries the server outcome");
+  assert.match(invalidRow?.text || "", /identity myflames cannot check safely/, "an invalid_identity row shows its message");
+  const invalidCard = await page.$eval(`${view} .cluster-card[data-row-key="${m3.key}"]`, (e) => ({
+    mark: e.querySelector(".cluster-mark")?.textContent, flow: e.querySelector(".cluster-flow")?.textContent || null }));
+  assert.equal(invalidCard.mark, "In the component · not read here", "an invalid_identity node is never shown as read");
+  assert.equal(invalidCard.flow, null, "an invalid_identity node shows no peer flow");
+  const invalidTiles = await page.$$eval(`${view} .cluster-tiles .metric-tile`, (els) => els.map((e) => ({
+    label: e.querySelector(".tile-label")?.textContent, hint: e.querySelector(".tile-hint")?.textContent || "" })));
+  assert.equal(invalidTiles.find((t) => t.label === "Nodes")?.hint, "2 of 3 nodes read",
+    `an invalid_identity node never counts as read: ${JSON.stringify(invalidTiles)}`);
+  peersMock.body = peersAnswer();
+
+  // Switching connections while a completed action's follow-up report is
+  // pending must not start peer logins through the abandoned connection.
+  const peersBeforeActionSwitch = peerCalls.length;
+  const finishAbandonedActionRead = holdZoomRead(galeraGroupReport);
+  try {
+    await page.evaluate((sel, k) => document.querySelector(`${sel} .cluster-card[data-row-key="${k}"]`)?.click(), view, m1.key);
+    await page.waitForSelector(".view-inspector .review-actions button");
+    await page.evaluate(() => [...document.querySelectorAll(".view-inspector .review-actions > button")]
+      .find((b) => b.textContent.trim() === "Desync this node…").click());
+    await page.waitForSelector("dialog.action-review[open]", { visible: true });
+    const readsBeforeActionSwitch = state.seen.length;
+    const sendsBeforeActionSwitch = sends.length;
+    await page.click("dialog.action-review[open] .sheet-buttons button:last-child");
+    await page.waitForFunction(() => [...document.querySelectorAll("dialog.action-review[open] .sheet-buttons button")]
+      .some((b) => b.textContent.trim() === "Close"), { timeout: 20000 });
+    await page.waitForSelector(`${view} .spinner`, { visible: true });
+    assert.equal(sends.length, sendsBeforeActionSwitch + 1, "the action completed before switching connections");
+    assert.equal(state.seen.length, readsBeforeActionSwitch + 1, "the post-action follow-up read is pending");
+    assert.equal(state.seen.at(-1).connection.group_name, "galera", "the pending read belongs to the old topology");
+    assert.equal(peerCalls.length, peersBeforeActionSwitch, "peers wait for the follow-up report read");
+    await page.keyboard.press("Escape");
+    await chooseConnection(page, await connectionOption(page, "Solo"));
+    await pause(300);
+    // The view Topology unmounted starts nothing through the abandoned Group connection.
+    assert.equal(peerCalls.length, peersBeforeActionSwitch, "no peers request goes through the abandoned group");
+  } finally {
+    finishAbandonedActionRead();
+  }
+  await pause(300);
+  assert.equal(peerCalls.length, peersBeforeActionSwitch, "the late follow-up answer sends no further peers request");
+  assert.equal(await page.$(`${view} .cluster-peers`), null, "the abandoned action cannot restore old peer results");
+  assert.equal(await page.$(`${view} .cluster-peers-status`), null, "the abandoned action leaves no peer read running");
+
+  // ---- Health window display (galera-window-1.0), continued: the window's
+  // findings supersede the report findings they cover, an unavailable window
+  // keeps the report findings with its reason in one line, and Refresh all
+  // never measures.
+  const windowsBase = windowCalls.length;
+  const findingsReport = { ...galeraGroupReport, status: "watch",
+    findings: [
+      { id: "flow_control", status: "watch", title: "Flow control paused replication", text: "wsrep_flow_control_paused is 12% since the provider's statistics were last reset." },
+      { id: "cert_failures", status: "watch", title: "Certification failures", text: "5 certification failures since start.", setting: "wsrep_provider_options" },
+    ] };
+  await answer(findingsReport);
+  peersMock.body = peersAnswer();
+  windowMock.body = R["window-galera-busy"];
+  await openGaleraGroup();
+  await page.waitForSelector(`${view} .cluster-topology`);
+  await waitWindowCalls(windowsBase + 1, "reopening the group measures the window once");
+  await page.waitForSelector(`${view} .cluster-window-findings`);
+  let findingTitles = await page.$$eval(`${view} .cluster-findings li .cluster-finding-title`, (els) => els.map((e) => e.textContent));
+  assert.ok(!findingTitles.includes("Flow control paused replication"), "the window supersedes the report's since-reset flow-control finding");
+  assert.ok(!findingTitles.includes("Certification failures"), "the window supersedes the report's cert-failures finding");
+  assert.ok(findingTitles.some((t) => t.startsWith("Flow control paused replication in this window")), "the window's own finding shows");
+  // The window's own Refresh trigger measures again, once.
+  await h.refresh();
+  await page.waitForFunction((sel) => !document.querySelector(`${sel} .spinner`), {}, view);
+  await waitWindowCalls(windowsBase + 2, "the place's own Refresh measures the window once");
+  await page.waitForSelector(`${view} .cluster-window`);
+  await pause(300);
+  assert.equal(windowCalls.length, windowsBase + 2, "Refresh starts exactly one window read");
+  // Unavailable: the report findings stay and the reason shows in one line.
+  windowMock.body = { schema: "galera-window-1.0", available: false, message: "The first sample's server identity could not be verified." };
+  await h.refresh();
+  await page.waitForFunction((sel) => !document.querySelector(`${sel} .spinner`), {}, view);
+  await waitWindowCalls(windowsBase + 3, "Refresh measures the window even when it answers unavailable");
+  await page.waitForFunction((sel) => /identity could not be verified/.test(document.querySelector(`${sel} .cluster-window-status`)?.textContent || ""), {}, view);
+  assert.equal(await page.$(`${view} .cluster-window`), null, "no window block when the window is unavailable");
+  assert.equal(await page.$(`${view} .cluster-window-findings`), null, "no window findings when the window is unavailable");
+  findingTitles = await page.$$eval(`${view} .cluster-findings li .cluster-finding-title`, (els) => els.map((e) => e.textContent));
+  assert.ok(findingTitles.some((t) => t.startsWith("Flow control paused replication")), "an unavailable window keeps the report's findings");
+  assert.ok(findingTitles.some((t) => t.startsWith("Certification failures")), "an unavailable window keeps every report finding");
+  // A configuration finding shows its setting as code; findings without one
+  // show no code.
+  const settingCodes = await page.$$eval(`${view} .cluster-finding-setting`, (els) => els.map((e) => ({ tag: e.tagName, text: e.textContent })));
+  assert.deepEqual(settingCodes, [{ tag: "CODE", text: "wsrep_provider_options" }], `the setting renders as code: ${JSON.stringify(settingCodes)}`);
+  // L5b (#15): the window response's supersedes may be empty or partial; a
+  // report finding is hidden only when the window lists its id.
+  const reportFindingTitles = () => page.$$eval(`${view} .cluster-findings li .cluster-finding-title`, (els) =>
+    els.filter((e) => !e.closest(".cluster-window, .cluster-peer-findings")).map((e) => e.textContent));
+  windowMock.body = { ...R["window-galera-busy"], supersedes: [] };
+  await h.refresh();
+  await page.waitForFunction((sel) => !document.querySelector(`${sel} .spinner`), {}, view);
+  await waitWindowCalls(windowsBase + 4, "Refresh measures the window with an empty supersedes");
+  await page.waitForSelector(`${view} .cluster-window`);
+  let reportTitles = await reportFindingTitles();
+  assert.ok(reportTitles.includes("Flow control paused replication"), "an empty supersedes keeps the report's flow-control finding");
+  assert.ok(reportTitles.some((t) => t.startsWith("Certification failures")), "an empty supersedes keeps the report's cert-failures finding");
+  windowMock.body = { ...R["window-galera-busy"], supersedes: ["cert_failures"] };
+  await h.refresh();
+  await page.waitForFunction((sel) => !document.querySelector(`${sel} .spinner`), {}, view);
+  await waitWindowCalls(windowsBase + 5, "Refresh measures the window with a partial supersedes");
+  await page.waitForSelector(`${view} .cluster-window`);
+  reportTitles = await reportFindingTitles();
+  assert.ok(reportTitles.includes("Flow control paused replication"), "a partial supersedes keeps the unlisted finding");
+  assert.ok(!reportTitles.some((t) => t.startsWith("Certification failures")), "a partial supersedes hides only the listed finding");
+  windowMock.body = R["window-galera-busy"];
+  // While it measures, a busy line names the window.
+  windowMock.delay = 1500;
+  await h.refresh();
+  await waitWindowCalls(windowsBase + 6, "the slow window read started");
+  await page.waitForFunction((sel) => /Measuring the last 5 s…/.test(document.querySelector(`${sel} .cluster-window-status`)?.textContent || ""), {}, view);
+  assert.ok(await page.$(`${view} .cluster-window-status .cluster-window-busy`), "a visible busy state while the window measures");
+  windowMock.delay = 0;
+  await page.waitForSelector(`${view} .cluster-window`);
+  // Refresh all never measures the window, and reopening after it measures
+  // nothing again.
+  await h.server();
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await openRefreshMenu(page);
+  await page.click(".server-place [data-action=refresh-all]");
+  await page.waitForFunction(() => !document.querySelector(".server-place .refresh-all-stop") && /refreshed/.test(document.querySelector(".server-place .refresh-all-status")?.textContent || ""), { timeout: 20000 });
+  await pause(400);
+  assert.equal(windowCalls.length, windowsBase + 6, "Refresh all never measures the window");
+  await openClusterTab();
+  await page.waitForSelector(`${view} .cluster-window`);
+  await pause(300);
+  assert.equal(windowCalls.length, windowsBase + 6, "reopening after Refresh all does not measure again");
+
+  // C1: a completed InnoDB Cluster action on a Group connection sends no
+  // peers request, even when its follow-up report read fails; the window
+  // belongs to Galera and PXC reports only. (On the galera group connection
+  // so the send passes the group re-check; the report is the InnoDB Cluster
+  // one, which is what the guard judges.)
+  await answer(R["ic-8.4-healthy"]);
+  await h.refresh();
+  await page.waitForFunction((sel) => /InnoDB Cluster/.test(document.querySelector(`${sel} .summary-line`)?.textContent || ""), {}, view);
+  const peersBeforeIcAction = peerCalls.length;
+  const windowsBeforeIcAction = windowCalls.length;
+  await pause(400);
+  assert.equal(windowCalls.length, windowsBeforeIcAction, "an InnoDB Cluster report never measures the Galera health window");
+  const switchMember = R["ic-8.4-healthy"].members.find((m) => m.key === R["plan-switchover"].member_key);
+  await page.click(`${view} .cluster-card[data-row-key="${switchMember.key}"]`);
+  await page.waitForSelector(".view-inspector .review-actions button");
+  await page.evaluate(() => [...document.querySelectorAll(".view-inspector .review-actions button")]
+    .find((b) => b.textContent.trim() === "Make primary…").click());
+  await page.waitForSelector("dialog.action-review[open]", { visible: true });
+  state.fallback = { status: 400, body: { error: "mysql client exited 1: ERROR 2003 (HY000): Can't connect to MySQL server on 'mf-ic-1' (61)" } };
+  const sendsBeforeC1 = sends.length;
+  await page.click("dialog.action-review[open] .sheet-buttons button:last-child");
+  await page.waitForFunction(() => [...document.querySelectorAll("dialog.action-review[open] .sheet-buttons button")]
+    .some((b) => b.textContent.trim() === "Close"), { timeout: 20000 });
+  assert.equal(sends.length, sendsBeforeC1 + 1, "the reviewed change was sent");
+  await page.waitForFunction((sel) => !document.querySelector(`${sel} .spinner`), {}, view);
+  await pause(400);
+  assert.equal(peerCalls.length, peersBeforeIcAction, "C1: an InnoDB Cluster action starts no Galera peer read, even when its follow-up read fails");
+  assert.equal(windowCalls.length, windowsBeforeIcAction, "C1: a completed action never measures the window");
+  await page.keyboard.press("Escape");
+  await pause(200);
+
+  // H5: peer rows render server text as text: markup, a closing tag with a
+  // script, an RTL override and a 64 KiB message never inject an element and
+  // never push the page sideways.
+  const h5img = '<img src=x onerror="window.__peerInject=1">';
+  const h5script = '</div><script>window.__peerInject=2</scr' + 'ipt>';
+  peersMock.body = {
+    schema: "galera-peers-1.0", available: true, read_at: "2026-11-28T18:05:00Z", kind: "galera",
+    active_profile_id: galeraIds["galera-1"],
+    peers: [
+      peerRow("galera-1", { outcome: "skipped_active", member_key: m1.key, member_name: "galera-1",
+        state: "Synced", desync: false, message: h5img }),
+      peerRow("galera-2", { outcome: "read", member_key: m2.key, member_name: h5script, node_uuid: m2.uuid,
+        profile_name: "galera-2‮", state: "Synced", desync: false, last_committed: 128800,
+        version: h5img, provider_version: h5script,
+        metrics: peerMetrics({ local_recv_queue: 1 }), read_at: "2026-11-28T18:06:00Z", message: "x".repeat(64 * 1024) }),
+      peerRow("galera-3", { outcome: "failed", message: h5script }),
+    ],
+    findings: [],
+    notes: [`${h5img} ‮`],
+  };
+  const peersBeforeH5 = peerCalls.length;
+  await answer(galeraGroupReport);
+  windowMock.body = R["window-galera-ok"];
+  await h.refresh();
+  await page.waitForFunction((sel) => !document.querySelector(`${sel} .spinner`), {}, view);
+  await waitPeerCalls(peersBeforeH5 + 1 - peerDup, "the Refresh reads the hostile peers");
+  await page.waitForFunction((sel) => (document.querySelector(`${sel} .cluster-peers`)?.textContent || "").includes("<img src=x"), {}, view);
+  await pause(300);
+  assert.equal(await page.evaluate(() => window.__peerInject || 0), 0, "H5: no peer text executes");
+  assert.equal(await page.$$eval(`${view} img, ${view} script`, (els) => els.length), 0, "H5: no element injected into the Cluster view");
+  const h5text = await h.text(`${view} .cluster-peers`);
+  assert.ok(h5text.includes("<img src=x"), "H5: markup renders as text in the peers list");
+  assert.ok(h5text.includes("x".repeat(1000)), "H5: the 64 KiB message renders as text");
+  assert.ok(h5text.includes("‮"), "H5: the RTL override renders as a character");
+  const h5card = await page.$eval(`${view} .cluster-card[data-row-key="${m2.key}"]`, (e) => e.textContent);
+  assert.ok(h5card.includes("<img src=x"), "H5: the card's version renders as text");
+  assert.ok((await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)) <= 0,
+    "H5: the 64 KiB message stays inside the window");
+  // The inspector renders the peer's hostile version and provider as text too.
+  await page.click(`${view} .cluster-card[data-row-key="${m2.key}"]`);
+  await page.waitForFunction(() => [...document.querySelectorAll(".view-inspector .inspector-title")].some((e) => e.getClientRects().length > 0));
+  const h5inspector = await h.inspector();
+  assert.ok(h5inspector.includes("<img src=x"), "H5: the inspector's version renders as text");
+  assert.ok(h5inspector.includes("</div><script>"), "H5: the inspector's provider renders as text");
+  assert.equal(await page.$$eval(`.view-inspector img, .view-inspector script`, (els) => els.length), 0, "H5: no element injected into the inspector");
+  await backToList();
+
+  // ---- Recovery advisor (galera-recovery-1.0): entry points, the states,
+  // Node access, host-command modes, the typed review, and abuse cases. The
+  // mock bodies follow the real answers of myflames/cluster_recovery.py
+  // (generated from test/test_cluster_recovery_api.py's fakes): node rows
+  // carry the session node key (the profile id), evidence has decimal-text
+  // positions, and only collect and the node save send the connection.
+  const recoveryEvidence = (seqno, over = {}) => ({
+    source: "sql", state_uuid: "58fabe80-cc92-11f1-baa6-0b645d2f9239", seqno, conf_id: null,
+    safe_to_bootstrap: null, cluster_status: null, local_state: null, gcomm_uuid: null,
+    view: null, read_on: null, collected_at: "2026-11-29T05:05:27+00:00", ...over,
+  });
+  const recoveryInstall = (over = {}) => ({
+    kind: "unknown", unit: null, os_user: null, datadir: null, state_dir: null, config: null, provenance: {}, ...over,
+  });
+  const recoveryNode = (name, over = {}) => ({
+    node: galeraIds[name] || name, profile_id: galeraIds[name] || null, name,
+    ssh_connection_id: null, sftp_state_dir: null, sudo: false, revision: 0,
+    // The real server reads sql "none" only on a component member without a
+    // saved connection in the group; a saved node it could not read is
+    // "failed" (cluster_recovery.py _empty_node).
+    sql: "failed", sql_reason: "The database connection has not been read.", ssh: "none", ssh_reason: null, limits: [],
+    running: null, running_source: null,
+    evidence: recoveryEvidence(null, { source: null }), install: recoveryInstall(),
+    verdict: "unknown", why: "", needs: [], ...over,
+  });
+  const recoveryAnswer = (over = {}) => ({
+    schema: "galera-recovery-1.0", session: "rec-1", expires_in: 600, group_name: "galera",
+    collected_at: new Date().toISOString(), mode: "show",
+    inventory_complete: false, acknowledged: false, nodes: [],
+    plan: { decision: "refuse", recommended: null, reasons: [] }, ...over,
+  });
+  // The real acknowledgement text (galera_recovery._ACKNOWLEDGEMENT).
+  const ACK_TEXT = "Confirm that no node or partition was bootstrapped separately and both quorum overrides, pc.ignore_sb and pc.ignore_quorum, remained OFF on every node since all nodes last shared a Primary view.";
+  const needsReport = recoveryAnswer({
+    nodes: [
+      recoveryNode("galera-1", { sql: "failed",
+        sql_reason: "This saved connection could not be read. Its position is unknown until it answers, or until you read its files over SSH.",
+        ssh: "linked",
+        limits: ["No database connection: myflames cannot read this node's state, position or flow control, and cannot desync, resync or bootstrap it."],
+        needs: ["Read its grastate.dat over SSH or paste it."] }),
+      recoveryNode("galera-2", { running: false, running_source: "attested",
+        limits: ["No SSH connection: while this server is stopped, myflames cannot read its grastate.dat or gvwstate.dat, and cannot run recovery or start commands on it. You can paste their output instead."],
+        evidence: recoveryEvidence("1230", { source: "grastate", safe_to_bootstrap: false }),
+        needs: ["Its position is unknown until it answers, or until you read its files over SSH."] }),
+      recoveryNode("galera-3"),
+    ],
+    plan: { decision: "refuse", recommended: null, reasons: [
+      "galera-1's position is unknown: read its files over SSH or paste them.",
+      "The inventory is not confirmed complete."] },
+  });
+  const readyReport = recoveryAnswer({
+    inventory_complete: true,
+    nodes: [
+      recoveryNode("galera-1", { sql: "read", running: false, running_source: "attested",
+        limits: ["Installation: mariadb / galera 11.8.9-MariaDB-ubu2404-log, from the last read at 2026-11-29T05:05:27+00:00."],
+        evidence: recoveryEvidence("1200", { source: "grastate", safe_to_bootstrap: false }),
+        verdict: "behind", why: "34 sequence numbers behind the highest observed position (1234)." }),
+      recoveryNode("galera-2", { sql: "read", running: false, running_source: "sql", ssh: "linked",
+        limits: ["Installation: mariadb / galera 11.8.9-MariaDB-ubu2404-log, from the last read at 2026-11-29T05:05:27+00:00."],
+        evidence: recoveryEvidence("1234", { source: "grastate", safe_to_bootstrap: true }),
+        verdict: "most_advanced", why: "This node has the highest sequence number (1234) in the shared history." }),
+      recoveryNode("galera-3", { sql: "read", running: false, running_source: "attested",
+        limits: ["Installation: mariadb / galera 11.8.9-MariaDB-ubu2404-log, from the last read at 2026-11-29T05:05:27+00:00."],
+        evidence: recoveryEvidence("1180", { source: "grastate", safe_to_bootstrap: false }),
+        verdict: "behind", why: "54 sequence numbers behind the highest observed position (1234)." }),
+    ],
+    plan: { decision: "bootstrap", recommended: "galera-2", reasons: [
+      "galera-2 has the highest sequence number (1234) in the shared history 58fabe80-cc92-11f1-baa6-0b645d2f9239. Every supplied node has a reconciled position and none reports Primary; matching state UUIDs alone do not exclude histories split by separate bootstraps or quorum overrides.",
+      "Include every cluster node, including unreachable nodes, and refresh all evidence before acting. This advice cannot verify omitted nodes or changes after collection."],
+      requires_ack: "no_separate_bootstrap", acknowledgement: ACK_TEXT },
+  });
+  const recoveryAcked = () => ({ ...recoveryMock.collect, acknowledged: true });
+  const openRecoveryByText = async (text) => {
+    await openClusterTab();
+    await page.evaluate((sel, label) => [...document.querySelectorAll(`${sel} button`)]
+      .find((b) => b.textContent.trim() === label)?.click(), view, text);
+    await page.waitForSelector("dialog.cluster-recovery[open]");
+  };
+  const closeRecovery = async () => {
+    await page.click('dialog.cluster-recovery[open] [aria-label="Close"]');
+    await page.waitForFunction(() => !document.querySelector("dialog.cluster-recovery[open]"));
+  };
+  const recoveryCollectCalls = () => recoveryCalls.filter((c) => c.kind === "collect").length;
+  const recoveryPanelText = () => h.text("dialog.cluster-recovery[open]");
+  const clickRecoveryButton = async (scope, text) => {
+    await page.evaluate((sel, label) => [...document.querySelectorAll(sel)]
+      .find((b) => b.textContent.trim() === label)?.click(), scope, text);
+  };
+  const clickNodeAction = async (nodeName, label) => {
+    const scope = nodeName
+      ? `dialog.cluster-recovery[open] .cluster-recovery-node[data-node=${JSON.stringify(nodeName)}]`
+      : "dialog.cluster-recovery[open] .cluster-recovery-node";
+    const direct = await page.evaluate((sel, text) => {
+      const btn = [...document.querySelectorAll(`${sel} .cluster-recovery-node-actions > button`)]
+        .find((b) => b.textContent.trim() === text);
+      if (!btn) return false;
+      btn.click();
+      return true;
+    }, scope, label);
+    if (direct) return;
+    await page.evaluate((sel) => {
+      document.querySelector(`${sel} .cluster-recovery-more-btn`)?.click();
+    }, scope);
+    await page.waitForSelector(`${scope} .cluster-recovery-menu [role="menuitem"]`, { visible: true });
+    const clicked = await page.evaluate((sel, text) => {
+      const btn = [...document.querySelectorAll(`${sel} .cluster-recovery-menu [role="menuitem"]`)]
+        .find((b) => b.textContent.trim() === text);
+      if (!btn) return false;
+      btn.click();
+      return true;
+    }, scope, label);
+    assert.ok(clicked, `node action "${label}" found in More menu for ${nodeName || "first node"}`);
+  };
+  const assertNoRepeatedSentences = async (label) => {
+    const duplicates = await page.evaluate(() => {
+      const dialog = document.querySelector("dialog.cluster-recovery[open]");
+      if (!dialog) return ["<dialog missing>"];
+      const counts = new Map();
+      const note = (raw, isSourceMeta) => {
+        for (const part of raw.split(/(?<=[.!?])\s+/)) {
+          const s = part.trim().replace(/\s+/g, " ");
+          if (s.length < 24) continue;
+          const isSentence = /[.!?]$/.test(s);
+          if (!isSentence && (isSourceMeta || s.split(/\s+/).length < 5)) continue;
+          counts.set(s, (counts.get(s) || 0) + 1);
+        }
+      };
+      const isHidden = (el) => {
+        if (el.matches("select, option, [hidden], [aria-hidden='true']")) return true;
+        const style = getComputedStyle(el);
+        return style.display === "none" || style.visibility === "hidden";
+      };
+      const visibleText = (root) => {
+        let out = "";
+        for (const child of root.childNodes) {
+          if (child.nodeType === Node.TEXT_NODE) out += child.textContent || "";
+          else if (child.nodeType === Node.ELEMENT_NODE && !isHidden(child)) out += visibleText(child);
+        }
+        return out;
+      };
+      const walk = (el, inSourceMeta) => {
+        if (!(el instanceof Element) || isHidden(el)) return;
+        const sourceHere = inSourceMeta || el.classList.contains("cluster-recovery-node-source");
+        if (el.tagName === "DETAILS" && !el.hasAttribute("open")) {
+          const sum = el.querySelector(":scope > summary");
+          if (sum) walk(sum, sourceHere);
+          return;
+        }
+        if (el.tagName === "BUTTON") {
+          const txt = visibleText(el);
+          if (txt.trim()) note(txt, sourceHere);
+          return;
+        }
+        let buf = "";
+        for (const child of el.childNodes) {
+          if (child.nodeType === Node.TEXT_NODE) {
+            buf += child.textContent || "";
+          } else if (child.nodeType === Node.ELEMENT_NODE) {
+            if (buf.trim()) {
+              note(buf, sourceHere);
+              buf = "";
+            }
+            walk(child, sourceHere);
+          }
+        }
+        if (buf.trim()) note(buf, sourceHere);
+      };
+      walk(dialog, false);
+      return [...counts.entries()].filter(([, n]) => n > 1).map(([s, n]) => `${n}x: ${s}`);
+    });
+    assert.deepEqual(duplicates, [], `${label}: no sentence appears twice in the Recovery advisor sheet`);
+  };
+  const uiPreferenceRead = async (key) => page.evaluate(async (k) => {
+    const reply = await fetch("/api/settings/ui", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Myflames-Token": localStorage.getItem("myflames.session-proof") || "" },
+      body: "{}",
+    }).then((r) => r.json());
+    return reply.preferences?.[k] ?? null;
+  }, key);
+
+  // Entry points: a non-Primary component on a Group connection offers the
+  // advisor; opening Cluster or Refresh sends no recovery request. (The galera
+  // group connection is already active from the window sections above.)
+  const nonPrimaryGroupReport = { ...R["galera-11.8-non-primary"], connection_group: { name: "galera", read: [], suggestions: [], join: [] } };
+  await answer(nonPrimaryGroupReport);
+  peersMock.body = peersAnswer();
+  windowMock.body = R["window-galera-ok"];
+  await h.refresh();
+  await page.waitForSelector(`${view} .cluster-topology`);
+  await pause(400);
+  assert.equal(recoveryCalls.length, 0, "no recovery request on Cluster open or Refresh");
+  const advisorButton = await page.$eval(`${view} .cluster-recovery-open`, (b) => b.textContent.trim());
+  assert.equal(advisorButton, "Recovery advisor…", "the non-Primary component offers the advisor among the Cluster actions");
+
+  // Collecting with Cancel: the panel collects on its entry click (the only
+  // click that collects), lands on Topology's Cluster actions tab, and Cancel
+  // returns to the intro without a report.
+  recoveryMock.collect = needsReport;
+  recoveryMock.collectDelay = 1500;
+  await openRecoveryByText("Recovery advisor…");
+  assert.equal(
+    await page.$eval('[aria-label="Topology sections"] button[data-value="actions"]', (b) => b.getAttribute("aria-pressed")),
+    "true",
+    "Recovery advisor… switches to the Cluster actions tab",
+  );
+  assert.match(await recoveryPanelText(), /Collecting the nodes' evidence…/);
+  await clickRecoveryButton("dialog.cluster-recovery[open] button", "Cancel");
+  await page.waitForFunction(() => document.querySelector("dialog.cluster-recovery[open]")?.textContent.includes("Collect evidence"));
+  recoveryMock.collectDelay = 0;
+  await pause(1700);
+  assert.match(await recoveryPanelText(), /Collect evidence/, "the late collect answer is dropped after Cancel");
+  assert.equal(await page.$("dialog.cluster-recovery[open] .cluster-recovery-nodes"), null, "no report after Cancel");
+  const collectsBeforeClick = recoveryCollectCalls();
+  await clickRecoveryButton("dialog.cluster-recovery[open] button", "Collect evidence");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-nodes");
+  assert.equal(recoveryCollectCalls(), collectsBeforeClick + 1, "the button collects again");
+  assert.equal(recoveryCollectCalls(), 2, "collect happens only on clicks");
+
+  // Needs evidence: compact header line, muted source line, shortened UUID
+  // with full title and copy action, deduplicated per-node checklist with
+  // on-demand help, and main action + More menu.
+  const needsText = await recoveryPanelText();
+  assert.match(needsText, /Full Galera use needs a database connection and an SSH connection for every node\./);
+  assert.match(needsText, /Refused/);
+  assert.match(needsText, /galera-1's position is unknown: read its files over SSH or paste them\./);
+  await assertNoRepeatedSentences("needs-evidence");
+  const nodeRows = await page.$$eval("dialog.cluster-recovery[open] .cluster-recovery-node", (els) => els.map((e) => ({
+    node: e.dataset.node,
+    directButtons: [...e.querySelectorAll(".cluster-recovery-node-actions > button")].map((b) => b.textContent.trim()),
+    hasMore: !!e.querySelector(".cluster-recovery-more-btn"),
+    checks: [...e.querySelectorAll(".cluster-recovery-check")].map((c) => ({
+      key: c.dataset.check,
+      label: c.querySelector(".cluster-recovery-check-item")?.textContent.replace(/^○\s*/, "").trim() || "",
+      title: c.querySelector(".cluster-recovery-check-item")?.getAttribute("title") || "",
+    })),
+    statePill: e.querySelector(".cluster-recovery-node-head .status-pill")?.textContent.trim() || null,
+    stateTitle: e.querySelector(".cluster-recovery-node-head .status-pill")?.getAttribute("title") || null,
+    position: e.querySelector(".cluster-recovery-position")?.textContent || null,
+    source: e.querySelector(".cluster-recovery-node-source")?.textContent || null,
+    sourceTitle: e.querySelector(".cluster-recovery-node-source")?.getAttribute("title") || null,
+    uuid: e.querySelector(".cluster-recovery-uuid")?.textContent || null,
+    uuidTitle: e.querySelector(".cluster-recovery-uuid")?.getAttribute("title") || null,
+    hasUuidCopy: !!e.querySelector(".cluster-recovery-uuid-copy"),
+  })));
+  assert.deepEqual(nodeRows.map((r) => r.node), ["galera-1", "galera-2", "galera-3"]);
+  assert.deepEqual(nodeRows[0].directButtons, ["Read files over SSH"], "a linked SSH node shows Read files over SSH first");
+  assert.deepEqual(nodeRows[2].directButtons, ["Paste…"], "no SSH, no Read files over SSH");
+  for (const row of nodeRows) assert.ok(row.hasMore, `More menu on ${row.node}`);
+  assert.equal(nodeRows[0].statePill, "Unknown");
+  assert.equal(nodeRows[1].statePill, "Stopped");
+  assert.match(nodeRows[1].stateTitle || "", /Confirmed stopped/);
+  assert.equal(nodeRows[1].position, "seqno 1230");
+  assert.match(nodeRows[1].source || "", /^From pasted grastate\.dat/);
+  assert.match(nodeRows[1].sourceTitle || "", /2026-11-29T05:05:27\+00:00/, "exact ISO time stays in title");
+  assert.equal(nodeRows[1].uuid, "58fabe80…", "UUID shows shortened");
+  assert.equal(nodeRows[1].uuidTitle, "58fabe80-cc92-11f1-baa6-0b645d2f9239", "full UUID in title");
+  assert.ok(nodeRows[1].hasUuidCopy, "UUID has a copy action");
+  assert.deepEqual(nodeRows[0].checks.map((c) => c.label), ["Position", "Database connection"]);
+  assert.match(nodeRows[0].checks[1].title, /No database connection: myflames cannot read this node's state/);
+  assert.deepEqual(nodeRows[1].checks.map((c) => c.label), ["Position", "SSH connection"]);
+  assert.match(nodeRows[1].checks[1].title, /No SSH connection: while this server is stopped/);
+  // Clicking a checklist item toggles its one-line help; no inline help before click.
+  assert.equal(await page.$("dialog.cluster-recovery[open] .cluster-recovery-check-help"), null, "no inline help paragraph before click");
+  await page.click('dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-1] .cluster-recovery-check[data-check=no_db] button');
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-check-help", { visible: true });
+  assert.match(await h.text("dialog.cluster-recovery[open] .cluster-recovery-check-help"), /No database connection: myflames cannot read this node's state/);
+  await page.click('dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-1] .cluster-recovery-check[data-check=no_db] button');
+  await page.waitForFunction(() => !document.querySelector("dialog.cluster-recovery[open] .cluster-recovery-check-help"));
+  // Verify More menu items per node (Mark stopped omitted on already-stopped node).
+  await page.click("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-1] .cluster-recovery-more-btn");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-1] .cluster-recovery-menu", { visible: true });
+  const g1Menu = await page.$$eval('dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-1] .cluster-recovery-menu [role="menuitem"]',
+    (els) => els.map((b) => b.textContent.trim()));
+  assert.deepEqual(g1Menu, ["Paste…", "Mark stopped", "Installation…", "Show commands"]);
+  await page.keyboard.press("Escape");
+  await page.click("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-more-btn");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-menu", { visible: true });
+  const g2Menu = await page.$$eval('dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-menu [role="menuitem"]',
+    (els) => els.map((b) => b.textContent.trim()));
+  assert.deepEqual(g2Menu, ["Installation…", "Show commands"], "an attested stopped node omits Mark stopped");
+  await page.keyboard.press("Escape");
+
+  // "Read files over SSH" collects again through the session; "Mark stopped"
+  // attests; "Paste…" sends the pasted evidence the server parses.
+  const collectsBeforeSsh = recoveryCollectCalls();
+  await clickNodeAction("galera-1", "Read files over SSH");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-nodes");
+  await pause(200);
+  assert.equal(recoveryCollectCalls(), collectsBeforeSsh + 1, "Read files over SSH collects through the session");
+  await clickNodeAction("galera-1", "Mark stopped");
+  await pause(200);
+  const stoppedCall = recoveryCalls.filter((c) => c.kind === "evidence" && c.body.kind === "stopped");
+  assert.equal(stoppedCall.length, 1);
+  assert.equal(stoppedCall[0].body.node, galeraIds["galera-1"], "evidence names the session node key");
+  assert.ok(!("connection" in stoppedCall[0].body), "evidence is authorized by the session, not the connection");
+  await clickNodeAction("galera-2", "Paste…");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-paste textarea");
+  await page.select("dialog.cluster-recovery[open] .cluster-recovery-paste select", "gvwstate_paste");
+  await page.type("dialog.cluster-recovery[open] .cluster-recovery-paste textarea", "my_uuid: bbbb\nview_id: 3");
+  recoveryMock.evidence = recoveryAcked();
+  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-paste button", "Send");
+  await pause(300);
+  const pasteCall = recoveryCalls.at(-1);
+  assert.equal(pasteCall.kind, "evidence");
+  assert.equal(pasteCall.body.kind, "gvwstate_paste");
+  assert.equal(pasteCall.body.node, galeraIds["galera-2"]);
+  assert.match(pasteCall.body.text, /my_uuid/);
+  recoveryMock.evidence = null;
+
+  // The inventory checkbox sends inventory_complete (no facts, a node of the
+  // session) and adopts the answer.
+  assert.equal(await page.$eval("dialog.cluster-recovery[open] .cluster-recovery-inventory input", (i) => i.checked), false);
+  recoveryMock.evidence = recoveryAnswer({ ...needsReport, inventory_complete: true });
+  await page.click("dialog.cluster-recovery[open] .cluster-recovery-inventory input");
+  await pause(300);
+  const inventoryCall = recoveryCalls.filter((c) => c.kind === "evidence" && c.body.kind === "inventory_complete");
+  assert.equal(inventoryCall.length, 1);
+  assert.ok(!("facts" in inventoryCall[0].body), "inventory_complete sends no facts");
+  assert.equal(inventoryCall[0].body.node, needsReport.nodes[0].node, "inventory_complete names a node of the session");
+  await page.waitForFunction(() => document.querySelector("dialog.cluster-recovery[open] .cluster-recovery-inventory input")?.checked === true);
+  recoveryMock.evidence = null;
+
+  const accessTable = "dialog.cluster-recovery[open] .cluster-recovery-access";
+  assert.equal(await page.$$eval(`${accessTable} th`, (els) => els.some((e) => e.textContent === "Path to provider files over SSH")), false, "no override hides the path column");
+  const samePath = recoveryNode("galera-1", { sftp_state_dir: "/data", ssh: "linked", install: recoveryInstall({ state_dir: "/data" }) });
+  recoveryMock.collect = recoveryAnswer({ ...needsReport, nodes: [samePath, ...needsReport.nodes.slice(1)] });
+  await clickNodeAction("galera-1", "Read files over SSH");
+  await page.waitForFunction(() => document.querySelector("dialog.cluster-recovery[open] .cluster-recovery-inventory input")?.checked === false);
+  assert.equal(await page.$$eval(`${accessTable} .cluster-recovery-sftp`, (els) => els.length), 0, "a matching path hides the column");
+  const alternatePath = { ...samePath, sftp_state_dir: "/alternate" };
+  recoveryMock.collect = recoveryAnswer({ ...needsReport, nodes: [alternatePath, ...needsReport.nodes.slice(1)], inventory_complete: true });
+  await clickNodeAction("galera-1", "Read files over SSH");
+  await page.waitForFunction(() => document.querySelector("dialog.cluster-recovery[open] .cluster-recovery-inventory input")?.checked);
+  assert.deepEqual(await page.$$eval(`${accessTable} .cluster-recovery-sftp`, (els) => els.map((e) => e.textContent)), ["/alternate", "", ""], "an override shows aligned cells");
+  recoveryMock.collect = needsReport;
+  const sudoLabels = await page.$$eval(`${accessTable} tbody input[type=checkbox]`, (els) => els.map((e) => [e.getAttribute("aria-label"), e.closest("label").textContent.trim()]));
+  assert.deepEqual(sudoLabels, ["galera-1", "galera-2", "galera-3"].map((name) => [`Use sudo -n for ${name}`, ""]));
+
+  // Node access: the select over saved SSH connections, the DB name, and sudo;
+  // saving posts the access row and never opens a connection.
+  const accessRows = await page.$$eval("dialog.cluster-recovery[open] .cluster-recovery-access tbody tr", (els) => els.map((tr) => ({
+    node: tr.dataset.node,
+    db: tr.cells[1].textContent,
+    options: [...(tr.querySelector("select")?.options || [])].map((o) => o.textContent),
+    sudo: tr.querySelector("input[type=checkbox]")?.checked ?? null,
+  })));
+  assert.deepEqual(accessRows.map((r) => [r.node, r.db]), [["galera-1", "galera-1"], ["galera-2", "galera-2"], ["galera-3", "galera-3"]]);
+  assert.deepEqual(accessRows[0].options, ["Not linked", "galera-1 ssh", "galera-2 ssh"], "the SSH select lists saved SSH connections");
+  const nodeCallsBefore = recoveryCalls.filter((c) => c.kind === "node").length;
+  const connectsBeforeAccess = connectCalls.length;
+  await page.select("dialog.cluster-recovery[open] .cluster-recovery-access tr[data-node=galera-1] select", "ssh-1");
+  await pause(300);
+  const nodeCalls = recoveryCalls.filter((c) => c.kind === "node");
+  assert.equal(nodeCalls.length, nodeCallsBefore + 1, "linking saves the access row");
+  assert.equal(nodeCalls.at(-1).body.ssh_connection_id, "ssh-1");
+  assert.equal(nodeCalls.at(-1).body.profile_id, galeraIds["galera-1"]);
+  await page.evaluate(() => document.querySelector("dialog.cluster-recovery[open] .cluster-recovery-access tr[data-node=galera-2] input[type=checkbox]").click());
+  await pause(300);
+  assert.equal(recoveryCalls.filter((c) => c.kind === "node").at(-1).body.sudo, true, "the sudo choice saves");
+  assert.equal(connectCalls.length, connectsBeforeAccess, "saving node access opens no connection");
+  // SEC-F N1: the save sends exactly the five fields the server accepts (the
+  // mock refuses anything else), and a refused save shows the server's error
+  // while the control keeps the server state.
+  assert.deepEqual(Object.keys(recoveryCalls.filter((c) => c.kind === "node").at(-1).body).sort(),
+    ["connection", "profile_id", "sftp_state_dir", "ssh_connection_id", "sudo"], "N1: exactly the accepted fields");
+  recoveryMock.nodeError = "Node access or installation changed. Collect again; nothing was run.";
+  await page.evaluate(() => document.querySelector("dialog.cluster-recovery[open] .cluster-recovery-access tr[data-node=galera-3] input[type=checkbox]").click());
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-access-error", { visible: true });
+  assert.match(await h.text("dialog.cluster-recovery[open] .cluster-recovery-access-error"), /Collect again; nothing was run\./);
+  assert.equal(await page.$eval("dialog.cluster-recovery[open] .cluster-recovery-access tr[data-node=galera-3] input[type=checkbox]", (i) => i.checked),
+    false, "N1: a refused save keeps the server state");
+  recoveryMock.nodeError = null;
+
+  // Needs evidence screenshots, light and dark at 1440 and 720.
+  await layoutMatrix(page, l5bShots, "recovery-needs-evidence", { frame: "dialog.cluster-recovery[open]" });
+  await page.evaluate(() => { delete document.documentElement.dataset.theme; });
+  await page.setViewport({ width: 1440, height: 1000 });
+  await pause(250);
+
+  // FX-5: the Needs evidence state in its fixed form (1440 light), then the
+  // three display fixes. Start from a fresh collection of the needs report.
+  recoveryMock.collect = needsReport;
+  await closeRecovery();
+  await openRecoveryByText("Recovery advisor…");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-nodes");
+  await page.evaluate(() => {
+    document.documentElement.dataset.theme = "light";
+    try { localStorage.setItem("myflames.theme", "light"); } catch {}
+  });
+  await pause(300);
+  await page.screenshot({ path: path.join(fx5Shots, "recovery-needs-evidence-1440-light.png") });
+  await page.evaluate(() => { delete document.documentElement.dataset.theme; });
+
+  // UI-R3: the Refused reasons read like the node checklist text (the same
+  // computed size and line height), not the dialog's default list font.
+  const refusedStyle = await page.evaluate(() => {
+    const read = (el) => { const s = getComputedStyle(el); return [s.fontSize, s.lineHeight]; };
+    return { li: read(document.querySelector("dialog.cluster-recovery[open] .cluster-recovery-refused li")),
+      check: read(document.querySelector("dialog.cluster-recovery[open] .cluster-recovery-check")) };
+  });
+  assert.deepEqual(refusedStyle.li, refusedStyle.check, "UI-R3: the Refused reasons read like the node checklist");
+  assert.equal(refusedStyle.li[0], "12px", "UI-R3: the small recovery text, not the default list font");
+
+  // UI-R1: the inventory checkbox follows the server's inventory_complete.
+  // A failed send reverts it and says why; in flight the control shows its
+  // busy state and still reads the server state.
+  recoveryMock.evidence = null;
+  recoveryMock.evidenceDelay = 0;
+  await page.click("dialog.cluster-recovery[open] .cluster-recovery-inventory input");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-evidence-error", { visible: true });
+  assert.match(await h.text("dialog.cluster-recovery[open] .cluster-recovery-evidence-error"), /not armed/);
+  assert.equal(await page.$eval("dialog.cluster-recovery[open] .cluster-recovery-inventory input", (i) => i.checked), false,
+    "UI-R1: a failed confirmation reverts to the server report");
+  recoveryMock.evidence = recoveryAnswer({ ...needsReport, inventory_complete: true });
+  recoveryMock.evidenceDelay = 800;
+  await page.click("dialog.cluster-recovery[open] .cluster-recovery-inventory input");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-inventory.is-busy");
+  assert.equal(await page.$eval("dialog.cluster-recovery[open] .cluster-recovery-inventory input", (i) => i.checked), false,
+    "UI-R1: in flight the checkbox still shows the server state");
+  assert.equal(await page.$("dialog.cluster-recovery[open] .cluster-recovery-evidence-error"), null,
+    "UI-R1: a new send clears the error");
+  await page.waitForFunction(() => document.querySelector("dialog.cluster-recovery[open] .cluster-recovery-inventory input")?.checked === true);
+  await page.waitForFunction(() => !document.querySelector("dialog.cluster-recovery[open] .cluster-recovery-inventory.is-busy"));
+  recoveryMock.evidence = null;
+  recoveryMock.evidenceDelay = 0;
+
+  // UI-R2: the node card and the Node access table read one source, the
+  // server node row. A saved connection never reads as "No database
+  // connection" on the card while the table lists it; a component member
+  // without one says "None in this group".
+  recoveryMock.collect = recoveryAnswer({ nodes: [...needsReport.nodes,
+    recoveryNode("galera-4", { node: "member:unsaved-g4", profile_id: null, sql: "none",
+      sql_reason: "No database connection: myflames cannot read this node's state, position or flow control, and cannot desync, resync or bootstrap it." })] });
+  await closeRecovery();
+  await openRecoveryByText("Recovery advisor…");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-nodes");
+  const cardAccess = await page.$$eval("dialog.cluster-recovery[open] .cluster-recovery-node", (els) => els.map((e) => ({
+    node: e.dataset.node, access: e.querySelector(".cluster-recovery-node-source")?.textContent || "" })));
+  assert.ok(cardAccess.find((r) => r.node === "galera-3").access.startsWith("Database not read"),
+    "UI-R2: a saved connection the server could not read is Database not read, on card and table alike");
+  assert.ok(cardAccess.find((r) => r.node === "galera-4").access.startsWith("No database connection"),
+    "UI-R2: a member without a saved connection in the group says so");
+  const accessDb = await page.$$eval("dialog.cluster-recovery[open] .cluster-recovery-access tbody tr", (els) => els.map((tr) => [tr.dataset.node, tr.cells[1].textContent]));
+  assert.deepEqual(accessDb, [["galera-1", "galera-1"], ["galera-2", "galera-2"], ["galera-3", "galera-3"], ["galera-4", "None in this topology"]],
+    "UI-R2: the table reads the server node rows, never the profiles list");
+
+  // Ready: most advanced, the acknowledgement with its exact text, then
+  // commands. The first use asks the mode; "Don't ask again" stores it.
+  recoveryMock.collect = readyReport;
+  await closeRecovery();
+  await openRecoveryByText("Recovery advisor…");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-ready");
+  const readyText = await recoveryPanelText();
+  assert.match(readyText, /Most advanced: galera-2 \(seqno 1234\)/);
+  assert.match(readyText, /Bootstrap only galera-2\. Starting another node first can lose committed transactions\./);
+  assert.match(readyText, /Confirm that no node or partition was bootstrapped separately and both quorum overrides/);
+  recoveryMock.commands = { schema: "galera-recovery-1.0", session: "rec-1", node: readyReport.nodes[1].node,
+    commands: [
+      { id: "recover", purpose: "Recover only this stopped instance. Capture the entire invocation's stdout/stderr and actual exit status as one identified attempt; do not reuse a shared error log.",
+        command: "mariadbd --defaults-file=/etc/database.cnf --wsrep-recover --user=dbadmin --datadir=/srv/database --wsrep-data-home-dir=/srv/provider --disable-log-error",
+        argv: ["mariadbd", "--defaults-file=/etc/database.cnf", "--wsrep-recover", "--user=dbadmin", "--datadir=/srv/database", "--wsrep-data-home-dir=/srv/provider", "--disable-log-error"],
+        sql: false, runs_on: "galera-2", writes: true, privileged: true, needs: null, runnable: true, runnable_reason: null,
+        attempt_id: "1Z-q6uO3i7ZB_8ugB-RpmQ",
+        paste_envelope: 'mariadbd --defaults-file=/etc/database.cnf --wsrep-recover --user=dbadmin --datadir=/srv/database --wsrep-data-home-dir=/srv/provider --disable-log-error; echo "myflames-attempt 1Z-q6uO3i7ZB_8ugB-RpmQ exit=$?"' },
+      { id: "bootstrap", purpose: "Bootstrap the selected stopped mariadb.service instance once using its verified helper.",
+        command: "galera_new_cluster", argv: ["galera_new_cluster"], sql: false, runs_on: "galera-2", writes: true, privileged: true, needs: null,
+        requires_ack: "no_separate_bootstrap", acknowledgement: ACK_TEXT, runnable: true, runnable_reason: null },
+      { id: "read_grastate", purpose: "Read grastate.dat from the provider directory; a running server needs a current SQL position.",
+        command: "cat -- /srv/provider/grastate.dat", argv: ["cat", "--", "/srv/provider/grastate.dat"], sql: false, runs_on: "galera-2",
+        writes: false, privileged: true, needs: null, runnable: false,
+        runnable_reason: "cat is not one of the programs myflames runs over SSH." },
+    ] };
+  await clickNodeAction("galera-2", "Show commands");
+  await page.waitForSelector("dialog.cluster-recovery-chooser[open]");
+  assert.match(await h.text("dialog.cluster-recovery-chooser[open]"), /Show commands/);
+  assert.match(await h.text("dialog.cluster-recovery-chooser[open]"), /Run over SSH after review/);
+  await page.click("dialog.cluster-recovery-chooser[open] .checkbox input");
+  await clickRecoveryButton("dialog.cluster-recovery-chooser[open] .sheet-buttons button", "Apply");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-commands");
+  assert.equal(await uiPreferenceRead("galera_host_commands"), "show", "Don't ask again stores the mode");
+  assert.equal(await page.evaluate(() => localStorage.getItem("myflames.cluster.hostCommandsChosen")), "1", "the chooser was answered");
+  const commandsCall = recoveryCalls.filter((c) => c.kind === "commands").at(-1);
+  assert.ok(!("connection" in commandsCall.body), "commands is authorized by the session, not the connection");
+  const commandList = await page.$$eval("dialog.cluster-recovery[open] .cluster-recovery-command", (els) => els.map((e) => ({
+    purpose: e.querySelector(".cluster-recovery-purpose")?.textContent,
+    blocks: [...e.querySelectorAll(".ops-pre code")].map((c) => c.textContent),
+    hint: e.querySelector(".hint")?.textContent || null,
+  })));
+  assert.equal(commandList.length, 3);
+  assert.ok(commandList[0].purpose.startsWith("Recover only this stopped instance"));
+  assert.deepEqual(commandList[0].blocks.length, 1, "show mode lists only the paste envelope, not the bare command");
+  assert.match(commandList[0].blocks[0], /myflames-attempt 1Z-q6uO3i7ZB_8ugB-RpmQ exit=\$\?/, "the envelope is the shown command");
+  assert.equal(commandList[0].hint, "The last line lets myflames check the exit status of what you paste.");
+  assert.deepEqual(commandList[1].blocks, ["galera_new_cluster"], "a row without an envelope shows its command");
+  assert.equal(commandList[1].hint, null);
+  assert.deepEqual(commandList[2].blocks, ["cat -- /srv/provider/grastate.dat"]);
+  assert.ok(await page.$("dialog.cluster-recovery[open] .cluster-recovery-commands .cluster-recovery-paste textarea"), "the paste box follows the envelope");
+  assert.equal(await page.$$eval("dialog.cluster-recovery[open] .cluster-recovery-command button", (els) =>
+    els.filter((b) => b.textContent.trim() === "Run over SSH…").length), 0, "show mode has no Run buttons");
+
+  // The acknowledgement: the checkbox sends ack and the answer adopts it.
+  recoveryMock.evidence = recoveryAcked();
+  await page.click("dialog.cluster-recovery[open] .cluster-recovery-ack input");
+  await pause(300);
+  const ackCall = recoveryCalls.filter((c) => c.kind === "evidence" && c.body.kind === "ack");
+  assert.equal(ackCall.length, 1);
+  assert.equal(ackCall[0].body.node, readyReport.nodes[0].node, "ack names a node of the session");
+  assert.ok(!("connection" in ackCall[0].body) && !("facts" in ackCall[0].body), "ack sends only session, node and kind");
+  await page.waitForFunction(() => document.querySelector("dialog.cluster-recovery[open] .cluster-recovery-ack input")?.checked === true);
+  recoveryMock.evidence = null;
+
+  // Ready-with-commands screenshots.
+  await layoutMatrix(page, l5bShots, "recovery-ready-commands", { frame: "dialog.cluster-recovery[open]" });
+  await page.evaluate(() => { delete document.documentElement.dataset.theme; });
+  await page.setViewport({ width: 1440, height: 1000 });
+  await pause(250);
+  await closeRecovery();
+
+  // SEC-F N3: applying a host-command mode always stores the server
+  // preference; only "Don't ask again" skips the chooser next time. The Run
+  // buttons follow the stored preference, never the session choice.
+  await page.evaluate(() => { try { localStorage.removeItem("myflames.cluster.hostCommandsChosen"); } catch {} });
+  await openRecoveryByText("Recovery advisor…");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-ready");
+  await clickNodeAction("galera-2", "Show commands");
+  await page.waitForSelector("dialog.cluster-recovery-chooser[open]");
+  await page.click("dialog.cluster-recovery-chooser[open] .cluster-recovery-choice:nth-child(2) input");
+  await clickRecoveryButton("dialog.cluster-recovery-chooser[open] .sheet-buttons button", "Apply");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-commands");
+  await page.waitForFunction(async () => {
+    const reply = await fetch("/api/settings/ui", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Myflames-Token": localStorage.getItem("myflames.session-proof") || "" },
+      body: "{}",
+    }).then((r) => r.json());
+    return reply.preferences?.galera_host_commands === "ssh_after_review";
+  });
+  assert.equal(await uiPreferenceRead("galera_host_commands"), "ssh_after_review", "N3: applying a mode always stores the server preference");
+  assert.equal(await page.evaluate(() => localStorage.getItem("myflames.cluster.hostCommandsChosen")), null, "N3: only Don't ask again skips the chooser");
+  assert.ok((await page.$$eval("dialog.cluster-recovery[open] .cluster-recovery-command button", (els) => els.map((b) => b.textContent.trim()))).includes("Run over SSH…"),
+    "N3: the Run buttons follow the stored preference");
+  await closeRecovery();
+
+  // Settings: the Clusters section's Host commands select round-trips through
+  // the preference, in screenshots too.
+  await page.keyboard.down(MOD);
+  await page.keyboard.press(",");
+  await page.keyboard.up(MOD);
+  await page.waitForSelector(".settings-page");
+  await page.evaluate(() => [...document.querySelectorAll(".settings-nav .source-item")]
+    .find((b) => b.textContent.trim() === "Clusters")?.click());
+  await page.waitForSelector("#galera-host-commands");
+  assert.match(await h.text(".settings-page"), /Host commands/);
+  const settingsPreference = async () => page.$eval("#galera-host-commands", (s) => s.value);
+  await page.select("#galera-host-commands", "ssh_after_review");
+  await page.evaluate(async () => { await window.__myflamesFlushUiPreferences?.(); });
+  assert.equal(await settingsPreference(), "ssh_after_review");
+  assert.equal(await uiPreferenceRead("galera_host_commands"), "ssh_after_review", "the Settings select saves the mode");
+  await page.select("#galera-host-commands", "show");
+  await page.evaluate(async () => { await window.__myflamesFlushUiPreferences?.(); });
+  assert.equal(await uiPreferenceRead("galera_host_commands"), "show", "the toggle round-trips back");
+  await layoutMatrix(page, l5Shots, "settings-clusters", { frame: ".settings-panel" });
+  await page.select("#galera-host-commands", "ssh_after_review");
+  await page.evaluate(async () => { await window.__myflamesFlushUiPreferences?.(); });
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".settings-page"));
+
+  // Run over SSH after review: the typed guard holds Run back until the node
+  // name matches; the outcome states "unknown: it may have run" plainly.
+  recoveryMock.collect = { ...readyReport, mode: "ssh_after_review", acknowledged: true };
+  await openRecoveryByText("Recovery advisor…");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-ready");
+  await clickNodeAction("galera-2", "Show commands");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-commands");
+  assert.equal(await page.$("dialog.cluster-recovery-chooser[open]"), null, "no chooser once the mode is stored");
+  recoveryMock.review = { schema: "galera-recovery-1.0", session: "rec-1", node: readyReport.nodes[1].node, row_id: "bootstrap",
+    token: "review-token-1", command: "galera_new_cluster", argv: ["galera_new_cluster"],
+    ssh_target: "operator@galera-2.ssh.example:22", host_key_fingerprint: "SHA256:ZkAslGjFiUHdGf/WUL8rQvkib4PTvQatUV0OUQSncCA",
+    runs_as: "Runs as operator", typed: "galera-2",
+    warnings: ["If gvwstate.dat is missing at execution: Host identity not proved: grastate UUID only. Type the node name to continue."],
+    progress_id: "096d7d995666b7765309b0de04ad1ef5" };
+  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-command:nth-of-type(2) button", "Run over SSH…");
+  await page.waitForSelector("dialog.cluster-recovery-review[open]");
+  const reviewText = await h.text("dialog.cluster-recovery-review[open]");
+  assert.match(reviewText, /galera_new_cluster/);
+  assert.match(reviewText, /operator@galera-2\.ssh\.example:22/);
+  assert.match(reviewText, /SHA256:ZkAslGjFiUHdGf\/WUL8rQvkib4PTvQatUV0OUQSncCA/);
+  assert.match(reviewText, /Runs as\s*operator/);
+  assert.match(reviewText, /Host identity not proved: grastate UUID only\./);
+  const runReady = () => page.$eval("dialog.cluster-recovery-review[open] .sheet-buttons .primary", (b) => b.disabled);
+  assert.equal(await runReady(), true, "Run waits for the typed node name");
+  await page.type("dialog.cluster-recovery-review[open] input", "galera-1");
+  assert.equal(await runReady(), true, "a wrong name does not enable Run");
+  await page.$eval("dialog.cluster-recovery-review[open] input", (i) => { i.value = ""; i.dispatchEvent(new Event("input", { bubbles: true })); });
+  await page.type("dialog.cluster-recovery-review[open] input", "galera-2");
+  assert.equal(await runReady(), false, "the typed node name enables Run");
+  const reviewShotName = "recovery-review";
+  await layoutMatrix(page, l5Shots, reviewShotName, { frame: "dialog.cluster-recovery-review[open]" });
+  await page.evaluate(() => { delete document.documentElement.dataset.theme; });
+  await page.setViewport({ width: 1440, height: 1000 });
+  await pause(250);
+  recoveryMock.run = { schema: "galera-recovery-1.0", session: "rec-1", node: readyReport.nodes[1].node, row_id: "bootstrap",
+    status: "unknown", outcome: "unknown", message: "ssh exited 255, which is its own error.",
+    audit_id: "17e2f9bcf8b24af296799cd5c000f18e", progress_id: "096d7d995666b7765309b0de04ad1ef5",
+    result: { exit_code: 255, output: "Pseudo-terminal will not be allocated\nRead from socket failed\n", truncated: false,
+      outcome: "unknown", reason: "ssh exited 255, which is its own error." },
+    report: { ...readyReport, mode: "ssh_after_review", acknowledged: true } };
+  await page.click("dialog.cluster-recovery-review[open] .sheet-buttons .primary");
+  await page.waitForSelector("dialog.cluster-recovery-review[open] .cluster-recovery-outcome");
+  const outcomeText = await h.text("dialog.cluster-recovery-review[open] .cluster-recovery-outcome");
+  assert.match(outcomeText, /Unknown: it may have run\./);
+  assert.match(outcomeText, /ssh exited 255/);
+  assert.match(outcomeText, /Pseudo-terminal will not be allocated/);
+  const runCall = recoveryCalls.filter((c) => c.kind === "run").at(-1);
+  assert.equal(runCall.body.token, "review-token-1");
+  assert.equal(runCall.body.typed, "galera-2");
+  assert.equal(runCall.body.row_id, "bootstrap");
+  assert.equal(runCall.body.node, readyReport.nodes[1].node, "run names the session node key");
+  assert.ok(!("connection" in runCall.body), "run is authorized by the session and token, not the connection");
+  await clickRecoveryButton("dialog.cluster-recovery-review[open] .sheet-buttons button", "Close");
+  await page.waitForFunction(() => !document.querySelector("dialog.cluster-recovery-review[open]"));
+
+  // A non-runnable row keeps its reason on a click; it never reviews.
+  const reviewCallsBefore = recoveryCalls.filter((c) => c.kind === "review").length;
+  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-command:nth-of-type(3) button", "Run over SSH…");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-why", { visible: true });
+  assert.match(await h.text("dialog.cluster-recovery[open] .cluster-recovery-why"), /cat is not one of the programs myflames runs over SSH\./);
+  assert.equal(recoveryCalls.filter((c) => c.kind === "review").length, reviewCallsBefore, "a non-runnable row never asks for a review");
+  await closeRecovery();
+
+  // SEC-F F2: the review sheet's Cancel posts recovery/cancel once and keeps
+  // the may-have-run wording, and the run's final answer shows when it
+  // arrives. Closing the sheet during a run posts cancel once too.
+  const cancelCalls = () => recoveryCalls.filter((c) => c.kind === "cancel");
+  await openRecoveryByText("Recovery advisor…");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-ready");
+  await clickNodeAction("galera-2", "Show commands");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-commands");
+  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-command:nth-of-type(2) button", "Run over SSH…");
+  await page.waitForSelector("dialog.cluster-recovery-review[open]");
+  await page.type("dialog.cluster-recovery-review[open] input", "galera-2");
+  recoveryMock.run = { schema: "galera-recovery-1.0", session: "rec-1", node: readyReport.nodes[1].node, row_id: "bootstrap",
+    status: "ok", outcome: "ok", message: null,
+    audit_id: "27e2f9bcf8b24af296799cd5c000f18e", progress_id: "096d7d995666b7765309b0de04ad1ef5",
+    result: { exit_code: 0, output: "Bootstrapped.\n", truncated: false, outcome: "ok", reason: null },
+    report: { ...readyReport, mode: "ssh_after_review", acknowledged: true } };
+  recoveryMock.runDelay = 1500;
+  const cancelsBefore = cancelCalls().length;
+  await page.click("dialog.cluster-recovery-review[open] .sheet-buttons .primary");
+  await page.waitForSelector("dialog.cluster-recovery-review[open] .cluster-recovery-status");
+  await clickRecoveryButton("dialog.cluster-recovery-review[open] .cluster-recovery-status button", "Cancel");
+  assert.match(await h.text("dialog.cluster-recovery-review[open]"), /may have run/, "F2: Cancel keeps the may-have-run wording");
+  await pause(200);
+  assert.equal(cancelCalls().length, cancelsBefore + 1, "F2: Cancel posts recovery/cancel once");
+  assert.deepEqual(Object.keys(cancelCalls().at(-1).body).sort(), ["node", "session"], "F2: cancel sends only session and node");
+  await page.waitForFunction(() => /Done \(exit 0\)\./.test(
+    document.querySelector("dialog.cluster-recovery-review[open] .cluster-recovery-outcome")?.textContent || ""));
+  assert.match(await h.text("dialog.cluster-recovery-review[open] .cluster-recovery-outcome"), /Done \(exit 0\)\./,
+    "F2: the run's final answer shows when it arrives after Cancel");
+  await clickRecoveryButton("dialog.cluster-recovery-review[open] .sheet-buttons button", "Close");
+  await page.waitForFunction(() => !document.querySelector("dialog.cluster-recovery-review[open]"));
+  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-command:nth-of-type(2) button", "Run over SSH…");
+  await page.waitForSelector("dialog.cluster-recovery-review[open]");
+  await page.type("dialog.cluster-recovery-review[open] input", "galera-2");
+  await page.click("dialog.cluster-recovery-review[open] .sheet-buttons .primary");
+  await page.waitForSelector("dialog.cluster-recovery-review[open] .cluster-recovery-status");
+  await clickRecoveryButton("dialog.cluster-recovery-review[open] .sheet-buttons button", "Cancel");
+  await page.waitForFunction(() => !document.querySelector("dialog.cluster-recovery-review[open]"));
+  await pause(200);
+  assert.equal(cancelCalls().length, cancelsBefore + 2, "F2: closing the sheet during a run posts cancel once");
+  await pause(1600);
+  assert.equal(cancelCalls().length, cancelsBefore + 2, "F2: the dropped late answer does not cancel again");
+  recoveryMock.runDelay = 0;
+
+  // SEC-F N4: a refused run (HTTP 400, "Nothing was run.") shows as refused
+  // with the server's message, never "may have run".
+  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-command:nth-of-type(2) button", "Run over SSH…");
+  await page.waitForSelector("dialog.cluster-recovery-review[open]");
+  await page.type("dialog.cluster-recovery-review[open] input", "galera-2");
+  recoveryMock.runError = "This review is no longer available. Nothing was run.";
+  await page.click("dialog.cluster-recovery-review[open] .sheet-buttons .primary");
+  await page.waitForSelector("dialog.cluster-recovery-review[open] .cluster-recovery-outcome.is-error");
+  const refusedRunText = await h.text("dialog.cluster-recovery-review[open] .cluster-recovery-outcome");
+  assert.match(refusedRunText, /Refused: This review is no longer available\. Nothing was run\./);
+  assert.doesNotMatch(refusedRunText, /may have run/, "N4: an answered refusal is never may-have-run");
+  assert.equal(await page.$("dialog.cluster-recovery-review[open] .cluster-recovery-ack-unknown"), null,
+    "SEC-F2: a refusal without a pending audit offers no acknowledgement");
+  await clickRecoveryButton("dialog.cluster-recovery-review[open] .sheet-buttons button", "Close");
+  await page.waitForFunction(() => !document.querySelector("dialog.cluster-recovery-review[open]"));
+  recoveryMock.runError = null;
+
+  // C2-2: an HTTP 500 answer with outcome "unknown" (ui.py's RunOutcomeUnknown,
+  // for example a parse failure after SSH started) reads "Unknown: it may have
+  // run." with the server's message, never "Refused".
+  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-command:nth-of-type(2) button", "Run over SSH…");
+  await page.waitForSelector("dialog.cluster-recovery-review[open]");
+  await page.type("dialog.cluster-recovery-review[open] input", "galera-2");
+  recoveryMock.runUnknown = "The run's answer could not be parsed after the command started.";
+  await page.click("dialog.cluster-recovery-review[open] .sheet-buttons .primary");
+  await page.waitForSelector("dialog.cluster-recovery-review[open] .cluster-recovery-outcome.is-unknown");
+  const unknownRunText = await h.text("dialog.cluster-recovery-review[open] .cluster-recovery-outcome");
+  assert.match(unknownRunText, /Unknown: it may have run\./);
+  assert.match(unknownRunText, /could not be parsed after the command started\./);
+  assert.doesNotMatch(unknownRunText, /Refused/, "C2-2: an unknown outcome never reads Refused");
+  assert.equal(await page.$("dialog.cluster-recovery-review[open] .cluster-recovery-ack-unknown"), null,
+    "C2-2: an answered unknown outcome offers no stuck-claim acknowledgement");
+  await clickRecoveryButton("dialog.cluster-recovery-review[open] .sheet-buttons button", "Close");
+  await page.waitForFunction(() => !document.querySelector("dialog.cluster-recovery-review[open]"));
+  recoveryMock.runUnknown = null;
+  await closeRecovery();
+
+  // SEC-F2 stuck claim: a review or a run refused with "This node has a
+  // pending host-command audit" (cluster_recovery.py _pending) offers "Mark
+  // the last run's outcome unknown…" for that node. It asks with the
+  // confirmation sentence, then sends the outcome_unknown evidence; the
+  // server's refusal (the wait) shows as text.
+  const unknownCalls = () => recoveryCalls.filter((c) => c.kind === "evidence" && c.body.kind === "outcome_unknown");
+  const unknownCallsBefore = unknownCalls().length;
+  await openRecoveryByText("Recovery advisor…");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-ready");
+  await clickNodeAction("galera-2", "Show commands");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-commands");
+  recoveryMock.reviewError = "This node has a pending host-command audit. Check its outcome before another run. Nothing was run.";
+  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-command:nth-of-type(2) button", "Run over SSH…");
+  await page.waitForSelector("dialog.cluster-recovery-review[open]");
+  assert.match(await h.text("dialog.cluster-recovery-review[open]"), /pending host-command audit/, "SEC-F2: the refused review shows the server's sentence");
+  await clickRecoveryButton("dialog.cluster-recovery-review[open] .cluster-recovery-ack-unknown button", "Mark the last run's outcome unknown…");
+  await page.waitForFunction(() => document.querySelector("dialog.cluster-recovery-review[open]")?.textContent
+    .includes("myflames records its outcome as unknown"));
+  assert.match(await h.text("dialog.cluster-recovery-review[open] .cluster-recovery-ack-unknown"),
+    /The last command on galera-2 may have run\. myflames records its outcome as unknown and lets you run a new command\./,
+    "SEC-F2: the confirmation sentence names the node");
+  assert.equal(unknownCalls().length, unknownCallsBefore, "SEC-F2: the sentence alone sends nothing");
+  recoveryMock.evidenceError = "Wait at least 960 seconds after the command started before acknowledging an unknown outcome.";
+  await clickRecoveryButton("dialog.cluster-recovery-review[open] .cluster-recovery-ack-unknown .sheet-buttons button", "Record outcome unknown");
+  await page.waitForSelector("dialog.cluster-recovery-review[open] .cluster-recovery-ack-unknown .error", { visible: true });
+  assert.match(await h.text("dialog.cluster-recovery-review[open] .cluster-recovery-ack-unknown .error"),
+    /Wait at least 960 seconds/, "SEC-F2: the server's refusal shows as text");
+  assert.equal(unknownCalls().length, unknownCallsBefore + 1, "SEC-F2: the confirmed acknowledgement sends once");
+  assert.deepEqual(Object.keys(unknownCalls().at(-1).body).sort(), ["kind", "node", "session"],
+    "SEC-F2: outcome_unknown sends only session, node and kind");
+  assert.equal(unknownCalls().at(-1).body.node, galeraIds["galera-2"], "SEC-F2: outcome_unknown names the session node key");
+  recoveryMock.evidenceError = null;
+  recoveryMock.evidence = { ...readyReport, mode: "ssh_after_review", acknowledged: true };
+  await clickRecoveryButton("dialog.cluster-recovery-review[open] .cluster-recovery-ack-unknown .sheet-buttons button", "Record outcome unknown");
+  await page.waitForFunction(() => document.querySelector("dialog.cluster-recovery-review[open] .cluster-recovery-ack-unknown")?.textContent
+    .includes("Recorded: the outcome is unknown"));
+  assert.equal(unknownCalls().length, unknownCallsBefore + 2, "SEC-F2: the accepted acknowledgement sends once more");
+  recoveryMock.evidence = null;
+  await clickRecoveryButton("dialog.cluster-recovery-review[open] > .sheet-buttons button", "Cancel");
+  await page.waitForFunction(() => !document.querySelector("dialog.cluster-recovery-review[open]"));
+
+  // A refused run over the same pending audit offers the acknowledgement too.
+  recoveryMock.reviewError = null;
+  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-command:nth-of-type(2) button", "Run over SSH…");
+  await page.waitForSelector("dialog.cluster-recovery-review[open]");
+  await page.type("dialog.cluster-recovery-review[open] input", "galera-2");
+  recoveryMock.runError = "This node has a pending host-command audit. Check its outcome before another run. Nothing was run.";
+  await page.click("dialog.cluster-recovery-review[open] .sheet-buttons .primary");
+  await page.waitForSelector("dialog.cluster-recovery-review[open] .cluster-recovery-outcome.is-error");
+  assert.match(await h.text("dialog.cluster-recovery-review[open] .cluster-recovery-outcome"),
+    /Refused: This node has a pending host-command audit\./);
+  assert.ok(await page.$("dialog.cluster-recovery-review[open] .cluster-recovery-ack-unknown button"),
+    "SEC-F2: a refused run offers the stuck-claim acknowledgement");
+  recoveryMock.runError = null;
+  await clickRecoveryButton("dialog.cluster-recovery-review[open] > .sheet-buttons button", "Close");
+  await page.waitForFunction(() => !document.querySelector("dialog.cluster-recovery-review[open]"));
+  await closeRecovery();
+
+  // Restart all: one plain instruction.
+  recoveryMock.collect = recoveryAnswer({
+    inventory_complete: true, acknowledged: false,
+    nodes: [recoveryNode("galera-1", { running: false, evidence: recoveryEvidence("1234") }),
+      recoveryNode("galera-2", { running: false, evidence: recoveryEvidence("1230") }),
+      recoveryNode("galera-3", { running: false, evidence: recoveryEvidence("1220") })],
+    plan: { decision: "restart_all", recommended: null, reasons: ["Every node reports the same state."] },
+  });
+  await openRecoveryByText("Recovery advisor…");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-restart");
+  assert.match(await recoveryPanelText(), /Start every node normally\./);
+  await closeRecovery();
+
+  // SEC-F N2: the still-off confirmation sends the still_off evidence with
+  // the server's exact needs sentence beside it, and the install form sends
+  // typed installation facts, so a stopped cluster can reach a plan from the
+  // UI. The sentences are galera_recovery._quorum_override_needs verbatim.
+  const stillOffNeedSb = "Read the effective pc.ignore_sb setting from this node's provider and installation configuration and verify it is OFF before comparing transaction positions.";
+  const stillOffNeedQuorum = "Read the effective pc.ignore_quorum setting from this node's provider and installation configuration and verify it is OFF before comparing transaction positions.";
+  const stoppedReport = recoveryAnswer({
+    inventory_complete: true,
+    nodes: [
+      recoveryNode("galera-1", { running: false, running_source: "attested",
+        install: recoveryInstall({ kind: "systemd", unit: "mariadb.service", os_user: "mysql",
+          datadir: "/var/lib/mysql", state_dir: "/var/lib/mysql",
+          config: { "pc.ignore_sb": false, "pc.ignore_quorum": false, defaults_file: "/etc/mysql/my.cnf",
+            wsrep_new_cluster: false, wsrep_cluster_address: "gcomm://192.168.90.2,192.168.90.3" },
+          provenance: { kind: "user", unit: "user", os_user: "user", datadir: "sql", state_dir: "sql",
+            "config.pc.ignore_sb": "sql", "config.pc.ignore_quorum": "sql", "config.defaults_file": "sql",
+            "config.wsrep_new_cluster": "sql", "config.wsrep_cluster_address": "sql",
+            at: "2026-11-29T05:05:27+00:00" } }),
+        evidence: recoveryEvidence("1234", { source: "grastate", safe_to_bootstrap: true }),
+        verdict: "most_advanced", why: "This node has the highest sequence number (1234) in the shared history." }),
+      recoveryNode("galera-2", { running: false, running_source: "attested",
+        needs: [stillOffNeedSb, stillOffNeedQuorum],
+        evidence: recoveryEvidence("1230", { source: "grastate", safe_to_bootstrap: false }) }),
+      recoveryNode("galera-3", { running: false, running_source: "attested",
+        needs: [stillOffNeedSb, stillOffNeedQuorum],
+        evidence: recoveryEvidence("1220", { source: "grastate", safe_to_bootstrap: false }) }),
+    ],
+    plan: { decision: "refuse", recommended: null, reasons: ["galera-2 and galera-3 have not confirmed their quorum overrides."] },
+  });
+  recoveryMock.collect = stoppedReport;
+  await openRecoveryByText("Recovery advisor…");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-nodes");
+  assert.equal(await page.$("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-1] .cluster-recovery-stilloff"), null,
+    "N2: overrides already OFF need no still-off confirmation");
+  await assertNoRepeatedSentences("stopped-stilloff");
+  // Each override need shows once as a compact checklist item (with one-line
+  // help in title / on click), never as inline paragraphs.
+  for (const name of ["galera-2", "galera-3"]) {
+    const checks = await page.$$eval(`dialog.cluster-recovery[open] .cluster-recovery-node[data-node=${name}] .cluster-recovery-check`,
+      (els) => els.map((e) => ({
+        key: e.dataset.check,
+        label: e.querySelector(".cluster-recovery-check-item")?.textContent.replace(/^○\s*/, "").trim() || "",
+        title: e.querySelector(".cluster-recovery-check-item")?.getAttribute("title") || "",
+      })));
+    assert.deepEqual(checks.map((c) => c.label), ["pc.ignore_sb: verify OFF", "pc.ignore_quorum: verify OFF"],
+      `${name} shows each override check once as needing verification`);
+    assert.match(checks[0].title, /pc\.ignore_sb/);
+    assert.match(checks[1].title, /pc\.ignore_quorum/);
+    const rowText = await h.text(`dialog.cluster-recovery[open] .cluster-recovery-node[data-node=${name}]`);
+    assert.ok(!rowText.includes(stillOffNeedSb), `${name} keeps the long pc.ignore_sb paragraph out of inline text`);
+    assert.ok(!rowText.includes(stillOffNeedQuorum), `${name} keeps the long pc.ignore_quorum paragraph out of inline text`);
+  }
+  const stillOffButtonLabels = await page.$$eval("dialog.cluster-recovery[open] .cluster-recovery-stilloff button",
+    (els) => els.map((b) => b.textContent.trim()));
+  assert.deepEqual(stillOffButtonLabels, [
+    "pc.ignore_sb and pc.ignore_quorum stayed OFF on galera-2",
+    "pc.ignore_sb and pc.ignore_quorum stayed OFF on galera-3",
+  ], "each stopped node's still-off confirmation button names that node");
+  await page.evaluate(() => {
+    const d = document.querySelector("dialog.cluster-recovery[open]");
+    for (const i of [0, 1]) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.dataset.dupProbe = "1";
+      b.textContent = "Repeated visible button confirmation sentence on nodes";
+      d.appendChild(b);
+    }
+  });
+  await assert.rejects(() => assertNoRepeatedSentences("button-probe"), /2x: Repeated visible button confirmation sentence on nodes/);
+  await page.evaluate(() => {
+    for (const b of document.querySelectorAll("dialog.cluster-recovery[open] button[data-dup-probe]")) b.remove();
+  });
+  await layoutMatrix(page, secShots, "recovery-stilloff", { frame: "dialog.cluster-recovery[open]" });
+  await page.evaluate(() => { delete document.documentElement.dataset.theme; });
+  await page.setViewport({ width: 1440, height: 1000 });
+  await pause(250);
+  recoveryMock.evidence = recoveryAnswer({ ...stoppedReport, nodes: stoppedReport.nodes.map((n, i) => i === 1
+    ? recoveryNode("galera-2", { running: false, running_source: "attested",
+        install: recoveryInstall({ config: { "pc.ignore_sb": false, "pc.ignore_quorum": false } }),
+        evidence: recoveryEvidence("1230", { source: "grastate", safe_to_bootstrap: false }) })
+    : n) });
+  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-stilloff button",
+    "pc.ignore_sb and pc.ignore_quorum stayed OFF on galera-2");
+  await pause(300);
+  const stillOffCall = recoveryCalls.filter((c) => c.kind === "evidence" && c.body.kind === "still_off");
+  assert.equal(stillOffCall.length, 1, "N2: the confirmation sends still_off once");
+  assert.equal(stillOffCall[0].body.node, galeraIds["galera-2"], "N2: still_off names the session node key");
+  assert.ok(!("facts" in stillOffCall[0].body) && !("text" in stillOffCall[0].body), "N2: still_off carries no facts or text");
+  await page.waitForFunction(() => !document.querySelector("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-stilloff"));
+  recoveryMock.evidence = null;
+
+  // The install form: kind, unit, os_user, datadir, state_dir and the startup
+  // facts (config.defaults_file, the --wsrep-new-cluster checkbox and
+  // wsrep_cluster_address), plus engine and product only without SQL facts.
+  // SEC-F2: every field has a visible label, and labels and inputs sit in one
+  // aligned two-column grid that collapses to one column at 720 px.
+  await clickNodeAction("galera-3", "Installation…");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-install");
+  assert.ok(await page.$eval("dialog.cluster-recovery[open] .cluster-recovery-install", (f) =>
+    [...f.querySelectorAll("select")].some((s) => s.value === "mariadb|galera")),
+    "N2: without SQL facts the form asks engine and product");
+  const formLayout = await page.$eval("dialog.cluster-recovery[open] .cluster-recovery-install", (f) => {
+    const controls = [...f.querySelectorAll("input, select")];
+    const grid = f.querySelector(".cluster-recovery-install-grid");
+    return {
+      controls: controls.length,
+      labelled: controls.every((c) => !!c.id && !!f.querySelector(`label[for="${CSS.escape(c.id)}"]`)),
+      cols: grid ? getComputedStyle(grid).gridTemplateColumns.split(" ").filter(Boolean).length : 0,
+      labelLefts: new Set([...f.querySelectorAll(".cluster-recovery-install-grid > label")].map((l) => Math.round(l.getBoundingClientRect().left))).size,
+      inputLefts: new Set([...f.querySelectorAll(".cluster-recovery-install-grid > input, .cluster-recovery-install-grid > select")]
+        .map((c) => Math.round(c.getBoundingClientRect().left))).size,
+    };
+  });
+  assert.ok(formLayout.controls >= 5, `SEC-F2: the form shows its fields: ${JSON.stringify(formLayout)}`);
+  assert.ok(formLayout.labelled, "SEC-F2: every install field has a visible label, the selects included");
+  assert.equal(formLayout.cols, 2, "SEC-F2: labels and inputs in a two-column grid");
+  assert.equal(formLayout.labelLefts, 1, "SEC-F2: the labels share one fixed column");
+  assert.equal(formLayout.inputLefts, 1, "SEC-F2: the inputs align in one column");
+  await layoutMatrix(page, secShots, "recovery-install-form", { frame: "dialog.cluster-recovery[open]" });
+  await layoutMatrix(page, sec2Shots, "recovery-install-form", { frame: "dialog.cluster-recovery[open]" });
+  // The matrix ends at 720 px dark: the grid has collapsed to one column.
+  const cols720 = await page.$eval("dialog.cluster-recovery[open] .cluster-recovery-install-grid",
+    (g) => getComputedStyle(g).gridTemplateColumns.split(" ").filter(Boolean).length);
+  assert.equal(cols720, 1, "SEC-F2: the install form collapses to one column at 720 px");
+  await page.evaluate(() => { delete document.documentElement.dataset.theme; });
+  await page.setViewport({ width: 1440, height: 1000 });
+  await pause(250);
+  await page.select('dialog.cluster-recovery[open] .cluster-recovery-install select[aria-label="How it is installed"]', "systemd");
+  await page.type('dialog.cluster-recovery[open] .cluster-recovery-install input[aria-label="systemd unit for galera-3"]', "mariadb.service");
+  await page.type('dialog.cluster-recovery[open] .cluster-recovery-install input[aria-label="Operating-system user for galera-3"]', "mysql");
+  await page.type('dialog.cluster-recovery[open] .cluster-recovery-install input[aria-label="Data directory for galera-3"]', "/var/lib/mysql");
+  await page.type('dialog.cluster-recovery[open] .cluster-recovery-install input[aria-label="Provider state directory for galera-3"]', "/var/lib/mysql");
+  await page.select('dialog.cluster-recovery[open] .cluster-recovery-install select[aria-label="Defaults file"]', "path");
+  await page.type('dialog.cluster-recovery[open] .cluster-recovery-install input[aria-label="Defaults file path for galera-3"]', "/etc/mysql/my.cnf");
+  // C2-3: the startup facts the advisor requires (galera_recovery._config_problem).
+  const newClusterBox = 'dialog.cluster-recovery[open] .cluster-recovery-install input[aria-label="This node starts without --wsrep-new-cluster for galera-3"]';
+  assert.equal(await page.$eval(newClusterBox, (c) => c.checked), false, "C2-3: an unknown --wsrep-new-cluster starts unchecked");
+  await page.click(newClusterBox);
+  await page.type('dialog.cluster-recovery[open] .cluster-recovery-install input[aria-label="wsrep_cluster_address for galera-3"]', "gcomm://192.168.90.2,192.168.90.3");
+  recoveryMock.evidence = stoppedReport;
+  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-install .sheet-buttons button", "Save installation facts");
+  await pause(300);
+  const installCall = recoveryCalls.filter((c) => c.kind === "evidence" && c.body.kind === "install");
+  assert.equal(installCall.length, 1, "N2: the form sends the install evidence once");
+  assert.equal(installCall[0].body.node, galeraIds["galera-3"], "N2: install names the session node key");
+  assert.deepEqual(installCall[0].body.facts, {
+    kind: "systemd", unit: "mariadb.service", os_user: "mysql", datadir: "/var/lib/mysql",
+    state_dir: "/var/lib/mysql",
+    config: { defaults_file: "/etc/mysql/my.cnf", wsrep_new_cluster: false,
+      wsrep_cluster_address: "gcomm://192.168.90.2,192.168.90.3" },
+    engine: "mariadb", product: "galera",
+  }, "N2: the form sends exactly the typed facts the server accepts");
+  assert.ok(!("text" in installCall[0].body), "N2: install carries no text");
+
+  // C2-3: stating the node starts with --wsrep-new-cluster (check, then
+  // uncheck) sends wsrep_new_cluster true; an untouched address sends nothing.
+  await clickNodeAction("galera-3", "Installation…");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-install");
+  await page.click(newClusterBox);
+  await page.click(newClusterBox);
+  recoveryMock.evidence = stoppedReport;
+  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-install .sheet-buttons button", "Save installation facts");
+  await pause(300);
+  const toggledCall = recoveryCalls.filter((c) => c.kind === "evidence" && c.body.kind === "install").at(-1);
+  assert.equal(toggledCall.body.facts.config.wsrep_new_cluster, true, "C2-3: an unchecked stated checkbox sends wsrep_new_cluster true");
+  assert.ok(!("wsrep_cluster_address" in toggledCall.body.facts.config), "C2-3: an untouched address sends nothing");
+
+  // C2-3: an untouched form sends no startup facts at all (unknown stays
+  // unknown); the server keeps what it already has.
+  await clickNodeAction("galera-2", "Installation…");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-install");
+  recoveryMock.evidence = stoppedReport;
+  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-install .sheet-buttons button", "Save installation facts");
+  await pause(300);
+  const untouchedCall = recoveryCalls.filter((c) => c.kind === "evidence" && c.body.kind === "install").at(-1);
+  assert.ok(!("wsrep_new_cluster" in untouchedCall.body.facts.config), "C2-3: an untouched checkbox sends nothing");
+  assert.ok(!("wsrep_cluster_address" in untouchedCall.body.facts.config), "C2-3: an empty address sends nothing");
+  // With SQL facts the identity stays the SQL read's: no engine/product select.
+  // SEC-F2 pre-fill: the form starts from the report node's install facts with
+  // the "from the last read at <time>" provenance line, and a save sends
+  // nothing the user never saw (no engine or product here).
+  await clickNodeAction("galera-1", "Installation…");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-install");
+  assert.ok(!(await page.$eval("dialog.cluster-recovery[open] .cluster-recovery-install", (f) =>
+    [...f.querySelectorAll("select")].some((s) => s.value === "mariadb|galera"))),
+    "N2: SQL facts keep engine and product out of the form");
+  assert.match(await h.text("dialog.cluster-recovery[open] .cluster-recovery-install-provenance"),
+    /Pre-filled from the last read at 2026-11-29T05:05:27\+00:00\./, "SEC-F2: the provenance line dates the pre-filled facts");
+  const prefilled = await page.$eval("dialog.cluster-recovery[open] .cluster-recovery-install", (f) => ({
+    kind: f.querySelector('select[aria-label="How it is installed"]')?.value,
+    unit: f.querySelector('input[aria-label="systemd unit for galera-1"]')?.value ?? null,
+    osUser: f.querySelector('input[aria-label="Operating-system user for galera-1"]')?.value,
+    datadir: f.querySelector('input[aria-label="Data directory for galera-1"]')?.value,
+    stateDir: f.querySelector('input[aria-label="Provider state directory for galera-1"]')?.value,
+    defaults: f.querySelector('select[aria-label="Defaults file"]')?.value,
+    defaultsPath: f.querySelector('input[aria-label="Defaults file path for galera-1"]')?.value ?? null,
+    withoutNewCluster: f.querySelector('input[aria-label="This node starts without --wsrep-new-cluster for galera-1"]')?.checked,
+    clusterAddress: f.querySelector('input[aria-label="wsrep_cluster_address for galera-1"]')?.value,
+  }));
+  assert.deepEqual(prefilled, { kind: "systemd", unit: "mariadb.service", osUser: "mysql",
+    datadir: "/var/lib/mysql", stateDir: "/var/lib/mysql", defaults: "path", defaultsPath: "/etc/mysql/my.cnf",
+    withoutNewCluster: true, clusterAddress: "gcomm://192.168.90.2,192.168.90.3" },
+    "SEC-F2: the form pre-fills what the server knows for the node");
+  recoveryMock.evidence = stoppedReport;
+  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-install .sheet-buttons button", "Save installation facts");
+  await pause(300);
+  const prefillCall = recoveryCalls.filter((c) => c.kind === "evidence" && c.body.kind === "install").at(-1);
+  assert.deepEqual(prefillCall.body.facts, {
+    kind: "systemd", unit: "mariadb.service", os_user: "mysql", datadir: "/var/lib/mysql",
+    state_dir: "/var/lib/mysql",
+    config: { defaults_file: "/etc/mysql/my.cnf", wsrep_new_cluster: false,
+      wsrep_cluster_address: "gcomm://192.168.90.2,192.168.90.3" },
+  }, "SEC-F2: a pre-filled form sends exactly the shown facts, never a hidden field");
+  assert.ok(!("engine" in prefillCall.body.facts) && !("product" in prefillCall.body.facts),
+    "SEC-F2: engine and product are not sent from a form that never showed them");
+  recoveryMock.evidence = null;
+  await closeRecovery();
+
+  // Compact multi-node refusal (Primary node + two unreachable nodes with full
+  // backend sentences): header pills, shortened UUID, muted source with ISO in
+  // title, short checklist per node, cluster-wide advice once at top, and zero
+  // repeated sentences anywhere in the sheet.
+  const realisticRefusal = recoveryAnswer({
+    inventory_complete: false,
+    nodes: [
+      recoveryNode("galera-1", {
+        sql: "read", sql_reason: null, ssh: "linked", ssh_connection_id: "ssh-1",
+        running: true, running_source: "sql",
+        limits: ["Installation: mariadb / galera 11.8.10-MariaDB-ubu2404-log, from this SQL read at 2026-12-21T19:13:29+00:00."],
+        evidence: recoveryEvidence("68042", {
+          source: "sql", state_uuid: "6d3fe59a-cc92-11f1-baa6-0b645d2f9239",
+          cluster_status: "Primary", local_state: "Synced", collected_at: "2026-12-21T19:13:29+00:00",
+        }),
+        install: recoveryInstall({ config: { "pc.ignore_sb": false, "pc.ignore_quorum": false } }),
+        verdict: "primary", why: "This node reports a Primary component.", needs: [],
+      }),
+      recoveryNode("galera-2", {
+        sql: "failed", ssh: "linked", ssh_connection_id: "ssh-2", running: null,
+        verdict: "unknown",
+        why: "Its history or sequence number is unknown. Whether the server is running is unknown. The source of its position has not been established.",
+        needs: [
+          "Confirm whether this node is running. If running, read its database status; if stopped, read grastate.dat using SSH and recover any unknown position.",
+          stillOffNeedSb, stillOffNeedQuorum,
+          "Read this node's provider state directory before reading files over SSH.",
+        ],
+      }),
+      recoveryNode("galera-3", {
+        sql: "failed", ssh: "none", running: null,
+        verdict: "unknown",
+        why: "Its history or sequence number is unknown. Whether the server is running is unknown. The source of its position has not been established.",
+        needs: [
+          "Confirm whether this node is running. If running, read its database status; if stopped, read grastate.dat using SSH and recover any unknown position.",
+          stillOffNeedSb, stillOffNeedQuorum,
+        ],
+      }),
+    ],
+    plan: {
+      decision: "refuse", recommended: null,
+      reasons: [
+        "Confirm that the inventory includes every node of this cluster.",
+        "galera-1 reports Primary. Do not bootstrap while a Primary component exists; that would split the cluster.",
+        `galera-2: Its history or sequence number is unknown. Whether the server is running is unknown. ${stillOffNeedSb} ${stillOffNeedQuorum}`,
+        `galera-3: Its history or sequence number is unknown. Whether the server is running is unknown. ${stillOffNeedSb} ${stillOffNeedQuorum}`,
+      ],
+    },
+  });
+  recoveryMock.collect = realisticRefusal;
+  await openRecoveryByText("Recovery advisor…");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-nodes");
+  await assertNoRepeatedSentences("realistic-primary-and-unreachable");
+  const topLines = await page.$$eval("dialog.cluster-recovery[open] .cluster-recovery-refused li", (els) => els.map((e) => e.textContent.trim()));
+  assert.equal(topLines.length, 2, `top cluster-wide advice stays to 1-2 short lines: ${JSON.stringify(topLines)}`);
+  assert.match(topLines[0], /galera-1 reports a Primary component\. Do not bootstrap while one exists\./);
+  const fullSheetText = await recoveryPanelText();
+  assert.ok(!fullSheetText.includes("Installation: mariadb / galera"), "installation metadata does not render as an inline paragraph");
+  assert.ok(!fullSheetText.includes("Read the effective pc.ignore_sb setting"), "long pc.ignore_sb paragraph does not render inline");
+  assert.ok(!fullSheetText.includes("Read the effective pc.ignore_quorum setting"), "long pc.ignore_quorum paragraph does not render inline");
+  const g1Card = await page.$eval("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-1]", (e) => ({
+    state: e.querySelector(".cluster-recovery-node-head .status-pill")?.textContent.trim(),
+    seqno: e.querySelector(".cluster-recovery-position")?.textContent.trim(),
+    verdict: e.querySelector(".cluster-recovery-verdict")?.textContent.trim(),
+    source: e.querySelector(".cluster-recovery-node-source")?.textContent.trim(),
+    sourceTitle: e.querySelector(".cluster-recovery-node-source")?.getAttribute("title") || "",
+    uuid: e.querySelector(".cluster-recovery-uuid")?.textContent.trim(),
+    uuidTitle: e.querySelector(".cluster-recovery-uuid")?.getAttribute("title") || "",
+    checks: e.querySelectorAll(".cluster-recovery-check").length,
+  }));
+  assert.equal(g1Card.state, "Running");
+  assert.equal(g1Card.seqno, "seqno 68042");
+  assert.equal(g1Card.verdict, "Primary");
+  assert.match(g1Card.source || "", /^From SQL,/);
+  assert.match(g1Card.sourceTitle, /2026-12-21T19:13:29\+00:00/);
+  assert.equal(g1Card.uuid, "6d3fe59a…");
+  assert.equal(g1Card.uuidTitle, "6d3fe59a-cc92-11f1-baa6-0b645d2f9239");
+  assert.equal(g1Card.checks, 0, "Primary node with overrides OFF has no missing checks");
+  const g2Checks = await page.$$eval("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-check",
+    (els) => els.map((e) => e.querySelector(".cluster-recovery-check-item")?.textContent.replace(/^○\s*/, "").trim()));
+  assert.deepEqual(g2Checks, ["Running state", "pc.ignore_sb: verify OFF", "pc.ignore_quorum: verify OFF", "State directory", "Position"],
+    `galera-2 shows each missing check once: ${JSON.stringify(g2Checks)}`);
+  await layoutMatrix(page, laneHShots, "recovery-advisor-compact", { frame: "dialog.cluster-recovery[open]" });
+  await page.evaluate(() => { delete document.documentElement.dataset.theme; });
+  await page.setViewport({ width: 1440, height: 1000 });
+  await pause(250);
+  await closeRecovery();
+
+  // Review fixes:
+  // 1) Distinct requirements mapping to the same key stay visible (deduplicate identical sentences only),
+  //    and stopped-node SSH grastate read + position recovery both appear.
+  // 2) State issues on a Primary node appear in its card independent of verdict, and plan reasons
+  //    stay in the summary unless their details are represented in a node card.
+  // 3) Unread overrides say "verify OFF" while observed enabled overrides say "is ON".
+  const primaryLocalIssue =
+    "Its local state is missing or is not Synced, Donor/Desynced or Joined. Initialized can include an SST request. Read wsrep_local_state and wsrep_local_state_comment again and investigate this node before bootstrap.";
+  const sshGrastateNeed = "Use SSH access to read this stopped node's grastate.dat.";
+  const recoveryPosNeed =
+    "Run position recovery while this server is stopped, then read or paste its recovered UUID and sequence number. A grastate.dat sequence of -1 is unknown; it is never transaction 0.";
+  const overrideEnabledNeed =
+    "pc.ignore_sb is enabled. Reconcile possible divergent writes and verify this quorum override is OFF before comparing transaction positions.";
+  const viewConflictReason = "galera-1: gcomm_uuid conflicts with gvwstate.dat my_uuid; identify the node before recovery.";
+  const unrepresentedReason = "galera-3: Unrepresented cluster constraint requiring manual review.";
+  recoveryMock.collect = recoveryAnswer({
+    inventory_complete: true,
+    nodes: [
+      recoveryNode("galera-1", {
+        sql: "read", running: true, running_source: "sql",
+        evidence: recoveryEvidence("68042", {
+          source: "sql", state_uuid: "6d3fe59a-cc92-11f1-baa6-0b645d2f9239",
+          cluster_status: "Primary", local_state: "Initialized",
+        }),
+        install: recoveryInstall({ config: { "pc.ignore_sb": false, "pc.ignore_quorum": false } }),
+        verdict: "primary", why: "This node reports a Primary component.", needs: [],
+      }),
+      recoveryNode("galera-2", {
+        sql: "failed", ssh: "linked", running: false, running_source: "attested",
+        evidence: recoveryEvidence("-1", { source: "grastate" }),
+        install: recoveryInstall({ config: { "pc.ignore_sb": false, "pc.ignore_quorum": false } }),
+        verdict: "unknown",
+        why: "Its history or sequence number is unknown. The source of its position has not been established.",
+        needs: [sshGrastateNeed, recoveryPosNeed],
+      }),
+      recoveryNode("galera-3", {
+        sql: "failed", running: false, running_source: "attested",
+        install: recoveryInstall({ config: { "pc.ignore_sb": true } }),
+        evidence: recoveryEvidence("68040", { source: "grastate" }),
+        verdict: "unknown",
+        why: "Its history or sequence number is unknown.",
+        needs: [overrideEnabledNeed, stillOffNeedQuorum],
+      }),
+    ],
+    plan: {
+      decision: "refuse", recommended: null,
+      reasons: [
+        "galera-1 reports Primary. Do not bootstrap while a Primary component exists; that would split the cluster.",
+        `galera-1: ${primaryLocalIssue}`,
+        viewConflictReason,
+        `galera-2: Its history or sequence number is unknown. ${sshGrastateNeed} ${recoveryPosNeed}`,
+        unrepresentedReason,
+      ],
+    },
+  });
+  await openRecoveryByText("Recovery advisor…");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-nodes");
+  await assertNoRepeatedSentences("primary-issues-and-multi-position");
+  const g1Mixed = await page.$eval("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-1]", (e) => ({
+    verdict: e.querySelector(".cluster-recovery-verdict")?.textContent.trim(),
+    checks: [...e.querySelectorAll(".cluster-recovery-check")].map((c) => ({
+      key: c.dataset.check,
+      label: c.querySelector(".cluster-recovery-check-item")?.textContent.replace(/^○\s*/, "").trim() || "",
+      title: c.querySelector(".cluster-recovery-check-item")?.getAttribute("title") || "",
+    })),
+  }));
+  assert.equal(g1Mixed.verdict, "Primary");
+  assert.deepEqual(g1Mixed.checks.map((c) => c.label), ["Local state"],
+    "Primary node renders state issues from plan.reasons independently of verdict");
+  assert.match(g1Mixed.checks[0].title, /Initialized can include an SST request\./);
+  await page.click('dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-1] .cluster-recovery-check[data-check=local_state] button');
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-1] .cluster-recovery-check-help", { visible: true });
+  assert.match(await h.text("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-1] .cluster-recovery-check-help"),
+    /Initialized can include an SST request\./);
+  const refusalLeadLines = await page.$$eval("dialog.cluster-recovery[open] .cluster-recovery-refused > ul li", (els) => els.map((e) => e.textContent.trim()));
+  const refusalExtraLines = await page.$$eval("dialog.cluster-recovery[open] .cluster-recovery-refused-extra li", (els) => els.map((e) => e.textContent.trim()));
+  const allSummaryReasons = [...refusalLeadLines, ...refusalExtraLines];
+  assert.ok(!allSummaryReasons.some((r) => r.includes(primaryLocalIssue)), "covered Primary state issue is dropped from summary");
+  assert.ok(!allSummaryReasons.some((r) => r.includes(sshGrastateNeed)), "covered per-node position issue is dropped from summary");
+  assert.ok(allSummaryReasons.includes(viewConflictReason), "view conflict reason stays in summary");
+  assert.ok(allSummaryReasons.includes(unrepresentedReason), "unrepresented node-prefixed reason stays in summary");
+  const g2MixedChecks = await page.$$eval("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-check",
+    (els) => els.map((e) => ({
+      key: e.dataset.check,
+      label: e.querySelector(".cluster-recovery-check-item")?.textContent.replace(/^○\s*/, "").trim() || "",
+      title: e.querySelector(".cluster-recovery-check-item")?.getAttribute("title") || "",
+    })));
+  assert.deepEqual(g2MixedChecks.map((c) => c.label), ["Position", "Position recovery"],
+    "stopped node shows both SSH grastate read and position recovery");
+  const posTitle = g2MixedChecks[0].title;
+  assert.equal(posTitle.split("Its history or sequence number is unknown.").length - 1, 1,
+    "identical position sentences are deduplicated");
+  assert.match(posTitle, /Use SSH access to read this stopped node's grastate\.dat\./);
+  assert.match(posTitle, /The source of its position has not been established\./);
+  await page.click('dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-check[data-check=position] button');
+  const posHelp = await h.text("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-check-help");
+  assert.match(posHelp, /Use SSH access to read this stopped node's grastate\.dat\./);
+  assert.match(posHelp, /Its history or sequence number is unknown\./);
+  assert.match(posHelp, /The source of its position has not been established\./);
+  await page.click('dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-check[data-check=position_recovery] button');
+  assert.match(await h.text("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-2] .cluster-recovery-check-help"),
+    /Run position recovery while this server is stopped/);
+  const g3MixedChecks = await page.$$eval("dialog.cluster-recovery[open] .cluster-recovery-node[data-node=galera-3] .cluster-recovery-check",
+    (els) => els.map((e) => e.querySelector(".cluster-recovery-check-item")?.textContent.replace(/^○\s*/, "").trim() || ""));
+  assert.deepEqual(g3MixedChecks, ["pc.ignore_sb is ON", "pc.ignore_quorum: verify OFF", "Position"],
+    "observed enabled override shows ON and unread override shows verify OFF");
+  await closeRecovery();
+
+  // Stale evidence says "Collect again before acting" and Collect again reads
+  // through the session.
+  recoveryMock.collect = { ...readyReport, collected_at: new Date(Date.now() - 10 * 60 * 1000).toISOString() };
+  await openRecoveryByText("Recovery advisor…");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-stale");
+  assert.match(await h.text("dialog.cluster-recovery[open] .cluster-recovery-stale"), /collect again before acting/);
+  const collectsBeforeStale = recoveryCollectCalls();
+  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-stale button", "Collect again");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-ready");
+  await pause(200);
+  assert.equal(recoveryCollectCalls(), collectsBeforeStale + 1, "Collect again reads through the session");
+  assert.equal(recoveryCalls.filter((c) => c.kind === "collect").at(-1).body.session, "rec-1");
+  await closeRecovery();
+
+  // The failure state on a Group connection offers "Recover a stopped
+  // cluster…"; an individual connection gets neither entry point. The failure
+  // state needs no report at all, which only a fresh shell has: reload first,
+  // and arm the failing read before the group opens (its open read would
+  // otherwise succeed and leave a report).
+  state.fallback = { status: 400, body: { error: "mysql client exited 1: ERROR 2003 (HY000): Can't connect to MySQL server on '192.168.90.2' (61)" } };
+  await page.reload({ waitUntil: "networkidle0" });
+  await page.waitForSelector(nav, { visible: true });
+  await openConnectionPicker(page);
+  for (const n of ["rec-1", "rec-2"]) recoveryIds[n] = await connectionOption(page, n);
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".window-toolbar .picker-panel"));
+  await openConnectionPicker(page);
+  await page.click('.window-toolbar button[aria-label="Open topology recovery"]');
+  await page.waitForFunction(() => !document.querySelector(".window-toolbar .picker-panel"));
+  await page.waitForFunction(() => /recovery/.test(document.querySelector(".window-toolbar .connection-pill")?.textContent || ""));
+  await openClusterTab();
+  await h.refresh();
+  await page.waitForSelector(`${view} .view-empty`);
+  const failureButtons = await page.$$eval(`${view} .view-empty button`, (els) => els.map((b) => b.textContent.trim()));
+  assert.ok(failureButtons.includes("Retry"));
+  assert.ok(failureButtons.includes("Recover a stopped cluster…"), "the failure state on a topology offers the recovery entry");
+  assert.ok(failureButtons.includes("Cluster actions…"), "the failure state on a topology replaces Bootstrap Primary… with Cluster actions…");
+  assert.ok(!failureButtons.includes("Bootstrap Primary…"), "Bootstrap Primary… is removed from the cluster view failure state");
+  recoveryMock.collect = readyReport;
+  await openRecoveryByText("Recover a stopped cluster…");
+  assert.equal(
+    await page.$eval('[aria-label="Topology sections"] button[data-value="actions"]', (b) => b.getAttribute("aria-pressed")),
+    "true",
+    "Recover a stopped cluster… switches to the Cluster actions tab",
+  );
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-nodes");
+  assert.match(await recoveryPanelText(), /Full Galera use needs a database connection and an SSH connection for every node\./);
+  await closeRecovery();
+  // Failed state "Cluster actions…" switches to the actions tab without opening Recovery.
+  await openClusterTab();
+  await page.evaluate((sel) => [...document.querySelectorAll(`${sel} .view-empty button`)]
+    .find((b) => b.textContent.trim() === "Cluster actions…")?.click(), view);
+  await page.waitForSelector('[data-testid="topology-cluster-actions"]', { visible: true });
+  assert.equal(
+    await page.$eval('[aria-label="Topology sections"] button[data-value="actions"]', (b) => b.getAttribute("aria-pressed")),
+    "true",
+    "Cluster actions… in the failed state switches to the actions tab",
+  );
+  assert.equal(await page.$("dialog.cluster-recovery[open]"), null, "Cluster actions… does not open Recovery");
+  // A topology never read (no saved identity, so its kind is unknown) has no
+  // Cluster actions tab yet, but its failed state still opens the Recovery
+  // advisor: a stopped cluster never read stays recoverable.
+  await openConnectionPicker(page);
+  for (const n of ["unread-1", "unread-2"]) unreadIds[n] = await connectionOption(page, n);
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".window-toolbar .picker-panel"));
+  await openConnectionPicker(page);
+  await page.click('.window-toolbar button[aria-label="Open topology unread"]');
+  await page.waitForFunction(() => !document.querySelector(".window-toolbar .picker-panel"));
+  await page.waitForFunction(() => /unread/.test(document.querySelector(".window-toolbar .connection-pill")?.textContent || ""));
+  await openClusterTab();
+  await h.refresh();
+  await page.waitForSelector(`${view} .view-empty`);
+  const unreadButtons = await page.$$eval(`${view} .view-empty button`, (els) => els.map((b) => b.textContent.trim()));
+  assert.ok(unreadButtons.includes("Recover a stopped cluster…"), "a topology never read keeps the recovery entry");
+  assert.ok(!unreadButtons.includes("Cluster actions…"), "no Cluster actions pointer before the cluster kind is known");
+  assert.equal(await page.$('[aria-label="Topology sections"] button[data-value="actions"]'), null, "no Cluster actions tab before the kind is known");
+  await openRecoveryByText("Recover a stopped cluster…");
+  assert.equal(await page.$eval('[aria-label="Topology sections"] button[data-value="cluster"]', (b) => b.getAttribute("aria-pressed")), "true",
+    "the advisor opens over the Cluster tab when there is no Cluster actions tab");
+  await closeRecovery();
+  const recoveryCallsBeforeSolo = recoveryCalls.length;
+  await chooseConnection(page, await connectionOption(page, "Loner"));
+  await pause(300);
+  await h.refresh();
+  await page.waitForSelector(`${view} .view-empty`);
+  const soloButtons = await page.$$eval(`${view} .view-empty button`, (els) => els.map((b) => b.textContent.trim()));
+  assert.ok(soloButtons.includes("Retry"));
+  assert.ok(!soloButtons.includes("Recover a stopped cluster…"), "no recovery entry outside a topology");
+  assert.ok(!soloButtons.includes("Cluster actions…"), "no Cluster actions pointer outside a topology");
+  await refreshTo(nonPrimaryGroupReport);
+  await pause(300);
+  assert.equal(await page.$(`${view} .cluster-recovery-open`), null, "an individual connection never lists the advisor");
+  assert.equal(await page.$(`${view} .cluster-service-pointer`), null, "an individual connection never shows the service pointer");
+  assert.equal(recoveryCalls.length, recoveryCallsBeforeSolo, "no recovery request on an individual connection");
+
+  // Hostile text: node names, plan reasons and run output render as bounded
+  // text only, never as elements, and never push the page sideways.
+  await openGaleraGroup();
+  peersMock.body = peersAnswer();
+  windowMock.body = R["window-galera-ok"];
+  await refreshTo(nonPrimaryGroupReport);
+  const recImg = '<img src=x onerror="window.__recInject=1">';
+  const recScript = '</div><script>window.__recInject=2</scr' + 'ipt>';
+  recoveryMock.collect = recoveryAnswer({
+    nodes: [
+      recoveryNode(`galera-1${recImg}`, { ssh: "linked", limits: [`${recScript} limit text`], needs: [`Paste ${recImg}`] }),
+      recoveryNode("galera-2", { running: false, evidence: recoveryEvidence("1234") }),
+    ],
+    plan: { decision: "refuse", recommended: null, reasons: [`${recImg} is ahead of this node.`, `${recScript} refusal`] },
+  });
+  recoveryMock.review = { schema: "galera-recovery-1.0", session: "rec-1", node: `galera-1${recImg}`, row_id: "recover",
+    token: "tok", command: recImg, argv: ["mysqld", "--wsrep-recover"], ssh_target: `ops@${recScript}:22`,
+    host_key_fingerprint: "SHA256:x", runs_as: "Runs as ops", typed: "galera-2", warnings: [`warning ${recImg}`],
+    progress_id: "0f0e0d0c0b0a09988776655443322110" };
+  recoveryMock.commands = { schema: "galera-recovery-1.0", session: "rec-1", node: `galera-1${recImg}`,
+    commands: [{ id: "recover", purpose: `Purpose ${recImg}`, command: "mysqld --wsrep-recover", argv: ["mysqld", "--wsrep-recover"],
+      sql: false, runs_on: "galera-2", writes: true, privileged: true, needs: null, runnable: true, runnable_reason: null }] };
+  recoveryMock.run = { schema: "galera-recovery-1.0", session: "rec-1", node: `galera-1${recImg}`, row_id: "recover",
+    status: "error", outcome: "error", message: `Failed ${recScript}`, audit_id: "a1", progress_id: "0f0e0d0c0b0a09988776655443322110",
+    result: { exit_code: 1, output: `${recImg}\n${recScript}`, truncated: false, outcome: "error", reason: `Failed ${recScript}` },
+    report: recoveryAnswer() };
+  recoveryMock.collect.mode = "ssh_after_review";
+  await openRecoveryByText("Recovery advisor…");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-nodes");
+  const hostileText = await recoveryPanelText();
+  assert.ok(hostileText.includes("<img src=x"), "hostile text renders as text");
+  assert.equal(await page.$$eval("dialog.cluster-recovery[open] img, dialog.cluster-recovery[open] script", (els) => els.length), 0, "no element injected into the panel");
+  await clickNodeAction(null, "Show commands");
+  await page.waitForSelector("dialog.cluster-recovery[open] .cluster-recovery-commands");
+  await clickRecoveryButton("dialog.cluster-recovery[open] .cluster-recovery-command button", "Run over SSH…");
+  await page.waitForSelector("dialog.cluster-recovery-review[open]");
+  await page.type("dialog.cluster-recovery-review[open] input", "galera-2");
+  await page.click("dialog.cluster-recovery-review[open] .sheet-buttons .primary");
+  await page.waitForSelector("dialog.cluster-recovery-review[open] .cluster-recovery-outcome");
+  assert.ok((await h.text("dialog.cluster-recovery-review[open]")).includes("</div><script>"), "hostile output renders as text");
+  assert.equal(await page.$$eval("dialog.cluster-recovery-review[open] img, dialog.cluster-recovery-review[open] script", (els) => els.length), 0, "no element injected into the review");
+  assert.equal(await page.evaluate(() => window.__recInject || 0), 0, "no hostile text executes");
+  assert.ok((await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)) <= 0,
+    "hostile text stays inside the window");
+  await clickRecoveryButton("dialog.cluster-recovery-review[open] .sheet-buttons button", "Close");
+  await page.waitForFunction(() => !document.querySelector("dialog.cluster-recovery-review[open]"));
+  await closeRecovery();
+  await openClusterTab();
+
+  // U-3: at 720 px the "Last N s" block keeps its two-column definition grid.
+  peersMock.body = peersAnswer();
+  windowMock.body = R["window-galera-busy"];
+  await refreshTo(galeraGroupReport);
+  await page.waitForSelector(`${view} .cluster-window`);
+  await page.setViewport({ width: 720, height: 520 });
+  await pause(300);
+  const grid720 = await page.$eval(`${view} .cluster-window .inspector-fields`, (dl) => {
+    const cols = getComputedStyle(dl).gridTemplateColumns.split(" ").filter(Boolean);
+    const firstDt = dl.querySelector("dt");
+    const firstDd = dl.querySelector("dd");
+    const dtTop = firstDt.getBoundingClientRect().top;
+    const ddTop = firstDd.getBoundingClientRect().top;
+    return { cols: cols.length, sameRow: Math.abs(dtTop - ddTop) < 2 };
+  });
+  assert.equal(grid720.cols, 2, `U-3: two-column grid at 720 px: ${JSON.stringify(grid720)}`);
+  assert.equal(grid720.sameRow, true, "U-3: label and value share one row at 720 px");
+  assert.ok((await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)) <= 0,
+    "no horizontal page scroll at 720 px with the window block");
+  await page.setViewport({ width: 1440, height: 1000 });
+  await pause(250);
+
+  // ---- Remote management phases 2-3: Cluster pointers and Cluster actions tab ----
+  sshMock.connections = [
+    ...sshMock.connections,
+    { id: "ssh-3", name: "galera-3 ssh", host: "192.168.80.14", port: 22, user: "ops", auth: "agent", key_path: "", has_secret: false, remote_dir: "", local_dir: "", updated: "2026-11-28T10:00:00Z" },
+  ];
+  const soloIdRemote = await connectionOption(page, "Solo");
+  const reloadClusterLinks = async (links, report = galeraGroupReport) => {
+    remoteMock.links = links;
+    await h.server();
+    await answer(report);
+    await openClusterTab();
+    await page.waitForSelector(`${view} .cluster-topology`);
+    await pause(250);
+  };
+  const openActionsTabFromPointer = async () => {
+    await page.waitForSelector(`${view} .cluster-service-pointer button`, { visible: true });
+    await page.click(`${view} .cluster-service-pointer button`);
+    await page.waitForSelector('[data-testid="topology-cluster-actions"]', { visible: true });
+    assert.equal(
+      await page.$eval('[aria-label="Topology sections"] button[data-value="actions"]', (b) => b.getAttribute("aria-pressed")),
+      "true",
+      "Cluster actions… pointer switches to the actions tab",
+    );
+  };
+  const makeRemotePlan = ({
+    action,
+    label,
+    profileId,
+    profileName,
+    unit = "mariadb.service",
+    command = `sudo -n -- systemctl restart ${unit}`,
+    commands = null,
+    typedGuard = profileName,
+    policyKind = "production",
+    policyText = "Type the connection name to confirm.",
+    warnings = ["This restarts the database server on the host."],
+    clusterImpact = { kind: "galera", action, quorum_before: true, quorum_after: true },
+    token = `tok-${action}-1`,
+    progressId = "d".repeat(32),
+  }) => ({
+    schema: "remote-action-plan-1.0",
+    action,
+    label,
+    profile_id: profileId,
+    profile_name: profileName,
+    ssh_connection_id: "ssh-1",
+    ssh_target: "ops@192.168.80.12:22",
+    host_key_fingerprint: "SHA256:ClusterRemoteTestKey",
+    runs_as: "root via sudo -n",
+    unit,
+    sudo: {
+      ok: true,
+      matched_command: command,
+      line: `ops ALL=(root) NOPASSWD: /usr/bin/${command.replace(/^sudo -n -- /, "")}`,
+    },
+    proof: {
+      mode: "live",
+      status: "proved",
+      detail: "Matched live node identity and systemd unit.",
+      fragment_path: `/usr/lib/systemd/system/${unit}`,
+      timeout_stop_s: 90,
+      timeout_start_s: 90,
+    },
+    commands: commands || [{ profile_id: profileId, profile_name: profileName, unit, argv: command.split(" "), command }],
+    cluster_impact: clusterImpact,
+    typed_guard: typedGuard,
+    review_token: token,
+    progress_id: progressId,
+    warnings,
+    policy: {
+      action: typedGuard ? "confirm" : "review",
+      kind: policyKind,
+      requires_typed_confirmation: Boolean(typedGuard),
+      text: policyText,
+    },
+  });
+  const tcaRoot = '[data-testid="topology-cluster-actions"]';
+  const tcaWholeSel = `${tcaRoot} .tca-section[aria-labelledby="tca-whole"] .review-actions > button`;
+  const tcaMemberSel = (profileId) => `${tcaRoot} [data-member-actions="${profileId}"] .review-actions > button`;
+  const clickActionButton = async (sel, label) => {
+    await page.evaluate((s, lbl) => {
+      const btn = [...document.querySelectorAll(s)].find((b) => b.textContent.trim() === lbl);
+      if (!btn) throw new Error(`Missing action button ${lbl} in ${s}`);
+      btn.click();
+    }, sel, label);
+  };
+  const remoteSheetSel = "dialog.remote-action-sheet[open]";
+
+  // 1. Cluster view pointers: overview and member inspector point to Cluster actions
+  //    instead of duplicating Restart/Stop/Start buttons.
+  await reloadClusterLinks([], galeraGroupReport);
+  assert.ok(await page.$(`${view} .cluster-service-pointer`), "overview shows Service commands pointer");
+  assert.equal(await page.$eval(`${view} .cluster-service-pointer .cluster-row-label`, (e) => e.textContent.trim()), "Service commands · the whole cluster");
+  assert.equal(await page.$eval(`${view} .cluster-service-pointer button`, (e) => e.textContent.trim()), "Cluster actions…");
+
+  // Member inspector shows Service commands pointer and no Restart/Stop/Start buttons.
+  await h.select(`${view} .cluster-card[data-row-key="${m2.key}"]`);
+  const inspectorText = await h.text(".view-inspector");
+  assert.match(inspectorText, /Service commands/);
+  assert.match(inspectorText, /Restart, stop and start this node from Cluster actions\./);
+  const inspectorBtns = await page.$$eval(".view-inspector button", (els) => els.map((b) => b.textContent.trim()));
+  assert.ok(inspectorBtns.includes("Cluster actions…"), "member inspector offers Cluster actions…");
+  for (const forbidden of ["Restart…", "Stop…", "Start…", "Start / Rejoin…"]) {
+    assert.ok(!inspectorBtns.includes(forbidden), `member inspector has no ${forbidden} button`);
+  }
+  // Clicking the member inspector's Cluster actions… switches to the actions tab.
+  await clickActionButton(".view-inspector .inspector-block button", "Cluster actions…");
+  await page.waitForSelector(tcaRoot, { visible: true });
+  assert.equal(
+    await page.$eval('[aria-label="Topology sections"] button[data-value="actions"]', (b) => b.getAttribute("aria-pressed")),
+    "true",
+    "member inspector Cluster actions… switches to the actions tab",
+  );
+  await openClusterTab();
+  await backToList();
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".view-inspector"));
+
+  // Unlinked Galera topology on Cluster actions tab: Whole cluster and member
+  // buttons stay visible with aria-disabled="true" and explain why (never calling /plan).
+  await openActionsTabFromPointer();
+  await page.waitForSelector(tcaWholeSel, { visible: true });
+  const wholeStatesUnlinked = await page.$$eval(tcaWholeSel, (els) =>
+    els.map((b) => ({ label: b.textContent.trim(), disabled: b.getAttribute("aria-disabled") })),
+  );
+  assert.deepEqual(wholeStatesUnlinked, [
+    { label: "Rolling restart…", disabled: "true" },
+    { label: "Bootstrap Primary…", disabled: "true" },
+  ]);
+  const plansBeforeActionsDisabled = remoteCalls.plan.length;
+  await clickActionButton(tcaWholeSel, "Rolling restart…");
+  await page.waitForSelector(`${tcaRoot} .tca-section[aria-labelledby="tca-whole"] .cluster-action-why:popover-open`, { visible: true });
+  const unlinkedRollWhy = await h.text(`${tcaRoot} .tca-section[aria-labelledby="tca-whole"] .cluster-action-why:popover-open`);
+  assert.match(unlinkedRollWhy, /galera-1 \(not linked\)/);
+  assert.match(unlinkedRollWhy, /galera-2 \(not linked\)/);
+  assert.match(unlinkedRollWhy, /galera-3 \(not linked\)/);
+  await clickActionButton(tcaWholeSel, "Rolling restart…");
+  await page.waitForFunction(() => !document.querySelector(".cluster-action-why:popover-open"));
+
+  const m1Sel = tcaMemberSel(galeraIds["galera-1"]);
+  const unlinkedM1 = await page.$$eval(m1Sel, (els) =>
+    els.map((b) => ({ label: b.textContent.trim(), disabled: b.getAttribute("aria-disabled") })),
+  );
+  assert.deepEqual(unlinkedM1, [
+    { label: "Restart…", disabled: "true" },
+    { label: "Stop…", disabled: "true" },
+    { label: "Start / Rejoin…", disabled: "true" },
+  ]);
+  await clickActionButton(m1Sel, "Restart…");
+  await page.waitForSelector(`${tcaRoot} [data-member-actions="${galeraIds["galera-1"]}"] .cluster-action-why:popover-open`, { visible: true });
+  assert.match(
+    await h.text(`${tcaRoot} [data-member-actions="${galeraIds["galera-1"]}"] .cluster-action-why:popover-open`),
+    /No SSH connection is linked/,
+  );
+  assert.equal(remoteCalls.plan.length, plansBeforeActionsDisabled, "disabled Cluster actions buttons never call /plan");
+  await clickActionButton(m1Sel, "Restart…");
+  await page.waitForFunction(() => !document.querySelector(".cluster-action-why:popover-open"));
+
+  // Stale SSH link on galera-1 explains that the saved endpoint changed.
+  await reloadClusterLinks([
+    { profile_id: galeraIds["galera-1"], ssh_connection_id: "ssh-1", ssh_name: "galera-1 ssh", host_key_fingerprint: "SHA256:g1", unit: "mariadb.service", proved_at: "2026-12-08T10:00:00Z", state: "stale" },
+  ], galeraGroupReport);
+  await openActionsTabFromPointer();
+  await clickActionButton(m1Sel, "Stop…");
+  await page.waitForSelector(`${tcaRoot} [data-member-actions="${galeraIds["galera-1"]}"] .cluster-action-why:popover-open`, { visible: true });
+  assert.match(
+    await h.text(`${tcaRoot} [data-member-actions="${galeraIds["galera-1"]}"] .cluster-action-why:popover-open`),
+    /stale/i,
+  );
+  await clickActionButton(m1Sel, "Stop…");
+  await page.waitForFunction(() => !document.querySelector(".cluster-action-why:popover-open"));
+
+  // 2. Non-Galera topology also shows the overview pointer; single server shows no service buttons or pointer.
+  await openConnectionPicker(page);
+  await page.click('.window-toolbar button[aria-label="Open topology production"]');
+  await page.waitForFunction(() => !document.querySelector(".window-toolbar .picker-panel"));
+  await page.waitForFunction(() => /production/.test(document.querySelector(".window-toolbar .connection-pill")?.textContent || ""));
+  await answer(R["ic-8.4-healthy"]);
+  await openClusterTab();
+  await page.waitForFunction((sel) => /InnoDB Cluster mfcluster/.test(document.querySelector(`${sel} .summary-line`)?.textContent || "") && !document.querySelector(`${sel} .spinner`), {}, view);
+  await page.waitForSelector(`${view} .cluster-service-pointer`, { visible: true });
+  assert.ok(await page.$(`${view} .cluster-service-pointer`), "InnoDB Cluster on a topology also shows the Service commands pointer");
+
+  // Single server (Solo): no service pointer and no service buttons on Galera or InnoDB Cluster.
+  remoteMock.links = [
+    { profile_id: soloIdRemote, ssh_connection_id: "ssh-1", ssh_name: "solo ssh", host_key_fingerprint: "SHA256:solo", unit: "mysql.service", proved_at: "2026-12-08T10:00:00Z", state: "linked" },
+  ];
+  await chooseConnection(page, soloIdRemote);
+  await refreshTo(R["galera-11.8-healthy"]);
+  assert.equal(await page.$(`${view} .cluster-service-pointer`), null, "single server Galera has no service pointer");
+  await h.select(`${view} .cluster-card[data-row-key="${m1.key}"]`);
+  const soloGaleraInspector = await h.text(".view-inspector");
+  assert.equal(soloGaleraInspector.includes("Service commands"), false, "single server member inspector has no Service commands section");
+  const soloGaleraBtns = await page.$$eval(".view-inspector button", (els) => els.map((b) => b.textContent.trim()));
+  for (const forbidden of ["Cluster actions…", "Restart…", "Stop…", "Start…", "Start / Rejoin…"]) {
+    assert.ok(!soloGaleraBtns.includes(forbidden), `single server Galera inspector has no ${forbidden}`);
+  }
+  await backToList();
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".view-inspector"));
+
+  await refreshTo(R["ic-8.4-healthy"]);
+  assert.equal(await page.$(`${view} .cluster-service-pointer`), null, "single server InnoDB Cluster has no service pointer");
+  const icPrimary = R["ic-8.4-healthy"].members.find((m) => m.local);
+  await h.select(`${view} .cluster-card[data-row-key="${icPrimary.key}"]`);
+  assert.equal((await h.text(".view-inspector")).includes("Service commands"), false, "single server IC inspector has no Service commands section");
+  await backToList();
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".view-inspector"));
+
+  // 3. Linked Galera topology on Cluster actions tab: layout matrix screenshots,
+  //    Stop…, Start / Rejoin… (galera_rejoin), refusal & pending_audit acknowledge.
+  const allGaleraLinks = [
+    { profile_id: galeraIds["galera-1"], ssh_connection_id: "ssh-1", ssh_name: "galera-1 ssh", host_key_fingerprint: "SHA256:g1", unit: "mariadb.service", proved_at: "2026-12-08T10:00:00Z", state: "linked" },
+    { profile_id: galeraIds["galera-2"], ssh_connection_id: "ssh-2", ssh_name: "galera-2 ssh", host_key_fingerprint: "SHA256:g2", unit: "mariadb.service", proved_at: "2026-12-08T10:00:00Z", state: "linked" },
+    { profile_id: galeraIds["galera-3"], ssh_connection_id: "ssh-3", ssh_name: "galera-3 ssh", host_key_fingerprint: "SHA256:g3", unit: "mariadb.service", proved_at: "2026-12-08T10:00:00Z", state: "linked" },
+  ];
+  remoteMock.links = allGaleraLinks;
+  peersMock.body = peersAnswer();
+  windowMock.body = R["window-galera-ok"];
+  await openGaleraGroup();
+  await refreshTo(galeraGroupReport);
+  await page.waitForSelector(`${view} .cluster-peers`);
+  await openActionsTabFromPointer();
+
+  const m2Sel = tcaMemberSel(galeraIds["galera-2"]);
+  await page.waitForSelector(m2Sel, { visible: true });
+  const linkedM2 = await page.$$eval(m2Sel, (els) =>
+    els.map((b) => ({ label: b.textContent.trim(), disabled: b.getAttribute("aria-disabled") })),
+  );
+  assert.deepEqual(linkedM2, [
+    { label: "Restart…", disabled: "false" },
+    { label: "Stop…", disabled: "false" },
+    { label: "Start / Rejoin…", disabled: "false" },
+  ]);
+
+  // Screenshots of Cluster actions at 1440 and 720 px, light and dark.
+  await layoutMatrix(page, rmUiclShots, "cluster-actions-tab", { frame: tcaRoot });
+  await page.evaluate(() => {
+    document.documentElement.dataset.theme = "light";
+    try { localStorage.setItem("myflames.theme", "light"); } catch {}
+  });
+  await page.setViewport({ width: 1440, height: 1000 });
+  await pause(200);
+
+  // Stop… confirms and completes on galera-2.
+  remoteMock.planReply = (body) => ({
+    status: 200,
+    body: makeRemotePlan({
+      action: body.action,
+      label: "Stop Galera service",
+      profileId: body.profile_id,
+      profileName: "galera-2",
+      command: "sudo -n -- systemctl stop mariadb.service",
+      typedGuard: "galera-2",
+    }),
+  });
+  remoteMock.runHandler = (body) => ({
+    status: 200,
+    body: {
+      schema: "remote-action-result-1.0",
+      action: "service_stop",
+      status: "done",
+      outcome: "ok",
+      message: "Stopped mariadb.service on galera-2 while Primary keeps quorum.",
+      audit_id: 501,
+      progress_id: body.progress_id,
+      steps: [{ profile_id: galeraIds["galera-2"], unit: "mariadb.service", command: "sudo -n -- systemctl stop mariadb.service", exit_code: 0, outcome: "ok", output: "", truncated: false, reason: null, verification: { state: "verified", main_pid: null, sql_answered: false, proof_status: "proved" } }],
+      after_report: null,
+    },
+  });
+  await clickActionButton(m2Sel, "Stop…");
+  await page.waitForSelector(remoteSheetSel, { visible: true });
+  assert.equal(remoteCalls.plan.at(-1).action, "service_stop");
+  assert.equal(remoteCalls.plan.at(-1).profile_id, galeraIds["galera-2"]);
+  await page.type(`${remoteSheetSel} .action-typed input`, "galera-2");
+  await page.click(`${remoteSheetSel} .sheet-buttons button.danger-solid`);
+  await page.waitForSelector(`${remoteSheetSel} .action-outcome[data-status="done"]`, { visible: true });
+  await page.locator(`${remoteSheetSel} .sheet-buttons button ::-p-text(Close)`).click();
+  await page.waitForFunction((s) => !document.querySelector(s), {}, remoteSheetSel);
+  const stopInlineOutcome = await h.text(`${tcaRoot} [data-member-actions="${galeraIds["galera-2"]}"] [data-testid="conn-inspector-outcome"]`);
+  assert.match(stopInlineOutcome, /Done/);
+  assert.match(stopInlineOutcome, /Stopped mariadb\.service on galera-2/);
+
+  // Start / Rejoin… in a Galera topology plans galera_rejoin.
+  remoteMock.planReply = (body) => ({
+    status: 200,
+    body: makeRemotePlan({
+      action: body.action,
+      label: "Start and rejoin Galera node",
+      profileId: body.profile_id,
+      profileName: "galera-2",
+      command: "sudo -n -- systemctl start mariadb.service",
+      typedGuard: "galera-2",
+    }),
+  });
+  await clickActionButton(m2Sel, "Start / Rejoin…");
+  await page.waitForSelector(remoteSheetSel, { visible: true });
+  assert.equal(remoteCalls.plan.at(-1).action, "galera_rejoin");
+  const runsBeforeCancel = remoteCalls.run.length;
+  await page.locator(`${remoteSheetSel} .sheet-buttons button ::-p-text(Cancel)`).click();
+  await page.waitForFunction((s) => !document.querySelector(s), {}, remoteSheetSel);
+  // Cancel on the Cluster actions tab revokes the unused review token and runs nothing.
+  for (let i = 0; i < 50 && !remoteCalls.revoke.some((b) => b.review_token === "tok-galera_rejoin-1"); i++) await pause(20);
+  assert.ok(remoteCalls.revoke.some((b) => b.review_token === "tok-galera_rejoin-1"), "Cancel revokes the galera_rejoin review token");
+  assert.equal(remoteCalls.run.length, runsBeforeCancel, "Cancel runs nothing");
+
+  // Plan refusal (pending_audit) renders inline error + Acknowledge unknown outcome button.
+  remoteMock.planReply = () => ({
+    status: 400,
+    body: {
+      error: "A previous host action on galera-2 has an unknown outcome.",
+      code: "pending_audit",
+      fix: "Confirm whether the command finished, then click Acknowledge unknown outcome.",
+      sudoers_line: null,
+    },
+  });
+  await clickActionButton(m2Sel, "Restart…");
+  const m2Refusal = `${tcaRoot} [data-member-actions="${galeraIds["galera-2"]}"] .service-action-refusal`;
+  await page.waitForSelector(m2Refusal, { visible: true });
+  assert.match(await h.text(m2Refusal), /unknown outcome/i);
+  await page.click(`${m2Refusal} button.button`);
+  await page.waitForSelector(`${tcaRoot} [data-member-actions="${galeraIds["galera-2"]}"] .service-action-notice`, { visible: true });
+  assert.equal(remoteCalls.acknowledge.at(-1).profile_id, galeraIds["galera-2"]);
+
+  // 4. Whole cluster on Cluster actions tab: Recovery advisor entry, Rolling restart…
+  //    sheet polish + screenshots + partial / unknown / development runs.
+  recoveryMock.collect = readyReport;
+  await page.click(`${tcaRoot} button[data-action="topology-recovery"]`);
+  await page.waitForSelector("dialog.cluster-recovery[open]", { visible: true });
+  await closeRecovery();
+
+  const rollingPlanBody = ({ typedGuard = "galera", policyKind = "production" } = {}) =>
+    makeRemotePlan({
+      action: "galera_rolling_restart",
+      label: "Rolling restart Galera cluster",
+      profileId: galeraIds["galera-1"],
+      profileName: "galera-1",
+      unit: "mariadb.service",
+      commands: [
+        { profile_id: galeraIds["galera-1"], profile_name: "galera-1", unit: "mariadb.service", argv: ["sudo", "-n", "--", "systemctl", "restart", "mariadb.service"], command: "sudo -n -- systemctl restart mariadb.service" },
+        { profile_id: galeraIds["galera-2"], profile_name: "galera-2", unit: "mariadb.service", argv: ["sudo", "-n", "--", "systemctl", "restart", "mariadb.service"], command: "sudo -n -- systemctl restart mariadb.service" },
+        { profile_id: galeraIds["galera-3"], profile_name: "galera-3", unit: "mariadb.service", argv: ["sudo", "-n", "--", "systemctl", "restart", "mariadb.service"], command: "sudo -n -- systemctl restart mariadb.service" },
+      ],
+      clusterImpact: {
+        kind: "galera",
+        action: "galera_rolling_restart",
+        quorum_before: true,
+        quorum_after: true,
+        nodes: [
+          { profile_id: galeraIds["galera-1"], profile_name: "galera-1", unit: "mariadb.service", ssh_target: "ops@192.168.80.12:22", host_key_fingerprint: "SHA256:g1" },
+          { profile_id: galeraIds["galera-2"], profile_name: "galera-2", unit: "mariadb.service", ssh_target: "ops@192.168.80.13:22", host_key_fingerprint: "SHA256:g2" },
+          { profile_id: galeraIds["galera-3"], profile_name: "galera-3", unit: "mariadb.service", ssh_target: "ops@192.168.80.14:22", host_key_fingerprint: "SHA256:g3" },
+        ],
+      },
+      warnings: ["Restarts one node at a time; wait for Primary Synced before moving to the next."],
+      typedGuard,
+      policyKind,
+      policyText: "Type the connection name to confirm.",
+    });
+
+  remoteMock.planReply = () => ({ status: 200, body: rollingPlanBody() });
+  await clickActionButton(tcaWholeSel, "Rolling restart…");
+  await page.waitForSelector(remoteSheetSel, { visible: true });
+  assert.equal(remoteCalls.plan.at(-1).action, "galera_rolling_restart");
+  assert.deepEqual(remoteCalls.plan.at(-1).options, {});
+
+  // Verify sheet polish: warnings appear before typed guard, and duplicate guard text is omitted.
+  const rollingLayout = await page.$eval(remoteSheetSel, (dlg) => {
+    const bodyText = dlg.textContent || "";
+    const warns = [...dlg.querySelectorAll(".ops-warning")];
+    const typed = dlg.querySelector(".action-typed");
+    const lastWarn = warns[warns.length - 1];
+    return {
+      hasDuplicateText: bodyText.includes("Type the connection name to confirm."),
+      hasSingleGuard: bodyText.includes("Type galera to confirm"),
+      warnBottom: lastWarn ? lastWarn.getBoundingClientRect().bottom : 0,
+      typedTop: typed ? typed.getBoundingClientRect().top : 0,
+      typedLabelCount: [...dlg.querySelectorAll(".action-typed > span")].length,
+      // FX-D: a sheet warning is as wide as the blocks above it (proof, impact, typed field).
+      warnWidths: warns.filter((w) => !w.closest(".remote-impact-section")).map((w) => Math.round(w.getBoundingClientRect().width)),
+      blockWidth: typed ? Math.round(typed.getBoundingClientRect().width) : 0,
+    };
+  });
+  assert.ok(rollingLayout.warnWidths.length > 0 && rollingLayout.warnWidths.every((w) => w >= rollingLayout.blockWidth - 1),
+    `sheet warnings span the full width: ${JSON.stringify(rollingLayout)}`);
+  assert.equal(rollingLayout.hasDuplicateText, false, "duplicate policy.text is suppressed");
+  assert.equal(rollingLayout.hasSingleGuard, true, "single topology typed guard shown");
+  assert.equal(rollingLayout.typedLabelCount, 1);
+  assert.ok(rollingLayout.warnBottom <= rollingLayout.typedTop, "warnings sit above the typed guard");
+
+  // Screenshots of the rolling restart sheet at 1440 and 720 px, light and dark.
+  await layoutMatrix(page, rmUiclShots, "rolling-restart-sheet", { frame: remoteSheetSel });
+  await page.evaluate(() => {
+    document.documentElement.dataset.theme = "light";
+    try { localStorage.setItem("myflames.theme", "light"); } catch {}
+  });
+  await page.setViewport({ width: 1440, height: 1000 });
+  await pause(200);
+
+  // Topology name is required as the typed guard on Production; partial or node name stays disabled.
+  await page.type(`${remoteSheetSel} .action-typed input`, "galera");
+  assert.equal(await page.$eval(`${remoteSheetSel} .sheet-buttons button.danger-solid`, (b) => b.disabled), false);
+  await page.type(`${remoteSheetSel} .action-typed input`, "-1");
+  assert.equal(await page.$eval(`${remoteSheetSel} .sheet-buttons button.danger-solid`, (b) => b.disabled), true);
+  await page.keyboard.press("Backspace");
+  await page.keyboard.press("Backspace");
+  assert.equal(await page.$eval(`${remoteSheetSel} .sheet-buttons button.danger-solid`, (b) => b.disabled), false);
+
+  // Confirm rolling restart -> partial result (galera-1 ok, galera-2 error, galera-3 not_sent).
+  remoteMock.runHandler = (body) => ({
+    status: 200,
+    body: {
+      schema: "remote-action-result-1.0",
+      action: "galera_rolling_restart",
+      status: "partial",
+      outcome: "partial",
+      message: "galera-2 failed to rejoin Primary; stopped before galera-3.",
+      audit_id: 601,
+      progress_id: body.progress_id,
+      steps: [
+        { profile_id: galeraIds["galera-1"], unit: "mariadb.service", command: "sudo -n -- systemctl restart mariadb.service", exit_code: 0, outcome: "ok", output: "", truncated: false, reason: null, verification: { state: "verified", detail: "Primary Synced", cluster_status: "Primary", local_state: 4 } },
+        { profile_id: galeraIds["galera-2"], unit: "mariadb.service", command: "sudo -n -- systemctl restart mariadb.service", exit_code: 1, outcome: "error", output: "", truncated: false, reason: "systemctl exited 1", verification: null },
+        { profile_id: galeraIds["galera-3"], unit: "mariadb.service", command: "sudo -n -- systemctl restart mariadb.service", exit_code: null, outcome: "not_sent", output: "", truncated: false, reason: "Stopped after galera-2 failed.", verification: null },
+      ],
+      after_report: null,
+    },
+  });
+  await page.click(`${remoteSheetSel} .sheet-buttons button.danger-solid`);
+  await page.waitForSelector(`${remoteSheetSel} .action-outcome[data-status="partial"]`, { visible: true });
+  const partialSheetText = await h.text(remoteSheetSel);
+  assert.match(partialSheetText, /Rolling restart summary/);
+  assert.match(partialSheetText, /galera-1 \(Ran and verified: Primary Synced\)/);
+  assert.match(partialSheetText, /galera-2 \(Ran, failed \(exit 1\): systemctl exited 1\)/);
+  assert.match(partialSheetText, /galera-3 \(Stopped after galera-2 failed\.\)/);
+  await page.locator(`${remoteSheetSel} .sheet-buttons button ::-p-text(Close)`).click();
+  await page.waitForFunction((s) => !document.querySelector(s), {}, remoteSheetSel);
+
+  const inlineOutcome = await h.text(`${tcaRoot} .tca-section[aria-labelledby="tca-whole"] [data-testid="conn-inspector-outcome"][data-action-status="partial"]`);
+  assert.match(inlineOutcome, /Partial/);
+  assert.match(inlineOutcome, /galera-2 failed to rejoin Primary; stopped before galera-3\./);
+  const inlineNodes = await h.text(`${tcaRoot} .tca-section[aria-labelledby="tca-whole"] [data-testid="conn-inspector-outcome-nodes"]`);
+  assert.equal(inlineNodes.trim(), "Ran: galera-1 (verified), galera-2 (failed: systemctl exited 1). Did not run: galera-3 (Stopped after galera-2 failed).");
+
+  // Rolling restart HTTP 500 RunOutcomeUnknown queries progress and distinguishes ran / unknown / did not run.
+  remoteMock.planReply = () => ({ status: 200, body: rollingPlanBody() });
+  remoteMock.progressReply = () => ({
+    status: 200,
+    body: { found: true, phase: "finished", states: ["done", "unknown", "not_sent"], outcome: "unknown" },
+  });
+  remoteMock.runHandler = (body) => ({
+    status: 500,
+    body: {
+      error: "SSH channel closed while restarting galera-2",
+      status: "unknown",
+      outcome: "unknown",
+      audit_id: 602,
+      progress_id: body.progress_id,
+    },
+  });
+  await clickActionButton(tcaWholeSel, "Rolling restart…");
+  await page.waitForSelector(remoteSheetSel, { visible: true });
+  await page.type(`${remoteSheetSel} .action-typed input`, "galera");
+  await page.click(`${remoteSheetSel} .sheet-buttons button.danger-solid`);
+  await page.waitForSelector(`${remoteSheetSel} .action-outcome[data-status="unknown"]`, { visible: true });
+  const unknownSheetText = await h.text(remoteSheetSel);
+  assert.match(unknownSheetText, /Rolling restart summary/);
+  assert.match(unknownSheetText, /galera-1 \(Ran: Completed before the later unknown outcome\.\)/);
+  assert.match(unknownSheetText, /Outcome unknown.*galera-2/);
+  assert.match(unknownSheetText, /Did not run.*galera-3 \(Stopped before this node after an unknown outcome on an earlier node\.\)/);
+  await page.locator(`${remoteSheetSel} .sheet-buttons button ::-p-text(Close)`).click();
+  await page.waitForFunction((s) => !document.querySelector(s), {}, remoteSheetSel);
+
+  // Rolling restart on Development omits typed guard (confirm immediately enabled).
+  remoteMock.progressReply = null;
+  remoteMock.planReply = () => ({ status: 200, body: rollingPlanBody({ typedGuard: null, policyKind: "development" }) });
+  remoteMock.runHandler = (body) => ({
+    status: 200,
+    body: {
+      schema: "remote-action-result-1.0",
+      action: "galera_rolling_restart",
+      status: "done",
+      outcome: "ok",
+      message: "Restarted every Galera node cleanly.",
+      audit_id: 603,
+      progress_id: body.progress_id,
+      steps: [
+        { profile_id: galeraIds["galera-1"], unit: "mariadb.service", command: "sudo -n -- systemctl restart mariadb.service", exit_code: 0, outcome: "ok", output: "", truncated: false, reason: null, verification: { state: "verified", cluster_status: "Primary", local_state: 4 } },
+        { profile_id: galeraIds["galera-2"], unit: "mariadb.service", command: "sudo -n -- systemctl restart mariadb.service", exit_code: 0, outcome: "ok", output: "", truncated: false, reason: null, verification: { state: "verified", cluster_status: "Primary", local_state: 4 } },
+        { profile_id: galeraIds["galera-3"], unit: "mariadb.service", command: "sudo -n -- systemctl restart mariadb.service", exit_code: 0, outcome: "ok", output: "", truncated: false, reason: null, verification: { state: "verified", cluster_status: "Primary", local_state: 4 } },
+      ],
+      after_report: null,
+    },
+  });
+  await clickActionButton(tcaWholeSel, "Rolling restart…");
+  await page.waitForSelector(remoteSheetSel, { visible: true });
+  assert.equal(await page.$(`${remoteSheetSel} .action-typed`), null, "Development rolling restart has no typed guard");
+  assert.equal(await page.$eval(`${remoteSheetSel} .sheet-buttons button.danger-solid`, (b) => b.disabled), false);
+  await page.click(`${remoteSheetSel} .sheet-buttons button.danger-solid`);
+  await page.waitForSelector(`${remoteSheetSel} .action-outcome[data-status="done"]`, { visible: true });
+  await page.locator(`${remoteSheetSel} .sheet-buttons button ::-p-text(Close)`).click();
+  await page.waitForFunction((s) => !document.querySelector(s), {}, remoteSheetSel);
+
+  // Bootstrap Primary… plans galera_bootstrap with options {} and the topology's group_name;
+  // Cancel in the sheet revokes the unused review token and sends no run.
+  remoteMock.planReply = (body) => ({
+    status: 200,
+    body: makeRemotePlan({
+      action: body.action,
+      label: "Bootstrap Galera Primary",
+      profileId: body.profile_id,
+      profileName: "galera-1",
+      command: "sudo -n -- galera_new_cluster",
+      typedGuard: "galera",
+      token: "tok-galera_bootstrap-1",
+    }),
+  });
+  const runsBeforeBootstrapCancel = remoteCalls.run.length;
+  await clickActionButton(tcaWholeSel, "Bootstrap Primary…");
+  await page.waitForSelector(remoteSheetSel, { visible: true });
+  assert.equal(remoteCalls.plan.at(-1).action, "galera_bootstrap");
+  assert.deepEqual(remoteCalls.plan.at(-1).options, {});
+  assert.equal(remoteCalls.plan.at(-1).connection?.group_name, "galera");
+  await page.locator(`${remoteSheetSel} .sheet-buttons button ::-p-text(Cancel)`).click();
+  await page.waitForFunction((s) => !document.querySelector(s), {}, remoteSheetSel);
+  for (let i = 0; i < 50 && !remoteCalls.revoke.some((b) => b.review_token === "tok-galera_bootstrap-1"); i++) await pause(20);
+  assert.ok(remoteCalls.revoke.some((b) => b.review_token === "tok-galera_bootstrap-1"), "Cancel revokes the galera_bootstrap review token");
+  assert.equal(remoteCalls.run.length, runsBeforeBootstrapCancel, "Cancel after Bootstrap Primary plan sends no run");
+
+  // 5. Read-only topology on Cluster actions tab: whole-cluster commands are disabled
+  //    with a Read-only reason even when every member has a valid SSH link, and clicking sends no plan.
+  for (const n of ["galera-ro-1", "galera-ro-2"]) galeraRoIds[n] = await connectionOption(page, n);
+  remoteMock.links = [
+    { profile_id: galeraRoIds["galera-ro-1"], ssh_connection_id: "ssh-1", ssh_name: "galera-1 ssh", host_key_fingerprint: "SHA256:g1", unit: "mariadb.service", proved_at: "2026-12-08T10:00:00Z", state: "linked" },
+    { profile_id: galeraRoIds["galera-ro-2"], ssh_connection_id: "ssh-2", ssh_name: "galera-2 ssh", host_key_fingerprint: "SHA256:g2", unit: "mariadb.service", proved_at: "2026-12-08T10:00:00Z", state: "linked" },
+  ];
+  await openConnectionPicker(page);
+  await page.click('.window-toolbar button[aria-label="Open topology galera-ro"]');
+  await page.waitForFunction(() => !document.querySelector(".window-toolbar .picker-panel"));
+  await page.waitForFunction(() => /galera-ro/.test(document.querySelector(".window-toolbar .connection-pill")?.textContent || ""));
+  await page.waitForSelector('[aria-label="Topology sections"] button[data-value="actions"]', { visible: true });
+  await page.click('[aria-label="Topology sections"] button[data-value="actions"]');
+  await page.waitForSelector(tcaWholeSel, { visible: true });
+  await page.waitForFunction((sel) => /Remote management on all 2 members/.test(document.querySelector(sel)?.textContent || ""), {}, `${tcaRoot} .creadiness`);
+  const wholeStatesRo = await page.$$eval(tcaWholeSel, (els) =>
+    els.map((b) => ({ label: b.textContent.trim(), disabled: b.getAttribute("aria-disabled") })),
+  );
+  assert.deepEqual(wholeStatesRo, [
+    { label: "Rolling restart…", disabled: "true" },
+    { label: "Bootstrap Primary…", disabled: "true" },
+  ]);
+  const plansBeforeRo = remoteCalls.plan.length;
+  for (const label of ["Rolling restart…", "Bootstrap Primary…"]) {
+    await clickActionButton(tcaWholeSel, label);
+    await page.waitForSelector(`${tcaRoot} .tca-section[aria-labelledby="tca-whole"] .cluster-action-why:popover-open`, { visible: true });
+    assert.match(
+      await h.text(`${tcaRoot} .tca-section[aria-labelledby="tca-whole"] .cluster-action-why:popover-open`),
+      /Every database connection in this topology is Read-only\./,
+      `${label} explains Read-only gating`,
+    );
+    await clickActionButton(tcaWholeSel, label);
+    await page.waitForFunction(() => !document.querySelector(".cluster-action-why:popover-open"));
+  }
+  assert.equal(remoteCalls.plan.length, plansBeforeRo, "clicking Read-only disabled whole-cluster commands sends no plan");
+
+  // Stopped Galera members retain recovery with and without a saved identity.
+  remoteMock.links = [1, 2, 3].map((n) => ({ profile_id: h.seeded[`resume-${n}`],
+    ssh_connection_id: n === 3 ? "ssh-1" : `ssh-${n}`, unit: "mariadb.service", state: "linked" }));
+  await openConnectionPicker(page);
+  await page.click('.window-toolbar button[aria-label="Open topology resume"]');
+  await page.waitForFunction(() => !document.querySelector(".window-toolbar .picker-panel"));
+  await page.waitForFunction(() => /resume/.test(document.querySelector(".window-toolbar .connection-pill")?.textContent || ""));
+  await page.waitForSelector('[aria-label="Topology sections"] button[data-value="actions"]', { visible: true });
+  await page.click('[aria-label="Topology sections"] button[data-value="actions"]');
+  await page.waitForFunction((sel) => /Remote management on all 3 members/.test(document.querySelector(sel)?.textContent || ""), {}, tcaRoot);
+  for (const n of [2, 3]) {
+    const row = `${tcaRoot} [data-member-actions="${h.seeded[`resume-${n}`]}"]`;
+    assert.match(await h.text(row), /Not reachable/);
+    assert.match(await h.text(row), /galera-[12] ssh/);
+    assert.deepEqual(await page.$$eval(`${row} .review-actions > button`, (buttons) => buttons.map((b) =>
+      [b.textContent.trim(), b.getAttribute("aria-disabled")])), [["Restart…", "true"], ["Stop…", "true"], ["Start / Rejoin…", "false"]]);
+    for (const label of ["Restart…", "Stop…"]) {
+      await clickActionButton(`${row} .review-actions > button`, label);
+      await page.waitForSelector(`${row} .cluster-action-why:popover-open`);
+      assert.match(await h.text(`${row} .cluster-action-why:popover-open`), /Not reachable/);
+      await clickActionButton(`${row} .review-actions > button`, label);
+    }
+    assert.match(await h.text(row), n === 2 ? /Last seen Synced,/ : /Never read/);
+    if (n === 2) assert.ok(await page.$eval(`${row} [data-last-seen]`, (el) => Number.isFinite(Date.parse(el.title))));
+  }
+  await layoutMatrix(page, rmUiclShots, "cluster-actions-stopped", { frame: tcaRoot });
+  await page.setViewport({ width: 1440, height: 1000 });
+  remoteMock.planReply = () => ({ status: 400, body: { error: "Galera installation and state directory facts are missing.",
+    code: "incomplete_inventory", fix: "Collect Galera node facts including state_dir before rejoining this node." } });
+  await clickActionButton(tcaMemberSel(h.seeded["resume-3"]), "Start / Rejoin…");
+  await page.waitForSelector(`${tcaRoot} [data-member-actions="${h.seeded["resume-3"]}"] [data-testid="conn-inspector-refusal"]`);
+  assert.equal(remoteCalls.plan.at(-1).action, "galera_rejoin");
+  assert.match(await h.text(tcaRoot), /Collect evidence.*Installation/);
+  const nodes = [1, 2, 3].map((n) => ({ id: h.seeded[`resume-${n}`], kind: "member", profile_id: h.seeded[`resume-${n}`],
+    label: `resume-${n}`, host: `192.168.93.${n}`, port: 3306, outcome: n === 2 ? "failed" : "read",
+    role: n === 2 ? null : "node", state: n === 2 ? null : "Synced", engine: "mariadb", product: "MariaDB",
+    server_uuid: null, duplicate_of: null, cluster_id: n === 2 ? null : "wsrep:9b0f4a2c-7d31-4e85-91a6-2c4f8b0d3100" }));
+  resumeMapReply = { status: 200, delay: 500, body: { schema_version: "topology-group-1.0", section: "map",
+    group_name: "resume", taken_at: new Date().toISOString(), elapsed_s: 0.5,
+    active_member_profile_id: h.seeded["resume-1"], primary_profile_id: null, members: [],
+    summary: { read: 2, failed: 1, not_reached: 0, versions: [], text: "2 read, 1 failed." },
+    map: { nodes, edges: [], notes: [], clusters: [{ id: "wsrep:9b0f4a2c-7d31-4e85-91a6-2c4f8b0d3100", kind: "galera", name: "resume",
+      members: [h.seeded["resume-1"], h.seeded["resume-3"]], seen_from: [h.seeded["resume-1"], h.seeded["resume-3"]] }] } } };
+  await page.click('[data-action="topology-read-members"]');
+  await page.waitForSelector('[data-action="topology-read-members"][aria-busy="true"]');
+  await page.waitForSelector('[data-action="topology-read-members"][aria-busy="false"]');
+  assert.equal(await page.$eval('[aria-label="Topology sections"] button[data-value="actions"]', (b) => b.getAttribute("aria-pressed")), "true");
+  assert.equal(topologyCalls.at(-1).section, "map");
+  assert.ok((await page.$$eval(tcaMemberSel(h.seeded["resume-3"]), (buttons) => buttons.map((b) => b.getAttribute("aria-disabled")))).every((v) => v === "false"));
+  assert.equal(await page.$eval('[data-action="topology-read-members"]', (b) => b.hasAttribute("title")), false);
   assert.deepEqual(h.errors, []);
   console.log("cluster: ok");
 } finally {

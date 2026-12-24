@@ -441,8 +441,8 @@ class TestClientSelection(unittest.TestCase):
                                          'MYFLAMES_BUNDLED_CLIENT_DIR': '', 'MYSQL_PWD': 'must-not-leak', 'AWS_SECRET_ACCESS_KEY': 'must-not-leak'})
         env.start()
         self.addCleanup(env.stop)
-        from myflames import lifecycle, client_tools
-        patch = mock.patch.object(lifecycle, 'COMMON_BIN_DIRS', ())
+        from myflames import client_tools
+        patch = mock.patch.object(client_tools, 'COMMON_BIN_DIRS', ())
         patch.start()
         self.addCleanup(patch.stop)
         client_tools._FACTS.clear()
@@ -517,7 +517,8 @@ class TestClientSelection(unittest.TestCase):
             with self.subTest(file_mode=file_mode, folder_mode=folder_mode):
                 os.chmod(path, file_mode)
                 os.chmod(folder, folder_mode)
-                with mock.patch.object(connector, '_run_bounded') as run:
+                with mock.patch.object(connector, '_run_bounded') as run, \
+                        mock.patch.object(connector, '_private_group', return_value=False):
                     with self.assertRaisesRegex(ValueError, 'can be changed by other users'):
                         connector.probe_client(path)
                     run.assert_not_called()
@@ -576,6 +577,463 @@ class TestClientSelection(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(ValueError, 'can be changed by other users'):
                         connector.probe_client(path)
+
+    def _upg_trust_fixture(self, group_text, passwd_text):
+        etc_dir = os.path.join(self.temp.name, 'etc')
+        os.makedirs(etc_dir, exist_ok=True)
+        group_file = os.path.join(etc_dir, 'group')
+        passwd_file = os.path.join(etc_dir, 'passwd')
+        with open(group_file, 'w', encoding='utf-8') as handle:
+            handle.write(group_text)
+        with open(passwd_file, 'w', encoding='utf-8') as handle:
+            handle.write(passwd_text)
+
+        def read(etc_path):
+            target = {'/etc/group': group_file, '/etc/passwd': passwd_file}[etc_path]
+            with open(target, 'r', encoding='utf-8') as handle:
+                return handle.read()
+
+        return group_file, passwd_file, read
+
+    def test_linux_user_private_group_trust_rules(self):
+        path = self.binary()
+        folder = os.path.dirname(path)
+        real_lstat = os.lstat
+        user_uid = 1003
+        user_gid = 1003
+        base_passwd = 'root:x:0:0:root:/root:/bin/bash\ntester:x:1003:1003:Tester:/home/tester:/bin/bash\n'
+        pw_entry = type('Passwd', (), {'pw_name': 'tester'})()
+        expected_error = 'The database client or a folder above it can be changed by other users.'
+
+        cases = [
+            ('linux_empty_members', 'linux', 0o775, 0o775, user_gid,
+             'root:x:0:\ntester:x:1003:\n', base_passwd, True),
+            ('linux_self_member', 'linux', 0o775, 0o775, user_gid,
+             'tester:x:1003:tester\n', base_passwd, True),
+            ('linux_legacy_platform_prefix', 'linux2', 0o775, 0o755, user_gid,
+             'tester:x:1003:\n', base_passwd, True),
+            ('linux_second_member', 'linux', 0o775, 0o755, user_gid,
+             'tester:x:1003:tester,other\n', base_passwd, False),
+            ('linux_duplicate_gid_second_member', 'linux', 0o775, 0o755, user_gid,
+             'tester:x:1003:\nother:x:1003:bob\n', base_passwd, False),
+            ('linux_other_passwd_user_with_primary_gid', 'linux', 0o775, 0o755, user_gid,
+             'tester:x:1003:\n',
+             base_passwd + 'other:x:1004:1003:Other:/home/other:/bin/bash\n', False),
+            ('linux_gid_missing_from_group', 'linux', 0o775, 0o755, user_gid,
+             'root:x:0:\n', base_passwd, False),
+            ('linux_group_name_differs', 'linux', 0o775, 0o755, user_gid,
+             'developers:x:1003:\n', base_passwd, False),
+            ('linux_world_write_with_private_group', 'linux', 0o777, 0o755, user_gid,
+             'tester:x:1003:\n', base_passwd, False),
+            ('linux_world_write_on_file_with_private_group', 'linux', 0o755, 0o777, user_gid,
+             'tester:x:1003:\n', base_passwd, False),
+            ('linux_oversized_group', 'linux', 0o775, 0o755, user_gid,
+             'tester:x:1003:\n' + ('#' * (4 * 1024 * 1024)), base_passwd, False),
+            ('linux_oversized_passwd', 'linux', 0o775, 0o755, user_gid,
+             'tester:x:1003:\n', base_passwd + ('#' * (4 * 1024 * 1024)), False),
+            ('linux_malformed_group_line', 'linux', 0o775, 0o755, user_gid,
+             'tester:x:1003:\n+:::\n', base_passwd, False),
+            ('darwin_private_group_refused', 'darwin', 0o775, 0o755, user_gid,
+             'tester:x:1003:\n', base_passwd, False),
+        ]
+
+        for name, platform, folder_mode, file_mode, gid, group_text, passwd_text, accepted in cases:
+            _group_file, _passwd_file, read = self._upg_trust_fixture(group_text, passwd_text)
+
+            def lstat(candidate, _folder_mode=folder_mode, _file_mode=file_mode, _gid=gid):
+                info = real_lstat(candidate)
+                fields = list(info)
+                if fields[4] != 0:
+                    fields[4] = user_uid
+                    fields[5] = user_gid
+                if candidate == folder:
+                    fields[0] = stat.S_IFDIR | _folder_mode
+                    fields[4] = user_uid
+                    fields[5] = _gid
+                elif candidate == path:
+                    fields[0] = stat.S_IFREG | _file_mode
+                    fields[4] = user_uid
+                    fields[5] = _gid
+                return os.stat_result(fields)
+
+            def no_acl(_candidate, _attr, follow_symlinks=False):
+                raise OSError(errno.ENODATA, 'no acl')
+
+            with self.subTest(name=name), \
+                    mock.patch.object(connector.sys, 'platform', platform), \
+                    mock.patch.object(connector.os, 'geteuid', return_value=user_uid), \
+                    mock.patch.object(connector.os, 'getegid', return_value=user_gid), \
+                    mock.patch('pwd.getpwuid', return_value=pw_entry):
+                if accepted:
+                    connector._check_client_trust(path, _lstat=lstat, _read=read, _getxattr=no_acl)
+                else:
+                    with self.assertRaises(ValueError) as caught:
+                        connector._check_client_trust(path, _lstat=lstat, _read=read, _getxattr=no_acl)
+                    self.assertEqual(str(caught.exception), expected_error)
+
+    def test_linux_user_private_group_refuses_signed_numbers(self):
+        import pwd
+        name = pwd.getpwuid(os.geteuid()).pw_name
+        uid, gid = os.geteuid(), os.getegid()
+        good_group = '%s:x:%d:\n' % (name, gid)
+        good_passwd = '%s:x:%d:%d::/h:/bin/sh\n' % (name, uid, gid)
+        files = {'/etc/group': good_group, '/etc/passwd': good_passwd}
+        self.assertTrue(connector._private_group(gid, _read=files.__getitem__))
+        for group, users in (('%s:x:-%d:\n' % (name, gid), good_passwd),
+                             (good_group, '%s:x:-%d:%d::/h:/bin/sh\n' % (name, uid, gid)),
+                             (good_group, '%s:x:%d:-%d::/h:/bin/sh\n' % (name, uid, gid))):
+            files = {'/etc/group': group, '/etc/passwd': users}
+            self.assertFalse(connector._private_group(gid, _read=files.__getitem__), (group, users))
+
+    def test_linux_user_private_group_refuses_oversized_numbers_without_raising(self):
+        import pwd
+        name = pwd.getpwuid(os.geteuid()).pw_name
+        gid = os.getegid()
+        huge = '9' * 5000
+        passwd = '%s:x:%d:%d::/home/u:/bin/sh\n' % (name, os.geteuid(), gid)
+        for group, users in (('%s:x:%s:\n' % (name, huge), passwd),
+                             ('%s:x:%d:\n' % (name, gid), '%s:x:%s:%d::/h:/bin/sh\n' % (name, huge, gid)),
+                             ('%s:x:%d:\n' % (name, gid), '%s:x:%d:%s::/h:/bin/sh\n' % (name, os.geteuid(), huge))):
+            files = {'/etc/group': group, '/etc/passwd': users}
+            self.assertFalse(connector._private_group(gid, _read=files.__getitem__))
+
+    def test_linux_user_private_group_caching_and_bounded_reads(self):
+        target = self.binary(folder='upg-target')
+        target_dir = os.path.dirname(target)
+        alias_dir = os.path.join(os.path.realpath(self.temp.name), 'upg-alias')
+        private_client_dir(alias_dir)
+        link = os.path.join(alias_dir, 'mysql')
+        os.symlink(target, link)
+        real_lstat = os.lstat
+        user_uid = 1003
+        user_gid = 1003
+        pw_entry = type('Passwd', (), {'pw_name': 'tester'})()
+        expected_error = 'The database client or a folder above it can be changed by other users.'
+
+        group_file, passwd_file, base_read = self._upg_trust_fixture(
+            'tester:x:1003:\n',
+            'tester:x:1003:1003:Tester:/home/tester:/bin/bash\n')
+        reads = []
+
+        def counting_read(etc_path):
+            reads.append(etc_path)
+            return base_read(etc_path)
+
+        def lstat(candidate):
+            info = real_lstat(candidate)
+            fields = list(info)
+            if fields[4] != 0:
+                fields[4] = user_uid
+                fields[5] = user_gid
+            if candidate in (alias_dir, target_dir):
+                fields[0] = stat.S_IFDIR | 0o775
+            elif candidate == target:
+                fields[0] = stat.S_IFREG | 0o775
+            return os.stat_result(fields)
+
+        def no_acl(_candidate, _attr, follow_symlinks=False):
+            raise OSError(errno.ENODATA, 'no acl')
+
+        with mock.patch.object(connector.sys, 'platform', 'linux'), \
+                mock.patch.object(connector.os, 'geteuid', return_value=user_uid), \
+                mock.patch.object(connector.os, 'getegid', return_value=user_gid), \
+                mock.patch('pwd.getpwuid', return_value=pw_entry):
+            # One call caches across alias_dir, target_dir, and target.
+            connector._check_client_trust(link, _lstat=lstat, _read=counting_read, _getxattr=no_acl)
+            self.assertEqual(reads, ['/etc/group', '/etc/passwd'])
+
+            # Changes between calls take effect immediately (no module cache).
+            with open(group_file, 'w', encoding='utf-8') as handle:
+                handle.write('tester:x:1003:tester,other\n')
+            with self.assertRaises(ValueError) as caught:
+                connector._check_client_trust(link, _lstat=lstat, _read=counting_read, _getxattr=no_acl)
+            self.assertEqual(str(caught.exception), expected_error)
+            self.assertEqual(reads, ['/etc/group', '/etc/passwd', '/etc/group', '/etc/passwd'])
+
+            # Default reader enforces 4 MiB boundary and fails closed on OSError.
+            real_open = open
+            exact_prefix = 'tester:x:1003:\n'
+            exact_pad = '#' * (4 * 1024 * 1024 - len(exact_prefix))
+            with open(group_file, 'w', encoding='utf-8') as handle:
+                handle.write(exact_prefix + exact_pad)
+
+            def fake_open(path_arg, *args, **kwargs):
+                mapped = {'/etc/group': group_file, '/etc/passwd': passwd_file}.get(path_arg, path_arg)
+                return real_open(mapped, *args, **kwargs)
+
+            with mock.patch('builtins.open', side_effect=fake_open):
+                self.assertTrue(connector._private_group(user_gid))
+                with real_open(group_file, 'a', encoding='utf-8') as handle:
+                    handle.write('#')
+                self.assertFalse(connector._private_group(user_gid))
+
+            def failing_read(_etc_path):
+                raise PermissionError('denied')
+
+            with self.assertRaises(ValueError) as caught:
+                connector._check_client_trust(link, _lstat=lstat, _read=failing_read, _getxattr=no_acl)
+            self.assertEqual(str(caught.exception), expected_error)
+
+    def test_linux_upg_r2_nis_group_and_passwd_rules(self):
+        path = self.binary()
+        folder = os.path.dirname(path)
+        real_lstat = os.lstat
+        user_uid = 1003
+        user_gid = 1003
+        base_group = 'tester:x:1003:\n'
+        base_passwd = 'root:x:0:0:root:/root:/bin/bash\ntester:x:1003:1003:Tester:/home/tester:/bin/bash\n'
+        pw_entry = type('Passwd', (), {'pw_name': 'tester'})()
+        expected_error = 'The database client or a folder above it can be changed by other users.'
+
+        def no_acl(_candidate, _attr, follow_symlinks=False):
+            raise OSError(errno.ENODATA, 'no acl')
+
+        def lstat(candidate):
+            info = real_lstat(candidate)
+            fields = list(info)
+            if fields[4] != 0:
+                fields[4] = user_uid
+                fields[5] = user_gid
+            if candidate == folder:
+                fields[0] = stat.S_IFDIR | 0o775
+                fields[4] = user_uid
+                fields[5] = user_gid
+            elif candidate == path:
+                fields[0] = stat.S_IFREG | 0o755
+                fields[4] = user_uid
+                fields[5] = user_gid
+            return os.stat_result(fields)
+
+        cases = [
+            ('nis_plus_in_group', base_group + '+nis:x:2000:\n', base_passwd, False),
+            ('nis_minus_in_group', base_group + '-nis:x:2000:\n', base_passwd, False),
+            ('nis_plus_bare_in_group', base_group + '+\n', base_passwd, False),
+            ('nis_plus_in_passwd', base_group, base_passwd + '+nis:x:2000:2000:::\n', False),
+            ('nis_minus_in_passwd', base_group, base_passwd + '-nis:x:2000:2000:::\n', False),
+            ('comments_with_nis_chars_allowed', '# +comment\n' + base_group, '# -comment\n' + base_passwd, True),
+            ('group_five_fields_for_gid', 'tester:x:1003::extra\n', base_passwd, False),
+            ('group_empty_name_for_gid', ':x:1003:\n', base_passwd, False),
+            ('group_second_entry_empty_name_for_gid', base_group + ':x:1003:\n', base_passwd, False),
+            ('group_duplicate_self_member', 'tester:x:1003:tester,tester\n', base_passwd, False),
+            ('passwd_missing_current_user', base_group, 'root:x:0:0:root:/root:/bin/bash\n', False),
+            ('passwd_wrong_username_same_uid_gid', base_group,
+             'other:x:1003:1003:Other:/home/other:/bin/bash\n', False),
+            ('passwd_duplicate_gid_other_username', base_group,
+             base_passwd + 'other:x:1003:1003:Other:/home/other:/bin/bash\n', False),
+            ('passwd_user_wrong_primary_gid', base_group,
+             'tester:x:1003:9999:Tester:/home/tester:/bin/bash\n', False),
+        ]
+
+        for name, group_text, passwd_text, accepted in cases:
+            _group_file, _passwd_file, read = self._upg_trust_fixture(group_text, passwd_text)
+            with self.subTest(name=name), \
+                    mock.patch.object(connector.sys, 'platform', 'linux'), \
+                    mock.patch.object(connector.os, 'geteuid', return_value=user_uid), \
+                    mock.patch.object(connector.os, 'getegid', return_value=user_gid), \
+                    mock.patch('pwd.getpwuid', return_value=pw_entry):
+                if accepted:
+                    self.assertTrue(connector._private_group(user_gid, _read=read))
+                    connector._check_client_trust(path, _lstat=lstat, _read=read, _getxattr=no_acl)
+                else:
+                    self.assertFalse(connector._private_group(user_gid, _read=read))
+                    with self.assertRaises(ValueError) as caught:
+                        connector._check_client_trust(path, _lstat=lstat, _read=read, _getxattr=no_acl)
+                    self.assertEqual(str(caught.exception), expected_error)
+
+    def test_linux_upg_r2_xattr_acl_rules(self):
+        path = self.binary()
+        folder = os.path.dirname(path)
+        real_lstat = os.lstat
+        user_uid = 1003
+        user_gid = 1003
+        pw_entry = type('Passwd', (), {'pw_name': 'tester'})()
+        expected_error = 'The database client or a folder above it can be changed by other users.'
+        _group_file, _passwd_file, read = self._upg_trust_fixture(
+            'tester:x:1003:\n',
+            'tester:x:1003:1003:Tester:/home/tester:/bin/bash\n')
+
+        def make_lstat(folder_mode, file_mode, gid=user_gid):
+            def lstat(candidate):
+                info = real_lstat(candidate)
+                fields = list(info)
+                if fields[4] != 0:
+                    fields[4] = user_uid
+                    fields[5] = user_gid
+                if candidate == folder:
+                    fields[0] = stat.S_IFDIR | folder_mode
+                    fields[4] = user_uid
+                    fields[5] = gid
+                elif candidate == path:
+                    fields[0] = stat.S_IFREG | file_mode
+                    fields[4] = user_uid
+                    fields[5] = gid
+                return os.stat_result(fields)
+            return lstat
+
+        seen_calls = []
+
+        def acl_on_folder(candidate, attr, follow_symlinks=False):
+            seen_calls.append((candidate, attr, follow_symlinks))
+            if candidate == folder and attr == 'system.posix_acl_access':
+                return b'\x02\x00\x00\x00'
+            raise OSError(errno.ENODATA, 'no acl')
+
+        def nfs4_acl_on_file(candidate, attr, follow_symlinks=False):
+            seen_calls.append((candidate, attr, follow_symlinks))
+            if candidate == path and attr == 'system.nfs4_acl':
+                return b'\x00\x00\x00\x01'
+            raise OSError(errno.ENODATA, 'no acl')
+
+        def make_errno_reader(err_posix, err_nfs4):
+            def reader(candidate, attr, follow_symlinks=False):
+                seen_calls.append((candidate, attr, follow_symlinks))
+                code = err_posix if attr == 'system.posix_acl_access' else err_nfs4
+                raise OSError(code, os.strerror(code))
+            return reader
+
+        with mock.patch.object(connector.sys, 'platform', 'linux'), \
+                mock.patch.object(connector.os, 'geteuid', return_value=user_uid), \
+                mock.patch.object(connector.os, 'getegid', return_value=user_gid), \
+                mock.patch('pwd.getpwuid', return_value=pw_entry):
+            with self.assertRaises(ValueError) as caught:
+                connector._check_client_trust(path, _lstat=make_lstat(0o775, 0o755),
+                                              _read=read, _getxattr=acl_on_folder)
+            self.assertEqual(str(caught.exception), expected_error)
+            self.assertIn((folder, 'system.posix_acl_access', False), seen_calls)
+
+            seen_calls.clear()
+            with self.assertRaises(ValueError) as caught:
+                connector._check_client_trust(path, _lstat=make_lstat(0o755, 0o775),
+                                              _read=read, _getxattr=nfs4_acl_on_file)
+            self.assertEqual(str(caught.exception), expected_error)
+            self.assertIn((path, 'system.nfs4_acl', False), seen_calls)
+
+            for err_posix, err_nfs4 in ((errno.ENODATA, errno.ENODATA),
+                                        (errno.ENOTSUP, errno.ENOTSUP),
+                                        (errno.EOPNOTSUPP, errno.ENODATA)):
+                seen_calls.clear()
+                connector._check_client_trust(path, _lstat=make_lstat(0o775, 0o755),
+                                              _read=read,
+                                              _getxattr=make_errno_reader(err_posix, err_nfs4))
+                self.assertEqual(
+                    [(c, a, fl) for c, a, fl in seen_calls if c == folder],
+                    [(folder, 'system.posix_acl_access', False),
+                     (folder, 'system.nfs4_acl', False)])
+
+            for bad_errno in (errno.EACCES, errno.EIO):
+                with self.subTest(bad_errno=bad_errno), self.assertRaises(ValueError) as caught:
+                    connector._check_client_trust(path, _lstat=make_lstat(0o775, 0o755),
+                                                  _read=read,
+                                                  _getxattr=make_errno_reader(bad_errno, errno.ENODATA))
+                self.assertEqual(str(caught.exception), expected_error)
+
+            with mock.patch.object(connector.os, 'getxattr', None, create=True):
+                with self.assertRaises(ValueError) as caught:
+                    connector._check_client_trust(path, _lstat=make_lstat(0o775, 0o755), _read=read)
+                self.assertEqual(str(caught.exception), expected_error)
+
+        def fail_if_called(*_args, **_kwargs):
+            raise AssertionError('getxattr must never be called off Linux')
+
+        with mock.patch.object(connector.sys, 'platform', 'darwin'), \
+                mock.patch.object(connector.os, 'geteuid', return_value=user_uid), \
+                mock.patch.object(connector.os, 'getegid', return_value=user_gid), \
+                mock.patch('pwd.getpwuid', return_value=pw_entry):
+            connector._check_client_trust(path, _lstat=make_lstat(0o775, 0o755, gid=connector._MACOS_ADMIN_GID),
+                                          _read=read, _getxattr=fail_if_called)
+            with self.assertRaises(ValueError) as caught:
+                connector._check_client_trust(path, _lstat=make_lstat(0o775, 0o755, gid=user_gid),
+                                              _read=read, _getxattr=fail_if_called)
+            self.assertEqual(str(caught.exception), expected_error)
+
+    def test_client_trust_r2_symlink_bounce_and_loop_limit(self):
+        expected_error = 'The database client or a folder above it can be changed by other users.'
+        real_root = os.path.realpath(self.temp.name)
+        trusted_real = self.binary(folder='trusted-real')
+        bounce_dir = os.path.join(real_root, 'bounce-0777')
+        os.mkdir(bounce_dir)
+        os.chmod(bounce_dir, 0o777)
+        hop_link = os.path.join(bounce_dir, 'hop')
+        os.symlink(trusted_real, hop_link)
+        alias_dir = private_client_dir(os.path.join(real_root, 'trusted-alias'))
+        client_link = os.path.join(str(alias_dir), 'mysql')
+        os.symlink(hop_link, client_link)
+
+        self.assertEqual(os.path.realpath(client_link), trusted_real)
+        connector._check_client_trust(trusted_real)
+        with self.assertRaises(ValueError) as caught:
+            connector._check_client_trust(client_link)
+        self.assertEqual(str(caught.exception), expected_error)
+
+        # Intermediate directory bounce whose final realpath is trusted is also refused.
+        bounce_sub = os.path.join(bounce_dir, 'sub')
+        os.mkdir(bounce_sub, 0o755)
+        os.symlink(os.path.dirname(trusted_real), os.path.join(bounce_sub, 'back'))
+        dir_link = os.path.join(str(alias_dir), 'dirlink')
+        os.symlink(bounce_sub, dir_link)
+        bounced_via_dir = os.path.join(dir_link, 'back', 'mysql')
+        self.assertEqual(os.path.realpath(bounced_via_dir), trusted_real)
+        with self.assertRaises(ValueError) as caught:
+            connector._check_client_trust(bounced_via_dir)
+        self.assertEqual(str(caught.exception), expected_error)
+
+        # Intermediate symlink owned by another user is refused even if folder is 0755.
+        safe_hop_dir = private_client_dir(os.path.join(real_root, 'safe-hop'))
+        safe_hop_link = os.path.join(str(safe_hop_dir), 'hop')
+        os.symlink(trusted_real, safe_hop_link)
+        link_to_other_user_link = os.path.join(str(alias_dir), 'other-owner-hop')
+        os.symlink(safe_hop_link, link_to_other_user_link)
+        real_lstat = os.lstat
+
+        def other_owner_hop(candidate):
+            info = real_lstat(candidate)
+            if candidate == safe_hop_link:
+                return self._fake_stat(info, uid=os.geteuid() + 1)
+            return info
+
+        with self.assertRaises(ValueError) as caught:
+            connector._check_client_trust(link_to_other_user_link, _lstat=other_owner_hop)
+        self.assertEqual(str(caught.exception), expected_error)
+
+        # Symlink loop stops at 40 hops.
+        loop_dir = private_client_dir(os.path.join(real_root, 'loop-dir'))
+        loop_a = os.path.join(str(loop_dir), 'a')
+        loop_b = os.path.join(str(loop_dir), 'b')
+        os.symlink('b', loop_a)
+        os.symlink('a', loop_b)
+        readlink_calls = []
+
+        def counting_readlink(candidate):
+            readlink_calls.append(candidate)
+            return os.readlink(candidate)
+
+        with self.assertRaises(ValueError) as caught:
+            connector._check_client_trust(loop_a, _readlink=counting_readlink)
+        self.assertEqual(str(caught.exception), expected_error)
+        self.assertEqual(len(readlink_calls), 40)
+
+        # Exactly 40 chained symlinks pass; 41 chained symlinks fail at 40 readlinks.
+        chain_dir = private_client_dir(os.path.join(real_root, 'chain-dir'))
+        target_name = 'target'
+        chain_target = os.path.join(str(chain_dir), target_name)
+        with open(chain_target, 'w', encoding='utf-8') as handle:
+            handle.write('binary')
+        os.chmod(chain_target, 0o700)
+        prev_name = target_name
+        for index in range(41):
+            link_name = 'link-%02d' % index
+            os.symlink(prev_name, os.path.join(str(chain_dir), link_name))
+            prev_name = link_name
+
+        readlink_calls.clear()
+        connector._check_client_trust(os.path.join(str(chain_dir), 'link-39'), _readlink=counting_readlink)
+        self.assertEqual(len(readlink_calls), 40)
+
+        readlink_calls.clear()
+        with self.assertRaises(ValueError) as caught:
+            connector._check_client_trust(os.path.join(str(chain_dir), 'link-40'), _readlink=counting_readlink)
+        self.assertEqual(str(caught.exception), expected_error)
+        self.assertEqual(len(readlink_calls), 40)
 
     def test_a_mysql_link_to_a_versioned_file_is_a_valid_choice(self):
         # Code review D7: the name rule applies to the chosen path; the resolved
@@ -638,7 +1096,7 @@ class TestClientSelection(unittest.TestCase):
 
     def test_trust_checks_symlink_owner_and_both_alias_and_target_parents(self):
         path = self.binary(folder='target')
-        alias_folder = os.path.join(self.temp.name, 'alias')
+        alias_folder = os.path.join(os.path.realpath(self.temp.name), 'alias')
         private_client_dir(alias_folder)
         link = os.path.join(alias_folder, 'mysql')
         os.symlink(path, link)
@@ -779,32 +1237,6 @@ class TestClientSelection(unittest.TestCase):
                                              {'type': 'development', 'read_only': False}, 'test', {})
         self.assertIs(connector.client_missing_error(caught.exception), missing)
         registry.remove.assert_called_once()
-
-    def test_cli_hint_for_shared_failure_and_health_prefix_only(self):
-        import io
-        from myflames import cli
-        for error in (connector.ClientMissingError(), ValueError('another problem')):
-            stream = io.StringIO()
-            with mock.patch.object(sys, 'stderr', stream), self.assertRaises(SystemExit) as caught:
-                cli._fail(error)
-            self.assertEqual(caught.exception.code, 2)
-            hint = ' Install it or pass --mysql-binary /path/to/mysql.'
-            self.assertEqual(stream.getvalue(), 'myflames: ' + str(error) +
-                             (hint if isinstance(error, connector.ClientMissingError) else '') + '\n')
-        from myflames.health import health_report
-        try:
-            health_report(MySQLConnection(host="localhost"), interval=1)
-        except ValueError as exc:
-            self.assertIn('--mysql-binary /path/to/mysql', cli._client_error_text(exc))
-        else:
-            self.fail('health should fail without a client')
-
-    def test_real_cli_missing_client_keeps_hint_and_exit_code(self):
-        result = subprocess.run([sys.executable, '-c', 'from myflames import lifecycle; lifecycle.COMMON_BIN_DIRS=(); from myflames.cli import main; main()', '-e', 'SELECT 1'],
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
-        self.assertEqual(result.returncode, 2, result.stderr)
-        self.assertEqual(result.stdout, b'')
-        self.assertIn(b' Install it or pass --mysql-binary /path/to/mysql.', result.stderr)
 
 
 @unittest.skipIf(os.name == 'nt', 'POSIX executable fixtures; Windows names tested separately')
@@ -1017,8 +1449,9 @@ class TestVersionAwareClients(unittest.TestCase):
                     if sys.platform == 'darwin' and os.stat(path).st_gid == 80:
                         mode |= 0o002
                     os.chmod(path, mode)
-                    with self.assertRaises(connector.ClientMissingError):
-                        conn.run('SELECT 1')
+                    with mock.patch.object(connector, '_private_group', return_value=False):
+                        with self.assertRaises(connector.ClientMissingError):
+                            conn.run('SELECT 1')
                     run.assert_not_called()
                 self.assertFalse(os.path.exists(marker))
 
@@ -1677,7 +2110,10 @@ class TestVersionAwareClients(unittest.TestCase):
                 def read(argv, **kwargs):
                     with open(argv[1].split('=', 1)[1], encoding='utf-8') as handle:
                         options.append(handle.read())
-                    return failure if len(options) == 1 else _fake_completed(b'1\n')
+                    if len(options) == 1:
+                        return failure
+                    markers = re.findall(rb"SELECT '(myflames_guard_ok_[0-9a-f_]+)';", kwargs.get('input') or b'')
+                    return _fake_completed(b''.join(m + b'\n' for m in markers) + b'1\n')
 
                 with mock.patch.object(connector, '_run_bounded', side_effect=read) as run:
                     if method == 'run_write':
@@ -1696,9 +2132,16 @@ class TestVersionAwareClients(unittest.TestCase):
                     self.assertEqual(kwargs['timeout'], 17)
                     self.assertIn('--raw', argv)
                     if method == 'run':
-                        self.assertEqual(argv[-2:], ['-e', sql])
+                        self.assertEqual(argv[-2], '-e')
+                        self.assertIn(sql, argv[-1])
+                        self.assertIn('@@SESSION.character_set_client', argv[-1])
                     else:
-                        self.assertEqual(kwargs['input'], sql.encode('utf-8'))
+                        if method == 'run_script':
+                            self.assertIn("SELECT 'snowman \u2603'".encode('utf-8'), kwargs['input'])
+                            self.assertIn(b'SELECT 2\n;\n', kwargs['input'])
+                        else:
+                            self.assertIn(sql.encode('utf-8'), kwargs['input'])
+                        self.assertIn(b'@@SESSION.character_set_client', kwargs['input'])
                         self.assertNotIn('-e', argv)
                         self.assertNotIn(sql, argv)
                         self.assertIn('--skip-reconnect', argv)
@@ -2214,6 +2657,11 @@ class TestWindowsClientTrust(unittest.TestCase):
         patch = mock.patch.object(connector, 'os', windows_os)
         patch.start()
         self.addCleanup(patch.stop)
+        # The mocks recognise ordinary C:\ paths; on a real Windows host the
+        # walk would hand them \\?\ forms (connector._NT_HOST is fixed at import).
+        nt_host = mock.patch.object(connector, '_NT_HOST', False)
+        nt_host.start()
+        self.addCleanup(nt_host.stop)
         self.real_run_bounded = connector._run_bounded
         run = mock.patch.object(connector, '_run_bounded', return_value=_fake_completed(b'MySQL 8.4'))
         self.run = run.start()
@@ -2475,8 +2923,8 @@ class TestBundledClientResolution(unittest.TestCase):
     """Bundled stat-only discovery edge cases and unchanged lifecycle jobs."""
 
     def setUp(self):
-        from myflames import lifecycle, client_tools
-        patch = mock.patch.object(lifecycle, 'COMMON_BIN_DIRS', ())
+        from myflames import client_tools
+        patch = mock.patch.object(client_tools, 'COMMON_BIN_DIRS', ())
         patch.start()
         self.addCleanup(patch.stop)
         connector.set_client_choices({})
@@ -2735,75 +3183,6 @@ class TestRunAndQueries(unittest.TestCase):
         with self._patch_run(stdout=b"8.4.8\n"):
             self.assertFalse(self.conn.is_mariadb())
 
-    def test_explain_analyze_uses_mysql_syntax(self):
-        """Prefixes SET explain_json_format_version=2 for MySQL."""
-        calls = []
-        def fake_run(argv, **kw):
-            calls.append(argv)
-            if "SELECT @@version" in argv[-1]:
-                return _fake_completed(b"8.4.8\n")
-            return _fake_completed(b'{"operation":"Table scan"}\n')
-        with mock.patch("myflames.connector._run_bounded", side_effect=fake_run):
-            out = self.conn.explain_analyze("SELECT * FROM t WHERE id=1")
-            self.assertIn("Table scan", out)
-        # Last call should have EXPLAIN ANALYZE FORMAT=JSON in its SQL.
-        last_sql = calls[-1][-1]
-        self.assertIn("EXPLAIN ANALYZE FORMAT=JSON", last_sql)
-        self.assertIn("explain_json_format_version=2", last_sql)
-
-    def test_explain_analyze_uses_mariadb_syntax(self):
-        """MariaDB uses ANALYZE FORMAT=JSON instead of EXPLAIN ANALYZE."""
-        calls = []
-        def fake_run(argv, **kw):
-            calls.append(argv)
-            if "SELECT @@version" in argv[-1]:
-                return _fake_completed(b"11.4.10-MariaDB\n")
-            return _fake_completed(b'{"query_block":{}}\n')
-        with mock.patch("myflames.connector._run_bounded", side_effect=fake_run):
-            self.conn.explain_analyze("SELECT 1")
-        last_sql = calls[-1][-1]
-        self.assertIn("ANALYZE FORMAT=JSON", last_sql)
-        self.assertNotIn("EXPLAIN ANALYZE FORMAT=JSON", last_sql)
-
-    def test_explain_analyze_gates_json_format_variable_by_server_version(self):
-        for version, maria, has_setting in (
-                ('8.3.0', False, True),
-                ('8.4.11', False, True), ('9.7.2', False, True),
-                ('26.7.0', False, True), ('11.4.13-MariaDB', True, False)):
-            with self.subTest(version=version), \
-                    mock.patch.object(self.conn, 'server_version', return_value=version), \
-                    mock.patch.object(self.conn, 'is_mariadb', return_value=maria), \
-                    mock.patch.object(self.conn, 'run', return_value='{}') as run:
-                self.assertEqual(self.conn.explain_analyze('SELECT 1 -- trailing'), '{}')
-                sql = run.call_args[0][0]
-                self.assertEqual('explain_json_format_version=2' in sql, has_setting)
-                self.assertIn('SET SESSION TRANSACTION READ ONLY; START TRANSACTION READ ONLY;', sql)
-                self.assertIn('SELECT 1 -- trailing\n;\nROLLBACK', sql)
-                self.assertNotIn('--force', run.call_args[1]['extra_flags'])
-
-    def test_explain_analyze_refuses_before_sending_on_mysql_without_explain_analyze(self):
-        # MySQL 5.7 (and 8.0 before 8.0.18) has no EXPLAIN ANALYZE: one plain
-        # sentence, and the client never runs the statement or its wrapper.
-        for version in ('5.7.44-log', '8.0.17', '8.0.46', '8.2.0'):
-            with self.subTest(version=version), \
-                    mock.patch.object(self.conn, 'server_version', return_value=version), \
-                    mock.patch.object(self.conn, 'is_mariadb', return_value=False), \
-                    mock.patch.object(self.conn, 'run') as run:
-                with self.assertRaisesRegex(ConnectorError, 'needs EXPLAIN ANALYZE FORMAT=JSON, which MySQL has from 8.3.*'
-                                            'nothing was sent'):
-                    self.conn.explain_analyze('SELECT 1')
-                run.assert_not_called()
-
-    def test_explain_analyze_uses_capture_error_mapping_for_old_mysql(self):
-        raw = "ERROR 1235 (42000) at line 3: This version does not yet support EXPLAIN ANALYZE with JSON format"
-        with mock.patch.object(self.conn, 'server_version', return_value='8.3.0'), \
-                mock.patch.object(self.conn, 'is_mariadb', return_value=False), \
-                mock.patch.object(self.conn, 'run', side_effect=ConnectorError(raw)):
-            with self.assertRaisesRegex(ConnectorError, 'needs MySQL 8.4 or later') as caught:
-                self.conn.explain_analyze('SELECT 1')
-        self.assertIn('this server is 8.3.0', str(caught.exception))
-        self.assertNotIn('at line 3', str(caught.exception))
-
 
 class TestTerminalText(unittest.TestCase):
     """Server text printed on a terminal cannot carry control sequences."""
@@ -2828,6 +3207,20 @@ class TestTerminalText(unittest.TestCase):
         safe = terminal_text(text)
         self.assertIsNone(re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", safe))
         self.assertEqual(json.loads(safe), value)
+
+    def test_directional_format_controls_are_visible_and_json_preserves_values(self):
+        import json
+        from myflames.connector import terminal_text
+        controls = '\u061c\u200e\u200f' + ''.join(chr(n) for n in range(0x202a, 0x202f))
+        controls += ''.join(chr(n) for n in range(0x2066, 0x206a))
+        value = 'start ' + controls + '/srv/database\n\tend é ☃'
+        safe = terminal_text(value)
+        self.assertEqual(safe, 'start ' + ''.join('\\u%04x' % ord(c) for c in controls) +
+                         '/srv/database\n\tend é ☃')
+        self.assertEqual(terminal_text(safe), safe)
+        self.assertFalse(any(c in safe for c in controls))
+        self.assertEqual(json.loads(terminal_text(json.dumps({'output': value}, ensure_ascii=False))),
+                         {'output': value})
 
 
 class TestRowSplitting(unittest.TestCase):
@@ -3128,18 +3521,32 @@ class TestBoundedTransport(unittest.TestCase):
         sql = "SELECT 'é', '中', '😀'"
         # Use byte pipes and argv bytes just as a UTF-8-configured client
         # does; the child's Python text encoding must not mask a locale bug.
-        script = (
+        raw_script = (
             'import os, sys\n'
             'assert "--default-character-set=utf8mb4" in sys.argv\n'
             'assert "--init-command=SET NAMES utf8mb4" in sys.argv\n'
             'data = os.fsencode(sys.argv[-1]) if "-e" in sys.argv else sys.stdin.buffer.read()\n'
             'assert data == %r\n'
             'sys.stdout.buffer.write(data)\n' % sql.encode('utf-8'))
+        guarded_script = (
+            'import os, sys\n'
+            'assert "--default-character-set=utf8mb4" in sys.argv\n'
+            'assert "--init-command=SET NAMES utf8mb4" in sys.argv\n'
+            'data = os.fsencode(sys.argv[-1]) if "-e" in sys.argv else sys.stdin.buffer.read()\n'
+            'assert b"@@SESSION.character_set_client" in data\n'
+            'assert %r in data\n'
+            'sys.stdout.buffer.write(%r)\n' % (sql.encode('utf-8'), sql.encode('utf-8')))
         for method in ('run', 'run_write'):
-            with self.subTest(method=method), \
+            with self.subTest(method=method, guarded=False), \
                     mock.patch.dict(os.environ, {'LC_ALL': 'C', 'PYTHONUTF8': '0',
                                                  'PYTHONCOERCECLOCALE': '0'}), \
-                    self.child(script), MySQLConnection('h', binary='mysql') as conn:
+                    self.child(raw_script), MySQLConnection('h', binary='mysql') as conn:
+                self.assertEqual(getattr(conn, method)(sql, charset_guard=False), sql)
+                self.assertIsNotNone(self.children[0].poll())
+            with self.subTest(method=method, guarded=True), \
+                    mock.patch.dict(os.environ, {'LC_ALL': 'C', 'PYTHONUTF8': '0',
+                                                 'PYTHONCOERCECLOCALE': '0'}), \
+                    self.child(guarded_script), MySQLConnection('h', binary='mysql') as conn:
                 self.assertEqual(getattr(conn, method)(sql), sql)
                 self.assertIsNotNone(self.children[0].poll())
 
@@ -3430,12 +3837,32 @@ class TestBoundedTransportCleanup(unittest.TestCase):
 
 
 class TestClientText(unittest.TestCase):
-    """Windows clients write CRLF line ends; other systems keep data as is."""
+    """Windows text-mode clients write CRLF line ends; binary-mode and POSIX clients keep data as is."""
 
     def test_windows_line_ends_become_lf(self):
         from myflames import connector
         with mock.patch.object(connector.os, "name", "nt"):
             self.assertEqual(connector._client_text(b"1\r\n2\r\n"), "1\n2\n")
+
+    def test_windows_binary_and_text_mode_xml_both_keep_data_crlf(self):
+        from myflames import connector, perf_common
+        xml = (
+            '<?xml version="1.0"?>\n'
+            '<resultset statement="SELECT 1" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">\n'
+            '  <row>\n'
+            '\t<field name="v">a\r\nb</field>\n'
+            '  </row>\n'
+            '</resultset>\n'
+        )
+        binary_mode = xml.encode("utf-8")
+        text_mode = binary_mode.replace(b"\n", b"\r\n")
+        with mock.patch.object(connector.os, "name", "nt"):
+            for shape, raw in (("binary", binary_mode), ("text", text_mode)):
+                with self.subTest(shape=shape):
+                    decoded = connector._client_text(raw)
+                    self.assertEqual(decoded, xml)
+                    self.assertEqual(perf_common.named_rows(decoded), [{"v": "a\r\nb"}])
+            self.assertEqual(connector._client_text(b"\na\r\nb"), "\na\r\nb")
 
     def test_other_systems_keep_crlf_from_data(self):
         from myflames import connector
@@ -3471,11 +3898,11 @@ class TestClientSecurityFixes(unittest.TestCase):
         self.assertFalse(os.path.exists(marker))
 
     def test_common_single_candidate_refuses_world_writable_folder(self):
-        from myflames import lifecycle
+        from myflames import client_tools
         marker = os.path.join(self.temp.name, 'ran')
         binary = self.binary(body='open(%r, "w").close()' % marker)
         os.chmod(os.path.dirname(binary), 0o777)
-        with mock.patch.object(lifecycle, 'COMMON_BIN_DIRS', (os.path.dirname(binary),)), \
+        with mock.patch.object(client_tools, 'COMMON_BIN_DIRS', (os.path.dirname(binary),)), \
                 mock.patch.object(MySQLConnection, '_which', side_effect=AssertionError('no fallback')):
             with self.assertRaises(connector.ClientMissingError):
                 MySQLConnection('untrusted-common')._resolve_binary()
@@ -3561,3 +3988,165 @@ class TestClientSecurityFixes(unittest.TestCase):
                     else:
                         self.assertIn('ssl-mode="' + mode + '"', content)
                         self.assertEqual('get-server-public-key=ON' in content, mode != 'DISABLED')
+
+
+class TestPasswordOptionFileSafety(unittest.TestCase):
+    """PW1/PW6: private option-file folders and the client's line buffer."""
+    setUp = TestClientSelection.setUp
+    binary = TestClientSelection.binary
+
+    def _versioned_binary(self, banner, answer="print('1')"):
+        body = ("import sys\n"
+                "if '--version' in sys.argv: print(%r)\n"
+                "else:\n"
+                "    path = sys.argv[1].split('=', 1)[1]\n"
+                "    content = open(path, encoding='utf-8').read()\n"
+                "    %s" % (banner, answer))
+        return self.binary(body=body)
+
+    def test_invocation_option_file_lives_in_a_private_folder(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(tempfile, 'tempdir', directory):
+            conn = MySQLConnection('h', password='secret', binary=self.binary())
+            with conn._invocation_defaults() as path:
+                parent = os.path.dirname(path)
+                self.assertEqual(os.path.realpath(os.path.dirname(parent)),
+                                 os.path.realpath(directory))
+                self.assertTrue(os.path.basename(parent).startswith('myflames-cnf-'))
+                if os.name == 'posix':
+                    self.assertEqual(stat.S_IMODE(os.stat(parent).st_mode), 0o700)
+                self.assertTrue(os.path.isfile(path))
+            self.assertFalse(os.path.exists(parent))
+            self.assertEqual(os.listdir(directory), [])
+
+    def test_legacy_option_file_and_its_folder_go_on_close(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(tempfile, 'tempdir', directory):
+            with MySQLConnection('h', password='secret') as conn:
+                path = conn._ensure_defaults_file()
+                parent = os.path.dirname(path)
+                self.assertTrue(os.path.basename(parent).startswith('myflames-cnf-'))
+                self.assertTrue(os.path.isfile(path))
+            self.assertFalse(os.path.exists(path))
+            self.assertFalse(os.path.exists(parent))
+            self.assertEqual(os.listdir(directory), [])
+
+    def test_mariadb_client_refuses_a_password_line_beyond_its_buffer(self):
+        binary = self._versioned_binary('mariadb Ver 11.4.13-MariaDB',
+                                        answer="raise AssertionError('the client must never run')")
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(tempfile, 'tempdir', directory):
+            conn = MySQLConnection('h', password='x' * 4090, binary=binary)
+            with mock.patch.object(connector.tempfile, 'mkstemp',
+                                   side_effect=AssertionError('no option file')) as create:
+                with self.assertRaisesRegex(ConnectorError,
+                                            '4000 bytes per option-file line') as caught:
+                    conn.run('SELECT 1')
+            self.assertIn('nothing was written', str(caught.exception))
+            create.assert_not_called()
+            self.assertEqual(os.listdir(directory), [])
+
+    def test_mysql_client_before_8_0_28_refuses_a_long_password_line(self):
+        binary = self._versioned_binary('mysql Ver 8.0.27',
+                                        answer="raise AssertionError('the client must never run')")
+        conn = MySQLConnection('h', password='x' * 4090, binary=binary)
+        with self.assertRaisesRegex(ConnectorError, '4000 bytes per option-file line'):
+            conn.run('SELECT 1')
+
+    def test_option_line_budget_follows_the_client_version(self):
+        from myflames.connector import check_option_lines, OPTION_LINE_BYTES
+        long_line = 'password="' + 'y' * 4096 + '"'
+        short_line = 'password="' + 'y' * 100 + '"'
+        check_option_lines(long_line, 'mysql', (8, 4, 13))
+        check_option_lines(long_line, 'mysql', (8, 0, 28))
+        for engine, version in (('mysql', (8, 0, 27)), ('mysql', None), ('mariadb', (11, 4, 13))):
+            with self.subTest(engine=engine, version=version), self.assertRaises(ConnectorError) as caught:
+                check_option_lines(long_line, engine, version)
+            self.assertIn('nothing was written', str(caught.exception))
+            self.assertIn(str(OPTION_LINE_BYTES), str(caught.exception))
+        lookups = []
+        check_option_lines(short_line, 'mysql', lambda: lookups.append(1) or (8, 0, 27))
+        self.assertEqual(lookups, [], 'a line within the budget never probes the client')
+        check_option_lines(long_line, 'mysql', lambda: lookups.append(1) or (8, 4, 13))
+        self.assertEqual(lookups, [1])
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX executable fixtures; Windows names tested separately')
+    def test_mysql_8_4_client_accepts_a_4096_character_password(self):
+        binary = self._versioned_binary(
+            'mysql Ver 8.4.13',
+            answer=("assert 'password=\"' + 'y' * 4096 + '\"' in content, 'password line missing'\n"
+                    "    print('1')"))
+        conn = MySQLConnection('h', password='y' * 4096, binary=binary)
+        self.assertEqual(conn.run('SELECT 1'), '1\n')
+
+    @unittest.skipUnless(os.name == 'posix', 'SIGINT process-group semantics')
+    def test_interrupted_request_thread_leaves_no_option_file(self):
+        """A quit that strands a daemon thread inside conn.run() (the client
+        ignores SIGINT) still removes the password file at interpreter exit."""
+        base = tempfile.mkdtemp(prefix='connector-quit-')
+        self.addCleanup(lambda: __import__('shutil').rmtree(base, ignore_errors=True))
+        tmp = os.path.join(base, 'tmp')
+        os.makedirs(tmp, mode=0o700)
+        stub = os.path.join(base, 'mysql')
+        with open(stub, 'w') as handle:
+            handle.write('#!/bin/sh\n'
+                         'case " $* " in *" --version "*) echo "mysql  Ver 8.0.45 (stub)"; exit 0;; esac\n'
+                         "trap '' INT\n"
+                         'for a in "$@"; do case "$a" in --defaults-file=*) '
+                         'echo "${a#--defaults-file=}" > "$TMPDIR/stub-record.txt";; esac; done\n'
+                         'i=0; while [ $i -lt 50 ]; do /bin/sleep 0.1; i=$((i+1)); done\n'
+                         'exit 1\n')
+        os.chmod(stub, 0o700)
+        password = 'Interrupted-Thread-Pw-7'
+        child = ("import sys, threading, time, faulthandler, signal\n"
+                 "faulthandler.register(signal.SIGUSR1, all_threads=True)\n"
+                 # A suite started in the background inherits SIGINT ignored,
+                 # and Python then installs no Ctrl-C handler; the desktop
+                 # starts the backend with the default disposition.
+                 "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
+                 "sys.path.insert(0, %r)\n"
+                 "from myflames.connector import MySQLConnection\n"
+                 "conn = MySQLConnection('127.0.0.1', port=9, user='u', password=%r, binary=%r)\n"
+                 "threading.Thread(target=lambda: conn.run('SELECT 1'), daemon=True).start()\n"
+                 "time.sleep(60)\n" % (os.path.dirname(TEST_DIR), password, stub))
+        env = {'HOME': base, 'USERPROFILE': base, 'MYFLAMES_SECRET_BACKEND': 'vault',
+               'TMPDIR': tmp, 'PATH': '/usr/bin:/bin', 'LANG': 'en_US.UTF-8'}
+        proc = subprocess.Popen([sys.executable, '-c', child], env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                start_new_session=True)
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        record = os.path.join(tmp, 'stub-record.txt')
+        deadline = time.time() + 30
+        while not os.path.exists(record) and time.time() < deadline:
+            if proc.poll() is not None:
+                self.fail('child exited before the client ran: %s' % proc.stderr.read().decode()[-400:])
+            time.sleep(0.05)
+        if not os.path.exists(record):
+            self.fail('the stub client never started: %s' % proc.stderr.read().decode()[-400:])
+        time.sleep(0.3)
+        with open(record) as handle:
+            cnf = handle.read().strip()
+        self.assertTrue(os.path.isfile(cnf))
+        with open(cnf) as handle:
+            self.assertIn(password, handle.read())
+        os.killpg(proc.pid, signal.SIGINT)  # the desktop's quit (backend.cjs stop())
+        # Interpreter shutdown can take several seconds under a loaded
+        # parallel suite; the assertion is that it exits and cleans up.
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            os.kill(proc.pid, signal.SIGUSR1)  # dump every thread's stack to stderr
+            time.sleep(1)
+            proc.kill()
+            proc.wait()
+            self.fail('the backend did not exit on SIGINT; its threads:\n%s' % proc.stderr.read().decode()[-6000:])
+        self.assertIsNotNone(proc.returncode, 'the backend did not exit on SIGINT')
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc.stdout.close()
+        proc.stderr.close()
+        time.sleep(0.3)
+        self.assertEqual(__import__('glob').glob(os.path.join(tmp, 'myflames-*')), [])
+        self.assertFalse(os.path.exists(cnf))

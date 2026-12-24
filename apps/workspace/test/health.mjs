@@ -820,10 +820,10 @@ try {
   assert.deepEqual(await page.$$eval(`${view} .view-refresh-menu [role=menuitem]`, (els) => els.map((e) => [e.dataset.action, e.disabled])),
     [["refresh-all", false], ["save-baseline", false], ["compare-baseline", false]]);
   assert.match(await text(`${view} [data-action=save-baseline]`), /^Save baseline…Keep this reading on this computer$/);
-  // Save: the name starts filled in, Cancel has focus, and the reading on screen is sent.
+  // Save: the name starts filled in, the name has focus, and the reading on screen is sent.
   await page.click(`${view} [data-action=save-baseline]`);
   await page.waitForSelector(sheet);
-  assert.equal(await page.evaluate(() => document.activeElement?.textContent), "Cancel", "Cancel is focused first");
+  assert.equal(await page.$eval(`${sheet} input`, e => e === document.activeElement), true, "the name is focused first");
   assert.match(await page.$eval(`${sheet} input`, (e) => e.value), /^Baseline, \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
   assert.match(await text(sheet), /Saving reads only the server's identity/);
   await setName("Older");
@@ -1012,6 +1012,38 @@ try {
   assert.equal(await page.$(`${view} .verdict-was`), null);
   assert.equal(await page.$(`${view} [data-baseline-summary]`), null);
 
+  // DuckDB group tiles format "bytes" as binary sizes and show detail text when value is null.
+  const duckdbReport = structuredClone(mysql);
+  duckdbReport.taken_at = "2026-10-14T16:47:25.574713+00:00";
+  duckdbReport.groups.push({ key: "duckdb", label: "DuckDB" });
+  duckdbReport.metrics.push(
+    {
+      key: "duckdb_memory_limit", group: "duckdb", label: "Memory limit", explain: "DuckDB setting duckdb_memory_limit.",
+      unit: "bytes", value: 1073741824, delta: null, rate: null, max: null, status: "info",
+      why: "No threshold: compare with this server's usual values.", rule: null, detail: "1073741824",
+      link: null, learn: null, sources: ["duckdb_memory_limit"], inputs: {}, sparkline: false,
+    },
+    {
+      key: "duckdb_max_threads", group: "duckdb", label: "Threads", explain: "DuckDB setting duckdb_max_threads is 0: DuckDB chooses the number of threads.",
+      unit: "threads", value: null, delta: null, rate: null, max: null, status: "info",
+      why: "No threshold: compare with this server's usual values.", rule: null, detail: "0 (automatic)",
+      link: null, learn: null, sources: ["duckdb_max_threads"], inputs: {}, sparkline: false,
+    },
+    {
+      key: "duckdb_version", group: "duckdb", label: "DuckDB version: v2.0.1", explain: "DuckDB library version reported by the server.",
+      unit: "", value: null, delta: null, rate: null, max: null, status: "info",
+      why: "No threshold: compare with this server's usual values.", rule: null, detail: "v2.0.1",
+      link: null, learn: null, sources: ["Duckdb_version"], inputs: {}, sparkline: false,
+    },
+  );
+  duckdbReport.summary.info += 3;
+  state.queue.push({ status: 200, body: duckdbReport });
+  await h.refresh();
+  await page.waitForSelector(`${tile("duckdb_memory_limit")} .tile-value`);
+  assert.equal(await text(`${tile("duckdb_memory_limit")} .tile-value`), "1.0 GiB");
+  assert.equal(await text(`${tile("duckdb_max_threads")} .tile-value`), "0 (automatic)");
+  assert.equal(await text(`${tile("duckdb_version")} .tile-value`), "v2.0.1");
+
   // Session restore keeps the view, the interval and the inspector, never the report.
   await page.select(`${view} .health-window select`, "30");
   await h.select(diag("tmp_tables"));
@@ -1031,6 +1063,65 @@ try {
   await page.waitForSelector(`${view} .summary-line`);
   assert.equal(state.seen.at(-1).interval, 30, "manual Refresh uses the restored window");
   assert.equal(await page.$(".view-inspector"), null, "without a restored report there is no selected detail to open");
+
+  // Failing host session shows the backend reason and keeps space before Open Host, including at 720 px.
+  const hostError = "SSH failed: Permission denied (publickey).";
+  state.queue.push({ status: 200, body: { ...mysql, host: { state: "no_session", reason: hostError, link: "remote-management" } } });
+  await h.refresh();
+  await page.waitForSelector(`${view} [data-host-state="no_session"]`, { visible: true });
+  const hostNote = await text(`${view} [data-host-state="no_session"]`);
+  assert.equal(hostNote, `Host: not read. ${hostError} Open Host`);
+  assert.doesNotMatch(hostNote, /not read\.Open Host/);
+  await page.setViewport({ width: 720, height: 600 });
+  await page.waitForSelector('.server-layout.is-compact .server-view[data-view="health"] .server-back', { visible: true });
+  const host720 = await page.$eval(`${view} [data-host-state="no_session"]`, (el) => {
+    const p = el.querySelector("p");
+    const btn = el.querySelector('[data-action="open-host"]');
+    const viewBox = el.closest(".server-view").getBoundingClientRect();
+    const box = el.getBoundingClientRect();
+    const walker = document.createTreeWalker(p, NodeFilter.SHOW_TEXT);
+    let lastNode = null;
+    for (let n; (n = walker.nextNode()); ) {
+      if (btn.contains(n)) break;
+      if (/\S/.test(n.textContent)) lastNode = n;
+    }
+    const range = document.createRange();
+    range.setStart(lastNode, 0);
+    range.setEnd(lastNode, lastNode.textContent.trimEnd().length);
+    const lastText = [...range.getClientRects()].at(-1);
+    const btnRect = btn.getBoundingClientRect();
+    return {
+      overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      fits: box.left >= viewBox.left - 1 && box.right <= viewBox.right + 1,
+      sameLineGap: Math.abs(btnRect.top - lastText.top) < 8 ? btnRect.left - lastText.right : null,
+    };
+  });
+  assert.ok(host720.overflow <= 0, `no horizontal overflow at 720 px (${host720.overflow})`);
+  assert.ok(host720.fits, "host note fits inside the view at 720 px");
+  if (host720.sameLineGap !== null) assert.ok(host720.sameLineGap >= 2, `space before Open Host at 720 px (${host720.sameLineGap})`);
+  state.queue.push({ status: 200, body: { ...mysql, host: { state: "no_session", reason: null, link: "remote-management" } } });
+  await h.refresh();
+  await page.waitForFunction((v) => document.querySelector(`${v} [data-host-state="no_session"]`)?.textContent === "Host: not read. Open Host", {}, view);
+  const gapNull = await page.$eval(`${view} [data-host-state="no_session"]`, (el) => {
+    const p = el.querySelector("p");
+    const btn = el.querySelector('[data-action="open-host"]');
+    const walker = document.createTreeWalker(p, NodeFilter.SHOW_TEXT);
+    let lastNode = null;
+    for (let n; (n = walker.nextNode()); ) {
+      if (btn.contains(n)) break;
+      if (/\S/.test(n.textContent)) lastNode = n;
+    }
+    const range = document.createRange();
+    range.setStart(lastNode, 0);
+    range.setEnd(lastNode, lastNode.textContent.trimEnd().length);
+    const lastText = [...range.getClientRects()].at(-1);
+    const btnRect = btn.getBoundingClientRect();
+    return btnRect.left - lastText.right;
+  });
+  assert.ok(gapNull >= 2, `space between "Host: not read." and "Open Host" at 720 px (${gapNull})`);
+  await page.setViewport({ width: 1440, height: 1000 });
+  await page.waitForFunction(() => !document.querySelector(".server-layout.is-compact"));
+
   // A restored Top statements view stays selected too.
   await h.view("top");
   saved = await h.savedSlow((s) => s.kind === "top");

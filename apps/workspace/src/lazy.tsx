@@ -1,15 +1,17 @@
-// Code splitting for places and views that are not on the first screen
-// (docs/DEVELOPER_REFERENCE.md, "Bundle and lazy loading"). Home, the sidebar
-// and the shell stay in the entry chunk; a place or view loads its chunk the
-// first time it mounts. Styles are not split (vite.config.ts cssCodeSplit).
+// Code splitting for places and views (docs/DEVELOPER_REFERENCE.md,
+// "Bundle and lazy loading"). Home, the sidebar and the shell stay in the
+// entry chunk; Home's connections view preloads beside the first render.
+// Styles are not split (vite.config.ts cssCodeSplit).
 import {
   Suspense,
+  Fragment,
   createElement,
   forwardRef,
   lazy,
   useEffect,
   useState,
   type ComponentType,
+  type ReactNode,
   type ExoticComponent,
 } from "react";
 
@@ -57,7 +59,7 @@ type Loadable = ComponentType<any> | ExoticComponent<any>;
  * chunk: a failed module fetch is cached for the window, so a retry needs a
  * fresh address each time (updateStatus.ts UpdateDialogView). Only a new
  * load after a failure uses it. */
-export function lazyComponent<T extends Loadable>(load: () => Promise<T>, reload?: (attempt: number) => Promise<T>): T & { preload: () => Promise<T> } {
+export function lazyComponent<T extends Loadable>(load: () => Promise<T>, reload?: (attempt: number) => Promise<T>, placeholder?: ComponentType<{ children: ReactNode }>): T & { preload: () => Promise<T> } {
   let loaded: T | null = null;
   let pending: Promise<T> | null = null;
   let failures = 0;
@@ -89,16 +91,18 @@ export function lazyComponent<T extends Loadable>(load: () => Promise<T>, reload
     }
     return pending;
   };
+  const Placeholder = placeholder ?? Fragment;
+  const Failed = () => <Placeholder><LoadFailed /></Placeholder>;
   const Lazy = lazy(() =>
     preload().then(
       (component) => ({ default: component as Loadable }),
-      () => ({ default: LoadFailed as Loadable }),
+      () => ({ default: Failed as Loadable }),
     ),
   );
   const Part = forwardRef<unknown, Record<string, unknown>>(function LazyPart(props, ref) {
     const [direct] = useState(() => loaded);
     if (direct) return createElement(direct as Loadable, { ...props, ref });
-    return <Suspense fallback={<LazyFallback />}>{createElement(Lazy, { ...props, ref })}</Suspense>;
+    return <Suspense fallback={<Placeholder><LazyFallback /></Placeholder>}>{createElement(Lazy, { ...props, ref })}</Suspense>;
   });
   return Object.assign(Part, { preload }) as unknown as T & { preload: () => Promise<T> };
 }

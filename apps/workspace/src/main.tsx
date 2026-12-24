@@ -2,7 +2,7 @@
 import "./styles";
 import { setUnsavedWorkCheck } from "./unsavedWork";
 import { PrivilegesProvider, PrivilegeWhyHost, preloadWhyDisabled } from "./privileges";
-import { ConnectionInUseProvider } from "./connectionInUse";
+import { ConnectionInUseProvider, isOpenedConnection, openedEndpoint, testOpens } from "./connectionInUse";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type SyntheticEvent } from "react";
 import { createRoot } from "react-dom/client";
 import {
@@ -15,6 +15,7 @@ import {
   type Analysis,
   type Bundle,
   type Capture,
+  type CaptureOrigin,
   type CatalogObject,
   type Comparison,
   type GroupConnection,
@@ -32,14 +33,15 @@ import "./fonts";
 import "./themes";
 import type { WorkspaceCommand } from "./CommandPalette";
 import type { EditorState, QueryLabHandle, QueryNavigation } from "./QueryLab";
-import { Home } from "./Home";
+import { Home, ConnectionsPlaceholder } from "./Home";
 import { WORKLOAD_KINDS, ALL_SERVER_VIEWS } from "./serverViews";
 import { lazyComponent, preloadWhenIdle } from "./lazy";
-import { connectionKey, connectionLabel, endpointKey, keyGroupName, keyProfileId, type Bound } from "./binding";
+import { connectionKey, connectionLabel, endpointKey, keyGroupName, keyProfileId, latestGeneration, nextGeneration, sharedRead, type Bound } from "./binding";
 import { refreshSavedConnections, useSavedConnections } from "./savedConnections";
 import { useSchemaCatalog } from "./PerfShared";
 import { loopActive, NOT_A_REPLICA, readSkipLoops, replicationNav, stopSkipLoop, type ReplicationReport, type SkipLoop } from "./opsApi";
-import { clusterNav, NOT_A_CLUSTER, type ClusterFailure, type ClusterReport } from "./clusterApi";
+import { clusterNav, readCluster, type ClusterFailure, type ClusterReport } from "./clusterApi";
+import type { ClusterKind } from "./connectionsIdentity";
 import { NOT_A_PROXYSQL, proxySqlNav, type ProxySqlFailure, type ProxySqlReport } from "./proxysqlApi";
 import { NOT_A_READYSET, readysetNav, type ReadysetFailure, type ReadysetReport } from "./readysetApi";
 import { loadClip, NavMarker, WindowStatusBar, WindowStatusProvider } from "./kit";
@@ -47,10 +49,8 @@ import { MAC, shortcut } from "./platform";
 import { ViewOnScreenContext } from "./viewOnScreen";
 import { PLACES, Sidebar, SidebarToggle, type Place } from "./Sidebar";
 import {
-  AccountPrivilegesSheet,
   ConnectionPicker,
   ConnectionTypeStrip,
-  Connections,
   SafetyStatus,
   WritePolicyContext,
   connectionFields,
@@ -63,7 +63,12 @@ import {
 } from "./Connections";
 import { groupConnectionLabel } from "./binding";
 import { unavailableMemberConnection } from "./queryConnection";
+// Preload the Home connections view beside the shell; policy and picker stay eager.
+const Connections = lazyComponent(() => import("./ConnectionsView").then((m) => m.Connections), undefined, ConnectionsPlaceholder);
+void Connections.preload().catch(() => {});
+const AccountPrivilegesSheet = lazyComponent(() => import("./AccountPrivilegesSheet").then((m) => m.AccountPrivilegesSheet));
 const GroupEditorSheet = lazyComponent(() => import("./GroupEditorSheet").then((m) => m.GroupEditorSheet));
+const FreshWorkspaceSheet = lazyComponent(() => import("./FreshWorkspaceSheet").then((m) => m.FreshWorkspaceSheet));
 // The Import dialog opens only from Import… (shell) and Investigations, so its
 // code stays out of the entry chunk. Every opener awaits its preload before
 // mounting, so a failed chunk cannot replace the modal with an inert fallback.
@@ -81,7 +86,7 @@ void ImportDialog.preload().catch(() => {});
 // a visible stale state and Reload instead of silently freezing the snapshot.
 import type { DigestAction } from "./SlowQueries";
 import type { SettingsSection } from "./SettingsPage";
-import { ActionButton, ActionStatus, useAction, ColumnStoreContext, Popover, useColumnStore, useFocusScope, type ColumnPrefs } from "./kit";
+import { ActionButton, ActionStatus, DialogCloseButton, useAction, ColumnStoreContext, Popover, useColumnStore, useFocusScope, type ColumnPrefs } from "./kit";
 import {
   defaultLab,
   loadSession,
@@ -115,7 +120,7 @@ const Server = lazyComponent(() => import("./Server").then((m) => m.Server));
 const ReplicationPlace = lazyComponent(() => import("./ReplicationPlace").then((m) => m.ReplicationPlace));
 const ClusterPlace = lazyComponent(() => import("./ClusterPlace").then((m) => m.ClusterPlace));
 const TopologyPlace = lazyComponent(() => import("./TopologyPlace").then((m) => m.TopologyPlace));
-import type { MemberPlace, OpenMemberInfo } from "./TopologyPlace";
+import type { MemberPlace, OpenMemberInfo, TopologyTab } from "./TopologyPlace";
 const ProxySqlPlace = lazyComponent(() => import("./ProxySqlPlace").then((m) => m.ProxySqlPlace));
 const ReadysetPlace = lazyComponent(() => import("./ReadysetPlace").then((m) => m.ReadysetPlace));
 const FilesPlace = lazyComponent(() => import("./FilesPlace").then((m) => m.FilesPlace));
@@ -155,8 +160,8 @@ type PlanExportSnapshot =
 // in either direction; home and server are new. Each maps to one place, except
 // audit and settings: the Audit log and Settings are local to this computer
 // and open from the gear, so no place is "you are here" while one is on screen.
-type Mode = "home" | "inspect" | "compare" | "query" | "digest" | "diagram" | "schema" | "server" | "workload" | "topology" | "replication" | "cluster" | "proxysql" | "readyset" | "tuning" | "files" | "library" | "teach" | "audit" | "settings";
-const modes: Mode[] = ["home", "inspect", "compare", "query", "digest", "diagram", "schema", "server", "workload", "topology", "replication", "cluster", "proxysql", "readyset", "tuning", "files", "library", "teach", "audit", "settings"];
+type Mode = "home" | "inspect" | "compare" | "query" | "digest" | "diagram" | "schema" | "server" | "workload" | "topology" | "replication" | "proxysql" | "readyset" | "tuning" | "files" | "library" | "teach" | "audit" | "settings";
+const modes: Mode[] = ["home", "inspect", "compare", "query", "digest", "diagram", "schema", "server", "workload", "topology", "replication", "proxysql", "readyset", "tuning", "files", "library", "teach", "audit", "settings"];
 function placeOf(mode: Mode): Place | null {
   switch (mode) {
     case "audit":
@@ -183,7 +188,6 @@ const PLACE_MODE: Record<Exclude<Place, "plans">, Mode> = {
   workload: "workload",
   topology: "topology",
   replication: "replication",
-  cluster: "cluster",
   proxysql: "proxysql",
   readyset: "readyset",
   tuning: "tuning",
@@ -222,6 +226,11 @@ type NavEntry = {
   stop: number;
   /** The Server or Workload view on the stop (null elsewhere). */
   view: ServerKind | null;
+  /** The Topology tab on the stop (null elsewhere, and on a single server). */
+  tab: TopologyTab | null;
+  /** The profile id the Topology Cluster tab read on the stop ("" on any other
+   * tab or place): Cluster stops for different members are separate stops. */
+  member: string;
   /** connectionKey of the connection the stop belonged to ("" without one). */
   connection: string;
   connectionName: string;
@@ -230,7 +239,13 @@ type NavEntry = {
 };
 /** The name and glyph of one history stop: the place, and for Server and
  * Workload the view on it. */
-function navEntryLabel(mode: Mode, view: ServerKind | null): { label: string; icon: IconName } {
+/** Topology's tabs by name (TopologyPlace.tsx TABS; the place loads lazily). */
+const TOPOLOGY_TAB_NAME: Record<TopologyTab, string> = {
+  cluster: "Cluster", map: "Map", members: "Members", actions: "Cluster actions",
+  parameters: "Parameters", accounts: "Accounts", plugins: "Plugins",
+};
+function navEntryLabel(mode: Mode, view: ServerKind | null, tab: TopologyTab | null = null): { label: string; icon: IconName } {
+  if (mode === "topology" && tab) return { label: `Topology · ${TOPOLOGY_TAB_NAME[tab]}`, icon: tab === "cluster" || tab === "actions" ? "cluster" : "topology" };
   if ((mode === "server" || mode === "workload") && view) {
     const found = ALL_SERVER_VIEWS.find((v) => v.id === view);
     const placeLabel = mode === "server" ? "Server" : "Workload";
@@ -359,6 +374,16 @@ function App() {
   const [activeId, setActiveId] = useState("");
   const active = plans.find((p) => p.id === activeId);
   const [mode, setMode] = useState<Mode>("home");
+  // Topology's tab: asked for from elsewhere (an "Open cluster" link, a map
+  // card, Back, a session saved on the old Cluster place), and the one on
+  // screen as the place reports it (null on a single server).
+  const [topologyNavigation, setTopologyNavigation] = useState<{ tab: TopologyTab; n: number } | undefined>(undefined);
+  const [topologyShown, setTopologyShown] = useState<{ tab: TopologyTab | null; n: number; connection: string }>({ tab: null, n: 0, connection: "" });
+  const topologyTabNow = topologyShown.tab;
+  const onTopologyTab = useCallback((tab: TopologyTab | null, n: number, connection: string) => {
+    setTopologyShown((current) => (current.tab === tab && current.n === n && current.connection === connection
+      ? current : { tab, n, connection }));
+  }, []);
   /** The investigation notebook sheet, opened by Save investigation. */
   const [notebookOpen, setNotebookOpen] = useState(false);
   const [savedRevision, setSavedRevision] = useState(0);
@@ -465,17 +490,21 @@ function App() {
   // A failed read (the place's Refresh or Refresh all) is kept with the
   // report it failed over, so that report shows as the last one, greyed,
   // until a read succeeds through either path.
-  const [clusterShared, setClusterShared] = useState<{ reset: number; report: Bound<ClusterReport> | null; failure?: ClusterFailure }>({ reset: 0, report: null });
+  // `revision` is the topology revision (groupRevision) the report was read
+  // at: a cluster view mounted after a topology edit reads again only when
+  // the report predates the edit.
+  const [clusterShared, setClusterShared] = useState<{ reset: number; report: Bound<ClusterReport> | null; failure?: ClusterFailure; revision?: number }>({ reset: 0, report: null });
   const clusterReport = clusterShared.reset === resetKey ? clusterShared.report : null;
   const clusterFailure = clusterShared.reset === resetKey ? clusterShared.failure || null : null;
+  const groupRevisionRef = useRef(0);
   const shareCluster = useCallback(
-    (report: Bound<ClusterReport>) => setClusterShared({ reset: resetKeyRef.current, report }),
+    (report: Bound<ClusterReport>) => setClusterShared({ reset: resetKeyRef.current, report, revision: groupRevisionRef.current }),
     [],
   );
   const failCluster = useCallback(
     (key: string, message: string) => setClusterShared((s) => {
       const report = s.reset === resetKeyRef.current && s.report?.key === key ? s.report : null;
-      return { reset: resetKeyRef.current, report, failure: { key, message, over: report } };
+      return { reset: resetKeyRef.current, report, failure: { key, message, over: report }, revision: report ? s.revision : undefined };
     }),
     [],
   );
@@ -626,6 +655,16 @@ function App() {
   const [activePassword, setActivePassword] = useState("");
   const [connectionNote, setConnectionNote] = useState("");
   const [connectRevision, setConnectRevision] = useState(0);
+  // The endpoint the user opened in this window: Use (any explicit connection
+  // choice), Test connection on the one in use, or a Query editor session
+  // (opened or by a Run) on it. The untouched default form of a first start
+  // is shown as the connection in use, but nothing signs in to it (privileges,
+  // Client tools) unless this is that form's own endpoint; Start fresh clears
+  // it. It is an endpoint, not a flag, so a session that replaces the form
+  // without a choice (a save conflict, a restore) fails closed. Saved
+  // connections, topologies, edited forms and typed passwords never need it
+  // (isOpenedConnection).
+  const [openedKey, setOpenedKey] = useState("");
   const [passwordRevision, setPasswordRevision] = useState(0);
   const [labBusy, setLabBusy] = useState(false);
   const [batchRunning, setBatchRunning] = useState(false);
@@ -695,10 +734,19 @@ function App() {
   // (Topology's New group...).
   const [groupCreate, setGroupCreate] = useState<string[] | null>(null);
   const [groupRevision, setGroupRevision] = useState(0);
+  groupRevisionRef.current = groupRevision;
   // Any explicit connection choice invalidates an older group probe.
   const connectionChoice = useRef(0);
+  /** The open a Cluster actions click started: its topology and
+   * connectionChoice. A second click on the same topology while that open is
+   * still the current choice sends no second connect. */
+  const clusterActionsOpening = useRef<{ name: string; choice: number } | null>(null);
+  /** The openGroup call still waiting for its reply: its connectionChoice
+   * and topology name (null: none). */
+  const groupOpenPending = useRef<{ choice: number; name: string } | null>(null);
   function applyConnection(id: string, fields: SessionConnection, password: string, group: GroupConnection | null = null) {
     connectionChoice.current += 1;
+    setOpenedKey(openedEndpoint({ ...fields, profile_id: id }));
     if (!group) {
       setMemberByPlace({});
       setMemberNote("");
@@ -720,12 +768,16 @@ function App() {
    * Refresh probes the other members). Starts on the member the backend
    * picks (the primary or source) unless *activeMember* names one. Resolves
    * true only when this group became the connection in use. */
-  async function openGroup(name: string, options: { activeMember?: string; probe?: boolean } = {}): Promise<boolean> {
+  async function openGroup(
+    name: string,
+    options: { activeMember?: string; probe?: boolean; allowUnreachable?: boolean; then?: () => void } = {},
+  ): Promise<boolean> {
     const choice = ++connectionChoice.current;
+    groupOpenPending.current = { choice, name };
     const probe = options.probe !== false;
     setConnectionNote("");
     try {
-      const result = await openConnectionGroup(name, { activeMember: options.activeMember, probe });
+      const result = await openConnectionGroup(name, { activeMember: options.activeMember, probe, allowUnreachable: options.allowUnreachable });
       if (choice !== connectionChoice.current) return false;
       const gc = result.group_connection;
       if (groupActiveRef.current?.group_name !== gc.group_name) {
@@ -738,14 +790,22 @@ function App() {
         ? connectionFields(profile)
         : connectionFields(member ? { name: member.profile_name, host: member.host, port: member.port, user: "", type: member.safety.type, read_only: member.safety.read_only } : {});
       applyConnection(gc.active_member_profile_id, fields, "", gc);
+      // The caller's next step (a place or tab to show) runs in the same
+      // update as the connection change, so no place reads the new
+      // connection before it.
+      options.then?.();
       setConnectionNote(
-        `${groupConnectionLabel(gc.group_name, gc.members.length)}: ${member?.profile_name || gc.active_member_profile_id} is the active member.`,
+        gc.members.every((m) => m.reachable === false)
+          ? `${groupConnectionLabel(gc.group_name, gc.members.length)} is open, but no member answered. Cluster actions and the Recovery advisor use its saved connections.`
+          : "",
       );
       return true;
     } catch (e) {
       if (choice !== connectionChoice.current) return false;
-      setConnectionNote(`Could not open group ${name}: ${(e as Error).message}`);
+      setConnectionNote(`Could not open topology ${name}: ${(e as Error).message}`);
       return false;
+    } finally {
+      if (groupOpenPending.current?.choice === choice) groupOpenPending.current = null;
     }
   }
   /** After a group edit: refresh the saved connections and move an active
@@ -787,16 +847,20 @@ function App() {
         : "";
       // A rename keeps the per-place choices; removal is handled below.
       applyConnection(gc.active_member_profile_id, fields, password, gc);
+      // A cluster read started before the edit (Refresh all's, or the view's
+      // own) answers for the old members: drop it, so the edited topology is
+      // read again instead of showing it as fresh (ClusterPlace reportRevision).
+      nextGeneration("cluster");
       setGroupRevision((revision) => revision + 1);
       if (!stillMember) {
-        setConnectionNote(`The active member left the group. The Group connection moved to ${member?.profile_name || gc.active_member_profile_id}.`);
+        setConnectionNote(`The active member left the topology. The topology moved to ${member?.profile_name || gc.active_member_profile_id}.`);
       }
     } catch (e) {
       if (choice !== connectionChoice.current) return;
       // The group is gone or has no member left: the connection in use stays
       // as the plain member connection.
       setGroupConnection(null);
-      setConnectionNote(`Group ${name} could not be opened again: ${(e as Error).message}`);
+      setConnectionNote(`Topology ${name} could not be opened again: ${(e as Error).message}`);
     }
   }
   /** After a group delete: its saved connections stay; an active Group
@@ -808,7 +872,7 @@ function App() {
     setGroupConnection(null);
     setMemberByPlace({});
     setMemberNote("");
-    setConnectionNote(`Group ${name} was deleted. Its saved connections stay; the active member stays in use as a plain connection.`);
+    setConnectionNote(`Topology ${name} was deleted. Its saved connections stay; the active member stays in use as a plain connection.`);
   }
   // The member each single-server place works on, by place ("server",
   // "query", "readyset", "proxysql", "cluster", "replication"): chosen in the
@@ -1094,6 +1158,12 @@ function App() {
       })
       .finally(() => setReady(true));
   }, []);
+  // Page memory only: imported files cannot choose a server or retain credentials.
+  const captureOrigins = useRef(new Map<string, CaptureOrigin>());
+  useEffect(() => {
+    const ids = new Set(plans.map(plan => plan.id));
+    for (const id of captureOrigins.current.keys()) if (!ids.has(id)) captureOrigins.current.delete(id);
+  }, [plans]);
   const analyze = async (raw: string, capture?: Capture, signal?: AbortSignal) =>
     api<
       Pick<Plan, "analysis" | "operators" | "query" | "teach_hooks" | "capture">
@@ -1107,7 +1177,7 @@ function App() {
     raw: string,
     planName: string,
     capture?: Capture,
-    options: { open?: boolean; wait?: boolean; cancelled?: () => boolean; origin?: "sample"; signal?: AbortSignal } = {},
+    options: { captureOrigin?: CaptureOrigin; open?: boolean; wait?: boolean; cancelled?: () => boolean; origin?: "sample"; signal?: AbortSignal } = {},
   ): Promise<Plan | undefined> {
     if (importLock.current) {
       if (!options.wait) return undefined;
@@ -1131,6 +1201,7 @@ function App() {
         origin: options.origin,
         capture: result.capture || undefined,
       };
+      if (options.captureOrigin) captureOrigins.current.set(plan.id, options.captureOrigin);
       const hasOtherPlan = plansInUse.current.length > 0;
       setPlans((ps) => [...ps, plan]);
       setBeforeId((id) => id || plan.id);
@@ -1154,8 +1225,8 @@ function App() {
     }
   }
   const capture = useCallback(
-    (result: Capture, planName: string, options?: { open?: boolean; cancelled?: () => boolean }) =>
-      importPlan(result.raw, planName, result, { ...options, wait: true }),
+    (result: Capture, planName: string, options?: { open?: boolean; cancelled?: () => boolean; origin?: CaptureOrigin }) =>
+      importPlan(result.raw, planName, result, { open: options?.open, cancelled: options?.cancelled, captureOrigin: options?.origin, wait: true }),
     [],
   );
   const openPlan = useCallback((id: string) => {
@@ -1296,6 +1367,7 @@ function App() {
     setReturnToPlan(false);
     setLabInitial(undefined);
     setLabState(defaultLab());
+    setOpenedKey("");
     setReplicationLoops({});
     setLoopRevision(0);
     setRestoredMembers(null);
@@ -1308,17 +1380,14 @@ function App() {
     setConnectionNote("");
     setTeachLesson("");
     setResetKey((k) => k + 1);
-    // Server mounts again on its next visit: it must not replay an old link.
+    // Server and Topology mount again on their next visit: neither may
+    // replay an old link or tab request.
     setServerNavigation(undefined);
+    setTopologyNavigation(undefined);
+    setTopologyShown({ tab: null, n: 0, connection: "" });
     setServerLink(null);
     setInstrumentsLink(null);
-    navHistory.current = { entries: [], index: -1 };
-    traversing.current = null;
-    observedNav.current = "";
-    pendingObjectLink.current = null;
-    pendingServerView.current = null;
-    setLinkBack(null);
-    setNavRevision((v) => v + 1);
+    clearNavigation();
     setError("");
     setNotice("");
   }
@@ -1419,12 +1488,16 @@ function App() {
       restoredPlans.find((p) => p.id === state.active_plan_id) ||
       restoredPlans[0];
     const activePlanId = activePlan?.id || "";
-    let nextMode: Mode = modes.includes(state.mode as Mode)
+    // The Cluster place is Topology's Cluster tab now: a session saved on it opens there.
+    const savedOnCluster = state.mode === "cluster";
+    setTopologyNavigation((n) => (savedOnCluster ? { tab: "cluster", n: (n?.n || 0) + 1 } : undefined));
+    setTopologyShown({ tab: null, n: 0, connection: "" });
+    let nextMode: Mode = savedOnCluster ? "topology" : modes.includes(state.mode as Mode)
       ? (state.mode as Mode)
       : restoredPlans.length
         ? "inspect"
         : "home";
-    if (state.mode !== undefined && !modes.includes(state.mode as Mode))
+    if (state.mode !== undefined && !savedOnCluster && !modes.includes(state.mode as Mode))
       notes.push(
         restoredPlans.length
           ? "The last screen is not available, so Plans is open."
@@ -1520,13 +1593,7 @@ function App() {
     setServerNavigation(undefined);
     setServerLink(null);
     setInstrumentsLink(null);
-    navHistory.current = { entries: [], index: -1 };
-    traversing.current = null;
-    observedNav.current = "";
-    pendingObjectLink.current = null;
-    pendingServerView.current = null;
-    setLinkBack(null);
-    setNavRevision((v) => v + 1);
+    clearNavigation();
     const snapshotText = serializeSession(
       {
         mode: nextMode,
@@ -1756,7 +1823,7 @@ function App() {
       for (const [place] of gone) delete next[place];
       const target = groupActive.members.find((m) => m.profile_id === groupActive.active_member_profile_id);
       const names = gone.map(([, id]) => profiles.find((p) => p.id === id)?.name || id).join(", ");
-      setMemberNote(`${names} ${gone.length === 1 ? "is" : "are"} not in this group any more; its views moved to ${target?.profile_name || groupActive.active_member_profile_id}.`);
+      setMemberNote(`${names} ${gone.length === 1 ? "is" : "are"} not in this topology any more; its views moved to ${target?.profile_name || groupActive.active_member_profile_id}.`);
       return next;
     });
   }, [groupActive, profiles]);
@@ -1784,12 +1851,12 @@ function App() {
     const checked = requestConnection(asked, freshSafety);
     const group = groupActiveRef.current;
     if (target?.group_name && target.group_name !== group?.group_name) {
-      throw new Error("The Group connection changed. Open it again and review the change.");
+      throw new Error("The topology changed. Open it again and review the change.");
     }
     if (group) {
       const members = items.filter((p) => (p.group || "").trim() === group.group_name);
       if (!freshSafety.endpointMatches || !members.some((p) => p.id === asked.id)) {
-        throw new Error("The saved connection changed or left this group. Open the Group connection again.");
+        throw new Error("The saved connection changed or left this topology. Open the topology again.");
       }
       // Confirmation must preserve the Group connection's identity and use
       // its freshly read strictest type. Read-only remains this member's flag.
@@ -1871,6 +1938,8 @@ function App() {
     () => (groupActive && replicationMemberId ? memberRequest(replicationMemberId) || request : request),
     [groupActive, replicationMemberId, request, profiles],
   );
+  const clusterRequestRef = useRef(clusterRequest);
+  clusterRequestRef.current = clusterRequest;
   const serverRequestRef = useRef(serverRequest);
   serverRequestRef.current = serverRequest;
   const serverWritePolicy = useMemo(() => ({
@@ -1891,7 +1960,7 @@ function App() {
     : ["server", "workload", "tuning", "diagram"].includes(mode) ? serverRequest
     : mode === "readyset" ? readysetRequest
     : mode === "proxysql" ? proxyRequest
-    : mode === "cluster" ? clusterRequest
+    : mode === "topology" && topologyTabNow === "cluster" ? clusterRequest
     : mode === "replication" ? replicationRequest
     : request;
   const queryRequestRef = useRef(queryRequest);
@@ -1907,13 +1976,22 @@ function App() {
     || id;
   const usingNote = (req: Connection) =>
     groupActive && req.profile_id && req.profile_id !== labState.profile_id
-      ? `Using ${memberNameOf(req.profile_id)} from group ${groupActive.group_name}.`
+      ? `Using ${memberNameOf(req.profile_id)} from topology ${groupActive.group_name}.`
       : "";
   const serverMemberNote = usingNote(serverRequest);
-  const placeMemberNote = mode === "readyset" || mode === "proxysql" || mode === "cluster" || mode === "replication"
+  const clusterOnScreen = mode === "topology" && topologyTabNow === "cluster";
+  // The removal notice the Cluster tab showed is consumed when that tab is
+  // left inside Topology too (go() consumes it when a place is left).
+  const clusterWasOnScreen = useRef(false);
+  useEffect(() => {
+    if (clusterWasOnScreen.current && !clusterOnScreen) setMemberNote("");
+    clusterWasOnScreen.current = clusterOnScreen;
+  }, [clusterOnScreen]);
+  const placeMemberNote = mode === "readyset" || mode === "proxysql" || clusterOnScreen || mode === "replication"
     ? usingNote(placeRequest)
     : "";
-  const placeConnected = ready && safety.known && !!placeRequest.host;
+  const placeConnected = ready && safety.known && !!placeRequest.host
+    && isOpenedConnection(placeRequest, openedKey);
   const placeConnectionName = groupActive && placeRequest.profile_id
     ? profiles.find((p) => p.id === placeRequest.profile_id)?.name
       || groupActive.members.find((m) => m.profile_id === placeRequest.profile_id)?.profile_name
@@ -1936,7 +2014,9 @@ function App() {
   const openTopologyMember = useCallback((member: OpenMemberInfo, place: MemberPlace) => {
     const back = linkOrigin();
     chooseMember(place, member.profile_id);
-    go(place);
+    // A cluster member opens Topology's Cluster tab on that member.
+    if (place === "cluster") requestTopologyTab("cluster");
+    else go(place);
     finishLink(back);
     topologyCardFocus.current = member.profile_id;
     focusPlaceHeadingSoon();
@@ -1954,6 +2034,12 @@ function App() {
   const [navStop, setNavStop] = useState(0);
   const nextNavStop = useRef(0);
   const traversing = useRef<{ entry: NavEntry; waiting: boolean; connection: string } | null>(null);
+  // A Cluster member Back or Forward restored while another member's report
+  // was shown (set by applyNavEntry, consumed by the restore effect), the
+  // read that effect started, and the connection key it reads (busy line).
+  const clusterRestore = useRef("");
+  const clusterRestoreRead = useRef<{ key: string; controller: AbortController } | null>(null);
+  const [clusterRestoring, setClusterRestoring] = useState("");
   // Actual UI state last observed, independent of an entry's historical
   // connection. Traversal never changes the connection in use.
   const observedNav = useRef("");
@@ -1969,8 +2055,10 @@ function App() {
       ? (WORKLOAD_KINDS.includes(labState.slow.kind) ? labState.slow.kind : lastWorkloadView.current)
       : null;
   const navKey = connectionKey(request);
+  const topologyTabNav: TopologyTab | null = mode === "topology" ? topologyTabNow : null;
+  const topologyMemberNav = topologyTabNav === "cluster" ? memberOf("cluster") : "";
   const navStateRef = useRef({ key: "", name: "", label: "" });
-  navStateRef.current = { key: navKey, name: connectionLabel(request), label: navEntryLabel(mode, serverViewNow).label };
+  navStateRef.current = { key: navKey, name: connectionLabel(request), label: navEntryLabel(mode, serverViewNow, topologyTabNav).label };
   function navSelection(): NavEntry["selection"] {
     if (mode === "query") return { query: labRef.current?.navigationSelection() || { tabId: labState.tab_id, reveal: null } };
     if (mode === "inspect") return { plan: activeId };
@@ -1988,15 +2076,30 @@ function App() {
       if (serverViewNow === pendingServerView.current) pendingServerView.current = null;
       else return;
     }
+    // Topology settles its tab one render after the shell: no stop until the
+    // place reports a tab for the connection in use and has answered the last
+    // tab request (a stop never records another topology's tab, or none).
+    if (mode === "topology" && (topologyShown.connection !== navKey
+      || (topologyNavigation && topologyShown.n !== topologyNavigation.n))) return;
     const selection = navSelection();
-    const signature = JSON.stringify([mode, serverViewNow, navKey, selection, navStop]);
+    const signature = JSON.stringify([mode, serverViewNow, topologyTabNav, topologyMemberNav, navKey, selection, navStop]);
     if (traversing.current && traversing.current.connection !== navKey) traversing.current = null;
     const traversal = traversing.current;
     if (traversal) {
       // Child state can settle after the shell. Hold the cursor until the
       // destination is restored, including a same-place query tab change.
+      // A Topology tab is the place's answer to the entry's request (the gate
+      // above waits for it): the topology in use may not have that tab any
+      // more, or may be a single server, so any answer ends the traversal.
+      // On the Cluster tab it also waits for the member applyNavEntry restored
+      // (or kept), while that member is still in the topology: a member update
+      // that lands after the tab never records a stop or drops Forward.
+      const memberPending = topologyTabNav === "cluster" && traversal.entry.tab === "cluster"
+        && topologyMemberNav !== traversal.entry.member
+        && !!groupActive?.members.some((m) => m.profile_id === traversal.entry.member);
       if (traversal.waiting || mode !== traversal.entry.mode || serverViewNow !== traversal.entry.view ||
-          navStop !== traversal.entry.stop || JSON.stringify(selection) !== JSON.stringify(traversal.entry.selection)) return;
+          navStop !== traversal.entry.stop || JSON.stringify(selection) !== JSON.stringify(traversal.entry.selection)
+          || memberPending) return;
       traversing.current = null;
       observedNav.current = signature;
       return;
@@ -2004,14 +2107,21 @@ function App() {
     if (observedNav.current === signature) return;
     observedNav.current = signature;
     const h = navHistory.current;
-    const { label, icon } = navEntryLabel(mode, serverViewNow);
+    const named = navEntryLabel(mode, serverViewNow, topologyTabNav);
+    // A Cluster stop names its member, so Recent and the Back chip tell two
+    // members' stops apart: its saved connection's current name, as the
+    // connection line gives it, else the name the topology keeps for it.
+    const memberName = topologyMemberNav ? profiles.find((p) => p.id === topologyMemberNav)?.name
+      || groupActive?.members.find((m) => m.profile_id === topologyMemberNav)?.profile_name : "";
+    const { icon } = named;
+    const label = memberName ? `${named.label} · ${memberName}` : named.label;
     h.entries = h.entries.slice(0, h.index + 1);
-    h.entries.push({ mode, view: serverViewNow, selection, stop: navStop, connection: navKey,
+    h.entries.push({ mode, view: serverViewNow, tab: topologyTabNav, member: topologyMemberNav, selection, stop: navStop, connection: navKey,
       connectionName: connectionLabel(connectedRequest.current), label, icon });
     if (h.entries.length > 100) h.entries.shift();
     h.index = h.entries.length - 1;
     setNavRevision((v) => v + 1);
-  }, [ready, mode, serverViewNow, navKey, labState.tab_id, activeId, beforeId, afterId, navStop, navRevision]);
+  }, [ready, mode, serverViewNow, topologyTabNav, topologyMemberNav, groupActive, profiles, topologyNavigation, topologyShown, navKey, labState.tab_id, activeId, beforeId, afterId, navStop, navRevision]);
   /** Capture the origin itself, not a relative Back step that can change
    * after another tab or cross-link is opened. */
   function linkOrigin() {
@@ -2064,7 +2174,23 @@ function App() {
       pendingServerView.current = entry.view;
       setServerNavigation((n) => ({ view: entry.view as ServerKind, n: (n?.n || 0) + 1 }));
     }
+    if (entry.mode === "topology" && entry.tab) requestTopologyTab(entry.tab);
     const now = navStateRef.current;
+    // The Cluster tab's member comes back with the stop, but only while it
+    // still belongs to the topology in use; nothing is opened or probed. The
+    // traversal ends once the tab reads that member, or the one it keeps.
+    if (entry.mode === "topology" && entry.tab === "cluster") {
+      const here = !!entry.member && entry.connection === now.key;
+      const restore = here && !!groupActive?.members.some((m) => m.profile_id === entry.member);
+      if (restore) {
+        // Another member's report is on screen: read the restored one once
+        // its request is current (the restore effect below).
+        if (entry.member !== clusterMemberId) clusterRestore.current = entry.member;
+        chooseMember("cluster", entry.member);
+      } else if (here && entry.member !== clusterMemberId)
+        setNotice(`${entry.label}: that member is no longer in this topology. Nothing was switched: the Cluster tab keeps its current member.`);
+      target.member = restore ? entry.member : clusterMemberId;
+    }
     if (entry.connection && entry.connection !== now.key)
       setNotice(`${entry.label} was open on ${entry.connectionName}; this window is on ${now.name}. Nothing was switched: views read the connection in use.`);
     // Back to Topology after a card opened a member's place: the Topology
@@ -2102,20 +2228,97 @@ function App() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
-  // The Cluster item names the state of the member the Cluster place reads
-  // (clusterRequest) once the place or Refresh all has read it: muted when it
-  // is not part of a cluster (still focusable; the place explains), otherwise
-  // the cluster's status. Before the first read it looks like any other place.
+  // Back or Forward that restores a Cluster stop's member reads that member
+  // once, as opening the tab would. The cluster view stays mounted (a reviewed
+  // change it sent keeps its busy state), so its own open read does not run
+  // again and the other member's report would stay greyed until Refresh. This
+  // runs after the commit that makes the member's request current, and reads
+  // nothing when the shared report is already that member's. A read of it
+  // already on its way (the view's open read, Refresh all) is joined through
+  // binding.ts sharedRead, never sent twice, with a new generation: that read's
+  // own answer can be dropped as older than another member's read since, so
+  // only joining keeps the restore. The answer is shown only while this is the
+  // latest cluster read, the reset is the same and the tab still reads that
+  // member: a late answer never lands after another Back, Forward or switch.
+  // The cluster view shows the read as its loading line (restoring).
+  const clusterKey = connectionKey(clusterRequest);
+  // The Cluster tab is on screen once Topology has settled on it for the
+  // connection in use: the place answers a tab request one render after the
+  // shell, so until then the tab it last reported may already be hidden.
+  const clusterShown = topologyTabNav === "cluster" && topologyShown.connection === navKey
+    && (!topologyNavigation || topologyShown.n === topologyNavigation.n);
+  const stopClusterRestore = useCallback(() => {
+    const running = clusterRestoreRead.current;
+    clusterRestoreRead.current = null;
+    running?.controller.abort();
+    setClusterRestoring("");
+  }, []);
+  /** A new or reopened workspace starts its history over: Back, Forward,
+   * Recent and the Back chip forget the old stops, and a Cluster member
+   * restore still waiting or reading is dropped, so it never reads that
+   * member into the new workspace. */
+  function clearNavigation() {
+    navHistory.current = { entries: [], index: -1 };
+    traversing.current = null;
+    observedNav.current = "";
+    pendingObjectLink.current = null;
+    pendingServerView.current = null;
+    clusterRestore.current = "";
+    stopClusterRestore();
+    setLinkBack(null);
+    setNavRevision((v) => v + 1);
+  }
+  useEffect(() => {
+    if (clusterRestoreRead.current && clusterRestoreRead.current.key !== clusterKey) stopClusterRestore();
+    const member = clusterRestore.current;
+    // Paused like the cluster view itself (disabled={labBusy}): the read waits,
+    // and it also waits while the Cluster tab is not on screen (the window left
+    // it before the read could start): it never reads for a hidden tab, and
+    // it reads once the tab is back on the same member. A read already on its
+    // way when the tab is left still lands: it is that member's report.
+    if (!member || (member === clusterMemberId && (labBusy || !clusterShown))) return;
+    clusterRestore.current = "";
+    if (member !== clusterMemberId || !groupActive) return;
+    if (clusterReport?.key === clusterKey) return;
+    const target = clusterRequest;
+    const key = clusterKey;
+    const controller = new AbortController();
+    const reset = resetKeyRef.current;
+    const generation = nextGeneration("cluster");
+    clusterRestoreRead.current = { key, controller };
+    setClusterRestoring(key);
+    const live = () => clusterRestoreRead.current?.controller === controller && latestGeneration("cluster") === generation
+      && resetKeyRef.current === reset && connectionKey(clusterRequestRef.current) === key;
+    sharedRead(key, "cluster", (signal) => readCluster(target, signal), { signal: controller.signal })
+      .then((report) => { if (live()) shareCluster({ key, label: connectionLabel(target), report }); },
+        (error) => { if (live()) failCluster(key, (error as Error).message); })
+      .finally(() => {
+        if (clusterRestoreRead.current?.controller !== controller) return;
+        clusterRestoreRead.current = null;
+        setClusterRestoring("");
+      });
+  }, [clusterKey, clusterMemberId, labBusy, clusterShown]);
+  // The Topology item carries the cluster's status (the cluster lives in
+  // Topology's Cluster tab), read on the member that tab reads (clusterRequest)
+  // once the tab or Refresh all has read it; nothing when the connection is not
+  // part of a cluster or before the first read. Topology is never muted.
   // A ProxySQL or Readyset report proves the product of the one member it was
   // read on: it mutes (or hides a stale report of) only a place whose own
   // request is that member. A card that opened the ProxySQL or Readyset place
-  // on one member never greys the Cluster, Replication or the other place
-  // reading a different member, and never replaces its report.
+  // on one member never greys Replication or the other place reading a
+  // different member, and never replaces the cluster report.
   const proxyHere = (req: Connection) => proxyReport?.key === connectionKey(req) && proxyReport.report.is_proxysql;
   const readysetHere = (req: Connection) => readysetReport?.key === connectionKey(req) && readysetReport.report.is_readyset;
   const shownClusterReport = (proxyHere(clusterRequest) || readysetHere(clusterRequest)) && clusterReport?.key !== connectionKey(clusterRequest) ? null : clusterReport;
   const clusterState = clusterNav(shownClusterReport, connectionKey(clusterRequest));
-  const clusterMuted = clusterState.state === "none" || proxyHere(clusterRequest) || readysetHere(clusterRequest);
+  // The kind the last cluster read of the cluster tab's connection reported
+  // ("none": not part of a cluster; null: not read): Topology adapts its tabs
+  // to it when saved identities do not name one.
+  const liveClusterKind: ClusterKind | "none" | null = !shownClusterReport || shownClusterReport.key !== connectionKey(clusterRequest)
+    || !shownClusterReport.report.available ? null
+    : shownClusterReport.report.kind === "none" ? "none"
+    : shownClusterReport.report.kind === "innodb_cluster" && shownClusterReport.report.clusterset ? "clusterset"
+    : shownClusterReport.report.kind;
   const proxyNav = proxySqlNav(proxyReport, connectionKey(proxyRequest));
   const proxyMuted = proxyNav === "none" || readysetHere(proxyRequest);
   const proxyNow = proxyNav === "proxysql" && proxyReport && proxyReport.key === connectionKey(proxyRequest) ? proxyReport.report : null;
@@ -2158,7 +2361,7 @@ function App() {
       : <NavMarker compact tone={replicationState.tone} text={replicationState.text} />;
   // The places that send to the connection in use (the footer names its
   // write safety there, and only there).
-  const connectionPlace = mode === "query" || mode === "digest" || mode === "diagram" || mode === "schema" || mode === "server" || mode === "workload" || mode === "topology" || mode === "replication" || mode === "cluster" || mode === "proxysql" || mode === "readyset" || mode === "tuning";
+  const connectionPlace = mode === "query" || mode === "digest" || mode === "diagram" || mode === "schema" || mode === "server" || mode === "workload" || mode === "topology" || mode === "replication" || mode === "proxysql" || mode === "readyset" || mode === "tuning";
   // Server renders Server, Workload, Tuning and Database diagram. While
   // another place is on screen it keeps the one shown last, so leaving it
   // never swaps (and mounts) a different view in the hidden place.
@@ -2171,12 +2374,11 @@ function App() {
   // (views read on open only while on screen, viewOnScreen.ts). A restored
   // skip loop mounts both at once so its status is found again (that status
   // reads no database). Start fresh and reopening a snapshot start over.
-  const visited = useRef({ key: resetKey, server: false, replication: false, topology: false, cluster: false, proxysql: false, readyset: false, files: false, digest: false, schema: false, teach: false });
-  if (visited.current.key !== resetKey) visited.current = { key: resetKey, server: false, replication: false, topology: false, cluster: false, proxysql: false, readyset: false, files: false, digest: false, schema: false, teach: false };
+  const visited = useRef({ key: resetKey, server: false, replication: false, topology: false, proxysql: false, readyset: false, files: false, digest: false, schema: false, teach: false });
+  if (visited.current.key !== resetKey) visited.current = { key: resetKey, server: false, replication: false, topology: false, proxysql: false, readyset: false, files: false, digest: false, schema: false, teach: false };
   if (serverOnScreen) visited.current.server = true;
   if (ready && mode === "replication") visited.current.replication = true;
   if (ready && mode === "topology") visited.current.topology = true;
-  if (ready && mode === "cluster") visited.current.cluster = true;
   if (ready && mode === "proxysql") visited.current.proxysql = true;
   if (ready && mode === "readyset") visited.current.readyset = true;
   // Files stays mounted after its first visit too, so a running transfer
@@ -2189,7 +2391,6 @@ function App() {
   const mountDigest = visited.current.digest;
   const mountSchema = visited.current.schema;
   const mountTopology = visited.current.topology;
-  const mountCluster = visited.current.cluster;
   const mountProxySql = visited.current.proxysql;
   const mountReadyset = visited.current.readyset;
   const mountFiles = visited.current.files;
@@ -2328,16 +2529,16 @@ function App() {
       const verb = one ? "is" : "are", obj = one ? "it" : "them", poss = one ? "its" : "their";
       const tail = `to check or stop ${obj}.`;
       if (unreachedLoopMembers.every((x) => x.listFailed)) {
-        parts.push(`${lead}${names}, and ${listErr} to check ${poss} group. ${openText} or retry loading saved connections ${tail}`);
+        parts.push(`${lead}${names}, and ${listErr} to check ${poss} topology. ${openText} or retry loading saved connections ${tail}`);
       } else if (unreachedLoopMembers.every((x) => !x.group && !x.listFailed && x.hadGroup)) {
-        parts.push(`${lead}${names}, which ${verb} no longer in a connection group. ${openText} ${tail}`);
+        parts.push(`${lead}${names}, which ${verb} no longer in a topology. ${openText} ${tail}`);
       } else if (unreachedLoopMembers.every((x) => !x.group && !x.listFailed && !x.hadGroup)) {
-        parts.push(`${lead}${names}, which ${verb} not in a connection group. ${openText} ${tail}`);
+        parts.push(`${lead}${names}, which ${verb} not in a topology. ${openText} ${tail}`);
       } else {
         const list = one
-          ? `${m.name} (group ${m.group})`
-          : unreachedLoopMembers.map((x) => `${x.name} (${x.listFailed ? "group unknown" : x.group ? `group ${x.group}` : "not in a group"})`).join(", ");
-        parts.push(`${lead}${list}, which ${verb} outside the active connection's group. Switch to ${one ? "that connection" : "those connections"} or open ${poss} group ${tail}`);
+          ? `${m.name} (topology ${m.group})`
+          : unreachedLoopMembers.map((x) => `${x.name} (${x.listFailed ? "topology unknown" : x.group ? `topology ${x.group}` : "not in a topology"})`).join(", ");
+        parts.push(`${lead}${list}, which ${verb} outside the active connection's topology. Switch to ${one ? "that connection" : "those connections"} or open ${poss} topology ${tail}`);
       }
     }
     if (failedRestoreMembers.length) {
@@ -2461,7 +2662,7 @@ function App() {
     if (profilesStatusRef.current.failed) return fail("the saved connections list could not be read.");
     if (!profilesStatusRef.current.loaded) return fail("the saved connections list has not loaded yet.");
     const known = profilesRef.current.find((p) => p.id === pid);
-    return fail(known ? `${known.name || pid} is no longer in the active connection group.` : "this saved connection was deleted.");
+    return fail(known ? `${known.name || pid} is no longer in the active topology.` : "this saved connection was deleted.");
   }, [loopMemberRequest]);
   // Refresh active skip loops running on other members (ReplicationView polls
   // only its own key) through the same endpoint-key Stop resolver. Registry
@@ -2606,8 +2807,18 @@ function App() {
     // Replication) is left. Places without a note never showed it, so leaving
     // them keeps it until it is seen once.
     if (mode === "server" || mode === "workload" || mode === "tuning" || mode === "diagram" ||
-        mode === "readyset" || mode === "proxysql" || mode === "cluster" || mode === "replication") setMemberNote("");
+        mode === "readyset" || mode === "proxysql" || clusterOnScreen || mode === "replication") setMemberNote("");
   }
+  /** Ask the Topology place for a tab (it shows the tab once this topology has it). */
+  function requestTopologyTab(tab: TopologyTab) {
+    setTopologyNavigation((n) => ({ tab, n: (n?.n || 0) + 1 }));
+  }
+  /** Topology > a tab. Cluster is where the Cluster place's links go now. */
+  function openTopologyTab(tab: TopologyTab) {
+    requestTopologyTab(tab);
+    go("topology");
+  }
+  const openClusterTab = () => openTopologyTab("cluster");
   /** The Audit log (Settings): a screen of its own, not a place. */
   function openAuditLog() {
     setMode("audit");
@@ -2636,6 +2847,11 @@ function App() {
   }
   const openSettingsRef = useRef(openSettings);
   openSettingsRef.current = openSettings;
+  useEffect(() => {
+    const open = () => openSettingsRef.current("workspace");
+    window.addEventListener("myflames-open-parameter-privacy", open);
+    return () => window.removeEventListener("myflames-open-parameter-privacy", open);
+  }, []);
   // Esc on the Settings page is Back: the previous history stop, or Home when
   // the page was the first one. A reload that restored the Settings page can
   // leave several Settings entries in a row; step past them.
@@ -2680,18 +2896,15 @@ function App() {
           data-action="edit-group"
           onClick={() => setGroupEditor(groupActive.group_name)}
         >
-          Edit group…
+          Edit topology…
         </button>
       )}
     </>
   ) : null;
+  const [focusConnections, setFocusConnections] = useState(0);
   function manageConnections() {
     go("home");
-    window.setTimeout(() => {
-      const table = document.getElementById("connections-table");
-      table?.scrollIntoView({ block: "nearest" });
-      table?.focus({ preventScroll: true });
-    });
+    setFocusConnections((n) => n + 1);
   }
   // New connection… (picker and palette): Home's Connections opens its Add
   // connection form once for each request, then clears it.
@@ -2699,6 +2912,28 @@ function App() {
   function newConnection() {
     go("home");
     setAddConnection((n) => n + 1);
+  }
+  // Open a saved (or active) connection's form at a specific section (e.g.
+  // Remote management from Server > Setup > Service).
+  const [editConnection, setEditConnection] = useState<{ profileId: string; section: "remote"; n: number } | null>(null);
+  // Requests belong to this visit to Home, including while its chunk is loading.
+  useEffect(() => {
+    if (mode !== "home") {
+      setFocusConnections(0);
+      setAddConnection(0);
+      setEditConnection(null);
+    }
+  }, [mode]);
+  function openRemoteSetup(profileId?: string | null) {
+    const back = linkOrigin();
+    go("home");
+    setEditConnection((prev) => ({ profileId: profileId || "", section: "remote", n: (prev?.n || 0) + 1 }));
+    finishLink(back);
+  }
+  function openFilesPlace() {
+    const back = linkOrigin();
+    go("files");
+    finishLink(back);
   }
   // The Query editor's schema browser opens Indexes or Tables on one table.
   const [serverLink, setServerLink] = useState<{
@@ -2734,13 +2969,22 @@ function App() {
     },
     [],
   );
+  const activeCaptureOrigin = active ? captureOrigins.current.get(active.id) : undefined;
+  const captureConnections = [request, ...(groupActive?.members.flatMap(member => {
+    const via = memberRequest(member.profile_id);
+    return via ? [via] : [];
+  }) || [])];
+  const activeCaptureConnection = activeCaptureOrigin
+    ? captureConnections.find(via => connectionKey(via) === activeCaptureOrigin.key) : undefined;
+  const duckdbTarget = activeCaptureConnection && activeCaptureOrigin && active?.capture
+    ? { connection: { ...activeCaptureConnection, database: activeCaptureOrigin.schema }, schema: activeCaptureOrigin.schema, query: active.capture.query } : null;
   const showPlan = useCallback(
     (c: Capture, planName: string) => capture(c, planName),
     [capture],
   );
   const addPlan = useCallback(
-    (c: Capture, planName: string, cancelled?: () => boolean) =>
-      capture(c, planName, { open: false, cancelled }),
+    (c: Capture, planName: string, cancelled?: () => boolean, origin?: CaptureOrigin) =>
+      capture(c, planName, { open: false, cancelled, origin }),
     [capture],
   );
   const openImport = async () => {
@@ -2778,13 +3022,13 @@ function App() {
       importPlan(JSON.stringify(example), "sample-plan.json", undefined, { origin: "sample", signal })),
       { pending: "Analyzing the sample plan…" });
   };
-  // Account and privileges of the connection in use (picker and palette).
+  // Account and privileges follows the current place and opens from the palette.
   const [accountOpen, setAccountOpen] = useState(false);
   const picker = (
     <ConnectionPicker
       profiles={profiles}
       active={activeConnection}
-      safety={safety}
+      safety={{ ...safety, read_only: placeRequest.read_only === true }}
       onSwitch={switchConnection}
       onPassword={setActivePassword}
       onPasswordCommit={() => setPasswordRevision(value => value + 1)}
@@ -2792,11 +3036,8 @@ function App() {
       onAdd={newConnection}
       onAccount={() => setAccountOpen(true)}
       onOpenGroup={(name) => void openGroup(name, { probe: true })}
-      onEditGroup={(name) => setGroupEditor(name)}
       activeGroup={groupActive ? { name: groupActive.group_name, count: groupActive.members.length } : null}
-      note={[connectionNote, mode === "query" && !queryRequest
-        ? "This tab has no open connection. Account and privileges are unavailable."
-        : groupActive ? `Account and privileges shown for ${placeConnectionName}.` : ""].filter(Boolean).join(" ")}
+      current={{ ...placeRequest, name: placeConnectionName }}
     />
   );
   // Server owns its Refresh all state. Measure its existing action strip so
@@ -2823,8 +3064,11 @@ function App() {
     appear.observe(root, { childList: true, subtree: true });
     return () => { appear.disconnect(); observer?.disconnect(); };
   }, [ready, mode, resetKey]);
+  // Topology's footer is the cluster view's while that view is on screen (the
+  // Cluster tab, or the whole place on a single server): it publishes as "cluster".
   const statusScope = mode === "query" ? `query:${connectionKey(placeRequest)}:${labState.tab_id}`
-    : (mode === "digest" || mode === "diagram" || mode === "schema" || mode === "server" || mode === "workload" || mode === "topology" || mode === "replication" || mode === "cluster" || mode === "proxysql" || mode === "readyset" || mode === "tuning") ? `${mode}:${connectionKey(placeRequest)}` : mode === "compare" ? `compare:${beforeId}:${afterId}` : (mode === "inspect" ? `plans:${activeId}` : `place:${mode}`);
+    : mode === "topology" && (clusterOnScreen || !request.group_name) ? `cluster:${connectionKey(clusterRequest)}`
+    : (mode === "digest" || mode === "diagram" || mode === "schema" || mode === "server" || mode === "workload" || mode === "topology" || mode === "replication" || mode === "proxysql" || mode === "readyset" || mode === "tuning") ? `${mode}:${connectionKey(placeRequest)}` : mode === "compare" ? `compare:${beforeId}:${afterId}` : (mode === "inspect" ? `plans:${activeId}` : `place:${mode}`);
   const plansStatus = mode === "inspect" || mode === "compare";
   const connectedRequest = useRef(request);
   connectedRequest.current = request;
@@ -2933,11 +3177,11 @@ function App() {
     const h = navHistory.current;
     const seen = new Set<string>();
     const current = h.entries[h.index];
-    if (current) seen.add(JSON.stringify([current.mode, current.view, current.connection, current.selection]));
+    if (current) seen.add(JSON.stringify([current.mode, current.view, current.tab, current.member, current.connection, current.selection]));
     const out: WorkspaceCommand[] = [];
     for (let i = h.entries.length - 1; i >= 0 && out.length < 5; i--) {
       const entry = h.entries[i];
-      const key = JSON.stringify([entry.mode, entry.view, entry.connection, entry.selection]);
+      const key = JSON.stringify([entry.mode, entry.view, entry.tab, entry.member, entry.connection, entry.selection]);
       if (seen.has(key)) continue;
       seen.add(key);
       const at = i;
@@ -3001,17 +3245,23 @@ function App() {
         plans={plans}
         activeId={mode === "inspect" ? activeId : ""}
         baselineId={baseline}
+        beforeId={beforeId}
+        afterId={afterId}
         saveStatus={saveStatus}
         onGo={go}
         onOpenPlan={openPlan}
+        onSetCompare={(slot, id) => {
+          if (slot === "before") setBeforeId(id);
+          else setAfterId(id);
+          setMode("compare");
+        }}
         onRemovePlan={removePlan}
         onOpenSettings={() => openSettings()}
         onOpenUpdates={() => openSettings("updates")}
         settingsOpen={ready && mode === "settings"}
-        placeBadges={{ replication: replicationBadge, cluster: clusterBadge, proxysql: proxyBadge, readyset: readysetBadge }}
-        placeMuted={clusterMuted || proxyMuted || readysetMuted || replicationMuted ? {
+        placeBadges={{ topology: clusterBadge, replication: replicationBadge, proxysql: proxyBadge, readyset: readysetBadge }}
+        placeMuted={proxyMuted || readysetMuted || replicationMuted ? {
           ...(replicationMuted ? { replication: NOT_A_REPLICA } : {}),
-          ...(clusterMuted ? { cluster: NOT_A_CLUSTER } : {}),
           ...(proxyMuted ? { proxysql: NOT_A_PROXYSQL } : {}),
           ...(readysetMuted ? { readyset: NOT_A_READYSET } : {}),
         } : undefined}
@@ -3029,7 +3279,7 @@ function App() {
                 document in the plan header. Replication and Tuning are one
                 view whose header already says the place name, so it stays
                 here for assistive technology only. */}
-            <strong className={mode === "replication" || mode === "topology" || mode === "cluster" || mode === "proxysql" || mode === "readyset" || mode === "tuning" || mode === "digest" || mode === "diagram" || mode === "schema" ? "visually-hidden" : undefined}>{placeLabel}</strong>
+            <strong className={mode === "replication" || mode === "topology" || mode === "proxysql" || mode === "readyset" || mode === "tuning" || mode === "digest" || mode === "diagram" || mode === "schema" ? "visually-hidden" : undefined}>{placeLabel}</strong>
           </div>
           {linkBack && (
             <button type="button" className="nav-back-chip" aria-label={`Back to ${linkBack.label}`}
@@ -3042,7 +3292,7 @@ function App() {
               "Using" note is the current place's own (derived from
               placeRequest); the removed-member notice shows beside it, never
               instead of it, and clears on the next navigation. */}
-          {(memberNote || placeMemberNote) && (mode === "readyset" || mode === "proxysql" || mode === "cluster" || mode === "replication") && (
+          {(memberNote || placeMemberNote) && (mode === "readyset" || mode === "proxysql" || clusterOnScreen || mode === "replication") && (
             <span className="group-server-note nav-member-note" role="status" title={[memberNote, placeMemberNote].filter(Boolean).join(" ")}>{[memberNote, placeMemberNote].filter(Boolean).join(" ")}</span>
           )}
           {ready && mode === "library" && (
@@ -3136,8 +3386,8 @@ function App() {
             mode === "compare" ||
             mode === "server" ||
             mode === "workload" ||
+            mode === "topology" ||
             mode === "replication" ||
-            mode === "cluster" ||
             mode === "proxysql" ||
             mode === "readyset" ||
             mode === "tuning" ||
@@ -3182,6 +3432,12 @@ function App() {
               >
                 <Icon name="close" />
               </button>
+            </div>
+          )}
+          {connectionNote && (
+            <div className="notice connection-notice" role="status">
+              <span>{connectionNote}</span>
+              <button className="text-button" onClick={() => setConnectionNote("")}>Dismiss</button>
             </div>
           )}
           {notice && (
@@ -3254,6 +3510,12 @@ function App() {
                   active={activeConnection}
                   busy={labBusy || batchRunning}
                   onUse={applyConnection}
+                  onTested={(tested) => {
+                    // Testing the connection in use is opening it: the same
+                    // endpoint and the same password, because the read that follows
+                    // signs in with the one in use, not with the one typed in the test.
+                    if (testOpens(tested, requestRef.current)) setOpenedKey(openedEndpoint(tested));
+                  }}
                   loading={!profilesLoaded && !profilesFailed}
                   loadError={profilesFailed}
                   onActiveDeleted={() => applyConnection("", { ...defaultLab().connection, name: "", host: "", user: "", database: "", ssl_ca: "" }, "")}
@@ -3265,9 +3527,38 @@ function App() {
                     // lands on the previous group.
                     void openGroup(name, { probe: true }).then((opened) => { if (opened) go("topology"); });
                   }}
+                  onUseGroup={(name) => { void openGroup(name, { probe: true }); }}
+                  onGroupClusterActions={(name) => {
+                    // Cluster actions run on the topology in use only: use it first
+                    // (one explicit open, as Use topology), then show the tab. A
+                    // topology already in use opens no new connection.
+                    // allowUnreachable: a stopped cluster still opens, so its
+                    // Bootstrap and Recovery advisor stay reachable.
+                    if (groupActiveRef.current?.group_name === name) {
+                      // A pending open of another topology no longer wins; a
+                      // Refresh of this one still lands, and a topology save
+                      // or delete still settles (its own choice).
+                      const pending = groupOpenPending.current;
+                      if (pending && pending.name !== name && pending.choice === connectionChoice.current) ++connectionChoice.current;
+                      openTopologyTab("actions");
+                      return;
+                    }
+                    const opening = clusterActionsOpening.current;
+                    if (opening && opening.name === name && opening.choice === connectionChoice.current) return;
+                    // openGroup takes its connectionChoice before its first await.
+                    const run = openGroup(name, { probe: true, allowUnreachable: true, then: () => openTopologyTab("actions") });
+                    const token = { name, choice: connectionChoice.current };
+                    clusterActionsOpening.current = token;
+                    void run.finally(() => { if (clusterActionsOpening.current === token) clusterActionsOpening.current = null; });
+                  }}
                   activeGroup={groupActive ? { name: groupActive.group_name, count: groupActive.members.length } : null}
+                  focusRequest={focusConnections}
+                  onFocusHandled={() => setFocusConnections(0)}
                   addRequest={addConnection}
                   onAddHandled={() => setAddConnection(0)}
+                  editRequest={editConnection}
+                  onEditHandled={() => setEditConnection(null)}
+                  onOpenFiles={openFilesPlace}
                 />
               }
               onDropFile={importFile}
@@ -3304,11 +3595,20 @@ function App() {
                 onStateChange={reportEditor}
                 onTabsNow={tabsNow}
                 onBusyChange={setLabBusy}
-                onConnected={(via) => { if (queryRequestRef.current && connectionKey(via) === connectionKey(queryRequestRef.current)) setConnectRevision(n => n + 1); }}
+                onConnected={(via, how) => {
+                  if (queryRequestRef.current && connectionKey(via) === connectionKey(queryRequestRef.current)) {
+                    setOpenedKey(openedEndpoint(via));
+                    // A Run that opens a session is not a reconnect: the account was
+                    // read when the connection was chosen, and a new tab's first Run
+                    // must not sign in again. Reconnect (editor/open) reads it again.
+                    if (how === "open") setConnectRevision(n => n + 1);
+                  }
+                }}
                 onCapture={capture}
+                onImportPlan={(raw) => importPlan(raw, "DuckDB plan", undefined, { wait: true })}
                 onCompareCaptures={async (before, after) => {
-                  const left = await capture(before.capture, before.name, { open: false });
-                  const right = await capture(after.capture, after.name, { open: false });
+                  const left = await capture(before.capture, before.name, { open: false, origin: before.origin });
+                  const right = await capture(after.capture, after.name, { open: false, origin: after.origin });
                   if (left && right) { setBeforeId(left.id); setAfterId(right.id); setMode("compare"); }
                 }}
                 onOpenTable={openServerTable}
@@ -3378,7 +3678,9 @@ function App() {
                 onScreen={serverOnScreen}
                 onNavigatePlace={(targetPlace, targetView) => {
                   const back = linkOrigin();
-                  go(targetPlace);
+                  // The cluster lives in Topology's Cluster tab.
+                  if (targetPlace === "cluster") openClusterTab();
+                  else go(targetPlace);
                   // Tuning, Database diagram, Replication and Cluster show their one view; Server and Workload choose theirs.
                   if (targetPlace !== "tuning" && targetPlace !== "diagram" && targetPlace !== "replication" && targetPlace !== "cluster") {
                     pendingServerView.current = targetView;
@@ -3446,6 +3748,8 @@ function App() {
                   go("investigations");
                   finishLink(back);
                 }}
+                onOpenRemoteSetup={openRemoteSetup}
+                onOpenFiles={openFilesPlace}
               />
               </ViewOnScreenContext.Provider>
               </WritePolicyContext.Provider>
@@ -3463,7 +3767,7 @@ function App() {
                   restoredOutsideNote={restoredOutsideNote}
                   disabled={labBusy}
                   clusterKind={clusterReport?.key === connectionKey(replicationRequest) && clusterReport.report.available && clusterReport.report.kind !== "none" ? clusterReport.report.kind : null}
-                  onOpenCluster={() => go("cluster")}
+                  onOpenCluster={openClusterTab}
                   onOpenReadyset={() => go("readyset")}
                   onOpenProxySql={() => go("proxysql")}
                   onSwitchConnection={switchConnection}
@@ -3487,32 +3791,39 @@ function App() {
             <div hidden={mode !== "topology"}>
               <ViewOnScreenContext.Provider value={mode === "topology"}>
               <ColumnStoreContext.Provider value={columnStore}>
-                <TopologyPlace connection={request} group={groupActive} profiles={profiles} disabled={labBusy}
+                {/* Cluster actions and node actions show the shell's write-policy block too. */}
+                <WritePolicyContext.Provider value={writePolicy}>
+                <TopologyPlace key={resetKey} connection={request} group={groupActive} profiles={profiles} disabled={labBusy}
                   focusCard={topologyFocusCard} onCardFocused={clearTopologyFocusCard}
+                  tabRequest={topologyNavigation} onTabChange={onTopologyTab} liveClusterKind={liveClusterKind}
                   onOpenGroup={(name) => void openGroup(name, { probe: true })}
                   onNewGroup={(members) => setGroupCreate(members)}
                   onUseInServer={(id) => chooseMember("server", id)}
-                  onOpenCluster={() => go("cluster")} onOpenReplication={() => go("replication")}
+                  onOpenCluster={openClusterTab} onOpenReplication={() => go("replication")}
                   onOpenAccounts={(id) => { chooseMember("server", id); chooseServerView("accounts"); }}
-                  onOpenMember={openTopologyMember} />
+                  onOpenMember={openTopologyMember}
+                  memberConnection={memberRequest} onOpenConnections={() => go("home")}
+                  renderCluster={(frame) => (
+                    // The cluster view and the shell's shared cluster report (Server's
+                    // Refresh all feeds it): Topology's Cluster tab on a topology in use, the
+                    // whole place on a single server. Every Galera, PXC, InnoDB Cluster,
+                    // Group Replication and ClusterSet feature (health window, peers,
+                    // findings, changes) lives here; service commands and Recovery are
+                    // Topology's Cluster actions tab (the frame's onClusterActions).
+                    <WritePolicyContext.Provider value={writePolicy}>
+                      <ClusterPlace connection={clusterRequest} disabled={labBusy} report={shownClusterReport} onReport={shareCluster}
+                        failure={clusterFailure} onFailure={failCluster}
+                        onOpenProxySql={() => go("proxysql")} onOpenReadyset={() => go("readyset")}
+                        profiles={profiles} onSwitchConnection={switchConnection}
+                        onEditGroup={setGroupEditor} groupRevision={groupRevision}
+                        reportRevision={clusterShared.reset === resetKey ? clusterShared.revision : undefined}
+                        onZoomCluster={(id) => chooseMember("cluster", id)} frame={frame}
+                        restoring={!!clusterRestoring && clusterRestoring === clusterKey} onStopRestore={stopClusterRestore} />
+                    </WritePolicyContext.Provider>
+                  )} />
+                </WritePolicyContext.Provider>
               </ColumnStoreContext.Provider>
               </ViewOnScreenContext.Provider>
-            </div>
-          )}
-          {ready && mountCluster && (
-            <div hidden={mode !== "cluster"}>
-              <WritePolicyContext.Provider value={writePolicy}>
-              <ViewOnScreenContext.Provider value={mode === "cluster"}>
-              <ColumnStoreContext.Provider value={columnStore}>
-                <ClusterPlace connection={clusterRequest} disabled={labBusy} report={shownClusterReport} onReport={shareCluster}
-                  failure={clusterFailure} onFailure={failCluster}
-                  onOpenProxySql={() => go("proxysql")} onOpenReadyset={() => go("readyset")}
-                  profiles={profiles} onSwitchConnection={switchConnection}
-                  onEditGroup={setGroupEditor} groupRevision={groupRevision}
-                  onZoomCluster={(id) => chooseMember("cluster", id)} />
-              </ColumnStoreContext.Provider>
-              </ViewOnScreenContext.Provider>
-              </WritePolicyContext.Provider>
             </div>
           )}
           {ready && mountProxySql && (
@@ -3523,7 +3834,7 @@ function App() {
                 <ProxySqlPlace connection={proxyRequest} disabled={labBusy} report={proxyReport} onReport={shareProxySql}
                   failure={proxyFailure} onFailure={failProxySql}
                   onSwitchConnection={switchConnection} onOpenReadyset={() => go("readyset")}
-                  onOpenCluster={() => go("cluster")} onOpenReplication={() => go("replication")} />
+                  onOpenCluster={openClusterTab} onOpenReplication={() => go("replication")} />
               </ColumnStoreContext.Provider>
               </ViewOnScreenContext.Provider>
               </WritePolicyContext.Provider>
@@ -3536,7 +3847,7 @@ function App() {
               <ColumnStoreContext.Provider value={columnStore}>
                 <ReadysetPlace connection={readysetRequest} disabled={labBusy} report={readysetReport} onReport={shareReadyset}
                   failure={readysetFailure} onFailure={failReadyset}
-                  onOpenProxySql={() => go("proxysql")} onOpenCluster={() => go("cluster")}
+                  onOpenProxySql={() => go("proxysql")} onOpenCluster={openClusterTab}
                   onOpenReplication={() => go("replication")} onOpenServer={() => go("server")}
                   onSwitchConnection={switchConnection} />
               </ColumnStoreContext.Provider>
@@ -3546,7 +3857,7 @@ function App() {
           )}
           {ready && mountFiles && (
             <div hidden={mode !== "files"}>
-              <FilesPlace profiles={profiles} />
+              <FilesPlace profiles={profiles} visible={mode === "files"} />
             </div>
           )}
           {ready && mode === "library" && <Library onOpen={openBundle} openPlanCount={plans.length}
@@ -3563,7 +3874,14 @@ function App() {
               restoreEnabled={restoreEnabled}
               skipRestore={skipRestore}
               onToggleRestore={toggleRestore}
-              onStartFresh={() => setConfirmFresh(true)}
+              onStartFresh={() => {
+                // Load the sheet first: a chunk that cannot load reports here,
+                // dismissible, instead of mounting an undismissable placeholder.
+                FreshWorkspaceSheet.preload().then(
+                  () => setConfirmFresh(true),
+                  () => setError("Start fresh did not open: this part of the workspace did not load. Reload the window, then try again."),
+                );
+              }}
               onAuditLog={openAuditLog}
             />
           )}
@@ -3590,6 +3908,8 @@ function App() {
           )}
           {(mode === "inspect" || mode === "compare") && (
             <PlanScreen
+              duckdbTarget={duckdbTarget}
+              onOpenSql={(sql, options) => { setMode("query"); withLab(lab => lab.openSql(sql, options)); }}
               {...{
                   ready, mode, active, openPlan, plans, openImport, setMode, exportJson,
                   hideLiterals, setHideLiterals, exporting, exportHtml, sampleAction,
@@ -3776,6 +4096,7 @@ function App() {
             openAccount: () => setAccountOpen(true),
             newConnection,
             openSettings,
+            openCluster: openClusterTab,
             withLab,
           }}
           recent={recentCommands}
@@ -3828,33 +4149,15 @@ function NotebookSheet({ open, busy, error, action, onClose, onSave, onExport, c
     >
       <div className="dialog-heading">
         <h2 id="notebook-title">Save investigation</h2>
+        <DialogCloseButton onClick={onClose} />
       </div>
       {error && <div className="error" role="alert">{error}</div>}
       <fieldset disabled={busy}>{children}</fieldset>
       <ActionStatus state={action} slowText="No reply yet. Close keeps the save running; its outcome appears in the window." />
       <div className="dialog-actions sheet-actions">
         <button type="button" className="text-button notebook-export" onClick={onExport}>Export investigation bundle</button>
-        <button type="button" className="button" onClick={onClose}>Close</button>
         <ActionButton primary busy={busy} busyLabel="Saving…" onClick={onSave}>Save</ActionButton>
       </div>
     </dialog>
   );
-}
-/** A deliberate workspace action, available even when nothing was restored. */
-function FreshWorkspaceSheet({ backupAvailable, onClose, onStart }: {
-  backupAvailable: boolean; onClose: () => void; onStart: (backup: boolean) => void;
-}) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  useFocusScope(dialog, { open: true, onClose });
-  return <dialog ref={dialog} className="fresh-workspace-sheet notebook-sheet" tabIndex={-1}
-    aria-labelledby="fresh-workspace-title" onCancel={(event) => { event.preventDefault(); onClose(); }}>
-    <div className="dialog-heading"><h2 id="fresh-workspace-title">Start fresh</h2></div>
-    <p>Close the open plans and query tabs and clear this workspace. Saved investigations and connections remain available.</p>
-    {backupAvailable && <p>Download a backup of your unsaved plans before starting fresh? Query tab text is not included in this backup.</p>}
-    <div className="dialog-actions sheet-actions">
-      <button type="button" className="button" onClick={onClose}>Cancel</button>
-      <button type="button" className="button" onClick={() => onStart(false)}>{backupAvailable ? "Start fresh without a backup" : "Start fresh"}</button>
-      {backupAvailable && <button type="button" className="button primary" onClick={() => onStart(true)}>Download backup and start fresh</button>}
-    </div>
-  </dialog>;
 }

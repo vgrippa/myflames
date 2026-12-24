@@ -1,5 +1,10 @@
 node_modules/
-build/
+# Build output, except the Microsoft Store tile images in build/appx
+# (electron-builder reads them from <buildResources>/appx). The root
+# .gitignore also ignores build/, so this folder is re-included first.
+!/build/
+/build/*
+!/build/appx/
 dist/
 smoke-results/
 *.log

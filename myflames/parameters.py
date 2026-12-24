@@ -7,7 +7,7 @@ reader's rules. A label describes application timing, not permission or a
 promise that an arbitrary value will pass the separate change review.
 """
 from . import dbops, mysql_sysvar_help, sysvar_docs, variables
-from .server_info import has_percona_features, percona_variable, product_identity, villagesql_variable
+from .server_info import duckdb_route, has_percona_features, percona_variable, product_identity, villagesql_variable
 
 
 SCHEMA_VERSION = "parameters-1.0"
@@ -81,6 +81,12 @@ def documentation(engine, version_tuple, name, flavor=None, base=None):
     name = (name or "").lower()
     if not variables._NAME.match(name):
         return None
+    route = duckdb_route({"engine": engine, "flavor": flavor})
+    if variables.is_duckdb_variable(name, route):
+        url = ("https://github.com/MariaDB/server/blob/11.4/storage/duckdb/README.md"
+               if route == "mariadb-plugin" else
+               "https://github.com/alibaba/AliSQL/blob/AliSQL-8.0.44-3/wiki/duckdb/duckdb-en.md")
+        return {"url": url, "source": "DuckDB documentation"}
     if villagesql_variable(name, flavor):
         return {"url": "https://villagesql.com/docs/en/8.4/stable/reference.md",
                 "source": "VillageSQL documentation"}
@@ -130,13 +136,14 @@ def _flavor(engine, flavor, globals_):
     """Prefer the caller's flavor, otherwise use the server's version fields."""
     if engine == "mariadb":
         return "mariadb"
-    if flavor in ("mysql", "percona", "villagesql", "readyset"):
+    if flavor in ("mysql", "percona", "villagesql", "readyset", "alisql"):
         return flavor
     return product_identity(globals_.get("version"), globals_.get("version_comment"))["flavor"]
 
 
 def compute_parameters(engine, version_tuple, rows=None, info_rows=None, persisted_rows=None,
-                       metadata_rows=None, catalog_rows=None, checks=None, notes=None, flavor=None, base=None):
+                       metadata_rows=None, catalog_rows=None, checks=None, notes=None, flavor=None, base=None,
+                       sensitive_names=None, secret_values=None):
     """Build ``parameters-1.0`` from decoded positional rows, without I/O.
 
     Row order follows the SELECT constants above; ``rows`` is SHOW GLOBAL
@@ -147,7 +154,8 @@ def compute_parameters(engine, version_tuple, rows=None, info_rows=None, persist
     modifiable="none" means the server sets the value; no option or SET changes it.
     *flavor* marks VillageSQL additions with ``vendor: "villagesql"`` and
     Percona additions with ``vendor: "percona"`` on Percona Server or the
-    VillageSQL Percona codebase. Every other item has ``vendor: None``.
+    VillageSQL Percona codebase. AliSQL DuckDB variables use the generated
+    AliSQL catalog; every other item has ``vendor: None`` unless documented.
     """
     mysql = engine == "mysql"
     # MySQL 5.7 has neither performance_schema.variables_info nor
@@ -167,13 +175,16 @@ def compute_parameters(engine, version_tuple, rows=None, info_rows=None, persist
                 {name: row.get("global_value") for name, row in catalog.items()})
     associations = _check_names(checks)
     flavor = _flavor(engine, flavor, globals_)
+    route = duckdb_route({"engine": engine, "flavor": flavor})
     if flavor == "villagesql" and base is None:
         base = product_identity(globals_.get("version"), globals_.get("version_comment"),
                                 globals_.get("villagesql_server_version")).get("base")
+    reported_sensitive = {n.lower() for n in (sensitive_names or ()) if isinstance(n, str) and n}
     items = []
     for name, value in sorted(globals_.items()):
         info = {"name": name, "engine": engine, "version_tuple": version_tuple,
                 "in_global": True, "in_session": False, "global_value": value, "session_value": None,
+                "flavor": flavor,
                 "platform": globals_.get("version_compile_os"), "catalog": catalog.get(name),
                 "info": details.get(name), "metadata": metadata.get(name)}
         scope, _ = variables._scope(info)
@@ -188,7 +199,7 @@ def compute_parameters(engine, version_tuple, rows=None, info_rows=None, persist
         if dynamic is True:
             modifiable = "now"
         elif dynamic is False:
-            flags = variables._flags(name) if mysql else set()
+            flags = variables._flags(name, flavor) if mysql else set()
             # Same rule as the single-variable planner (variables.startup_option).
             if variables.startup_option(info) is False:
                 modifiable = "none"
@@ -196,7 +207,19 @@ def compute_parameters(engine, version_tuple, rows=None, info_rows=None, persist
                 # MySQL 5.7 has no SET PERSIST_ONLY: only the option file changes it.
                 modifiable = "option_file" if not mysql or mysql57 or "np" in flags else "restart"
         description = cat.get("comment") if not mysql else meta.get("documentation") or source_help(version_tuple, name)
-        is_sensitive = dbops.sensitive(name)
+        if mysql and flavor == "alisql" and variables.is_duckdb_variable(name, "alisql"):
+            from . import alisql_duckdb_sysvars
+            description = alisql_duckdb_sysvars.DESCRIPTIONS.get(name) or description
+        is_sensitive = dbops.sensitive(name) or name in reported_sensitive
+        if is_sensitive and secret_values is not None:
+            # Private request-local evidence, never part of a report or snapshot.
+            # Keep masked, NULL and truncated reads unknown for equality.
+            from . import request_secrets
+            request_secrets.capture(value)
+            if (value is not None and value != dbops.REDACTED and
+                    not (value and set(value) == {'*'}) and
+                    not value_truncated(value, engine, catalog=catalog_rows is not None and not mysql)):
+                secret_values[name] = value
         default = variables._default(info)
         items.append({
             "name": name,
@@ -217,7 +240,8 @@ def compute_parameters(engine, version_tuple, rows=None, info_rows=None, persist
             "description": description[:600] if description else None,
             "documentation": documentation(engine, version_tuple, name, flavor, base),
             "checks": sorted(associations.get(name, ())),
-            "vendor": ("villagesql" if villagesql_variable(name, flavor) else
+            "vendor": ("duckdb" if variables.is_duckdb_variable(name, route) else
+                       "villagesql" if villagesql_variable(name, flavor) else
                        "percona" if percona_variable(name, flavor, version_tuple, base) else None),
         })
     report = {"schema_version": SCHEMA_VERSION, "complete": all(rowset is not None for rowset in required),
@@ -233,7 +257,7 @@ def _before_80(version_tuple):
     return any(version) and version < (8, 0, 0)
 
 
-def read_parameters(reader, server, notes, checks):
+def read_parameters(reader, server, notes, checks, secret_values=None):
     """Read each catalog independently so denied details do not hide values.
 
     Reader.optional records denied/missing-table notes and Reader.rows handles
@@ -260,7 +284,9 @@ def read_parameters(reader, server, notes, checks):
     # The enclosing report may already say the same thing (config_review's 5.7 note).
     notes.extend(n for n in local_notes if n not in notes)
     report = compute_parameters(server.engine, server.version_tuple, checks=checks, notes=local_notes,
-                                flavor=getattr(server, "flavor", None), base=getattr(server, "base", None), **data)
+                                flavor=getattr(server, "flavor", None), base=getattr(server, "base", None),
+                                secret_values=secret_values,
+                                **data)
     if not resolved:
         # SQL NULL and the text NULL are still indistinguishable for some values.
         report["complete"] = False
@@ -275,13 +301,15 @@ MARIADB_EXACT_SQL = ("SELECT VARIABLE_NAME, GLOBAL_VALUE IS NULL, HEX(GLOBAL_VAL
                      "FROM information_schema.SYSTEM_VARIABLES WHERE VARIABLE_NAME IN (%s)")
 
 
-def _resolve_nulls(reader, engine, rows, notes):
+def _resolve_nulls(reader, engine, rows, notes, sensitive_names=None):
     """Replace a None value (column 1) with the exact value from the variable
     catalog: SQL NULL stays None, the text 'NULL' becomes 'NULL'. Names
     outside the variable name syntax, names the catalog does not return and a
-    failed read (one note) keep None. False when a read failed."""
+    failed read (one note) keep None."""
+    known_sensitive = {n.lower() for n in (sensitive_names or ()) if isinstance(n, str) and n}
     pending = {row[0].lower(): row for row in rows or []
-               if len(row) > 1 and row[1] is None and row[0] and variables._NAME.match(row[0].lower())}
+               if len(row) > 1 and row[1] is None and row[0] and variables._NAME.match(row[0].lower())
+               and not dbops.sensitive(row[0]) and row[0].lower() not in known_sensitive}
     names = sorted(pending)
     if not names:
         return True
@@ -293,11 +321,12 @@ def _resolve_nulls(reader, engine, rows, notes):
         if found is None:
             return False
         for cells in found:
-            row = pending.get((cells[0] or "").lower()) if len(cells) == 3 else None
+            name = (cells[0] or "").lower() if len(cells) >= 3 else ""
+            row = pending.get(name)
             if row is None:
                 continue
             try:
-                row[1] = variables._decode_value(cells[1:])
+                row[1] = variables._decode_value(cells[1:3])
             except ValueError:
                 pass
     return True

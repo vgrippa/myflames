@@ -1,7 +1,7 @@
 {
   "name": "myflames-desktop",
   "productName": "myflames",
-  "version": "3.5.2",
+  "version": "3.8.0",
   "private": true,
   "description": "Local desktop launcher for the myflames workspace",
   "license": "Apache-2.0",
@@ -22,10 +22,12 @@
     "package:mac": "python3 scripts/fetch-mysql-client.py --platform darwin-arm64 && electron-builder --mac dir --arm64 --config electron-builder.json",
     "package:mac:release": "sh scripts/package-mac-release.sh",
     "release:mac": "sh scripts/release-mac.sh",
-    "package:win": "electron-builder --win --x64 --publish never --config electron-builder.json"
+    "package:win": "electron-builder --win --x64 --publish never --config electron-builder.json",
+    "package:win:store": "electron-builder --win appx --x64 --publish never --config electron-builder.json",
+    "package:linux": "python3 scripts/fetch-mysql-client.py --platform linux-x64 && mkdir -p build && install -m 0755 build-resources/linux/AppRun build/AppRun && electron-builder --linux --x64 --publish never --config electron-builder.json --config.extraMetadata.homepage=https://myflames.io"
   },
   "devDependencies": {
-    "electron": "44.11.5",
+    "electron": "45.5.0",
     "electron-builder": "26.18.0"
   }
 }

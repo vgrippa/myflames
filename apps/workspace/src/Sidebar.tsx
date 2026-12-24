@@ -2,25 +2,26 @@
 // and one status indicator with the Settings gear (which opens the Settings
 // page in the main area). Below 650 px it becomes a compact top bar whose
 // places and open plans open in a drawer.
-import { Fragment, useEffect, useRef, useState, type KeyboardEvent } from "react";
-import type { ReactNode } from "react";
+import {
+  Fragment, useEffect, useRef, useState,
+  type KeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode,
+} from "react";
 import { appVersion, time, type Plan } from "./api";
 import { Icon, type IconName } from "./components";
-import { CountBadge, Popover, closePopovers, useFocusScope } from "./kit";
+import { ContextMenu, CountBadge, Popover, closePopovers, useFocusScope, type TableContextAction } from "./kit";
 import { UpdateBadge } from "./UpdateBadge";
 import { useMinuteClock } from "./UpdateBadge";
 import { updatePhase, updatePhaseLabel, useUpdateStatus } from "./updateStatus";
 import { applySidebarWidth, clampSidebarWidth, setUiPreference, SIDEBAR_DEFAULT, SIDEBAR_MIN, SIDEBAR_MAX, useUiPreferences } from "./uiPreferences";
 import type { SaveStatus } from "./session";
 
-export type Place = "home" | "server" | "workload" | "topology" | "replication" | "cluster" | "proxysql" | "readyset" | "tuning" | "files" | "query" | "digest" | "diagram" | "schema" | "plans" | "investigations" | "learn";
+export type Place = "home" | "server" | "workload" | "topology" | "replication" | "proxysql" | "readyset" | "tuning" | "files" | "query" | "digest" | "diagram" | "schema" | "plans" | "investigations" | "learn";
 export const PLACES: { key: Place; label: string; icon: IconName }[] = [
   { key: "home", label: "Home", icon: "home" },
   { key: "server", label: "Server", icon: "server" },
   { key: "workload", label: "Workload", icon: "statements" },
   { key: "topology", label: "Topology", icon: "topology" },
   { key: "replication", label: "Replication", icon: "replication" },
-  { key: "cluster", label: "Cluster", icon: "cluster" },
   { key: "proxysql", label: "ProxySQL", icon: "proxy" },
   { key: "readyset", label: "Readyset", icon: "readyset" },
   { key: "tuning", label: "Tuning", icon: "tuning" },
@@ -76,9 +77,12 @@ export function Sidebar({
   plans,
   activeId,
   baselineId,
+  beforeId = "",
+  afterId = "",
   saveStatus,
   onGo,
   onOpenPlan,
+  onSetCompare,
   onRemovePlan,
   onOpenSettings,
   onOpenUpdates,
@@ -101,9 +105,12 @@ export function Sidebar({
   /** The open plan shown in Plans (highlighted only while Plans is on screen). */
   activeId: string;
   baselineId: string;
+  beforeId?: string;
+  afterId?: string;
   saveStatus: SaveStatus;
   onGo: (place: Place) => void;
   onOpenPlan: (id: string) => void;
+  onSetCompare?: (slot: "before" | "after", id: string) => void;
   onRemovePlan: (id: string) => void;
   /** Open the Settings page in the main area. */
   onOpenSettings: () => void;
@@ -142,6 +149,18 @@ export function Sidebar({
   const sidebar = useRef<HTMLElement>(null);
   const menuButton = useRef<HTMLButtonElement>(null);
   const drawer = useRef<HTMLDivElement>(null);
+  const railPopoverRef = useRef<HTMLDivElement>(null);
+  const openPlansRef = useRef<HTMLElement>(null);
+  const [planMenu, setPlanMenu] = useState<{
+    plan: Plan;
+    x: number;
+    y: number;
+    opener: HTMLElement;
+    source: "sidebar" | "rail";
+  } | null>(null);
+  useEffect(() => {
+    if (planMenu && !plans.some((p) => p.id === planMenu.plan.id)) setPlanMenu(null);
+  }, [plans, planMenu]);
   useFocusScope(sidebar, {
     open: drawerOpen && narrow,
     onClose: () => setDrawerOpen(false),
@@ -155,7 +174,12 @@ export function Sidebar({
     const outside = (event: MouseEvent) => {
       const target = event.target as Node;
       const toggle = document.getElementById("window-sidebar-toggle");
-      if (!sidebar.current?.contains(target) && !menuButton.current?.contains(target) && !toggle?.contains(target)) {
+      if (
+        !sidebar.current?.contains(target) &&
+        !menuButton.current?.contains(target) &&
+        !toggle?.contains(target) &&
+        !(target instanceof Element && target.closest(".context-menu"))
+      ) {
         setDrawerOpen(false);
         requestAnimationFrame(() => {
           const focused = document.activeElement;
@@ -170,6 +194,98 @@ export function Sidebar({
   function go(next: Place) {
     setDrawerOpen(false);
     onGo(next);
+  }
+  const isMenuKey = (event: KeyboardEvent<HTMLElement>) =>
+    event.key === "ContextMenu" || (event.shiftKey && event.key === "F10");
+  function openPlanMenu(
+    event: ReactMouseEvent<HTMLButtonElement> | KeyboardEvent<HTMLButtonElement>,
+    plan: Plan,
+    source: "sidebar" | "rail",
+  ) {
+    event.preventDefault();
+    event.stopPropagation();
+    const rect = event.currentTarget.getBoundingClientRect();
+    const pointer = "clientX" in event && (event.clientX || event.clientY);
+    setPlanMenu({
+      plan,
+      x: pointer ? (event as ReactMouseEvent).clientX : rect.left + 24,
+      y: pointer ? (event as ReactMouseEvent).clientY : rect.bottom + 4,
+      opener: event.currentTarget,
+      source,
+    });
+  }
+  function closePlanFromMenu(plan: Plan, source: "sidebar" | "rail") {
+    const idx = plans.findIndex((item) => item.id === plan.id);
+    const remaining = plans.filter((item) => item.id !== plan.id);
+    const survivor = remaining[Math.min(idx, remaining.length - 1)];
+    onRemovePlan(plan.id);
+    window.requestAnimationFrame(() => {
+      if (survivor) {
+        const container = source === "rail" ? railPopoverRef.current : openPlansRef.current;
+        container?.querySelector<HTMLButtonElement>(`.plan-select[data-plan-id="${CSS.escape(survivor.id)}"]`)?.focus();
+      } else if (source === "rail") {
+        closePopovers();
+        sidebar.current?.querySelector<HTMLButtonElement>(".rail-plans-button")?.focus();
+      } else {
+        (sidebar.current?.querySelector<HTMLButtonElement>(".main-nav button.active") ||
+          sidebar.current?.querySelector<HTMLButtonElement>('.main-nav button[data-place="plans"]'))?.focus();
+      }
+    });
+  }
+  function planMenuActions(plan: Plan, source: "sidebar" | "rail"): TableContextAction[] {
+    return [
+      {
+        label: "Open plan",
+        icon: "plan",
+        onClick: () => {
+          if (source === "rail") closePopovers();
+          setDrawerOpen(false);
+          onOpenPlan(plan.id);
+        },
+      },
+      ...(onSetCompare ? [
+        { divider: true as const },
+        {
+          label: "Set as Before in Compare",
+          icon: "compare",
+          onClick: () => {
+            if (source === "rail") closePopovers();
+            setDrawerOpen(false);
+            onSetCompare("before", plan.id);
+          },
+        },
+        {
+          label: "Set as After in Compare",
+          icon: "compare",
+          onClick: () => {
+            if (source === "rail") closePopovers();
+            setDrawerOpen(false);
+            onSetCompare("after", plan.id);
+          },
+        },
+      ] : []),
+      { divider: true },
+      {
+        label: "Close plan",
+        icon: "close",
+        onClick: () => closePlanFromMenu(plan, source),
+      },
+    ];
+  }
+  function planMenuHeader(plan: Plan) {
+    const modeLabel = plan.capture?.mode === "explain" ? "Estimated plan" : time(plan.analysis.plan_summary.total_time_ms);
+    const roles = [
+      plans.length > 1 && plan.id === baselineId && "Baseline",
+      plan.id === beforeId && "Compare: Before",
+      plan.id === afterId && "Compare: After",
+    ].filter(Boolean).join(" · ");
+    return (
+      <>
+        <strong><bdi>{plan.name}</bdi></strong>
+        <span>{modeLabel}</span>
+        {roles && <span>{roles}</span>}
+      </>
+    );
   }
   /** Up and Down arrows move between places; Home and End jump to the ends. */
   function onNavKey(event: KeyboardEvent<HTMLButtonElement>, index: number) {
@@ -292,7 +408,7 @@ export function Sidebar({
             buttonClassName="rail-plans-button"
             trigger={<><Icon name="plan" /><CountBadge count={plans.length} /></>}
           >
-            <div className="rail-plans-popover">
+            <div className="rail-plans-popover" ref={railPopoverRef}>
               <p className="popover-title">Open plans ({plans.length})</p>
               {!plans.length ? (
                 <p className="sidebar-empty">Plans you import or capture appear here.</p>
@@ -305,10 +421,16 @@ export function Sidebar({
                         <button
                           type="button"
                           className="plan-select"
+                          data-plan-id={p.id}
                           aria-current={current ? "true" : undefined}
+                          aria-haspopup="menu"
                           onClick={() => {
                             closePopovers();
                             onOpenPlan(p.id);
+                          }}
+                          onContextMenu={(e) => openPlanMenu(e, p, "rail")}
+                          onKeyDown={(e) => {
+                            if (isMenuKey(e)) openPlanMenu(e, p, "rail");
                           }}
                         >
                           <Icon name="plan" />
@@ -336,10 +458,22 @@ export function Sidebar({
                   })}
                 </ul>
               )}
+              {planMenu && planMenu.source === "rail" && (
+                <ContextMenu
+                  x={planMenu.x}
+                  y={planMenu.y}
+                  label={`Plan ${planMenu.plan.name} actions`}
+                  className="has-facts"
+                  header={planMenuHeader(planMenu.plan)}
+                  opener={planMenu.opener}
+                  actions={planMenuActions(planMenu.plan, "rail")}
+                  onClose={() => setPlanMenu(null)}
+                />
+              )}
             </div>
           </Popover>
         </div>
-        <section className="open-plans" aria-labelledby="open-plans-label">
+        <section className="open-plans" aria-labelledby="open-plans-label" ref={openPlansRef}>
           <h2 className="section-label" id="open-plans-label">
             Open plans <span className="count">{plans.length}</span>
           </h2>
@@ -354,11 +488,18 @@ export function Sidebar({
               return (
                 <li className={`plan-item${current ? " selected" : ""}`} key={p.id}>
                   <button
+                    type="button"
                     className="plan-select"
+                    data-plan-id={p.id}
                     aria-current={current ? "true" : undefined}
+                    aria-haspopup="menu"
                     onClick={() => {
                       setDrawerOpen(false);
                       onOpenPlan(p.id);
+                    }}
+                    onContextMenu={(e) => openPlanMenu(e, p, "sidebar")}
+                    onKeyDown={(e) => {
+                      if (isMenuKey(e)) openPlanMenu(e, p, "sidebar");
                     }}
                   >
                     <Icon name="plan" />
@@ -412,6 +553,19 @@ export function Sidebar({
           {updateOpening ? <span className="spinner" aria-hidden="true" /> : <Icon name="settings" size={16} />}
         </button>
       </div>
+      {planMenu && planMenu.source === "sidebar" && (
+        <ContextMenu
+          portal
+          x={planMenu.x}
+          y={planMenu.y}
+          label={`Plan ${planMenu.plan.name} actions`}
+          className="has-facts"
+          header={planMenuHeader(planMenu.plan)}
+          opener={planMenu.opener}
+          actions={planMenuActions(planMenu.plan, "sidebar")}
+          onClose={() => setPlanMenu(null)}
+        />
+      )}
     </aside>
   );
 }

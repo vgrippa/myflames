@@ -33,8 +33,8 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "test"))
 
-from _perf_replay import FakeTime, fixture, replay  # noqa: E402
-from myflames import lifecycle as lc, replication as rp  # noqa: E402
+from _perf_replay import FakeTime  # noqa: E402
+from myflames import lifecycle as lc, privileges, replication as rp  # noqa: E402
 import test_lifecycle as tl  # noqa: E402
 import test_replication as tr  # noqa: E402
 
@@ -58,15 +58,22 @@ def write(name, report, temp=None):
 for server in ("mysql-8.4-gtid-error", "mysql-8.4-healthy", "mysql-8.4-multi-error", "mariadb-11.4-error",
                "mysql-8.4-source", "mysql-8.4-denied", "mysql-8.4-mta-3030-error"):
     # Read again with the current code, so the report matches today's backend.
-    write("replication-%s.json" % server, rp.read_status(replay("replication", server)[0]))
+    write("replication-%s.json" % server, rp.read_status(tr.replay("replication", server)[0]))
 
-error = fixture("replication", "mysql-8.4-gtid-error")["report"]
+write("replication-mysql-8.4-mta-partition-error.json", rp.read_status(
+    tr.CapturedPacketReplay(tr.fixture("replication", "mysql-8.4-mta-partition-error")["calls"])))
+
+# Compute the confirmed identity and statements with today's backend. Stored
+# reports predate the target guard and cannot authorize a current skip.
+error = rp.read_status(tr.replay("replication", "mysql-8.4-gtid-error")[0])
 plan = rp.find_channel(error, "")["skip_plan"]
-conn, _ = replay("replication", "mysql-8.4-gtid-skip")
-write("replication-mysql-8.4-skip.json",
-      rp.skip_one(conn, "", plan["identity"], confirmed=True, statements=plan["statements"], settle_s=0))
+conn, _ = tr.replay("replication", "mysql-8.4-gtid-skip")
+with mock.patch.object(privileges, "read_privileges", return_value=privileges.parse_grants([], checked=False)), \
+        mock.patch.object(rp, "read_receiver_identity", return_value=((1, "version-check", 1),)):
+    write("replication-mysql-8.4-skip.json",
+          rp.skip_one(conn, "", plan["identity"], confirmed=True, statements=plan["statements"], settle_s=0))
 
-data = fixture("replication", "mysql-8.4-loop-max")
+data = tr.fixture("replication", "mysql-8.4-loop-max")
 clock = FakeTime()
 running = []
 
@@ -76,9 +83,14 @@ def on_event(event):
         running.append(loop.status())
 
 
-loop = rp.SkipLoop(tr.StrictReplay(data["calls"]), "", data["args"]["codes"], data["args"]["max_skips"],
-                   clock=clock.monotonic, sleep=clock.sleep, settle_s=1.0, poll_s=1, on_event=on_event)
-final = loop.run()
+# Like ReplicationCase, supplement captures made before grant and receiver
+# epoch reads. SkipLoop computes each plan from its replayed current status.
+with mock.patch.object(privileges, "read_privileges", return_value=privileges.parse_grants([], checked=False)), \
+        mock.patch.object(rp, "read_receiver_identity", return_value=((1, "version-check", 1),)):
+    loop = rp.SkipLoop(tr.StrictReplay(data["calls"]), "", data["args"]["codes"], data["args"]["max_skips"],
+                       clock=clock.monotonic, sleep=clock.sleep, settle_s=1.0, poll_s=1, on_event=on_event)
+    final = loop.run()
+assert final['stop_reason'] == 'max_skips' and final['skips_done'] == 2 and running, final
 write("replication-loop-running.json", running[0])
 write("replication-loop-stopped.json", final)
 

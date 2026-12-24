@@ -1,16 +1,19 @@
 # myflames desktop development
 
 This launcher opens the existing React/TypeScript workspace in Electron and
-starts its own Python backend. The workspace ships only as this macOS app; there
-is no browser version and `myflames ui` is deprecated (the launcher still uses it
-as the backend entry point). The Python CLI remains available for command-line use.
+starts its own Python backend. The workspace ships only as this desktop app; there
+is no browser version. The launcher starts the backend (`myflames/backend.py`,
+its `ui` mode) itself.
 
-The implementation and verification target is macOS on Apple Silicon. The
+The primary macOS target is Apple Silicon. The
 `.app` bundles Electron, Python and the workspace, and opens directly from
 Finder. Releases are signed with a Developer ID and notarized; local builds are
-not. Releases also attach an unsigned Windows x64 installer as a preview
-([Build the Windows installer](#build-the-windows-installer-preview)); Linux is
-deferred.
+not. Windows x64 ships in the Microsoft Store (signed by Microsoft;
+[Build the Microsoft Store package](#build-the-microsoft-store-package)) and as
+an unsigned GitHub installer for PCs without the Store
+([Build the Windows installer](#build-the-windows-installer)). Linux x86_64 ships
+as `AppImage`, `.deb`, and `.rpm` packages
+([Build the Linux packages](#build-the-linux-packages)).
 The window opens at 1440 by 960 pixels and cannot be smaller than 720 by 520.
 
 Inspired by [Brendan Gregg's FlameGraph](https://github.com/brendangregg/FlameGraph)
@@ -18,7 +21,7 @@ and [Tanel Poder's SQL Plan FlameGraphs](https://tanelpoder.com/posts/visualizin
 
 ## Run
 
-Use Node.js 22.12 or newer and Python 3.7 or newer. Build the workspace first if
+Use Node.js 22.12 or newer and Python 3.14. Build the workspace first if
 its bundled assets are missing or stale:
 
 ```sh
@@ -36,8 +39,8 @@ path if needed. It must be an executable path, without extra arguments.
 
 Development data lives in the platform application data folder under
 `myflames-desktop-development`. The Python HOME and USERPROFILE are set to its
-`backend-home` subfolder. The desktop uses the vault backend and does not import
-the CLI's connections, passwords or workspace. `MYFLAMES_DESKTOP_DATA` can select
+`backend-home` subfolder. The desktop uses the vault backend and keeps its own
+connections, passwords and workspace. `MYFLAMES_DESKTOP_DATA` can select
 another directory. Paths resolving into the real `~/.myflames` are rejected,
 including symlink aliases. Do not share the desktop data directory between users.
 
@@ -52,7 +55,9 @@ exposes `window.myflamesDesktop.update` (`support()`, `prepare()` and
 and the main process answers only the workspace origin's top frame. Network requests stay on the
 owned loopback origin. External HTTPS links to the supported documentation,
 download and inspiration sites open in the normal browser. Other navigation,
-popups and permission requests are denied. Native Edit menu copy/paste remains
+popups and permission requests are denied, for every page the app creates, not
+only the workspace window (`web-contents-guard.cjs`). WebRTC and WebTransport,
+which the request filter cannot see, are turned off. Native Edit menu copy/paste remains
 available; clipboard permissions and additional desktop integrations need
 separate review before release.
 
@@ -138,7 +143,7 @@ selects tools per server as described below.
 
 A packaged app also bundles the official MySQL command-line client (`mysql` and
 `mysqldump` from the MySQL 8.4 LTS release pinned in `mysql-client.lock.json`)
-in `Contents/Resources/mysql-client` (Windows: `resources\mysql-client`), so a
+in `Contents/Resources/mysql-client` (Windows and Linux: `resources/mysql-client`), so a
 computer with no client installed can connect. `main.cjs` passes the resources
 folder to `backendEnvironment` only when packaged, which appends
 `mysql-client/bin` as the very last PATH entry and names it in
@@ -157,7 +162,8 @@ or `parsec` authentication need an installed MariaDB client.
 only) downloads the pinned archive from cdn.mysql.com into
 `build/mysql-client-cache`, refuses it unless its size and SHA-256 match the
 lock, and writes `build/mysql-client`: the two programs, exactly the shared
-libraries they load (read from their Mach-O load commands or PE import tables;
+libraries they load (read from their Mach-O load commands, ELF dynamic entries,
+or PE import tables;
 anything outside the archive and the operating system is refused), the
 archive's `LICENSE` and `README`, and `manifest.json` with every file's size,
 SHA-256 and origin. On Windows it also copies the Visual C++ runtime DLLs the
@@ -166,7 +172,7 @@ from Visual Studio's `VC\Redist\MSVC\<version>\x64\Microsoft.VC*.CRT` folder
 (found with `vswhere`; pass `--vc-runtime <folder>` otherwise), so the client
 runs without the Visual C++ Redistributable installed. It runs the bundled
 `mysql --version` with nothing else on PATH when the build machine can.
-`package:mac` and `package:mac:release` run it first; the Windows workflow runs
+`package:mac`, `package:mac:release`, and `package:linux` run it first; the Windows workflow runs
 it before `package:win`. electron-builder copies the folder to `mysql-client`
 and its license to `licenses/MySQL-Client-LICENSE`.
 
@@ -190,7 +196,8 @@ automatically** on (the default), the workspace checks at start and once a day;
 folder after checking it against the release's SHA-256, and **Restart to
 update** installs it (macOS: through Squirrel.Mac, in place only while the app
 sits in an Applications folder; Windows: the installer runs silently after the
-app quits).
+app quits; Linux: an AppImage replaces itself in place, while `.deb` and `.rpm`
+installs show an update notice linking to GitHub Releases).
 
 ## Build an unsigned macOS app
 
@@ -199,7 +206,7 @@ Apple Silicon build was verified with Python 3.14). From the repository root:
 
 ```sh
 python3 -m venv local/desktop-build-venv
-local/desktop-build-venv/bin/python -m pip install -r apps/desktop/requirements-build.txt
+local/desktop-build-venv/bin/python -m pip install --require-hashes -r apps/desktop/requirements-build.txt
 npm --prefix apps/workspace run build
 local/desktop-build-venv/bin/python apps/desktop/scripts/build-backend.py
 CSC_IDENTITY_AUTO_DISCOVERY=false npm --prefix apps/desktop run package:mac
@@ -215,7 +222,7 @@ Copy `apps/desktop/dist/mac-arm64/myflames.app` to your Applications folder and
 double-click it (Control-click and Open the first time, because the app is
 unsigned; or `xattr -dr com.apple.quarantine` on the copy). No terminal, Node.js
 or separately installed Python is required to run the bundle. Its data lives under `~/Library/Application Support/myflames-desktop`,
-separate from development data and the CLI workspace. Connections must be added
+separate from development data. Connections must be added
 there independently.
 
 The macOS configuration explicitly disables Developer ID signing and
@@ -242,6 +249,14 @@ the per-server choice).
 It does not connect to a database. Packaged test mode
 requires both `--smoke` and `MYFLAMES_DESKTOP_SMOKE=1`; normal Finder launches do
 not enter it.
+
+A packaged build refuses to start with Chromium's remote debugging switches
+(`--remote-debugging-port`, `--remote-debugging-pipe`): they open an
+unauthenticated loopback DevTools endpoint. The editor-settings and
+preferences smokes attach through that endpoint, so they set
+`MYFLAMES_DESKTOP_AUTOMATION=1` as the explicit opt-in; any other packaged
+launch with the switch quits instead. The variable has no effect on a
+development run.
 
 ## Build the signed release
 
@@ -342,7 +357,7 @@ expires keeps verifying afterwards because it carries Apple's timestamp; new
 builds need a valid certificate. The repository names no certificate or profile;
 both come from the environment.
 
-## Build the Windows installer (preview)
+## Build the Windows installer
 
 The `Windows desktop` workflow (`.github/workflows/windows-desktop.yml`) builds
 `myflames-<version>-windows-x64-setup.exe` on a GitHub-hosted Windows runner for
@@ -367,7 +382,7 @@ run from the repository root in Git Bash:
 
 ```sh
 python -m venv local/desktop-build-venv
-local/desktop-build-venv/Scripts/python.exe -m pip install -r apps/desktop/requirements-build.txt
+local/desktop-build-venv/Scripts/python.exe -m pip install --require-hashes -r apps/desktop/requirements-build.txt
 npm --prefix apps/workspace ci
 npm --prefix apps/workspace run build
 local/desktop-build-venv/Scripts/python.exe apps/desktop/scripts/build-backend.py
@@ -383,15 +398,183 @@ installer is unsigned: SmartScreen says "Windows protected your PC" until you
 choose More info, then Run anyway. It installs for the current user without an
 administrator prompt, under `%LOCALAPPDATA%\Programs\myflames-desktop`, with Start menu
 and desktop shortcuts and an uninstaller in Settings > Apps. Its data lives in
-`%APPDATA%\myflames-desktop`, separate from the command-line workspace.
+`%APPDATA%\myflames-desktop`, separate from development data.
 
-Releases attach this installer and its `.sha256` from the workflow run of the release commit, as an unsigned preview. In-place updates stage that installer after checking it against the release's SHA-256; when the app quits, after the backend stopped, it runs the installer from the updates folder detached, without a shell (`<setup>.exe --updated /S`, silent, keeping the app's data, plus `--force-run` after **Restart to update** so the new version opens). Because the installer is unsigned, the update is trusted through HTTPS from GitHub's release hosts and the SHA-256 published in the same release; an Authenticode publisher check is to be added when Windows signing lands. Known gaps:
+Releases attach this installer (not code signed) and its `.sha256` from the workflow run of the release commit. In-place updates stage that installer after checking it against the release's SHA-256; when the app quits, after the backend stopped, it runs the installer from the updates folder detached, without a shell (`<setup>.exe --updated /S`, silent, keeping the app's data, plus `--force-run` after **Restart to update** so the new version opens). The update is verified through HTTPS from GitHub's release hosts and the SHA-256 published in the same release. The GitHub installer and the app it installs are not code signed; the Microsoft Store package below is signed by the Store.
 
-- Quitting stops the backend with `taskkill /T /F`, so a dump, restore or clone
-  in progress is not stopped and audited as cancelled first.
-- If the desktop process crashes or is force-killed, a database client in the
-  middle of a statement keeps running until that statement ends: there is no Job
-  Object supervision, and the parent watch in `scripts/backend-entry.py` is POSIX
-  only. Ending `myflames.exe` in Task Manager during a 120 s query left the
-  backend gone but its `mysql.exe` running the query to the end.
-- The installer and the app are not code signed.
+## Build the Microsoft Store package
+
+Windows signing goes through the Microsoft Store: the Store signs every
+package it certifies, so the package is built unsigned and no certificate is
+needed. The app is live in Partner Center as an "MSIX or PWA app" (Store ID
+`9NS0NZGL63LF`, Windows 10 version 1809 / build 17763 or later, Package Family
+Name `ViniciusGrippa.myflames_y4hxs55rx2ny4`); `electron-builder.json` holds its
+identity in the `appx` block (`ViniciusGrippa.myflames`, publisher
+`CN=35BCFD17-431E-4B7E-96F0-26EA1AB52B4E`), and the Store rejects an upload
+with any other identity.
+
+After the installer steps, the `Windows desktop` workflow runs
+`npm run package:win:store` (electron-builder's `appx` target), checks the
+package (identity, publisher, version `<version>.0`, the `runFullTrust`
+capability, no signature, and tile images identical to `build/appx`) and
+uploads `myflames-<version>-windows-x64-store.appx` with its `.sha256` as the
+`myflames-windows-x64-store` artifact. On `push` to `master` and
+`workflow_dispatch` (never on `pull_request`), a separate `store-wack` job
+downloads that artifact, signs a copy with a throwaway self-signed code-signing
+EKU certificate matching the Publisher CN, installs it, runs `appcert.exe`,
+passes only when `OVERALL_RESULT` is `PASS` or `WARNING` (failing the job on
+`FAIL`, missing, `UNKNOWN` or any other value), uploads
+`windows-store-wack-report` with `if: always()` (without uploading the signed
+copy), and removes the package (if the hosted runner cannot run `appcert.exe`,
+the job prints one clear line). The job sets `continue-on-error: true`, so WACK
+is advisory in CI (keeping the `Windows desktop` run green for GitHub releases
+and `fetch_store_package.py`) and instead gates Store submission through
+`scripts/store_submit.py`. The package needs `makeappx.exe`,
+so it builds only on Windows, after the same steps as the installer. It is for
+Store submission and lab sideloading only: releases never attach it
+(`check_release_assets.py` refuses `.appx` and `.msix`).
+
+The tile images in `build/appx` (the one tracked folder under `build/`) are
+rendered from `docs/brand/myflames-app-icon.svg` on a transparent background.
+A missing tile would fall back to electron-builder's sample placeholder, which
+the Store rejects; `test/packaging.test.cjs` checks every name and size.
+
+A copy installed from the Store differs from the NSIS install:
+
+- Updates come from the Store. Electron sets `process.windowsStore`, in-place
+  updates are off, and Software update shows "The Microsoft Store installs
+  updates for this copy of myflames." without **Download update** (the GitHub
+  installer would add a second, separate copy).
+- A Store copy keeps its data in its own folder, `myflames-desktop-store`
+  (under `%APPDATA%` and, for updates, tools and runtime files,
+  `%LOCALAPPDATA%`), and Windows creates both in the package's private
+  `LocalCache` (user data sits at
+  `%LOCALAPPDATA%\Packages\ViniciusGrippa.myflames_y4hxs55rx2ny4\LocalCache\Roaming\myflames-desktop-store`).
+  It never opens an NSIS install's `myflames-desktop` folder:
+  Windows would change existing files there in place but put new ones (a
+  SQLite journal, the vault's temporary file) in the package folder. So a
+  Store copy does not share saved connections with an NSIS install, and
+  uninstalling it removes its data.
+- The app resolves each data folder's real path after creating it
+  (`createDataFolder` in `backend.cjs`). Resolved before, the path pointed
+  outside the package folder and the backend's isolation check refused to
+  start ("Desktop backend data must remain inside its isolated application
+  directory", seen in the lab on 2026-12-01).
+
+To test the package before a submission, on a Windows machine with Developer
+Mode on (Settings > System > For developers), in PowerShell:
+
+```powershell
+Rename-Item myflames-<version>-windows-x64-store.appx store.zip
+Expand-Archive store.zip store
+Add-AppxPackage -Register .\store\AppxManifest.xml
+# Open myflames from Start; when done:
+Get-AppxPackage ViniciusGrippa.myflames | Remove-AppxPackage
+```
+
+Check that the backend starts, saved connections and bundled clients work, an
+SSH tunnel connects, a dump, restore and clone run and stop on quit, a
+downloaded tool runs, and Software update offers no download.
+
+The Store signs whatever is uploaded, so a release submits the package built
+for the release commit itself, never one from a pull request run or another
+commit. When the GitHub release `v<version>` is published, `docs-sync.yml`'s
+`store` job dispatches the `Microsoft Store` workflow
+(`.github/workflows/store-submit.yml`) on `master` with publish mode
+`immediate`; it can also be run by hand (`dry_run: true` runs `rehearse`
+without secrets and writes `plan.json`; `dry_run: false` runs in the
+`microsoft-store` environment, deployable only from `master`). The workflow invokes `scripts/store_submit.py`, which
+reuses `scripts/fetch_store_package.py` to download and verify the package from
+the release commit's successful `master` push run of `Windows desktop`,
+downloads `windows-store-wack-report` from that same run and refuses to submit
+unless `wack-report.xml` reports `PASS` or `WARNING` (so WACK is advisory in CI
+and gates submission through `store_submit.py`), builds
+release notes from `docs/release-notes/<version>.md` and certification notes
+from `apps/desktop/store/notes-for-certification.txt`, fetches the Store listing
+text, screenshots and icon from `apps/desktop/store/listing.json` at the
+validated release commit as data through the GitHub contents API (so a listing
+change merged to `master` later does not block submitting that release when the
+live `store` job checks out `master`, and validated before package download or
+Store requests), uploads the `.appx` and the listing images
+inside a zip via Azure Blob REST, commits the submission with `Manual` or
+`Immediate` publish mode, and polls status. The workflow's `listing` action
+submits only the listing (text, screenshots and icon committed at a given
+commit on `master`), sets What's new from `docs/release-notes/<version>.md` at
+that commit (its `version` input names the page), and keeps the published
+package and certification notes. API-created submissions must be
+updated and committed through the API rather than Partner Center, and each
+package submission needs a higher `<version>.0` than the last; see
+[Microsoft Store submission](../../docs/DEVELOPER_REFERENCE.md#microsoft-store-submission)
+for the full CLI, workflow, redaction and refusal contract. To download and
+verify the Store package manually instead:
+
+```sh
+python3 scripts/fetch_store_package.py <release commit, full SHA> local/store-<version>
+```
+
+It picks the successful push run of `Windows desktop` on master for that
+commit, downloads its `myflames-windows-x64-store` artifact into the new
+folder and checks the package against its `.sha256`, the identity above and
+the commit's version; when any check fails it deletes the download.
+
+## Build the Linux packages
+
+The `Linux desktop` workflow (`.github/workflows/linux-desktop.yml`) builds
+`myflames-<version>-linux-x64.AppImage`, `myflames-<version>-linux-x64.deb`,
+and `myflames-<version>-linux-x64.rpm` on a GitHub-hosted Ubuntu 22.04 runner
+for each pull request and push to master that touches `apps/desktop`,
+`apps/workspace`, or `myflames`, and on demand (Actions > Linux desktop > Run
+workflow). It builds the workspace UI, compiles the Python 3.14 backend inside
+a Rocky Linux 9 container (`glibc 2.34` floor) with a pinned standalone CPython
+3.14 build and `--require-hashes`, runs `npm test`, fetches the `linux-x64`
+MySQL client (cached by its SHA-256), packages with `package:linux` using the
+static type 2 AppImage runtime (`toolsets.appimage=1.0.3`, which does not need
+host `libfuse2`), runs the unpacked smoke under `xvfb-run`, installs, verifies,
+smoke-tests, and removes the `.deb`, verifies the AppImage runtime, checks that
+neither `AppRun` nor the `.desktop` entry passes `--no-sandbox`, smoke-tests
+the extracted AppImage, validates `.rpm` metadata and `Recommends`, and uploads
+all three packages, their `.sha256` files, and `linux-install-evidence.json` as
+the `myflames-linux-x64` artifact.
+
+To build on a Linux x86_64 host instead (glibc 2.34+, Python 3.14, Node.js
+22.12 or newer, `rpm` and `xvfb` installed), run from the repository root:
+
+```sh
+python3 -m venv local/desktop-build-venv
+local/desktop-build-venv/bin/python -m pip install --require-hashes -r apps/desktop/requirements-build.txt
+npm --prefix apps/workspace ci
+npm --prefix apps/workspace run build
+local/desktop-build-venv/bin/python apps/desktop/scripts/build-backend.py
+cd apps/desktop
+npm ci
+npm run package:linux
+xvfb-run -a npm run smoke -- dist/linux-unpacked
+```
+
+`package:linux` fetches the pinned `linux-x64` MySQL 8.4 LTS client
+(`mysql-8.4.13-linux-glibc2.28-x86_64-minimal.tar.xz`), copies
+`build-resources/linux/AppRun` to `build/AppRun` (mode `0755`), and runs
+`electron-builder --linux --x64 --publish never` to produce all three formats
+in `apps/desktop/dist/`.
+
+Each package contains Electron, the PyInstaller Python 3.14 backend
+(`resources/backend/myflames-backend`), the built workspace assets, the bundled
+MySQL 8.4 client (`resources/mysql-client/bin` with shared libraries in
+`lib/private`), `install-kind.cjs` (runtime detection of `appimage` vs
+`package`), the `myflames.desktop` entry (`StartupWMClass=myflames`), and the
+license files under `resources/licenses`. The custom `AppRun` launcher is used
+by the AppImage (it never passes `--no-sandbox`, and when unprivileged user
+namespaces are restricted it prints the AppArmor profile commands only for an
+accepted path, otherwise asking the user to move or rename the AppImage to a
+private folder such as `~/Applications`); `.deb` and `.rpm` include `AppRun`
+root-owned, but their desktop entries do not use it.
+The `.deb` and `.rpm` packages recommend only `zenity` for file dialogs (saved
+passwords stay in myflames' own encrypted vault on every platform, so neither
+needs libsecret). Both keep electron-builder's
+default `afterInstall` hook for sandbox setup, which adds an AppArmor profile
+only where AppArmor is enabled and its parser accepts the profile. Packaged
+configuration and workspace data live in `$XDG_CONFIG_HOME/myflames-desktop`
+(default `~/.config/myflames-desktop`), unless `MYFLAMES_DESKTOP_DATA` overrides
+the data root; otherwise updates, downloaded tools and runtime files use a
+trusted absolute `$XDG_DATA_HOME/myflames-desktop`, then a trusted
+`~/.local/share/myflames-desktop`, and finally the app's data folder.

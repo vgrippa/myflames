@@ -5,11 +5,12 @@ Mirrors live_galera.py for the PXC 8.4 cluster (cluster-pxc-1..3), read-only:
 - each node's Cluster read reports kind pxc, size 3, this node local and the
   other two with their state from performance_schema.pxc_cluster_view,
 - each node's wsrep gcomm UUID is recorded as its topology identity,
-- the readiness endpoint reports galera_member for every node.
+- the readiness endpoint reports galera_member for every node,
+- the member action catalog lists the five Galera actions (Desync, Resync,
+  Bootstrap, Start and End maintenance) with the expected enabled state on a
+  healthy Synced node: Bootstrap disabled with its non-Primary reason.
 
-PXC has no Cluster actions (desync/resync/bootstrap are MariaDB Galera only),
-so the suite asserts the action lists are empty, planning refuses forged
-requests, and wsrep_desync stays OFF on every node.
+The actions themselves run in live_pxc_actions.py; this suite only reads.
 
 Run: scripts/live-tests.sh pxc   (or MYFLAMES_LIVE_LABS=1 with the lab up)
 """
@@ -18,7 +19,7 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _lab import (Lab, LabError, check_lab, conn_for, make_home,  # noqa: E402
+from _lab import (Lab, check_lab, conn_for, make_home,  # noqa: E402
                   redact, require_live, save_group)
 
 GROUP = "PXC-lab"
@@ -76,28 +77,55 @@ class PxcClusterReadTest(unittest.TestCase):
                               "galera_member is %r on %s"
                               % (readiness.get("galera_member"), profile["name"]))
 
-    def test_04_pxc_has_no_member_actions(self):
+    def test_04_pxc_member_action_catalog_on_a_synced_node(self):
         connection = conn_for(self.pxc[0], GROUP)
         report = self.lab.api("/api/live/cluster", {"connection": connection})
         self.assertEqual(report.get("kind"), "pxc",
                          "kind is %r: %s" % (report.get("kind"), redact(report.get("message"))))
         members = report.get("members") or ()
         self.assertEqual(len(members), 3, "expected all three PXC members")
+        expected = {"desync_node", "resync_node", "bootstrap_pc", "maint_on", "maint_off"}
         for member in members:
-            self.assertEqual(member.get("actions"), [],
-                             "PXC member %s must have an empty action list" % member.get("name"))
-        self.assertEqual(report.get("actions"), [], "PXC overview must have an empty action list")
+            with self.subTest(member=member.get("name")):
+                actions = {a.get("id"): a for a in member.get("actions") or ()}
+                self.assertEqual(set(actions), expected,
+                                 "member %s catalog is %s" % (member.get("name"), sorted(actions)))
+                # Bootstrap needs a verified non-Primary component; a healthy
+                # node is Primary, so it stays disabled with that reason.
+                bootstrap = actions["bootstrap_pc"]
+                self.assertFalse(bootstrap.get("enabled"), "bootstrap_pc enabled on a Primary component")
+                self.assertIn("non-Primary", bootstrap.get("why_not") or "",
+                              "bootstrap_pc why_not is %r" % bootstrap.get("why_not"))
+        self.assertEqual(report.get("actions"), [], "PXC has no overview actions")
+        # On the local member the catalog reflects the node's own healthy
+        # Synced state: Desync and Start maintenance are offered, Resync and
+        # End maintenance are not (wsrep_desync OFF, pxc_maint_mode DISABLED).
+        local = [m for m in members if m.get("local")]
+        self.assertEqual(len(local), 1, "expected exactly one local member")
+        actions = {a.get("id"): a for a in local[0].get("actions") or ()}
+        for action_id in ("desync_node", "maint_on"):
+            self.assertTrue(actions[action_id].get("enabled"),
+                            "%s not offered on the local Synced node: %s"
+                            % (action_id, redact(actions[action_id].get("why_not"))))
+        for action_id in ("resync_node", "maint_off"):
+            self.assertFalse(actions[action_id].get("enabled"),
+                             "%s enabled on a node with wsrep_desync OFF and pxc_maint_mode DISABLED"
+                             % action_id)
+            self.assertTrue(actions[action_id].get("why_not"),
+                            "%s disabled without a reason" % action_id)
+        # On a Group connection the peer members' local actions are offered for
+        # review on the peer's own saved login (cluster.py: peer-local state is
+        # not part of this node's report); Bootstrap keeps its real gate.
         for member in members:
-            for action in ("desync_node", "resync_node", "bootstrap_pc"):
-                for target in (None, self.pxc[1]["id"]):
-                    with self.subTest(member=member["name"], action=action, target=target):
-                        payload = {"connection": connection, "action": action,
-                                   "member_key": member["key"]}
-                        if target is not None:
-                            payload["target_profile_id"] = target
-                        with self.assertRaisesRegex(
-                                LabError, r"^That change is not offered for this member now\."):
-                            self.lab.api("/api/live/cluster/plan", payload)
+            if member.get("local"):
+                continue
+            with self.subTest(member=member.get("name")):
+                actions = {a.get("id"): a for a in member.get("actions") or ()}
+                for action_id in ("desync_node", "resync_node", "maint_on", "maint_off"):
+                    self.assertTrue(actions[action_id].get("enabled"),
+                                    "%s not offered for peer %s: %s"
+                                    % (action_id, member.get("name"),
+                                       redact(actions[action_id].get("why_not"))))
         # Each read uses that node's own connection, so a peer's state cannot
         # stand in for the wsrep_desync value on another node.
         for profile in self.pxc:

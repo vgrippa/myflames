@@ -1,4 +1,6 @@
+import type { HostFamily, HostNoSession, HostResponse, Recording, RecordingState, TracePlan, TraceReadiness } from "./hostTypes";
 import type { ChartData } from "./charts/core/types";
+import type { SshConnection } from "./filesApi";
 
 export type View =
   | "flamegraph"
@@ -71,14 +73,19 @@ export type PlanReportRequest = {
 
 export type Comparison = {
   analysis: {
-    before: { total_time_ms: number; timing_available?: boolean };
-    after: { total_time_ms: number; timing_available?: boolean };
+    before: { total_time_ms: number; timing_available?: boolean; timing_basis?: string };
+    after: { total_time_ms: number; timing_available?: boolean; timing_basis?: string };
     deltas: MatchDelta[];
     summary: {
+      timing_available?: boolean;
+      timing_comparable?: boolean;
       time_delta_ms: number;
       time_delta_pct: number | null;
       regressions: number;
       improvements: number;
+      unchanged?: number;
+      unmeasured?: number;
+      not_comparable?: number;
     };
   };
   html: string;
@@ -164,6 +171,7 @@ export type ClientToolsUsed = {
   backup: ClientToolUse | null; shell: ClientToolUse | null;
   missing: ClientToolMissing[]; notes: string[];
 };
+export type ClientToolsServerRead = "not-read" | "remembered" | "read";
 export type ClientTools = {
   schema_version: "client-tools-1.0";
   /** Sorted: engine, then version newest first, then search order. */
@@ -172,9 +180,14 @@ export type ClientTools = {
   shells: ClientToolsShell[];
   skipped: { path: string; reason: string }[];
   choice: { mysql: ClientToolsChoice; mariadb: ClientToolsChoice };
-  /** Present only when the request names a connection (null: unreadable). */
+  /** Present only when the request names a connection (null: not read, or unreadable).
+   * A remembered server carries no product. */
   server?: { engine: ClientToolsEngine; version: string; product?: string } | null;
   server_error?: { code: string; error: string } | null;
+  /** How `server` came: "not-read" (nothing signed in; the roles are chosen
+   * without server facts), "remembered" (a session the user opened already
+   * identified it) or "read" (the request carried read_server: true). */
+  server_read?: ClientToolsServerRead;
   used?: ClientToolsUsed;
 };
 // ---- Managed MySQL Shell (Settings > Client tools > MySQL Shell) ----------
@@ -353,7 +366,30 @@ export function safePreview(html: string) {
   // The iframe has an opaque origin. This policy also keeps report/plan content
   // from making external requests or submitting forms inside the preview.
   const policy = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; form-action 'none'; base-uri 'none'">`;
-  return html.replace(/<head[^>]*>/i, (match) => match + policy);
+  // Match a real <head> tag only: "<header ...>" must not swallow the policy,
+  // because a meta in the body is ignored by every browser.
+  const head = /<head(?:\s[^>]*)?>/i.exec(html);
+  if (head) {
+    const at = head.index + head[0].length;
+    return html.slice(0, at) + policy + html.slice(at);
+  }
+  // No <head> tag: put the policy after a leading doctype and <html> tag when
+  // they are present, else first. A parser treats a meta this early as head
+  // content, so the policy still takes effect.
+  const lead = /^(?:\s*<!doctype[^>]*>)?(?:\s*<html(?:\s[^>]*)?>)?/i.exec(html);
+  const at = lead ? lead[0].length : 0;
+  return html.slice(0, at) + policy + html.slice(at);
+}
+
+/** Register a sandboxed HTML preview with the local server so the iframe gets
+ * its own HTTP CSP (including sandbox) instead of inheriting script-src 'self'. */
+export async function createPreview(
+  html: string,
+  mode: "comparison" | "interactive" = "comparison",
+  signal?: AbortSignal,
+): Promise<string> {
+  const result = await api<{ url: string }>("preview", { html, mode }, signal);
+  return result.url;
 }
 
 export type TeachHook = {
@@ -361,7 +397,26 @@ export type TeachHook = {
   match: { short_label?: string };
   note: string;
 };
+export type DuckdbCapture = { route: "mariadb-plugin" | "alisql"; tables: string[]; other_tables: string[] };
+/** Page-memory origin only. Never contains a saved password or grants. */
+export type CaptureOrigin = { key: string; schema: string };
+export type DuckdbProfileTarget = { connection: Connection; schema: string; query: string };
+export type DuckdbProfilePreparation = {
+  available: boolean;
+  reason: string | null;
+  route: "mariadb-plugin" | "alisql" | null;
+  statement: string | null;
+  tables: string[];
+};
+export function prepareDuckdbProfile(target: DuckdbProfileTarget, signal?: AbortSignal) {
+  return api<DuckdbProfilePreparation>("live/duckdb-profile/prepare", target, signal);
+}
+export function importDuckdbProfile(text: string) {
+  return api<{ plan: string }>("plan/duckdb-profile", { text });
+}
+
 export type Capture = {
+  duckdb?: DuckdbCapture;
   raw: string;
   query: string;
   mode: string;
@@ -447,6 +502,8 @@ export type Profile = Connection & {
   has_saved_password?: boolean;
   secret_backend?: string;
   secret_backend_label?: string;
+  /** Evidence from earlier reads (server and cluster identity, recorded_at); never a secret. */
+  topology_identity?: Record<string, unknown>;
 };
 
 export type ConnectionGroupReadOutcome = "read" | "failed" | "not_reached";
@@ -507,9 +564,10 @@ export type GroupConnection = {
   primary_profile_id: string | null;
   members: GroupConnectionMember[];
 };
-/** POST /api/connect: the active member's discovery plus group_connection. */
+/** POST /api/connect: the active member's discovery plus group_connection.
+ * With allowUnreachable and no member answering, only group_connection. */
 export type GroupConnectResult = {
-  version: string;
+  version?: string;
   engine?: string;
   flavor?: string;
   product?: string;
@@ -522,16 +580,20 @@ export type GroupConnectResult = {
 };
 /** Open a connection group as one Group connection. probe (an explicit open
  * or Refresh) logs in to the other members; without it only the active
- * member is read. */
+ * member is read. allowUnreachable (Topology's Cluster actions) opens the
+ * topology even when the active member does not answer: the first member
+ * that answered the probe becomes active, and when none answered every
+ * member reports reachable false. */
 export function openConnectionGroup(
   name: string,
-  options: { activeMember?: string; probe?: boolean } = {},
+  options: { activeMember?: string; probe?: boolean; allowUnreachable?: boolean } = {},
   signal?: AbortSignal,
 ) {
   return api<GroupConnectResult>("connect", {
     group_name: name,
     ...(options.activeMember ? { active_member_profile_id: options.activeMember } : {}),
     ...(options.probe ? { probe_members: true } : {}),
+    ...(options.allowUnreachable ? { allow_unreachable: true } : {}),
   }, signal);
 }
 /** One connection group, as connection_groups.list_groups reports it. */
@@ -552,19 +614,23 @@ export type GroupSaveResult = {
   groups: ProfileGroup[];
   /** The whole saved-connections list after the edit (never a password). */
   profiles: Profile[];
+  /** The whole saved SSH connection list after the edit (never a secret); absent from an older backend. */
+  ssh_connections?: SshConnection[];
 };
 /** Create or edit one connection group (rename with previousName); the saved
- * connections of members that leave the group stay. */
-export function saveConnectionGroup(name: string, profileIds: string[], previousName?: string, signal?: AbortSignal) {
+ * connections of members that leave the group stay. sshIds, when given, are
+ * exactly the group's SSH members; without it SSH membership stays. */
+export function saveConnectionGroup(name: string, profileIds: string[], previousName?: string, signal?: AbortSignal, sshIds?: string[]) {
   return api<GroupSaveResult>("profiles/groups/save", {
     name,
     profile_ids: profileIds,
+    ...(sshIds ? { ssh_ids: sshIds } : {}),
     ...(previousName ? { previous_name: previousName } : {}),
   }, signal);
 }
 /** Delete one connection group; its saved connections stay. */
 export function deleteConnectionGroup(name: string) {
-  return api<{ deleted: boolean; group: string; name: string; updated: string[]; groups: ProfileGroup[]; profiles: Profile[] }>(
+  return api<{ deleted: boolean; group: string; name: string; updated: string[]; groups: ProfileGroup[]; profiles: Profile[]; ssh_connections?: SshConnection[] }>(
     "profiles/groups/delete", { name });
 }
 /** The groups of a saved-connections list, as connection_groups.list_groups
@@ -644,13 +710,29 @@ export function readObjectAudit(server: string, object: AuditObject, signal?: Ab
 /**
  * Record that a write's confirmation was cancelled (Cancel or Escape):
  * nothing was sent. *statements* are the ones the sheet would have sent and
- * *connection* the same identity the write would have used. Best effort: a
- * failure to record never keeps the sheet open.
+ * *connection* the same identity the write would have used. A *reviewToken*
+ * the sheet holds is sent as the body's top-level review_token (never inside
+ * *target*, which is written to the audit trail), so the server cancels that
+ * review. Best effort: a failure to record never keeps the sheet open.
  */
-export function recordDeclined(operation: string, statements: string[], connection: Connection, target?: Record<string, unknown>) {
-  return api<{ audit_id: string; status: "declined" }>("audit/declined", { operation, statements, connection, target }).catch(
+export function recordDeclined(operation: string, statements: string[], connection: Connection, target?: Record<string, unknown>, reviewToken?: string) {
+  return api<{ audit_id: string; status: "declined" }>("audit/declined", {
+    operation, statements, connection, target,
+    ...(reviewToken ? { review_token: reviewToken } : {}),
+  }).catch(
     () => null,
   );
+}
+
+/**
+ * Give back a review token the workspace will not use: a newer plan replaced
+ * the one it came with, or a dialog closed without confirming. The server
+ * forgets the review and records nothing in the audit trail. Best effort: a
+ * failure is swallowed and the caller never waits on the answer.
+ */
+export function revokeReview(reviewToken?: string) {
+  if (!reviewToken) return;
+  void api<{ revoked: boolean }>("review/revoke", { review_token: reviewToken }).catch(() => null);
 }
 /** Where remembered passwords go on this computer. Never contains secrets. */
 export type SecretStore = {
@@ -779,8 +861,16 @@ export type MatchDelta = {
   after_label: string;
   short_label: string;
   classification: string;
+  measured?: boolean;
   matching: { method: string; confidence: string; status: string };
   self_time_ms: {
+    before_measured?: boolean;
+    after_measured?: boolean;
+    before: number | null;
+    after: number | null;
+    change_pct: number | null;
+  };
+  rows?: {
     before: number | null;
     after: number | null;
     change_pct: number | null;
@@ -821,6 +911,8 @@ export type TopStatement = {
   sort_merge_passes: number;
   sample_text: string | null;
   sample_truncated: boolean;
+  /** True when the server replaced a credential in the sample with [redacted]. */
+  sample_redacted?: boolean;
   first_seen: string | null;
   last_seen: string | null;
   flags: string[];
@@ -1035,6 +1127,8 @@ export type LockNode = {
   state: string | null;
   time_s: number | null;
   query: string | null;
+  statement_token?: string | null;
+  info_omitted?: boolean;
   last_statement: string | null;
   idle_in_transaction: boolean;
   trx_state: string | null;
@@ -1084,6 +1178,8 @@ export type LockTransaction = {
   command: string | null;
   time_s: number | null;
   current_statement: string | null;
+  statement_token?: string | null;
+  info_omitted?: boolean;
   last_statement: string | null;
   query_truncated: boolean;
   idle_in_transaction: boolean;
@@ -1237,6 +1333,8 @@ export type DdlBlocker = {
   state: string | null;
   time_s: number | null;
   statement: string | null;
+  statement_token?: string | null;
+  info_omitted?: boolean;
   last_statement: string | null;
   ps_thread_id: number | null;
   trx_id: string | null;
@@ -1363,6 +1461,7 @@ export type KillTargetRead = {
   command: string | null;
   state: string | null;
   info: string | null;
+  statement_token?: string | null;
   time_s: number | null;
   trx: {
     trx_id: string | null;
@@ -1381,6 +1480,8 @@ export type KillAfter = {
   command?: string | null;
   state?: string | null;
   statement?: string | null;
+  statement_token?: string | null;
+  info_omitted?: boolean;
   trx_state?: string | null;
   rows_modified?: number | null;
   /** Whether INNODB_TRX was read for this answer. */
@@ -1437,7 +1538,7 @@ export type HealthReport = {
   schema_version: "health-1.0";
   engine: string;
   /** mysql, percona or mariadb: Percona Server keeps engine "mysql" (MySQL rules apply). */
-  flavor?: "mysql" | "percona" | "mariadb" | "villagesql";
+  flavor?: "mysql" | "percona" | "mariadb" | "villagesql" | "alisql";
   /** The name to show: MySQL, Percona Server, Percona XtraDB Cluster or MariaDB. */
   server_product?: string; server_base?: string | null;
   server_version: string | null;
@@ -1473,6 +1574,8 @@ export type HealthReport = {
   diagnostics?: HealthDiagnostic[];
   metrics: HealthMetric[];
   notes: string[];
+  /** The host family, or why there is none (no open Remote management session). */
+  host?: HostFamily | HostNoSession;
 };
 /** One health diagnostic: the numbers, the rule, a verdict, and the why. */
 export type HealthDiagnostic = {
@@ -1509,7 +1612,7 @@ export type HealthDiagnostic = {
 type PerfBase = {
   engine: string;
   /** mysql, percona or mariadb: Percona Server keeps engine "mysql" (MySQL rules apply). */
-  flavor?: "mysql" | "percona" | "mariadb" | "villagesql";
+  flavor?: "mysql" | "percona" | "mariadb" | "villagesql" | "alisql";
   /** The name to show: MySQL, Percona Server, Percona XtraDB Cluster or MariaDB. */
   server_product?: string; server_base?: string | null;
   server_version: string | null;
@@ -1664,7 +1767,7 @@ export type FullScanTable = {
   mostly: boolean;
   why: string;
 };
-export type IndexInventoryRow = { action_blocked_reason?: string; schema: string; table: string; index: string; columns: string; unique: boolean; type: string; visible: boolean };
+export type IndexInventoryRow = { action_blocked_reason?: string; engine?: string; schema: string; table: string; index: string; columns: string; unique: boolean; type: string; visible: boolean };
 export type IndexesReport = PerfBase & {
   indexes?: IndexInventoryRow[];
   schema_version: "indexes-1.0";
@@ -1822,17 +1925,18 @@ export type ConfigParameter = {
   documentation?: { url: string; source: string } | null;
   checks: string[];
   /** "percona": a variable Percona Server adds (on Percona Server only); null otherwise. */
-  vendor?: "percona" | "villagesql" | null;
+  vendor?: "percona" | "villagesql" | "duckdb" | null;
 };
 export type ConfigParameters = {
   schema_version: "parameters-1.0";
   complete: boolean;
   /** mysql, percona or mariadb (which product's documentation describes the items); absent in older reports. */
-  flavor?: "mysql" | "percona" | "mariadb" | "villagesql";
+  flavor?: "mysql" | "percona" | "mariadb" | "villagesql" | "alisql";
   notes: string[];
   items: ConfigParameter[];
 };
 export type ConfigReport = PerfBase & {
+  secrets_shown?: boolean;
   schema_version: "config-1.0";
   summary: HealthReport["summary"];
   groups: { key: string; label: string }[];
@@ -2033,10 +2137,12 @@ export type MissingPrimaryKey = {
   /** userstat=ON: rows read and changed since it started (TABLE_STATISTICS); null when unknown (a partitioned table). */
   rows_read?: number | null;
   rows_changed?: number | null;
+  stats_reason?: string;
 };
 export type FreeSpaceRow = {
   schema: string;
   table: string;
+  engine?: string | null;
   rows: number | null;
   data_bytes: number | null;
   index_bytes: number | null;
@@ -2050,10 +2156,13 @@ export type FreeSpaceRow = {
   fix_sql?: string;
   online_sql?: string;
   caveat?: string;
+  stats_reason?: string;
 };
 export type TableInventoryRow = {
   schema: string; table: string; engine: string | null; rows: number | null;
   data_bytes: number | null; index_bytes: number | null; size_bytes: number | null; partitioned: boolean;
+  free_bytes?: number | null;
+  stats_reason?: string;
   /** userstat=ON (MariaDB, Percona Server): rows read and changed since it started; null when unknown (a partitioned table). */
   rows_read?: number | null; rows_changed?: number | null;
 };
@@ -2085,7 +2194,7 @@ export type TablesReport = PerfBase & {
   rules: Record<string, string>;
   why: { key: string; title: string; text: string }[];
   missing_primary_keys: MissingPrimaryKey[];
-  generated_primary_keys: { schema: string; table: string; engine: string | null; rows: number | null; size_bytes: number | null }[];
+  generated_primary_keys: { schema: string; table: string; engine: string | null; rows: number | null; size_bytes: number | null; stats_reason?: string }[];
   fragmentation: FreeSpaceRow[];
   shared_tablespaces: { name: string; type: string; free_bytes: number; tables: string[]; why: string }[];
   more: { tables?: number; missing_primary_keys: number; generated_primary_keys: number; fragmentation: number };
@@ -2133,7 +2242,7 @@ export type DdlProgress = {
 export type DdlProgressReport = DdlProgress & {
   schema_version: "ddl-progress-1.0";
   engine?: string | null;
-  flavor?: "mysql" | "percona" | "mariadb" | "villagesql" | null;
+  flavor?: "mysql" | "percona" | "mariadb" | "villagesql" | "alisql" | null;
   server_product?: string | null; server_base?: string | null;
   server_version?: string | null;
   taken_at?: string;
@@ -2174,7 +2283,12 @@ export type Session = {
   info: string | null;
   info_short: string | null;
   info_truncated: boolean;
+  info_redacted?: boolean;
+  info_omitted?: boolean;
+  statement_token?: string | null;
   last_statement: string | null;
+  last_statement_redacted?: boolean;
+  last_statement_omitted?: boolean;
   thread_kind: "client" | "daemon" | "replication";
   trx: SessionTrx | null;
   /** innodb: a row lock or an InnoDB table lock (INNODB_TRX LOCK WAIT); metadata; table (table-level lock). */
@@ -2434,7 +2548,7 @@ export type AnalysisReport = {
   myflames_version: string;
   engine: string;
   /** mysql, percona or mariadb: Percona Server keeps engine "mysql" (MySQL rules apply). */
-  flavor?: "mysql" | "percona" | "mariadb" | "villagesql";
+  flavor?: "mysql" | "percona" | "mariadb" | "villagesql" | "alisql";
   /** The name to show: MySQL, Percona Server, Percona XtraDB Cluster or MariaDB. */
   server_product?: string; server_base?: string | null;
   server_version: string | null;
@@ -2840,3 +2954,39 @@ export type ImportedConnection = Pick<Connection, "name" | "host" | "port" | "us
 export type ConnectionImportResult = { items: ImportedConnection[]; found: boolean; cancelled: boolean };
 export const previewConnections = (tool: ConnectionImportTool, choose = false) =>
   api<ConnectionImportResult>("connections/import", { tool, choose });
+
+// ---- Host and Recordings (batch ebpf-1218) -------------------------------------
+// Read host: opens SSH, only from a click. Recordings need a proved Remote
+// management link, passwordless sudo for bpftrace and a review token per run.
+/** Read the host. *open* is true only for the user's Read host click, which
+ * may sign in to SSH; Refresh all sends false and gets no_session instead. */
+export const hostRead = (connection: Connection, interval: number, open: boolean, signal?: AbortSignal) =>
+  api<HostResponse>("remote/host", { connection, interval, open }, signal);
+/** Only an explicit host-check click may request an SSH sign-in. */
+export const traceReadiness = (connection: Connection, signal?: AbortSignal, open = false) =>
+  api<TraceReadiness>("remote/trace/readiness", { connection, ...(open ? { open: true } : {}) }, signal);
+export const tracePlan = (
+  connection: Connection,
+  catalog_id: string,
+  options: Record<string, number | boolean>,
+  signal?: AbortSignal,
+) => api<TracePlan>("remote/trace/plan", { connection, catalog_id, options }, signal);
+export const traceRun = (token: string, signal?: AbortSignal) =>
+  api<{ recording_id: string; state: RecordingState }>("remote/trace/run", { token }, signal);
+export const traceCancel = (recording_id: string, signal?: AbortSignal) =>
+  api<{ recording_id: string; state?: RecordingState; message?: string; busy_until?: string | null }>(
+    "remote/trace/cancel", { recording_id }, signal);
+export const traceList = (connection: Connection, signal?: AbortSignal) =>
+  api<{ recordings: Recording[] }>("remote/trace/list", { connection }, signal);
+export const traceGet = (recording_id: string, signal?: AbortSignal) =>
+  api<Recording>("remote/trace/get", { recording_id }, signal);
+export const traceSave = (recording_id: string, signal?: AbortSignal) =>
+  api<{ recording_id: string; saved?: boolean }>("remote/trace/save", { recording_id }, signal);
+export const traceDelete = (recording_id: string, signal?: AbortSignal) =>
+  api<{ recording_id: string; deleted?: boolean }>("remote/trace/delete", { recording_id }, signal);
+/** Whether a server runs DuckDB and through which route (connection/test `duckdb`; absent for other servers). */
+export type DuckDBFacet = {
+  route: "mariadb-plugin" | "alisql";
+  enabled: boolean | null;
+  duckdb_version: string | null;
+};

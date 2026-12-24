@@ -14,13 +14,9 @@ import copy
 import json
 import os
 import re
-import tempfile
 import unittest
 import xml.etree.ElementTree as ET
-from contextlib import redirect_stdout
-from io import StringIO
 from pathlib import Path
-from unittest import mock
 
 from myflames import flamegraph
 from myflames.advisor import advise, statistics_evidence
@@ -456,7 +452,6 @@ class TestRendererMarks(unittest.TestCase):
             self.assertNotIn("Row estimate:", frames[1].find(SVG + "title").text)
 
     def test_duplicate_flame_labels_mark_only_the_misestimated_node(self):
-        from myflames.cli import main
         from myflames.render import render_explain
         # Both leaves print TABLE SCAN [t] starts=1 rows=1000. Only the
         # first is wrong; estimates never formed part of the folded label.
@@ -472,15 +467,6 @@ class TestRendererMarks(unittest.TestCase):
         outputs = [render_explain(raw, "flamegraph"),
                    _render_svg(root, "flamegraph", 1200, "Plan", "ms"),
                    _render_svg(root, "flamegraph", 1200, "Plan", "ms", node_identity=True)]
-        with tempfile.TemporaryDirectory() as directory:
-            source = Path(directory) / "plan.json"
-            source.write_text(raw, encoding="utf-8")
-            with mock.patch.dict(os.environ, {"HOME": directory, "USERPROFILE": directory,
-                                               "MYFLAMES_SECRET_BACKEND": "vault"}), redirect_stdout(StringIO()) as out:
-                os.environ.pop("MYFLAMES_VAULT_PASSPHRASE", None)
-                with mock.patch("sys.argv", ["myflames", str(source), "--type", "flamegraph", "--no-sidecar"]):
-                    main()
-            outputs.append(out.getvalue())
         for svg in outputs:
             frames = [g for g in ET.fromstring(svg).iter(SVG + "g") if g.get("data-label") == leaves[0]["folded_label"]]
             self.assertEqual(len(frames), 2)

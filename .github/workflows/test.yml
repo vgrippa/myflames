@@ -15,16 +15,22 @@ permissions:
 
 jobs:
   test:
-    # ubuntu-latest (26.04) has no Python 3.9 build for setup-python.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
     strategy:
       fail-fast: false
       matrix:
-        # 3.14 is the version the desktop app ships.
-        python-version: ["3.9", "3.11", "3.13", "3.14"]
+        # 3.14 is the version the desktop app ships and the only supported
+        # version.
+        python-version: ["3.14"]
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 2
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
@@ -34,24 +40,46 @@ jobs:
           # skip budget fails the run on any other unlisted skip.
           MYFLAMES_LIVE_DOCKER: "0"
           MYFLAMES_SKIP_BUDGET: "1"
-        run: ./run-tests.sh
+        run: |
+          mkdir -p local
+          ./run-tests.sh --result-json local/py-results.json
+      - name: Check Python receipts
+        run: python3 -I scripts/check_python_receipts.py local/py-results.json
+      - name: Compute test selection (shadow mode)
+        if: always() && github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: ./.github/actions/selection
+        with:
+          github-token: ${{ github.token }}
+      - name: Report selection misses (shadow mode)
+        if: always() && github.event_name == 'pull_request'
+        continue-on-error: true
+        run: |
+          output="$(python3 scripts/shadow_misses.py --selection local/selection/selection.json --python-results local/py-results.json --github-annotations)"
+          printf '%s\n' "$output"
+          printf '%s\n' "$output" | grep -v '^::warning ' >> "$GITHUB_STEP_SUMMARY" || true
 
-  # The package promises Python 3.7+; ubuntu-latest no longer ships 3.7.
-  # MYFLAMES_REQUIRE_LIVE keeps the live Docker tests running here: the
-  # oldest supported Python keeps end-to-end coverage against real servers.
-  python37:
-    runs-on: ubuntu-22.04
+  # The whole suite with the live Docker classes required (never skipped):
+  # end-to-end coverage against real servers on the shipped Python.
+  live:
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.7"
-      - name: Run Python tests on 3.7
+          python-version: "3.14"
+      - name: Run Python tests with live servers required
         env:
           MYFLAMES_REQUIRE_LIVE: "1"
           MYFLAMES_SKIP_BUDGET: "1"
-        run: ./run-tests.sh
+        run: |
+          mkdir -p local
+          ./run-tests.sh --result-json local/py-results.json
+      - name: Check Python receipts
+        run: python3 -I scripts/check_python_receipts.py local/py-results.json
 
   # Saved connection passwords use Windows Credential Manager through the
   # Win32 API (ctypes). These tests save, read, and delete real credentials
@@ -64,9 +92,11 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.12"
+          python-version: "3.14"
       - name: Credential Manager and vault tests
         run: python -m unittest discover -s test -p "test_secret_store.py" -v
       # The client defaults file (password, TLS options) is built without
@@ -85,7 +115,7 @@ jobs:
                    test_waits.py test_io_stats.py test_indexes.py test_schema_health.py \
                    test_config_review.py test_ps_instruments.py test_discover.py test_report.py \
                    test_variables.py test_replication.py test_schema_browser.py test_live.py \
-                   test_mcp_server.py test_workspace_store.py test_editor_session.py; do
+                   test_workspace_store.py test_editor_session.py; do
             python -m unittest discover -s test -p "$t" -v || exit 1
           done
       # test_ui.py as a whole is not run on Windows yet.
@@ -96,11 +126,25 @@ jobs:
           export HOME="$(mktemp -d)"
           export USERPROFILE="$HOME"
           python -m unittest discover -s test -p "test_ui.py" -k TestWorkspaceListenerPort -v
-      - name: CLI smoke test
+      - name: Backend entry smoke test
         run: |
           python -m myflames --version
-          python -m myflames check test/mysql-explain-hash-join.json --fail-on error
-          python -m myflames advise test/mysql-explain-hash-join.json --json > advise.json
-          python -m myflames --type tree test/mysql-explain-hash-join.json -o tree.svg --no-teach-bundle
-          python -m myflames test/mysql-explain-hash-join.json -o report.html --no-teach-bundle
-          python -m myflames profiles list --json
+          python -m myflames ui --help
+          rc=0; python -m myflames frobnicate 2> /dev/null || rc=$?
+          [ "$rc" -eq 2 ] || { echo "unknown command exited $rc, expected 2"; exit 1; }
+
+  module-map:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - name: Check module map
+        run: python3 scripts/module_graph.py check
+      - name: Report module graph
+        if: always()
+        run: python3 scripts/module_graph.py report >> "$GITHUB_STEP_SUMMARY"

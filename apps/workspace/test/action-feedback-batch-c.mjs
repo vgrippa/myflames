@@ -98,7 +98,8 @@ export function batchC({ goPlace, goView, visible, named, click, confirmButton, 
     checkNoResend(ctx, START);
   }
   async function reviewedSetup(page, place, plan) {
-    await goPlace(page, place);
+    // The cluster view lives in Topology: on this single server it is the whole place.
+    await goPlace(page, place === 'cluster' ? 'topology' : place);
     if (place === 'cluster') {
       await click(page, 'Members');
       await (await visible(page, `tr[data-row-key="${plan.member_key}"] td`)).click();
@@ -185,7 +186,7 @@ export function batchC({ goPlace, goView, visible, named, click, confirmButton, 
       },
       hang: async ({ page, ctx }) => {
         await waitText(page, 'dialog.notebook-sheet .action-elapsed', /^\d{2,} s so far$/);
-        await click(page, 'Close', 'dialog.notebook-sheet');
+        await page.click('dialog.notebook-sheet [aria-label="Close"]');
         await noSheet(page, 'dialog.notebook-sheet[open]');
         await waitText(page, '#main .action-status[data-phase=pending]', /Saving the investigation/);
         ctx.hold.clear();

@@ -6,6 +6,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { listView } from "./connection-helpers.mjs";
 import puppeteer from "puppeteer";
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const directory = await fs.mkdtemp(
@@ -25,6 +26,7 @@ async function lazyPlanRegressions(browser, launchUrl) {
     .match(/^\/assets\/(PlanScreen|PlanChart|ContextPanel|ImportPlanDialog)-[^/]+\.js$/)?.[1];
   async function scenario({ plan = true, fail = [], hold = [], stripChartData = false, renderHtml = "" }, check) {
     const page = await browser.newPage();
+    await listView(page);
     const failed = new Set(fail), delayed = new Set(hold), requested = new Set();
     const held = [], errors = [], interceptionErrors = [];
     const state = {
@@ -358,6 +360,35 @@ async function lazyPlanRegressions(browser, launchUrl) {
     await page.waitForFunction(() => !document.querySelector('dialog.import-dialog'));
     assert.equal(await page.$eval('.topbar .plans-import', (el) => document.activeElement === el), true);
   });
+  // MariaDB prints string members without escaping them, so a pasted plan can
+  // be invalid JSON. Investigations' Import plan hands it to the backend, which
+  // repairs it, as Plans' Import does, instead of failing in the browser.
+  await scenario({ plan: false }, async ({ page, place }) => {
+    const mariadb = '{\n  "query_block": {\n    "select_id": 1,\n    "table": {\n      "table_name": "tt",\n'
+      + '      "access_type": "ALL",\n      "rows": 10,\n      "filtered": 100,\n'
+      + '      "attached_condition": "tt.kind = \'a"b\'"\n    }\n  }\n}';
+    assert.throws(() => JSON.parse(mariadb), SyntaxError, "the sample is not strict JSON");
+    await place("Investigations");
+    await page.waitForSelector('.workspace[data-place="investigations"] .library');
+    await page.locator('.library button ::-p-text(Import plan)').click();
+    const area = await page.waitForSelector("dialog.import-dialog[open] textarea");
+    await area.evaluate((e, raw) => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(e, raw);
+      e.dispatchEvent(new Event("input", { bubbles: true }));
+    }, mariadb);
+    const analyzed = page.waitForResponse((r) => new URL(r.url()).pathname === "/api/analyze", { timeout: 15000 })
+      .catch(() => null);
+    await page.locator("dialog.import-dialog button ::-p-text(Analyze plan)").click();
+    const outcome = await page.waitForFunction(() =>
+      document.querySelector("dialog.import-dialog [role=alert]")?.textContent
+        || (!document.querySelector("dialog.import-dialog") && "closed"), { timeout: 15000 });
+    assert.equal(await outcome.jsonValue(), "closed", "the pasted MariaDB plan reaches the backend");
+    const response = await analyzed;
+    assert.ok(response, "the import asked the backend to analyze the plan");
+    assert.equal(response.status(), 200);
+    assert.ok(response.request().postData().includes("tt.kind = 'a\\\"b'"), "the backend got the text as pasted");
+    await page.waitForSelector('.workspace[data-place="plans"]');
+  });
   console.log("Lazy Plans and Import failures, retries, modal ownership and loading-area drops passed.");
 }
 
@@ -388,6 +419,7 @@ try {
   });
   browser = await puppeteer.launch({ headless: "shell", args: process.env.MYFLAMES_NO_SANDBOX ? ["--no-sandbox"] : [] });
   const page = await browser.newPage();
+  await listView(page);
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e)));
   await page.setViewport({ width: 1512, height: 1050 });
@@ -630,6 +662,67 @@ try {
     try { await fs.access(evDownloaded); break; } catch { await new Promise((r) => setTimeout(r, 50)); }
   }
   assert.match(await fs.readFile(evDownloaded, "utf8"), /Threads running: 57/, "the downloaded text is the evidence text");
+  // Evidence right-click and Shift+F10 menu: Open, Copy text, Download .txt.
+  await page.evaluate(() => {
+    window.__copied = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: async (v) => { window.__copied.push(v); } },
+    });
+  });
+  await page.click('.library-evidence [data-evidence-kind="watch"] button.grouped-row', { button: "right" });
+  await page.waitForSelector('.context-menu.has-facts[aria-label="Evidence Watch trigger snapshot actions"]');
+  assert.deepEqual(
+    await page.$$eval('.context-menu[aria-label="Evidence Watch trigger snapshot actions"] [role="menuitem"]',
+      (els) => els.map((e) => e.textContent.trim())),
+    ["Open", "Copy text", "Download .txt"],
+  );
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".context-menu"));
+  await page.waitForFunction(() => document.activeElement?.closest("[data-evidence-kind='watch']") !== null);
+  await page.keyboard.down("Shift");
+  await page.keyboard.press("F10");
+  await page.keyboard.up("Shift");
+  await page.waitForSelector('.context-menu[aria-label="Evidence Watch trigger snapshot actions"]');
+  await page.locator('.context-menu [role="menuitem"] ::-p-text(Copy text)').click();
+  await page.waitForFunction(() => (window.__copied || []).some((t) => /Threads running: 57/.test(t)));
+  await page.click('.library-evidence [data-evidence-kind="sessions"] button.grouped-row', { button: "right" });
+  await page.waitForSelector('.context-menu[aria-label="Evidence Processlist actions"]');
+  await page.locator('.context-menu [role="menuitem"] ::-p-text(Open)').click();
+  await page.waitForFunction(() => /#42 app shop/.test(document.querySelector(".library-evidence-text")?.textContent || ""));
+  await page.click('.library-evidence [data-evidence-kind="sessions"] button.grouped-row', { button: "right" });
+  await page.waitForSelector('.context-menu[aria-label="Evidence Processlist actions"]');
+  await page.locator('.context-menu [role="menuitem"] ::-p-text(Download .txt)').click();
+  const sessDownloaded = path.join(directory, "processlist-sessions-1.txt");
+  for (let i = 0; i < 100; i++) {
+    try { await fs.access(sessDownloaded); break; } catch { await new Promise((r) => setTimeout(r, 50)); }
+  }
+  assert.match(await fs.readFile(sessDownloaded, "utf8"), /#42 app shop/, "Download .txt saves the evidence text");
+  await page.click(".library-evidence-text", { button: "right" });
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(await page.$(".context-menu"), null, "evidence text keeps native menu");
+  // Selected text inside an evidence row keeps the native context menu.
+  const evidenceSelectionPrevented = await page.$eval('.library-evidence [data-evidence-id] .row-title', (el) => {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    const event = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: 20, clientY: 20 });
+    el.dispatchEvent(event);
+    return event.defaultPrevented;
+  });
+  assert.equal(evidenceSelectionPrevented, false, "selected text in an evidence row keeps the native context menu");
+  assert.equal(await page.$(".context-menu"), null, "no evidence menu opens over selected text");
+  await page.evaluate(() => window.getSelection()?.removeAllRanges());
+  await page.click(".library-item.is-selected", { button: "right" });
+  await page.waitForSelector('.context-menu[aria-label^="Investigation Capture:"]');
+  assert.deepEqual(
+    await page.$$eval('.context-menu [role="menuitem"]', (els) => els.map((e) => e.textContent.trim())),
+    ["Export", "Delete…"],
+  );
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".context-menu"));
   // The evidence view in light and dark, at the 720 px minimum window and 1440 px:
   // long lines scroll inside the text block, never the page.
   await page.click('.library-evidence [data-evidence-kind="sessions"]');
@@ -682,6 +775,49 @@ try {
   await page.keyboard.press("Backspace");
   await page.waitForFunction(() => document.querySelector(".library-detail h2")?.textContent?.includes("Index investigation"));
   assert.equal(await page.$$eval(".library-item", (els) => els.filter((e) => e.textContent.includes("prod-eu")).length), 0);
+  // Investigation right-click and Shift+F10 menu: Open all, Compare to baseline, Export, Delete…
+  await page.click(".library-item", { button: "right" });
+  await page.waitForSelector('.context-menu.has-facts[aria-label="Investigation Index investigation actions"]');
+  const invItems = await page.$$eval('.context-menu[aria-label="Investigation Index investigation actions"] [role="menuitem"]',
+    (els) => els.map((e) => ({
+      label: e.querySelector(".context-menu-text > span")?.textContent?.trim() ?? e.textContent.trim(),
+      disabled: e.getAttribute("aria-disabled"),
+      hint: e.querySelector(".context-menu-hint")?.textContent?.trim() ?? "",
+    })));
+  assert.deepEqual(invItems, [
+    { label: "Open all", disabled: null, hint: "" },
+    { label: "Compare to baseline", disabled: "true", hint: "Add a second plan to compare." },
+    { label: "Export", disabled: null, hint: "" },
+    { label: "Delete…", disabled: null, hint: "" },
+  ]);
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".context-menu"));
+  await page.waitForFunction(() => document.activeElement?.matches(".library-item"));
+  // Selected text inside an investigation row keeps the native context menu.
+  const invSelectionPrevented = await page.$eval(".library-item strong", (el) => {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    const event = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: 20, clientY: 20 });
+    el.dispatchEvent(event);
+    return event.defaultPrevented;
+  });
+  assert.equal(invSelectionPrevented, false, "selected text in an investigation row keeps the native context menu");
+  assert.equal(await page.$(".context-menu"), null, "no investigation menu opens over selected text");
+  await page.evaluate(() => window.getSelection()?.removeAllRanges());
+  await page.focus(".library-item");
+  await page.keyboard.down("Shift");
+  await page.keyboard.press("F10");
+  await page.keyboard.up("Shift");
+  await page.waitForSelector('.context-menu[aria-label="Investigation Index investigation actions"]');
+  await page.locator('.context-menu [role="menuitem"] ::-p-text(Delete…)').click();
+  await page.waitForSelector("dialog.confirm-sheet[open]");
+  assert.match(await page.$eval("dialog.confirm-sheet[open] h2", (e) => e.textContent), /Delete “Index investigation”\?/);
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector("dialog.confirm-sheet"));
+  await page.waitForFunction(() => document.activeElement?.matches(".library-item"));
   await button("Open all", ".library-actions ");
   await frame();
   assert.equal((await page.$$(".plan-item")).length, 1);
@@ -699,7 +835,7 @@ try {
   assert.equal(bundle.schema_version, "investigation-1.0");
   assert.equal(bundle.plans.length, 1);
   assert.equal(bundle.baseline_id, bundle.plans[0].id);
-  await button("Close", "dialog.notebook-sheet ");
+  await page.click('dialog.notebook-sheet [aria-label="Close"]');
   await page.waitForFunction(() => !document.querySelector("dialog.notebook-sheet"));
   await button("Import plan", ".plans-bar ");
   await page.waitForSelector("dialog");

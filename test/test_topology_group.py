@@ -99,7 +99,9 @@ if evidence:
     # Earlier synthetic Galera fixtures omit the node UUID. Supply a stable,
     # explicitly synthetic value for the new identity prefix only.
     wsrep = cfg.get('status', {}).get('wsrep_gcomm_uuid')
-    if wsrep is None and not cfg.get('provider_status_absent'):
+    galera = (str(variables.get('wsrep_on', '')).upper() == 'ON' or
+              str(variables.get('wsrep_provider') or 'none').lower() != 'none')
+    if wsrep is None and galera and not cfg.get('provider_status_absent'):
         wsrep = 'aaaaaaaa-0000-4000-8000-000000000001'
     status = dict(cfg.get('status', {}))
     if wsrep is not None:
@@ -285,7 +287,7 @@ def run_one(part_sql):
             fail(cfg['attrs_error'])
         routed = cfg.get('routed')
         count = routed if isinstance(routed, int) and not isinstance(routed, bool) else (1 if routed else 0)
-        emit(['COUNT(*)'], [[count]])
+        emit(['COUNT(*)', 'router_attrs'], [[1 + count, count]])
     elif lower.startswith('show global status'):
         if 'performance_schema_session_connect_attrs_lost' in lower and cfg.get('attrs_lost_error'):
             fail(cfg['attrs_lost_error'])
@@ -296,7 +298,14 @@ def run_one(part_sql):
                 and not cfg.get('attrs_lost_missing')
                 and 'mariadb' not in str(variables.get('version', '')).lower()):
             values['Performance_schema_session_connect_attrs_lost'] = '0'
-        emit(['Variable_name', 'Value'], [[name, values[name]] for name in names if name in values])
+        galera = (str(variables.get('wsrep_on', '')).upper() == 'ON' or
+                  str(variables.get('wsrep_provider') or 'none').lower() != 'none')
+        if 'wsrep_gcomm_uuid' in names and galera and not cfg.get('provider_status_absent'):
+            values.setdefault('wsrep_gcomm_uuid', 'aaaaaaaa-0000-4000-8000-000000000001')
+        values.update(cfg.get('status_body', {}))
+        rows = [[name, values[name]] for name in names if name in values]
+        rows.extend(cfg.get('extra_status_rows', []))
+        emit(['Variable_name', 'Value'], rows)
     elif lower in ('show replica status', 'show slave status', 'show all slaves status'):
         channels = cfg.get('channels', [])
         columns = list(channels[0]) if channels else []
@@ -892,7 +901,7 @@ class TopologyEndpointTests(GroupCase):
                     status, result = self.post({'connection': value, 'section': 'members'})
                     self.assertEqual(status, 400, result)
                     if value.get('profile_id') in ('other', 'missing'):
-                        self.assertIn('This saved connection is outside the current connection group.', result['error'])
+                        self.assertIn('This saved connection is outside the current topology.', result['error'])
         connection.assert_not_called()
 
     def test_section_is_a_strict_allowlist(self):
@@ -1021,6 +1030,217 @@ class TopologyReadTests(GroupCase):
         paths = [observed.logs[host]] if host else observed.logs.values()
         return [json.loads(line) for path in paths if path.exists()
                 for line in path.read_text(encoding='utf-8').splitlines()]
+
+    def test_saved_state_ignores_unrequested_status_fields(self):
+        fixture = member_fixture(engine='mariadb', status={
+            'wsrep_gcomm_uuid': UUID_A, 'wsrep_cluster_state_uuid': UUID_D,
+            'wsrep_local_state_comment': 'Synced', 'wsrep_cluster_status': 'Primary'})
+        fixture['variables'].update(wsrep_on='ON', wsrep_cluster_name='own-cluster')
+        fixture['extra_status_rows'] = [['hostname', 'unrequested'], ['report_host', 'unrequested'],
+            ['group_replication_group_name', UUID_B], ['_cluster_local_state', 'ONLINE'],
+            ['_cluster_local_role', 'primary']]
+        captured = []
+        member_facts = topology_group._member_facts
+
+        def inspect_facts(conn, member, variables, cluster_local=None):
+            result = member_facts(conn, member, variables, cluster_local)
+            captured.append(dict(variables))
+            return result
+
+        with self.clients({'active.example': fixture}), \
+                mock.patch.object(topology_group, '_member_facts', side_effect=inspect_facts):
+            report = self.read()
+        self.assertEqual(report['members'][0]['outcome'], 'read', report)
+        self.assertEqual(captured[0]['hostname'], 'own-member')
+        for key in ('report_host', 'group_replication_group_name', '_cluster_local_state', '_cluster_local_role'):
+            self.assertNotIn(key, captured[0])
+        saved = self.store.get('profile', 'active')['topology_identity']
+        self.assertEqual(saved['wsrep_cluster_uuid'], UUID_D)
+        self.assertEqual(saved['last_state'], 'Synced')
+        self.assertEqual(saved['last_role'], 'node')
+        self.assertNotIn('gr_group_name', saved)
+        self.assertEqual(report['members'][0]['hostname'], 'own-member')
+
+    def test_status_body_node_uuid_must_match_bound_identity(self):
+        for section in ('members', 'map'):
+            with self.subTest(section=section):
+                fixture = member_fixture(engine='mariadb', status={
+                    'wsrep_gcomm_uuid': UUID_A, 'wsrep_cluster_state_uuid': UUID_D,
+                    'wsrep_local_state_comment': 'Synced'}, status_body={'wsrep_gcomm_uuid': UUID_B})
+                fixture['variables']['wsrep_on'] = 'ON'
+                with self.clients({'active.example': fixture}):
+                    report = self.read(section)
+                self.assertEqual(report['members'][0]['outcome'], 'failed')
+                self.assertNotIn('topology_identity', self.store.get('profile', 'active'))
+
+    def test_offline_gr_unknown_role_is_not_saved_as_standalone(self):
+        for version in ('5.7.44', '8.4.11'):
+            with self.subTest(version=version):
+                fixture = member_fixture(has_gr=True, state='OFFLINE')
+                fixture['variables'].update(version=version, group_replication_group_name=UUID_D)
+                self.store.record_topology_identity('active', dict(gr_group_name=UUID_D, last_role='primary',
+                    member_role='primary', cluster_kind='galera', wsrep_cluster_uuid=UUID_C))
+                with self.clients({'active.example': fixture}):
+                    report = self.read()
+                self.assertEqual(report['members'][0]['outcome'], 'read', report)
+                saved = self.store.get('profile', 'active')['topology_identity']
+                self.assertEqual(saved['last_state'], 'OFFLINE')
+                self.assertEqual(saved['cluster_kind'], 'group_replication')
+                self.assertNotIn('wsrep_cluster_uuid', saved)
+                self.assertNotIn('member_role', saved)
+                self.assertNotIn('last_role', saved)
+
+    def test_g7_role_denial_still_invalidates_router_and_duplicate(self):
+        self.save('node', 'G')
+        for section in ('members', 'parameters'):
+            for routed in (True, False):
+                with self.subTest(section=section, routed=routed):
+                    fixture = member_fixture(routed=routed, error_on='SHOW REPLICA STATUS',
+                                             query_error='ERROR 1142 (42000): command denied')
+                    self.store.record_topology_identity('active', {'server_uuid': UUID_A})
+                    with self.clients({'active.example': fixture, 'node.example': member_fixture()}), \
+                            mock.patch.object(self.store, 'remote_access_links', return_value=[
+                                dict(profile_id='node', state='linked', ssh_connection_id='ssh-node')]), \
+                            mock.patch.object(param_compare, 'capture', return_value=snapshot([item('max_connections', '200')])):
+                        result = self.read(section)
+                    self.assertEqual(result['summary']['read'], 2, result)
+                    active = next(entry for entry in result['members'] if entry['profile_id'] == 'active')
+                    self.assertEqual(active['outcome'], 'read')
+                    self.assertIsNone(active['role'])
+                    self.assertNotIn('topology_identity', self.store._profile('active'))
+
+    def test_g7_empty_identity_without_routing_or_alias_writes_nothing(self):
+        fixture = member_fixture(error_on='SHOW REPLICA STATUS',
+                                 query_error='ERROR 1142 (42000): command denied')
+        self.store.record_topology_identity('active', {'server_uuid': UUID_A})
+        before = self.store._profile('active')['topology_identity']
+        for section in ('members', 'parameters'):
+            with self.subTest(section=section), self.clients({'active.example': fixture}), \
+                    mock.patch.object(param_compare, 'capture', return_value=snapshot([item('max_connections', '200')])), \
+                    mock.patch.object(self.store, 'record_topology_identity', wraps=self.store.record_topology_identity) as record:
+                result = self.read(section)
+                self.assertEqual(result['members'][0]['outcome'], 'read')
+                self.assertIsNone(result['members'][0]['role'])
+                record.assert_not_called()
+                self.assertEqual(self.store._profile('active')['topology_identity'], before)
+
+    def test_connect_routed_and_alias_profiles_do_not_publish(self):
+        self.save('node', 'G')
+        self.save('alias', 'G')
+        direct = member_fixture(UUID_A, role='PRIMARY')
+        direct['variables']['hostname'] = 'node.example'
+        routed = copy.deepcopy(direct)
+        routed['routed'] = True
+        with self.clients({'active.example': routed, 'node.example': direct, 'alias.example': direct}):
+            ui._connect_response({'group_name': 'G', 'probe_members': True}, self.workspace)
+        self.assertEqual(self.store._profile('node')['topology_identity']['server_uuid'], UUID_A)
+        for pid in ('active', 'alias'):
+            self.assertNotIn('topology_identity', self.store._profile(pid))
+        # With no reported hostname match, the explicit node SSH link wins
+        # ahead of the alias's alphabetically earlier profile ID.
+        direct['variables']['hostname'] = 'internal-node'
+        with self.clients({'active.example': routed, 'node.example': direct, 'alias.example': direct}), \
+                mock.patch.object(self.store, 'remote_access_links', return_value=[
+                    {'profile_id': 'node', 'state': 'linked', 'ssh_connection_id': 'ssh-node'}]):
+            ui._connect_response({'group_name': 'G', 'probe_members': True}, self.workspace)
+        self.assertNotIn('topology_identity', self.store._profile('alias'))
+
+    def test_mariadb_alias_never_publishes_cluster_identity(self):
+        self.save('alias', 'G')
+        fixture = member_fixture(engine='mariadb', status={
+            'wsrep_gcomm_uuid': UUID_A, 'wsrep_cluster_state_uuid': UUID_D,
+            'wsrep_local_state_comment': 'Synced', 'wsrep_cluster_status': 'Primary'})
+        fixture['variables'].update(wsrep_on='ON', wsrep_cluster_name='own', hostname='active.example')
+        for section in ('members', 'map'):
+            with self.subTest(section=section), self.clients({'active.example': fixture, 'alias.example': fixture}):
+                result = self.read(section)
+            alias = next(m for m in result['members'] if m['profile_id'] == 'alias')
+            self.assertEqual(alias['duplicate_of'], 'active')
+            self.assertNotIn('topology_identity', self.store._profile('alias'))
+        with self.clients({'active.example': fixture, 'alias.example': fixture}):
+            ui._connect_response({'group_name': 'G', 'probe_members': True}, self.workspace)
+        self.assertNotIn('topology_identity', self.store._profile('alias'))
+
+    def test_map_disconnected_loaded_provider_is_standalone(self):
+        fixture = member_fixture(engine='mariadb', provider_status_absent=True, status={
+            'wsrep_connected': 'OFF', 'wsrep_cluster_size': '0'})
+        fixture['variables'].update(wsrep_on='OFF', wsrep_provider='/usr/lib/galera/libgalera_smm.so')
+        with self.clients({'active.example': fixture}):
+            report = self.read('map')
+        self.assertEqual(report['members'][0]['outcome'], 'read')
+        saved = self.store._profile('active')['topology_identity']
+        self.assertNotIn('cluster_kind', saved)
+        self.assertEqual(saved['last_role'], 'standalone')
+
+    def test_members_kind_change_clears_old_galera(self):
+        for section in ('members', 'parameters'):
+            self.store.record_topology_identity('active', dict(cluster_kind='galera',
+                wsrep_cluster_uuid=UUID_D, wsrep_node_uuid=UUID_B, last_role='node', last_state='Synced'))
+            with self.clients({'active.example': member_fixture()}), \
+                    mock.patch.object(param_compare, 'capture', return_value=snapshot([item('max_connections', '200')])):
+                self.read(section)
+            saved = self.store._profile('active')['topology_identity']
+            self.assertNotIn('cluster_kind', saved)
+            self.assertNotIn('wsrep_cluster_uuid', saved)
+            self.assertEqual(saved['last_role'], 'standalone')
+
+    def test_connect_and_map_preserve_unread_clusterset_metadata(self):
+        metadata = dict(cluster_kind='innodb_cluster', cluster_name='production',
+            cluster_id='metadata-cluster', clusterset_id='metadata-set',
+            clusterset_name='production-set', router_hosts=['router.example:6446'])
+        for action in ('connect', 'map'):
+            self.store.record_topology_identity('active', dict(metadata, server_uuid=UUID_A, gr_group_name=UUID_D))
+            with self.clients({'active.example': member_fixture(UUID_A, role='PRIMARY')}):
+                if action == 'connect':
+                    ui._connect_response({'group_name': 'G'}, self.workspace)
+                else:
+                    self.read('map')
+            saved = self.store._profile('active')['topology_identity']
+            for key, value in metadata.items():
+                self.assertEqual(saved[key], value, action + ': ' + key)
+
+    def test_offline_and_error_nonempty_gr_roles_are_never_saved(self):
+        for state in ('OFFLINE', 'ERROR'):
+            for action in ('members', 'map', 'connect'):
+                with self.subTest(state=state, action=action):
+                    fixture = member_fixture(UUID_A, role='PRIMARY', state=state,
+                        gr_members=[[UUID_A, 'active.example', 3306, state, 'PRIMARY']])
+                    with self.clients({'active.example': fixture}):
+                        if action == 'connect':
+                            ui._connect_response({'group_name': 'G'}, self.workspace)
+                        else:
+                            self.read(action)
+                    saved = self.store._profile('active')['topology_identity']
+                    self.assertEqual(saved['last_state'], state)
+                    self.assertNotIn('last_role', saved)
+                    self.assertNotIn('member_role', saved)
+
+    def test_routed_and_alias_members_never_publish_backend_identity(self):
+        self.save('node', 'G')
+        self.save('alias', 'G')
+        for section in topology_group.SECTIONS:
+            with self.subTest(section=section):
+                direct = member_fixture(UUID_A, role='PRIMARY')
+                direct['variables']['hostname'] = 'node.example'
+                routed = copy.deepcopy(direct)
+                routed['routed'] = True
+                # Parameter inventory is independent of alias election. The
+                # synthetic client implements identity queries, not config_report.
+                with self.clients({'active.example': routed, 'node.example': direct, 'alias.example': direct}), \
+                        mock.patch.object(param_compare, 'capture', side_effect=lambda *a, **kw:
+                            snapshot([item('max_connections', '200')])) as capture, \
+                        mock.patch.object(self.store, 'record_topology_identity', wraps=self.store.record_topology_identity) as record:
+                    report = self.read(section)
+                self.assertEqual(report['summary']['read'], 3, report)
+                self.assertEqual(capture.call_count, 3 if section == 'parameters' else 0)
+                publishes_state = section in ('members', 'map', 'parameters')
+                self.assertEqual([call[0][0] for call in record.call_args_list if not call[0][1].get('_invalidate_backend')], ['node'] if publishes_state else [])
+                entries = {entry['profile_id']: entry for entry in report['members']}
+                self.assertTrue(entries['active']['routed'])
+                self.assertEqual(entries['alias']['duplicate_of'], 'node')
+                self.assertIsNone(entries['node']['duplicate_of'])
+                self.assertNotIn('topology_identity', self.store.get('profile', 'active'))
+                self.assertNotIn('topology_identity', self.store.get('profile', 'alias'))
 
     def test_member_unexpected_error_keeps_siblings_and_logs_one_redacted_traceback(self):
         broken = self.save('broken', 'G')
@@ -1451,7 +1671,7 @@ class TopologyReadTests(GroupCase):
             report = self.read()
         self.assertEqual(observed.logins, ['active.example'])
         self.assertEqual(report['summary']['failed'], 1, report)
-        self.assertIn('group membership changed', report['members'][0]['message'])
+        self.assertIn('topology membership changed', report['members'][0]['message'])
 
     def test_active_endpoint_or_generation_change_revokes_later_member_logins(self):
         self.save('peer', 'G')
@@ -1499,7 +1719,7 @@ class TopologyReadTests(GroupCase):
         self.assertEqual(set(observed.logins), {first['host']})
         revoked = next(m for m in report['members'] if m['profile_id'] == removed['id'])
         self.assertEqual(revoked['outcome'], 'failed')
-        self.assertIn('group membership changed', revoked['message'])
+        self.assertIn('topology membership changed', revoked['message'])
 
     def test_client_failure_text_never_exposes_password_or_sql(self):
         bad = member_fixture(error='ERROR 1045 (28000): Access denied password=test-password; SELECT secret_payload')
@@ -2295,7 +2515,7 @@ class TopologyReadTests(GroupCase):
         with self.clients(fixtures):
             report = self.read()
         self.assertIsNone(report['primary_profile_id'])
-        self.assertTrue(all(m['behind_reason'] == 'This group has more than one primary or source.' for m in report['members']))
+        self.assertTrue(all(m['behind_reason'] == 'This topology has more than one primary or source.' for m in report['members']))
 
     def test_multiple_online_primaries_refuse_stored_fallback(self):
         self.save('other', 'G')
@@ -2306,7 +2526,7 @@ class TopologyReadTests(GroupCase):
             report = self.read()
         self.assertIsNone(report['primary_profile_id'])
         self.assertTrue(all(m['role'] == 'primary' for m in report['members']))
-        self.assertTrue(all(m['behind_reason'] == 'This group has more than one primary or source.' for m in report['members']))
+        self.assertTrue(all(m['behind_reason'] == 'This topology has more than one primary or source.' for m in report['members']))
 
     def test_multi_primary_mode_refuses_a_single_visible_online_primary(self):
         fixture = member_fixture(UUID_A, role='PRIMARY')
@@ -2317,7 +2537,7 @@ class TopologyReadTests(GroupCase):
         self.assertEqual(report['members'][0]['role'], 'primary')
         self.assertEqual(report['members'][0]['state'], 'ONLINE')
         self.assertIsNone(report['primary_profile_id'])
-        self.assertEqual(report['members'][0]['behind_reason'], 'This group has more than one primary or source.')
+        self.assertEqual(report['members'][0]['behind_reason'], 'This topology has more than one primary or source.')
 
     def test_only_online_primary_wins_over_async_root(self):
         for name in ('offline', 'source', 'replica'):
@@ -2421,6 +2641,7 @@ class TopologyReadTests(GroupCase):
                 note = ('%s and %s reach the same server (same server_uuid); '
                         'one may be a router or proxy port.' %
                         (first['profile_name'], duplicate['profile_name']))
+                note += ' Ownership is ambiguous; no node identity was saved.'
                 self.assertEqual(duplicate['duplicate_of'], first['profile_id'])
                 self.assertIn(note, duplicate['message'])
                 if section == 'map':
@@ -2514,8 +2735,7 @@ class TopologyReadTests(GroupCase):
         expected_note = (
             'cluster-ic-1 and cluster-ic-router-rw reach the same server (same server_uuid); '
             'one may be a router or proxy port. '
-            "No saved connection uses the server's reported port 3306; "
-            'cluster-ic-1 was kept as the server and the others are treated as aliases.'
+            'Ownership is ambiguous; no node identity was saved.'
         )
         for section in ('members', 'map'):
             with self.subTest(section=section), self.clients(
@@ -2599,7 +2819,7 @@ class TopologyReadTests(GroupCase):
                 self.assertIs(members['z-node']['routed'], False)
                 self.assertIs(members['active']['routed'], True)
                 for host in ('active.example', 'z-node.example'):
-                    queries = [sql for sql in self.statements(observed, host) if 'session_connect_attrs' in sql]
+                    queries = [sql for sql in self.statements(observed, host) if 'FROM performance_schema.session_connect_attrs' in sql]
                     self.assertEqual(len(queries), 1, (section, host))
 
     def test_routed_preference_applies_in_direct_and_port_match_steps(self):
@@ -2663,9 +2883,9 @@ class TopologyReadTests(GroupCase):
                 report = self.read(section)
             self.assertEqual(report['summary']['read'], 4, report)
             for host in ('proxy.example', 'readyset.example', 'maria.example'):
-                self.assertFalse(any('session_connect_attrs' in sql for sql in self.statements(observed, host)),
+                self.assertFalse(any('FROM performance_schema.session_connect_attrs' in sql for sql in self.statements(observed, host)),
                                  (section, host))
-            queries = [sql for sql in self.statements(observed, 'active.example') if 'session_connect_attrs' in sql]
+            queries = [sql for sql in self.statements(observed, 'active.example') if 'FROM performance_schema.session_connect_attrs' in sql]
             self.assertEqual(len(queries), 1, section)
             members = {member['profile_id']: member for member in report['members']}
             self.assertIs(members['active']['routed'], False)
@@ -2701,9 +2921,11 @@ class TopologyReadTests(GroupCase):
 
     def test_stored_source_cannot_override_external_live_channel_or_cycle(self):
         self.save('replica', 'G')
-        self.store.record_topology_identity('active', {'server_uuid': UUID_A})
-        self.store.record_topology_identity('replica', {'server_uuid': UUID_B, 'source_uuids': [UUID_A]})
         for cyclic in (False, True):
+            # Each case starts from the same stale snapshot. Members now
+            # persists the channels it reads, so cases cannot share that state.
+            self.store.record_topology_identity('active', {'server_uuid': UUID_A, 'source_uuids': []})
+            self.store.record_topology_identity('replica', {'server_uuid': UUID_B, 'source_uuids': [UUID_A]})
             source = member_fixture(UUID_A, channels=[{'Source_UUID': UUID_B}] if cyclic else [])
             replica = member_fixture(UUID_B, channels=[{'Source_UUID': UUID_A if cyclic else UUID_C,
                                                        'Source_Host': 'external.example', 'Source_Port': '3306'}])
@@ -2832,7 +3054,7 @@ class TopologyReadTests(GroupCase):
         self.assertEqual(len(observed.connections), 2)
         self.assertEqual(set(nodes), {'active', 'second', 'peer:' + UUID_C})
         self.assertEqual(nodes['peer:' + UUID_C]['seen_by'], ['active', 'second'])
-        self.assertEqual(nodes['peer:' + UUID_C]['reason'], 'Not in this group')
+        self.assertEqual(nodes['peer:' + UUID_C]['reason'], 'Not in this topology')
         self.assertIsNone(nodes['peer:' + UUID_C]['profile_id'])
         self.assertEqual(nodes['peer:' + UUID_C]['label'], 'outsider.example:3306')
         self.assertEqual(nodes['active']['label'], 'active')
@@ -2978,6 +3200,50 @@ class TopologyReadTests(GroupCase):
         self.assertEqual(nodes['active']['cluster_id'], cluster['id'])
         self.assertEqual(nodes['second']['cluster_id'], cluster['id'])
 
+    def test_map_and_group_open_save_last_cluster_state_and_failed_reads_keep_it(self):
+        self.save('second', 'G')
+        fixtures = {}
+        for host, uuid in (('active.example', UUID_A), ('second.example', UUID_B)):
+            fixture = member_fixture(engine='mariadb', status={
+                'wsrep_local_state_comment': 'Synced', 'wsrep_local_recv_queue': '0',
+                'wsrep_gcomm_uuid': uuid, 'wsrep_cluster_state_uuid': UUID_D, 'wsrep_cluster_status': 'Primary'})
+            fixture['variables'].update(wsrep_on='ON', wsrep_cluster_name='Galera production')
+            fixtures[host] = fixture
+        with self.clients(fixtures):
+            ui._connect_response({'group_name': 'G', 'probe_members': True}, self.workspace)
+        for pid in ('active', 'second'):
+            saved = self.store._profile(pid)['topology_identity']
+            self.assertEqual(saved['last_state'], 'Synced')
+            self.assertEqual(saved['last_role'], 'node')
+            self.assertEqual(saved['wsrep_cluster_uuid'], UUID_D)
+        fixtures['second.example']['status']['wsrep_local_state_comment'] = 'Donor/Desynced'
+        with self.clients(fixtures):
+            self.read('map')
+        saved = self.store._profile('second')['topology_identity']
+        self.assertEqual(saved['last_state'], 'Donor/Desynced')
+        fixtures['second.example']['status']['wsrep_local_state_comment'] = 'Joined'
+        with self.clients(fixtures):
+            self.read('members')
+        saved = self.store._profile('second')['topology_identity']
+        self.assertEqual(saved['last_state'], 'Joined')
+        fixtures['second.example']['error'] = 'ERROR 2003: test-password'
+        with self.clients(fixtures):
+            result = self.read('map')
+        self.assertEqual(next(m for m in result['members'] if m['profile_id'] == 'second')['outcome'], 'failed')
+        self.assertEqual(self.store._profile('second')['topology_identity'], saved)
+        self.assertNotIn('test-password', json.dumps(saved))
+
+    def test_members_record_local_gr_offline_state(self):
+        fixture = member_fixture(UUID_A, role='SECONDARY', state='OFFLINE')
+        fixture['variables']['group_replication_group_name'] = UUID_D
+        with self.clients({'active.example': fixture}):
+            self.read('members')
+        saved = self.store._profile('active')['topology_identity']
+        self.assertEqual(saved['last_state'], 'OFFLINE')
+        self.assertNotIn('last_role', saved)
+        self.assertNotIn('member_role', saved)
+        self.assertEqual(saved['gr_group_name'], UUID_D)
+
     def test_map_pxc_uses_own_gcomm_uuid_and_pxc_membership_view(self):
         fixture = member_fixture(UUID_A, pxc_members=[
             ['node-a', UUID_B, 'SYNCED', '0', '0'],
@@ -3011,6 +3277,12 @@ class TopologyReadTests(GroupCase):
         self.assertEqual(nodes['active']['outcome'], 'read')
         self.assertEqual(set(report['map']['clusters'][0]['members']), {'active', 'peer:' + UUID_B})
         self.assertNotIn('COUNT_TRANSACTIONS_REMOTE_IN_APPLIER_QUEUE', '\n'.join(self.statements(observed)))
+        saved = self.store._profile('active')['topology_identity']
+        self.assertEqual(saved['last_state'], 'ONLINE')
+        self.assertEqual(saved['last_role'], 'primary')
+        with self.clients({'active.example': fixture}):
+            ui._connect_response({'group_name': 'G', 'probe_members': True}, self.workspace)
+        self.assertEqual(self.store._profile('active')['topology_identity']['last_state'], 'ONLINE')
 
     def test_map_same_cluster_name_different_uuid_stays_two_clusters(self):
         self.save('second', 'G')
@@ -3298,7 +3570,7 @@ class TopologyReadTests(GroupCase):
                 if evidence is None:
                     self.assertEqual([node['id'] for node in peers], [destination])
                     self.assertIsNone(nodes[destination]['profile_id'])
-                    self.assertEqual(nodes[destination]['reason'], 'Not in this group')
+                    self.assertEqual(nodes[destination]['reason'], 'Not in this topology')
                 else:
                     self.assertEqual(peers, [])
 
@@ -3710,6 +3982,53 @@ class TopologyReadTests(GroupCase):
             edge = next(e for e in report['map']['edges'] if e['kind'] == 'cache_upstream')
             self.assertEqual((edge['evidence'], edge['verified']), ('endpoint', False))
 
+    def test_map_readyset_expired_budget_reports_failed_member_and_note(self):
+        from myflames import topology_links
+
+        self.save('readyset', 'G', port=3309)
+        readyset = member_fixture(
+            proxy='readyset', readyset_adapter=True, proxied_server_uuid=UUID_A,
+            cdc_server='active.example:3306', replication_status='Running',
+            upstreams=[{'host': 'active.example', 'port': '3306', 'purpose': 'cdc, proxy',
+                        'active_cdc': '1', 'health': 'up', 'user': 'rs_user'}],
+        )
+        readyset['variables']['version_comment'] = 'Readyset'
+        clock, probes = [0.0], []
+        probe_readyset = topology_links._probe_readyset
+
+        def expire_after_upstreams(conn, base):
+            probe = probe_readyset(conn, base)
+            probes.append(probe)
+            # Upstreams were read, but the next guarded query has no time
+            # left. Drive this path without depending on a sleeping client.
+            clock[0] = topology_group.REQUEST_SECONDS + 1
+            return probe
+
+        with mock.patch.object(topology_group.time, 'monotonic', new=lambda: clock[0]), \
+                mock.patch.object(topology_group, 'MAX_CONCURRENCY', 1), \
+                mock.patch.object(topology_links, '_probe_readyset', side_effect=expire_after_upstreams), \
+                self.clients({'active.example': member_fixture(UUID_A),
+                              'readyset.example': readyset}) as observed:
+            report = self.read('map')
+        nodes = self.assert_map_schema(report)
+        self.assertEqual(len(probes), 1)
+        self.assertEqual(probes[0]['upstreams'], readyset['upstreams'])
+        self.assertEqual(set(nodes), {'active', 'readyset'})
+        self.assertEqual(nodes['readyset']['outcome'], 'failed')
+        self.assertIsNone(nodes['readyset']['server_uuid'])
+        self.assertEqual(report['map']['edges'], [])
+        member = next(m for m in report['members'] if m['profile_id'] == 'readyset')
+        self.assertIn('the read budget was reached.', member['message'])
+        self.assertIn({'profile_id': 'readyset', 'message': member['message']}, report['map']['notes'])
+        statements = self.statements(observed, 'readyset.example')
+        self.assertIn('SHOW CACHES', statements)
+        self.assertFalse(any('@@server_uuid' in sql for sql in statements),
+                         'the expired budget must refuse the next client invocation')
+
+    # These cases exercise attribution, not client scheduling. Every fixture
+    # query starts a Python process; freeze the shared clock so CPU contention
+    # cannot spend either the 2 s probe timeout or the 120 s request budget.
+    @mock.patch.object(topology_group.time, 'monotonic', new=lambda: 0.0)
     def test_map_readyset_adapter_plus_admin_dedup_and_fallback_negative_conditions(self):
         rs_uuid = 'ad67a025-bc44-42bf-9521-58f7dc4e4f95'
         other_uuid = 'eeeeeeee-0000-4000-8000-000000000005'
@@ -3745,6 +4064,7 @@ class TopologyReadTests(GroupCase):
             primary['variables']['version'] = '5.7.44'
             with self.clients({'active.example': primary, 'readyset.example': rs_fixture()}):
                 report = self.read('map')
+            self.assertEqual(report['summary']['read'], 2, report['members'])
             nodes = self.assert_map_schema(report)
             self.assertEqual(set(nodes), {'active', 'readyset'})
             edge = next(e for e in report['map']['edges'] if e['kind'] == 'cache_upstream')
@@ -4130,7 +4450,7 @@ class TopologyReadTests(GroupCase):
                 nodes = self.assert_map_schema(report)
                 edge = next(e for e in report['map']['edges'] if e['kind'] == 'cache_upstream')
                 self.assertEqual(
-                    sum('performance_schema_session_connect_attrs_size' in s
+                    sum(topology_group._DUMP_PFS_VARS_SQL in s
                         for s in self.statements(observed, 'active.example')),
                     1,
                 )
@@ -4579,7 +4899,7 @@ class TopologyReadTests(GroupCase):
         peer = nodes['peer:' + UUID_C]
         self.assertEqual(peer['seen_by'], ['active', 'second'])
         self.assertEqual(peer['server_uuid'], UUID_C)
-        self.assertEqual(peer['reason'], 'Not in this group')
+        self.assertEqual(peer['reason'], 'Not in this topology')
         self.assertEqual({(edge['from'], edge['to']) for edge in report['map']['edges']},
                          {('peer:' + UUID_C, 'active'), ('peer:' + UUID_C, 'second')})
 
@@ -4927,7 +5247,7 @@ class MapBoundsTests(unittest.TestCase):
         self.assertTrue(any('rows capped' in note['message'] for note in result['notes']))
 
     def test_readyset_attribution_cost_long_hosts_and_edge_reason_are_bounded(self):
-        from myflames import topology_links
+        from myflames import endpoints, topology_links
         shared_uuid = '11111111-2222-3333-4444-555555555555'
         long_pad = 'a' * 65536
         call_counts = {}
@@ -4960,8 +5280,11 @@ class MapBoundsTests(unittest.TestCase):
                             'upstreams': [{'host': 'source.example', 'port': 3306, 'purpose': 'cdc',
                                            'active_cdc': '1', 'user': 'u'}],
                         }
-                    with mock.patch.object(topology_links, '_host_key',
-                                           wraps=topology_links._host_key) as host_key_spy:
+                    # _host_key is bound in endpoints (is_loopback, _endpoint_matches_profile)
+                    # and in topology_links (direct callers): one spy counts both.
+                    host_key_spy = mock.Mock(wraps=endpoints._host_key)
+                    with mock.patch.object(topology_links, '_host_key', host_key_spy), \
+                            mock.patch.object(endpoints, '_host_key', host_key_spy):
                         result = self.build(profiles, probes)
                     calls = host_key_spy.call_count
                     call_counts[(n_rs, dump_kind)] = calls

@@ -15,7 +15,6 @@ Cluster) can render verified cross-tier edges and ``Use <connection>`` actions
 without guessing endpoints.
 """
 import collections
-import ipaddress
 import json
 import re
 import socket
@@ -26,8 +25,23 @@ import time
 from . import dbops
 from .connection_groups import ProfileReadError, current_profile, members, probe_note, record_read
 from .connector import ConnectorError
+from .endpoints import (
+    _IPV4_PART_RE,
+    _LOCAL_NAMES,
+    _NUMERIC_HOST_RE,
+    _endpoint_matches_profile,
+    _host_key,
+    _int,
+    _loopback_scope_matches,
+    _norm_host,
+    _parse_numeric_ipv4,
+    _text,
+    format_endpoint,
+    is_loopback,
+    split_host_port,
+)
 from .perf_common import Reader, named_rows, reason
-from .server_info import galera_enabled, is_readyset_comment, product_identity
+from .server_info import galera_enabled, is_readyset_comment, product_identity, server_version_tuple
 
 TOPOLOGY_TAG = "/*myflames:topology*/ "
 CACHE_SIZE = 64
@@ -37,21 +51,19 @@ PROFILE_READ_LIMIT = 6
 PROFILE_BUDGET_S = 5.0
 QUERY_TIMEOUT_S = 2
 
-_LOCAL_NAMES = frozenset(("127.0.0.1", "localhost", "::1"))
 _NIL_UUID = "00000000-0000-0000-0000-000000000000"
-_IPV4_PART_RE = r"(?:0x[0-9a-f]+|0[0-7]*|[1-9][0-9]*)"
-_NUMERIC_HOST_RE = re.compile(r"%s(?:\.%s){0,3}" % (_IPV4_PART_RE, _IPV4_PART_RE))
 _UUID_RE = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 _READYSET_META_RE = re.compile(r"readyset-meta:\s*(\{.*\})", re.I | re.S)
 
 _DB_VARS_SQL = (
     "SHOW GLOBAL VARIABLES WHERE Variable_name IN ("
     "'version','version_comment','hostname','port','report_host','report_port',"
-    "'server_id','server_uuid','read_only','super_read_only',"
+    "'server_id','server_uuid','read_only','super_read_only','performance_schema','performance_schema_session_connect_attrs_size',"
     "'wsrep_on','wsrep_provider','wsrep_cluster_name','wsrep_cluster_address','wsrep_node_name','wsrep_node_incoming_address',"
     "'group_replication_group_name','gtid_mode')"
 )
-_WSREP_STATUS_SQL = "SHOW GLOBAL STATUS LIKE 'wsrep_gcomm_uuid'"
+_WSREP_STATUS_SQL = ("SHOW GLOBAL STATUS WHERE Variable_name IN "
+                     "('wsrep_gcomm_uuid','wsrep_cluster_state_uuid','wsrep_local_state_comment')")
 _WSREP_MEMBERS_SQL = "SELECT node_uuid, node_name, node_incoming_address FROM mysql.wsrep_cluster_members"
 _GR_MEMBERS_SQL = (
     "SELECT MEMBER_ID, MEMBER_HOST, MEMBER_PORT, MEMBER_STATE, MEMBER_ROLE "
@@ -101,7 +113,7 @@ class _ProbeBudgetConnection(object):
             return self
         # The cleanup resources belong to the original transport. Clearing
         # attributes on this wrapper would leave its inner copy owning them.
-        for name in ('_held_lease', '_legacy_lease', '_defaults_file_path'):
+        for name in ('_held_lease', '_legacy_lease', '_defaults_file_path', '_defaults_file_home'):
             setattr(connection, name, None)
         return _ProbeBudgetConnection(connection, self.remaining)
 
@@ -142,22 +154,6 @@ def _reset_cache_for_tests():
         _probe_reprobes.clear()
 
 
-def _int(value):
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        return int(str(value).strip())
-    except (TypeError, ValueError):
-        return None
-
-
-def _text(value):
-    if value is None:
-        return None
-    s = str(value).strip()
-    return s if s else None
-
-
 def _uuid_key(value):
     text = _text(value)
     if not text or not _UUID_RE.fullmatch(text):
@@ -172,71 +168,6 @@ def _contrary_uuid(reported_uuid, candidate_uuid):
     return bool(reported and candidate and reported != candidate)
 
 
-def _norm_host(host):
-    if not isinstance(host, str):
-        return ""
-    text = host.strip().lower()
-    if text.startswith("[") and text.endswith("]"):
-        text = text[1:-1].strip()
-    return text.rstrip(".")
-
-
-def _parse_numeric_ipv4(text):
-    """Canonicalize BSD/POSIX ``inet_aton`` IPv4 forms (decimal, ``0x`` hex,
-    ``0``-prefixed octal; 1 to 4 parts) consistently across platforms."""
-    if not _NUMERIC_HOST_RE.fullmatch(text):
-        return None
-    parts = text.split(".")
-    try:
-        nums = [
-            int(part, 16 if part.startswith("0x") else (8 if part.startswith("0") else 10))
-            for part in parts
-        ]
-    except ValueError:
-        return None
-    max_last = (1 << (8 * (5 - len(nums)))) - 1
-    if any(n > 0xFF for n in nums[:-1]) or nums[-1] > max_last:
-        return None
-    value = nums[-1]
-    for idx, n in enumerate(nums[:-1]):
-        value |= n << (24 - 8 * idx)
-    return str(ipaddress.IPv4Address(value))
-
-
-def _host_key(host):
-    """A host as compared: a name in lower case without a trailing dot, or an
-    IP address in canonical form (IPv4-mapped IPv6 collapsed to IPv4, numeric
-    shorthand/padded/hex/octal IPv4 canonicalized with ``inet_aton`` rules)."""
-    text = _norm_host(host)
-    if not text:
-        return ""
-    ipv4 = _parse_numeric_ipv4(text)
-    if ipv4 is not None:
-        text = ipv4
-    try:
-        address = ipaddress.ip_address(text)
-    except ValueError:
-        return text
-    return str(getattr(address, "ipv4_mapped", None) or address)
-
-
-def is_loopback(host):
-    """True for a host that names the computer it is used on: localhost and
-    names under it, 127.0.0.0/8, ::1 in any spelling, their IPv4-mapped forms,
-    and the unspecified 0.0.0.0 and ::. An ``ssh:`` observer value is never
-    loopback."""
-    key = _host_key(host)
-    if not key or key.startswith("ssh:"):
-        return False
-    if key == "localhost" or key.endswith(".localhost"):
-        return True
-    try:
-        address = ipaddress.ip_address(key)
-    except ValueError:
-        return False
-    return address.is_loopback or address.is_unspecified
-
-
 def _observer_host(profile_data):
     if not isinstance(profile_data, dict):
         return None
@@ -244,17 +175,6 @@ def _observer_host(profile_data):
     if ssh:
         return "ssh:" + ssh
     return profile_data.get("profile_host") or profile_data.get("host")
-
-
-def _loopback_scope_matches(observer_host, profile_ssh_host=None):
-    """True only when *observer_host* is direct (not SSH) and loopback, and
-    the saved connection has no ``ssh_host``."""
-    if not isinstance(observer_host, str):
-        return False
-    obs = observer_host.strip()
-    if not obs or obs.lower().startswith("ssh:"):
-        return False
-    return not _text(profile_ssh_host) and is_loopback(obs)
 
 
 def _effective_observer(local_identity, observer_host=None):
@@ -274,34 +194,6 @@ def _peer_is_direct_local(peer, local_obs, local_ssh=None):
         reporter_obs = local_obs
         reporter_ssh = peer.get("ssh_host") or local_ssh
     return _loopback_scope_matches(reporter_obs, reporter_ssh)
-
-
-def split_host_port(value, default_port=None):
-    """Parse ``host:port`` or ``[ipv6]:port`` into ``(host, port)``."""
-    raw = _text(value)
-    if not raw:
-        return None, default_port
-    if raw.startswith("["):
-        end = raw.find("]")
-        if end > 0:
-            host = raw[1:end]
-            rest = raw[end + 1:]
-            if rest.startswith(":"):
-                return host, _int(rest[1:]) or default_port
-            return host, default_port
-    if raw.count(":") == 1:
-        host, port_s = raw.rsplit(":", 1)
-        port = _int(port_s)
-        if port is not None:
-            return host.strip() or None, port
-    return raw, default_port
-
-
-def format_endpoint(host, port):
-    h = _text(host) or "?"
-    if ":" in h and not h.startswith("["):
-        h = "[%s]" % h
-    return "%s:%s" % (h, port) if port else h
 
 
 def parse_readyset_version(rows):
@@ -475,7 +367,7 @@ def _probe_readyset(conn, base):
     return base
 
 
-def _probe_connection(conn, profile, remaining=None):
+def _probe_connection(conn, profile, remaining=None, identity_only=False, routing=None):
     """Read a lightweight, bounded identity + topology summary from *conn*."""
     base = {
         "profile_id": profile.get("id"),
@@ -575,12 +467,24 @@ def _probe_connection(conn, profile, remaining=None):
         v_fallback = reader.rows("SELECT @@version", timeout=QUERY_TIMEOUT_S)
         version = _text(v_fallback[0][0]) if v_fallback and v_fallback[0] else None
     vcomment = _text(variables.get("version_comment")) or comment
+    if is_readyset_comment(vcomment or '') or is_readyset_comment((conn.variables or {}).get('version_comment') or ''):
+        raise ConnectorError('The member identity changed during the read.')
     ident = product_identity(version or "", vcomment or "")
+
+    from .connection_groups import routing_evidence
+    # Router attributes belong to this bound session. A routed profile may
+    # describe its backend, but must never store that backend as its own node.
+    base.update(hostname=_text(variables.get('hostname')), port=_int(variables.get('port')),
+                report_host=_text(variables.get('report_host')), routed=None)
+    if routing is not None:
+        base['routed'] = routing.get('routed')
+    else:
+        base.update(routing_evidence(conn, variables))
 
     cluster_kind = "none"
     cluster_name = None
     cluster_members = []
-    gr_group = _text(variables.get("group_replication_group_name"))
+    gr_group = _uuid_key(variables.get("group_replication_group_name"))
     if galera_enabled(variables):
         cluster_kind = "pxc" if "percona xtradb cluster" in (vcomment or "").lower() else "galera"
         cluster_name = _text(variables.get("wsrep_cluster_name"))
@@ -590,9 +494,12 @@ def _probe_connection(conn, profile, remaining=None):
         if timeout <= 0:
             raise ConnectorError("Topology read budget was reached.")
         status = reader.rows(_WSREP_STATUS_SQL, timeout=timeout)
-        base["wsrep_node_uuid"] = next((_text(r[1]) for r in status
+        own_status = {r[0]: r[1] for r in status if len(r) > 1}
+        base.update(cluster_identity=_uuid_key(own_status.get("wsrep_cluster_state_uuid")),
+                    last_state=own_status.get("wsrep_local_state_comment"), last_role="node")
+        base["wsrep_node_uuid"] = next((_uuid_key(r[1]) for r in status
                                          if len(r) > 1 and r[0] == "wsrep_gcomm_uuid"), None)
-        if base['wsrep_node_uuid'] != _text(conn.variables.get('wsrep_gcomm_uuid')):
+        if base['wsrep_node_uuid'] != _uuid_key(conn.variables.get('wsrep_gcomm_uuid')):
             raise ConnectorError("The Galera node identity changed during the topology read.")
         try:
             mrows = reader.rows(_WSREP_MEMBERS_SQL, timeout=QUERY_TIMEOUT_S)
@@ -614,15 +521,29 @@ def _probe_connection(conn, profile, remaining=None):
         except ConnectorError:
             pass
         try:
-            mrows = reader.rows(_GR_MEMBERS_SQL, timeout=QUERY_TIMEOUT_S)
+            # MEMBER_ROLE arrived in MySQL 8.0.2; the Map reader uses the
+            # same four-column projection for 5.7 and early 8.0.
+            has_roles = server_version_tuple(version or "") >= (8, 0, 2)
+            sql = _GR_MEMBERS_SQL if has_roles else _GR_MEMBERS_SQL.replace(", MEMBER_ROLE", "")
+            mrows = reader.rows(sql, timeout=QUERY_TIMEOUT_S)
             for r in mrows:
-                if len(r) >= 5:
+                if len(r) >= (5 if has_roles else 4):
                     cluster_members.append({
                         "uuid": _text(r[0]), "host": _text(r[1]), "port": _int(r[2]),
-                        "state": _text(r[3]), "role": _text(r[4]),
+                        "state": _text(r[3]), "role": _text(r[4]) if has_roles else None,
                     })
         except ConnectorError:
             pass
+
+    if cluster_kind in ("group_replication", "innodb_cluster"):
+        base['cluster_identity'] = gr_group
+        local = next((m for m in cluster_members if m.get('uuid') == variables.get('server_uuid')), {})
+        base.update(last_state=local.get('state'), last_role=(local.get('role') or '').lower()
+                    if local.get('state') in ('ONLINE', 'RECOVERING', 'UNREACHABLE') else None)
+    if identity_only:
+        conn.check()
+        return dict(base, kind='database', server_uuid=variables.get('server_uuid'),
+                    cluster_kind=cluster_kind, cluster_name=cluster_name)
 
     channels = []
     replica_sqls = (
@@ -898,6 +819,7 @@ def probe_saved_profiles(profiles=(), open_profile=None, skip_profile_id=None, c
             _invalidate_probe(entry, disputed)
             observed[index] = (profile,) + read_profile(profile)
 
+    resolved = []
     for profile, entry, fresh in observed:
         if entry is not None:
             with _cache_lock:
@@ -906,44 +828,24 @@ def probe_saved_profiles(profiles=(), open_profile=None, skip_profile_id=None, c
                 # Another request may have invalidated this result while we
                 # read siblings. Share its pending or failed replacement too.
                 entry, fresh = read_profile(profile)
+        resolved.append((profile, entry, fresh))
+    local_data = {profile['id']: dict(entry['data']) for profile, entry, _ in resolved
+                  if entry and entry.get('data')}
+    for profile, entry, fresh in resolved:
         if entry and entry.get("data"):
-            data = entry["data"]
-            identity = None
-            if fresh and data.get("kind") == "database":
-                # This private evidence follows the original probe through
-                # pending waits and cache hits. Publication is not a new read.
-                identity = {field: data.get(field) for field in ('server_uuid', 'wsrep_node_uuid')}
-                identity['_topology_observation'] = entry['observation']
+            data = local_data[profile['id']]
+            # Cache hits are private election evidence only. Final publication
+            # includes the active observation and the current saved node links.
+            identity = {'_alias_probe': data}
+            if fresh and data.get('kind') in ('database', 'proxysql', 'readyset'):
+                identity.update(_topology_probe=data, _topology_observation=entry['observation'])
             record_read(open_profile, profile, "read", identity=identity)
-            probed.append(entry["data"])
+            probed.append(data)
         elif entry and entry.get("problem"):
             outcome = "failed" if entry['kept'] else "not_reached"
             record_read(open_profile, profile, outcome, entry["problem"])
             notes.append(entry["problem"])
     return probed, notes
-
-
-def _endpoint_matches_profile(host, port, profile_data, observer_host=None):
-    """True when ``host:port`` directly names *profile_data*'s connection endpoint.
-
-    Loopback targets match only when both the observer and the saved connection
-    are direct on this computer; never through SSH.
-    """
-    thost = _host_key(host)
-    tport = _int(port)
-    if not thost or not tport:
-        return False
-    phost = _host_key(profile_data.get("profile_host") or "127.0.0.1")
-    pport = _int(profile_data.get("profile_port"))
-    if pport != tport:
-        return False
-    if is_loopback(thost):
-        if not _loopback_scope_matches(observer_host, profile_data.get("ssh_host")):
-            return False
-        if thost == phost:
-            return True
-        return thost in _LOCAL_NAMES and phost in _LOCAL_NAMES
-    return thost == phost
 
 
 def match_database_endpoint(host, port, probed, uuid=None, observer_host=None, uuid_field="server_uuid"):

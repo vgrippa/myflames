@@ -36,10 +36,11 @@ import string
 import time
 import uuid
 
-from . import dbops, privileges
+from . import dbops, privileges, reviewed_writes
 from .connection_groups import ProfileReadError
-from .connector import ConnectorError, MySQLConnection, unescape_mysql
+from .connector import ConnectorError, unescape_mysql
 from .perf_common import Reader, conn_identity, literal, system_schemas
+from .privileges import _name
 from .server_info import detect_flavor, product_identity
 
 TAG = '/*myflames:accounts*/ '
@@ -120,26 +121,6 @@ def _same_sql_connection(conn, reviewed):
     except (TypeError, ValueError):
         return False
     return all((value or None) == (expected[key] or None) for key, value in actual.items())
-
-
-def _name(name, host, engine, role=False):
-    """The quoted account (or MariaDB role) for a statement; ValueError for a
-    name the server would reject or read differently."""
-    if not isinstance(name, str) or len(name) > (128 if engine == 'mariadb' else 32):
-        raise ValueError('User name is too long or is not text.')
-    if role and (not name or (engine == 'mariadb' and name.upper() == 'NONE') or name != name.strip()):
-        raise ValueError('Invalid role name.')
-    if engine == 'mysql' and name != name.strip():
-        raise ValueError('MySQL trims spaces around user names; remove them.')
-    if role and engine == 'mariadb' and name.upper() == 'PUBLIC':
-        return 'PUBLIC'
-    if role and engine == 'mariadb':
-        return privileges.quote_identifier(name)
-    if not role and engine == 'mariadb' and host == '':
-        raise ValueError('MariaDB treats an empty host as %; specify % explicitly.')
-    if not isinstance(host, str) or len(host.encode('utf-8')) > 255 or '@' in host or host != host.strip():
-        raise ValueError('Invalid account host.')
-    return privileges.quote_account(name, host, role, engine)
 
 
 def parse_account(text):
@@ -1261,7 +1242,7 @@ def plan_change(conn, operation, name, host='%', role=False, actor=None, connect
     privileges are always re-read with node evidence before planning.
     ``safety`` is the caller's
     connection safety when it already computed one (the workspace passes the
-    group connection's effective safety); otherwise it is judged here.
+    topology's effective safety); otherwise it is judged here.
     """
     if operation not in OPERATIONS:
         raise ValueError('Unknown account operation: choose one of %s.' % ', '.join(OPERATIONS))
@@ -1564,7 +1545,8 @@ def plan_change(conn, operation, name, host='%', role=False, actor=None, connect
               'policy': {k: decision.get(k) for k in ('action', 'tone', 'title', 'text', 'connection_type', 'read_only')},
               'status': 'blocked' if guards['blocked'] or hint['allowed'] is False else 'ready'}
     try:
-        public['session_guard'] = dbops.target_session_guard(engine, public['actor_server'])
+        public['session_guard'] = _plan_session_guard(
+            dbops.target_session_guard(engine, public['actor_server']), passwords, display)
     except ValueError as exc:
         public['session_guard'] = []
         public['guards']['blocked'].append(str(exc))
@@ -1578,49 +1560,12 @@ def plan_change(conn, operation, name, host='%', role=False, actor=None, connect
     return plan
 
 
-def plan_create(conn, name, host='%', **options):
-    return plan_change(conn, 'create', name, host, **options)
-
-
-def plan_drop(conn, name, host='%', **options):
-    return plan_change(conn, 'drop', name, host, **options)
-
-
-def plan_rename(conn, name, new_name, host='%', new_host=None, **options):
-    return plan_change(conn, 'rename', name, host, new_name=new_name, new_host=host if new_host is None else new_host,
-                       **options)
-
-
-def plan_lock(conn, name, host='%', **options):
-    return plan_change(conn, 'lock', name, host, **options)
-
-
-def plan_unlock(conn, name, host='%', **options):
-    return plan_change(conn, 'unlock', name, host, **options)
-
-
-def plan_expire(conn, name, host='%', **options):
-    return plan_change(conn, 'expire', name, host, **options)
-
-
-def plan_password(conn, name, password=None, host='%', **options):
-    return plan_change(conn, 'password', name, host, password=password, **options)
-
-
-def plan_grant(conn, name, privileges, host='%', **options):
-    return plan_change(conn, 'grant', name, host, privileges=privileges, **options)
-
-
-def plan_revoke(conn, name, privileges, host='%', **options):
-    return plan_change(conn, 'revoke', name, host, privileges=privileges, **options)
-
-
-def plan_roles(conn, name, roles=(), host='%', **options):
-    return plan_change(conn, 'roles', name, host, roles=roles, **options)
-
-
-def plan_options(conn, name, host='%', **options):
-    return plan_change(conn, 'options', name, host, **options)
+def _plan_session_guard(base_guard, passwords, display_statements):
+    """One guard per account plan, carrying the charset clause whenever the
+    plan holds any password or a shown statement is non-ASCII."""
+    if base_guard and any(passwords):
+        return dbops.with_charset_guard(base_guard)
+    return dbops.session_guard_for_statements(base_guard, display_statements)
 
 
 def _safe_error(exc, passwords):
@@ -1629,7 +1574,7 @@ def _safe_error(exc, passwords):
     text = str(exc)
     code = dbops.error_code(text)
     if dbops.may_have_run(exc):
-        if getattr(exc, 'guarded_group', False) and code is not None and code < 2000:
+        if getattr(exc, 'guarded_group', False) and code is not None and not reviewed_writes.client_error(code):
             return code, 'The packet failed before its completed statements could be identified (ERROR %s).' % code
         return code, 'The client stopped before the outcome was known (%s).' % (
             'time limit' if 'timed out' in text else 'connection lost')
@@ -1774,7 +1719,9 @@ def _run_stdin(conn, sql, passwords=()):
             # account change. A guard refusal therefore sent no account SQL.
             guard_message = guard_failure['message'].replace(
                 'Earlier statements ran; this statement and the remaining statements were not sent.', 'Nothing was sent.')
-            refusal = ConnectorError(privileges.redact(dbops.TARGET_IDENTITY_MISMATCH if packet_lines is not None and
+            mismatch_message = (dbops.TARGET_IDENTITY_OR_CHARSET_MISMATCH
+                                if guard_failure.get('charset_guarded') else dbops.TARGET_IDENTITY_MISMATCH)
+            refusal = ConnectorError(privileges.redact(mismatch_message if packet_lines is not None and
                                                        guard_failure['outcome'] == 'identity_mismatch'
                                                        else guard_message, passwords))
             refusal.identity_outcome = guard_failure['outcome']
@@ -1814,9 +1761,9 @@ def apply(conn, plan, expect, confirmed=False, typed_name='', store=None, surfac
     declined and refused ones included, gets a record. The caller must also
     gate before opening *conn* (the endpoint and CLI do); this is a second
     enforcement point. ``safety`` is the caller's connection safety when it
-    already computed one (the workspace passes the group connection's
+    already computed one (the workspace passes the topology's
     effective safety); otherwise it is judged here. ``before_send`` (the
-    workspace passes it on a Group connection) returns a refusal message when
+    workspace passes it on a topology) returns a refusal message when
     group consent or the strictest write policy no longer holds, and is asked
     again right before the first statement; the connection's login guard
     re-checks it before every client. Returns ``account-change-1.0``.
@@ -1856,7 +1803,9 @@ def apply(conn, plan, expect, confirmed=False, typed_name='', store=None, surfac
     if gated:
         return refuse(gated[0], gated[1])
     try:
-        session_guard = dbops.target_session_guard(plan['engine'], plan['actor_server'])
+        base_guard = dbops.target_session_guard(plan['engine'], plan['actor_server'])
+        plan_guard = _plan_session_guard(base_guard, plan._passwords, plan['statements'])
+        out['session_guard'] = plan_guard
     except ValueError as exc:
         out['outcome'] = 'identity_unavailable'
         return refuse('refused', str(exc))
@@ -1922,12 +1871,13 @@ def apply(conn, plan, expect, confirmed=False, typed_name='', store=None, surfac
     readback_audit = None
     try:
         for i, (sql, display) in enumerate(zip(plan._statements, plan['statements'])):
+            stmt_guard = plan_guard
             audit = trail()
-            audit_id = audit.attempt(session_guard + [display], target=target,
+            audit_id = audit.attempt(stmt_guard + [display], target=target,
                                      verified=['policy', 'connection', 'server', 'actor', 'account', 'guards'])
             out['audit_ids'].append(audit_id)
             try:
-                result = _run_stdin(conn, '\n'.join(session_guard) + '\n' + sql, plan._passwords)
+                result = _run_stdin(conn, '\n'.join(stmt_guard) + '\n' + sql, plan._passwords)
             except ProfileReadError as exc:
                 # Group consent or the write policy ended after the review.
                 message = str(exc)

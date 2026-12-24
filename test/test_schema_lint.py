@@ -5,8 +5,6 @@ Both engines are covered; KEYWORDS and standard-parent-key defaults are
 intentionally MySQL-only rules.
 """
 import copy
-import contextlib
-import io
 import json
 import os
 import sys
@@ -17,7 +15,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_chart_data import validate  # noqa: E402
-from myflames import schema_lint, schema_versions_api, schema_versions_cli  # noqa: E402
+from myflames import schema_lint, schema_versions_api  # noqa: E402
 from myflames.connector import ConnectorError  # noqa: E402
 from myflames.workspace_store import WorkspaceStore  # noqa: E402
 
@@ -461,7 +459,7 @@ class Contract(unittest.TestCase):
         self.assertIn('time limit', unknown(report, 'reserved_word')[0]['reason'])
 
 
-class CliAndApi(unittest.TestCase):
+class ApiTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -471,77 +469,6 @@ class CliAndApi(unittest.TestCase):
         self.addCleanup(patcher.stop)
         os.environ.pop('MYFLAMES_VAULT_PASSPHRASE', None)
         self.store = WorkspaceStore()
-        self.path = Path(self.temp.name) / 'schema.json'
-        self.path.write_text(json.dumps(snapshot(table(lines=['`price` float']))))
-
-    def cli(self, *args):
-        out, err, code = io.StringIO(), io.StringIO(), 0
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
-                mock.patch.object(sys, 'stdin', io.StringIO()):
-            try:
-                schema_versions_cli.cmd_schema(list(args))
-            except SystemExit as exc:
-                code = exc.code
-        return code, out.getvalue(), err.getvalue()
-
-    def test_file_json_lint_is_offline_by_default(self):
-        with mock.patch.object(schema_versions_cli, 'MySQLConnection') as factory:
-            code, text, err = self.cli('lint', 'file:' + str(self.path), '--json')
-        factory.assert_not_called()
-        self.assertEqual((code, err), (0, ''))
-        result = json.loads(text)
-        validate(result, SCHEMA)
-        self.assertTrue(findings(result, 'money_float'))
-        self.assertTrue(unknown(result, 'reserved_word'))
-
-    def test_fail_on_watch_exits_one_for_findings_and_zero_for_only_not_judged(self):
-        code, text, err = self.cli('lint', str(self.path), '--json', '--fail-on', 'watch')
-        self.assertEqual(code, 1)
-        self.assertTrue(json.loads(text)['findings'])
-        self.assertIn('--fail-on watch', err)
-        self.path.write_text(json.dumps(snapshot(table())))
-        code, text, err = self.cli('lint', str(self.path), '--json', '--fail-on', 'watch')
-        self.assertEqual(code, 0, err)
-        self.assertEqual(json.loads(text)['findings'], [])
-        self.assertTrue(json.loads(text)['not_judged'])
-
-    def test_invalid_input_and_gate_exit_two_without_stdout_or_output_changes(self):
-        output = Path(self.temp.name) / 'keep.json'
-        output.write_text('keep')
-        for argv in [('lint', str(self.path), '--fail-on', 'error'),
-                     ('lint', 'file:/no/such/schema.json', '--json', '-o', str(output))]:
-            code, text, err = self.cli(*argv)
-            self.assertEqual((code, text), (2, ''))
-            self.assertTrue(err)
-            self.assertEqual(output.read_text(), 'keep')
-        self.path.write_text('{}')
-        code, text, _ = self.cli('lint', str(self.path), '--json', '-o', str(output))
-        self.assertEqual((code, text, output.read_text()), (2, '', 'keep'))
-
-    def test_json_file_and_text_output(self):
-        output = Path(self.temp.name) / 'lint.json'
-        code, text, err = self.cli('lint', str(self.path), '--json', '-o', str(output))
-        self.assertEqual((code, text), (0, ''))
-        self.assertIn('Written to', err)
-        validate(json.loads(output.read_text()), SCHEMA)
-        code, text, err = self.cli('lint', str(self.path))
-        self.assertEqual(code, 0, err)
-        self.assertIn('FLOAT is approximate', text)
-        self.assertIn('Not judged:', text)
-
-    def test_file_with_explicit_connection_reads_once_and_failure_stays_offline(self):
-        conn = Connection()
-        with mock.patch.object(schema_versions_cli, 'MySQLConnection', return_value=conn) as factory:
-            code, text, err = self.cli('lint', str(self.path), '--json', '-h', '127.0.0.1')
-        self.assertEqual(code, 0, err)
-        factory.assert_called_once()
-        self.assertFalse(unknown(json.loads(text), 'reserved_word'))
-        with mock.patch.object(schema_versions_cli, 'MySQLConnection', side_effect=ConnectorError('bad s3cret')):
-            code, text, err = self.cli('lint', str(self.path), '--json', '-ps3cret')
-        self.assertEqual(code, 0, err)
-        self.assertNotIn('s3cret', text + err)
-        self.assertTrue(findings(json.loads(text), 'money_float'))
-        self.assertIn('[redacted]', text)
 
     def test_api_saved_and_latest_remain_offline(self):
         old = self.store.schema_version_save(snapshot(table()), 'old', '')
@@ -563,7 +490,7 @@ class CliAndApi(unittest.TestCase):
         self.assertNotIn('s3cret', json.dumps(report))
         self.assertIn('[redacted]', unknown(report, 'definer_missing')[0]['reason'])
 
-    def test_api_and_cli_connected_read_errors_redact_passwords(self):
+    def test_api_connected_read_errors_redact_passwords(self):
         conn = Connection()
         conn.run = mock.Mock(side_effect=ConnectorError('read failed for s3cret'))
         saved = self.store.schema_version_save(snapshot(table(lines=['`price` float']), routine()), '', '')
@@ -572,11 +499,6 @@ class CliAndApi(unittest.TestCase):
             report = schema_versions_api.response(schema_versions_api.LINT_PATH, payload, self.store, lambda data: data)
         self.assertNotIn('s3cret', json.dumps(report))
         self.assertIn('[redacted]', unknown(report, 'reserved_word')[0]['reason'])
-        with mock.patch.object(schema_versions_cli, 'MySQLConnection', return_value=conn):
-            code, text, err = self.cli('lint', str(self.path), '--json', '-ps3cret')
-        self.assertEqual(code, 0, err)
-        self.assertNotIn('s3cret', text + err)
-        self.assertIn('[redacted]', text)
 
     def test_api_live_read_does_not_save_a_version(self):
         payload = {'id': 'live', 'database': 'app', 'connection': {'host': '127.0.0.1', 'port': 3306}}

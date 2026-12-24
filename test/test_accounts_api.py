@@ -531,7 +531,7 @@ class AccountsApiTest(unittest.TestCase):
             result = self.call('/api/accounts/apply', connection=connection, plan_id=plan['plan_id'],
                                expect=plan['expect'], confirmed=True, password='x-pw')
         self.assertEqual(result['status'], 'refused')
-        self.assertIn('connection group', result['message'])
+        self.assertIn('topology', result['message'])
         self.assertEqual([s['status'] for s in result['statements']], ['not_sent'] * len(plan['statements']))
         self.assertEqual(self.opened, [])
         self.assertEqual(self.conn.stdin, [])
@@ -550,7 +550,7 @@ class AccountsApiTest(unittest.TestCase):
             result = self.call('/api/accounts/apply', connection=connection, plan_id=plan['plan_id'],
                                expect=plan['expect'], confirmed=True, password='x-pw')
         self.assertEqual(result['status'], 'refused', result)
-        self.assertIn('group', result['message'].lower())
+        self.assertIn('topology', result['message'].lower())
         self.assertEqual(self.opened, [])
         self.assertEqual(self.conn.stdin, [])
         password.assert_not_called()

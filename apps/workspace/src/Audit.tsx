@@ -108,6 +108,7 @@ const FIELD_LABELS: Record<string, string> = {
   profile_id: "Connection ID", profile_name: "Connection name", server_id: "Server ID", server_uuid: "Server UUID",
   ps_thread_id: "Performance Schema thread ID", trx_started: "Transaction started", trx_checked: "Transaction checked",
   change_set_id: "Change set ID", last_sql_errno: "Applier error number", last_sql_error: "Applier error message",
+  last_sql_error_token: "Applier error token", message_token: "Error message token",
   last_sql_error_timestamp: "Applier error time", gtid: "GTID", uuid: "UUID", os_user: "OS user",
 };
 const CHECK_LABELS: Record<string, string> = {

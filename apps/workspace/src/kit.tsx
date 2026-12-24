@@ -12,6 +12,7 @@ import {
   cloneElement,
   isValidElement,
   createContext,
+  forwardRef,
   useCallback,
   useContext,
   useEffect,
@@ -27,13 +28,23 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import { currentUiPreferences, setUiPreference, INSPECTOR_MIN, INSPECTOR_MAX, INSPECTOR_DEFAULT } from "./uiPreferences";
+import { currentParameterHideEpoch, currentUiPreferences, setUiPreference, INSPECTOR_MIN, INSPECTOR_MAX, INSPECTOR_DEFAULT } from "./uiPreferences";
 export { INSPECTOR_MIN, INSPECTOR_MAX, INSPECTOR_DEFAULT };
 import { Icon, isIconName, type IconName } from "./components";
 import { createPortal } from "react-dom";
 import { shortcut } from "./platform";
 import { ClientMissingNotice } from "./ClientMissing";
+import { connectionLabel, connectionKey } from "./binding";
 import "./kit.css";
+
+// Kept in the shared UI kit so ViewLayout can read the current connection
+// without making the lower platform layer depend on connectionInUse.
+import type { Connection } from "./api";
+const ConnectionInUseContext = createContext<Connection | null>(null);
+export function ConnectionInUseProvider({ connection, connected = true, children }: { connection: Connection; connected?: boolean; children: ReactNode }) {
+  return <ConnectionInUseContext.Provider value={connected ? connection : null}>{children}</ConnectionInUseContext.Provider>;
+}
+export function useConnectionInUse(): Connection | null { return useContext(ConnectionInUseContext); }
 
 // Only the innermost open surface owns keyboard navigation. A drawer may
 // contain Settings, and a popover may be opened from a confirmation sheet.
@@ -715,6 +726,7 @@ export function Checkbox({
   describedBy,
   title,
   id,
+  "aria-label": ariaLabel,
 }: {
   checked: boolean;
   onChange: (checked: boolean) => void;
@@ -727,6 +739,7 @@ export function Checkbox({
   describedBy?: string;
   title?: string;
   id?: string;
+  "aria-label"?: string;
 }) {
   return (
     <label className={`checkbox${busy ? " is-busy" : ""} ${className}`.trim()} title={title}>
@@ -735,6 +748,7 @@ export function Checkbox({
         type="checkbox"
         checked={checked}
         disabled={disabled}
+        aria-label={ariaLabel}
         aria-disabled={busy || undefined}
         aria-describedby={describedBy}
         onChange={(e) => { if (!busy) onChange(e.target.checked); }}
@@ -827,6 +841,16 @@ export function IconButton({
     </button>
   );
 }
+
+/** Shared dialog dismissal control; keeps the platform-independent Escape hint. */
+export const DialogCloseButton = forwardRef<HTMLButtonElement, ButtonHTMLAttributes<HTMLButtonElement> & { blockedReason?: string }>(
+  function DialogCloseButton({ className = "", blockedReason, ...rest }, ref) {
+    const blocked = rest.disabled || rest["aria-disabled"] === true || rest["aria-disabled"] === "true";
+    const label = blocked && blockedReason ? `Close (${blockedReason})` : "Close";
+    return <button {...rest} ref={ref} type="button" className={`icon-button dialog-close-button ${className}`.trim()}
+      aria-label={label} title={blocked && blockedReason ? label : "Close (Escape)"}><Icon name="close" size={16} /></button>;
+  }
+);
 
 // ---- Actions: immediate, honest feedback ----------------------------------------
 //
@@ -1387,6 +1411,59 @@ export function useWindowStatus(scope: string, value: WindowStatus) {
   }, [publish, scope, engineVersion, connectionState, transaction, refreshedAt, refreshing, sessionState, lastRunAt, durationMs, rows]);
   useEffect(() => () => publish?.(scope, null), [publish, scope]);
 }
+type StatusLayout = { dropped: string[]; shrink: string[]; shrinkLead: boolean };
+const EMPTY_STATUS_LAYOUT: StatusLayout = { dropped: [], shrink: [], shrinkLead: false };
+const STATUS_TIER_2 = ["refreshing", "rows", "duration", "session", "transaction"];
+const STATUS_TIER_3 = ["refreshed", "last-run"];
+function fitStatusFacts(
+  totalAvail: number,
+  gap: number,
+  items: { status: string; width: number }[],
+  moreReserve = 0,
+): StatusLayout {
+  const widthOf = (list: { width: number }[]) =>
+    list.reduce((sum, item) => sum + item.width, 0) + gap * Math.max(0, list.length - 1);
+  if (totalAvail <= 0 || widthOf(items) <= totalAvail) return EMPTY_STATUS_LAYOUT;
+  const dropped = new Set<string>();
+  const visible = () => items.filter((item) => !dropped.has(item.status));
+  const availFor = () => (dropped.size > 0 ? Math.max(0, totalAvail - moreReserve) : totalAvail);
+  // Tier 3 (last run and refreshed) drops first while keeping its DOM node,
+  // tooltip and assistive text reachable. Dropping any fact adds the "+N"
+  // button, so once dropped is non-empty we measure against the space left
+  // beside that button.
+  for (const key of STATUS_TIER_3) {
+    if (widthOf(visible()) <= availFor()) break;
+    if (items.some((item) => item.status === key)) dropped.add(key);
+  }
+  if (widthOf(visible()) <= availFor()) {
+    return { dropped: [...dropped], shrink: [], shrinkLead: false };
+  }
+  // Tier 1 (safety lead, engine, connection) stays whole whenever the bar can hold it;
+  // Tier 2 (transaction, session, rows, duration, refreshing) shrinks next.
+  const tier1 = items.filter((item) => !STATUS_TIER_2.includes(item.status) && !STATUS_TIER_3.includes(item.status));
+  const tier1Width = widthOf(tier1);
+  const tier2Count = visible().filter((item) => STATUS_TIER_2.includes(item.status)).length;
+  const availBeforeTier2 = availFor();
+  if (tier1Width <= availBeforeTier2 && (tier2Count === 0 || availBeforeTier2 - tier1Width - gap >= 24)) {
+    return { dropped: [...dropped], shrink: [], shrinkLead: false };
+  }
+  for (const key of STATUS_TIER_2) {
+    if (items.some((item) => item.status === key)) dropped.add(key);
+  }
+  const availAfter = availFor();
+  if (tier1Width <= availAfter) {
+    return { dropped: [...dropped], shrink: [], shrinkLead: false };
+  }
+  const shrink: string[] = [];
+  if (items.some((item) => item.status === "connection")) shrink.push("connection");
+  const withoutConnection = tier1.filter((item) => item.status !== "connection");
+  if (widthOf(withoutConnection) > availAfter && items.some((item) => item.status === "engine")) {
+    shrink.push("engine");
+  }
+  const leadOnly = withoutConnection.filter((item) => item.status !== "engine");
+  return { dropped: [...dropped], shrink, shrinkLead: widthOf(leadOnly) > availAfter };
+}
+
 /** The window footer. *lead* comes first, left-aligned: the shell puts the
  * write safety of the connection in use there (Connections.tsx SafetyStatus)
  * on the places that send to it. */
@@ -1404,20 +1481,121 @@ export function WindowStatusBar({ scope, fallback = {}, lead }: { scope: string;
   const knownNumber = (n: number | null | undefined): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0;
   const hasFacts = !!(lead || value.engineVersion || value.connectionState || value.sessionState || value.transaction
     || ran || knownNumber(value.durationMs) || knownNumber(value.rows) || value.refreshing || refreshed);
-  return <footer className="window-statusbar" aria-label="Workspace status" tabIndex={hasFacts ? 0 : undefined}>
-    <div className="window-statusbar-facts">
+  const barRef = useRef<HTMLElement>(null);
+  const factsRef = useRef<HTMLDivElement>(null);
+  const moreRef = useRef<HTMLSpanElement>(null);
+  const [layout, setLayout] = useState<StatusLayout>(EMPTY_STATUS_LAYOUT);
+  const hasDropped = layout.dropped.length > 0;
+  const measure = useCallback(() => {
+    const bar = barRef.current;
+    const el = factsRef.current;
+    if (!bar || !el) return;
+    const barStyle = getComputedStyle(bar);
+    const totalAvail = bar.clientWidth
+      - (parseFloat(barStyle.paddingLeft) || 0)
+      - (parseFloat(barStyle.paddingRight) || 0);
+    if (totalAvail <= 0) return;
+    const barGap = parseFloat(barStyle.columnGap || barStyle.gap) || 0;
+    const gap = parseFloat(getComputedStyle(el).columnGap || getComputedStyle(el).gap) || 0;
+    const moreWidth = moreRef.current
+      ? Math.ceil(moreRef.current.getBoundingClientRect().width)
+      : Math.ceil((parseFloat(barStyle.fontSize) || 12) * 3.2);
+    const moreReserve = moreWidth + barGap;
+    el.dataset.measuring = "1";
+    const items = Array.from(el.children).map((child) => ({
+      status: (child as HTMLElement).dataset.status || "lead",
+      width: child.getBoundingClientRect().width,
+    }));
+    delete el.dataset.measuring;
+    const next = fitStatusFacts(totalAvail, gap, items, moreReserve);
+    setLayout((prev) =>
+      prev.shrinkLead === next.shrinkLead
+      && prev.dropped.length === next.dropped.length
+      && prev.shrink.length === next.shrink.length
+      && prev.dropped.every((v, i) => v === next.dropped[i])
+      && prev.shrink.every((v, i) => v === next.shrink[i])
+        ? prev
+        : next
+    );
+  }, []);
+  useLayoutEffect(measure, [
+    measure,
+    hasFacts,
+    hasDropped,
+    lead,
+    value.engineVersion,
+    value.connectionState,
+    value.sessionState,
+    value.transaction,
+    value.lastRunAt,
+    value.durationMs,
+    value.rows,
+    value.refreshing,
+    value.refreshedAt,
+  ]);
+  useEffect(() => {
+    const bar = barRef.current;
+    if (!bar || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(bar);
+    return () => observer.disconnect();
+  }, [measure]);
+  const lastRunTitle = ran ? `Last run ${new Date(value.lastRunAt!).toLocaleString()}` : undefined;
+  const refreshedTitle = refreshed ? `Refreshed ${new Date(value.refreshedAt!).toLocaleString()}` : undefined;
+  const durationTitle = knownNumber(value.durationMs) ? `${value.durationMs.toLocaleString()} ms` : undefined;
+  const rowsTitle = knownNumber(value.rows) ? `${value.rows.toLocaleString()} ${value.rows === 1 ? "row" : "rows"}` : undefined;
+  const titles: Record<string, string | undefined> = {
+    engine: value.engineVersion,
+    connection: value.connectionState,
+    session: value.sessionState,
+    transaction: value.transaction,
+    "last-run": lastRunTitle,
+    duration: durationTitle,
+    rows: rowsTitle,
+    refreshing: value.refreshing ? "Refreshing…" : undefined,
+    refreshed: refreshedTitle,
+  };
+  const droppedFacts = layout.dropped
+    .map((key) => ({ key, text: titles[key] }))
+    .filter((item): item is { key: string; text: string } => Boolean(item.text));
+  const droppedTitle = droppedFacts.map((item) => item.text).join(" · ");
+  const moreLabel = `${droppedFacts.length} more status ${droppedFacts.length === 1 ? "fact" : "facts"}`;
+  const factClass = (key: string, base?: string) =>
+    [base, layout.dropped.includes(key) && "is-dropped", layout.shrink.includes(key) && "is-shrinkable"].filter(Boolean).join(" ") || undefined;
+  return <footer ref={barRef} className="window-statusbar" aria-label="Workspace status" tabIndex={hasFacts ? 0 : undefined} title={droppedTitle || undefined}>
+    <div ref={factsRef} className="window-statusbar-facts" data-shrink-lead={layout.shrinkLead ? "1" : undefined}>
       {lead}
-      {value.engineVersion && <span data-status="engine" title={value.engineVersion}>{value.engineVersion}</span>}
-      {value.connectionState && <span data-status="connection" title={value.connectionState}>{value.connectionState}</span>}
-      {value.sessionState && <span data-status="session" title={value.sessionState}>{value.sessionState}</span>}
-      {value.transaction && <span data-status="transaction" title={value.transaction}>{value.transaction}</span>}
-      {ran && <span data-status="last-run" title={`Last run ${new Date(value.lastRunAt!).toLocaleString()}`}>Last run {ran}</span>}
-      {knownNumber(value.durationMs) && <span data-status="duration" title={`${value.durationMs.toLocaleString()} ms`}>{value.durationMs.toLocaleString()} ms</span>}
-      {knownNumber(value.rows) && <span data-status="rows" title={`${value.rows.toLocaleString()} ${value.rows === 1 ? "row" : "rows"}`}>{value.rows.toLocaleString()} {value.rows === 1 ? "row" : "rows"}</span>}
+      {value.engineVersion && <span className={factClass("engine")} data-status="engine" title={value.engineVersion}>{value.engineVersion}</span>}
+      {value.connectionState && <span className={factClass("connection")} data-status="connection" title={value.connectionState}>{value.connectionState}</span>}
+      {value.sessionState && <span className={factClass("session")} data-status="session" title={value.sessionState}>{value.sessionState}</span>}
+      {value.transaction && <span className={factClass("transaction")} data-status="transaction" title={value.transaction}>{value.transaction}</span>}
+      {ran && <span className={factClass("last-run")} data-status="last-run" title={lastRunTitle}>Last run {ran}</span>}
+      {durationTitle && <span className={factClass("duration")} data-status="duration" title={durationTitle}>{durationTitle}</span>}
+      {rowsTitle && <span className={factClass("rows")} data-status="rows" title={rowsTitle}>{rowsTitle}</span>}
       {/* Drawn, not announced: the view's own status line announces its read. */}
-      {value.refreshing && <span data-status="refreshing" title="Refreshing…">Refreshing…</span>}
-      {refreshed && <span className="window-statusbar-refresh" data-status="refreshed" title={`Refreshed ${new Date(value.refreshedAt!).toLocaleString()}`}>Refreshed {refreshed}</span>}
+      {value.refreshing && <span className={factClass("refreshing")} data-status="refreshing" title="Refreshing…">Refreshing…</span>}
+      {refreshed && <span className={factClass("refreshed", "window-statusbar-refresh")} data-status="refreshed" title={refreshedTitle}>Refreshed {refreshed}</span>}
     </div>
+    {droppedFacts.length > 0 && (
+      <span ref={moreRef} className="window-statusbar-more-wrap">
+        <Popover
+          label={moreLabel}
+          trigger={`+${droppedFacts.length}`}
+          className="window-statusbar-more-anchor"
+          buttonClassName="window-statusbar-more"
+          panelClassName="window-statusbar-more-panel"
+          buttonTitle={moreLabel}
+          width={280}
+        >
+          <div className="popover-title">More status</div>
+          <ul className="window-statusbar-more-list">
+            {droppedFacts.map((fact) => (
+              <li key={fact.key} data-status-more={fact.key}>{fact.text}</li>
+            ))}
+          </ul>
+        </Popover>
+      </span>
+    )}
   </footer>;
 }
 
@@ -1725,8 +1903,11 @@ export const loadClip = () => (clipMod ? Promise.resolve(clipMod) : import("./cl
 }).catch(() => null);
 
 export async function copyToClipboard(text: string): Promise<boolean> {
+  const hideEpoch = currentParameterHideEpoch();
   const m = await loadClip();
-  return m ? m.copyToClipboard(text).catch(() => false) : false;
+  if (!m || hideEpoch !== currentParameterHideEpoch()) return false;
+  const ok = await m.copyToClipboard(text).catch(() => false);
+  return hideEpoch === currentParameterHideEpoch() && ok;
 }
 
 export type TableContextAction =
@@ -1742,6 +1923,26 @@ export type TableContextAction =
       onClick: () => void;
     }
   | { divider: true };
+
+/** True when the user has a non-collapsed text selection intersecting *element*.
+ * Right-click handlers skip opening an app menu so the native Copy menu stays available. */
+export function selectionInside(element: Node | null): boolean {
+  if (!element || typeof window === "undefined") return false;
+  const active = document.activeElement;
+  if ((active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) && element.contains(active)) {
+    try {
+      if (active.selectionStart !== null && active.selectionEnd !== null && active.selectionStart !== active.selectionEnd) return true;
+    } catch {
+      // Some input types do not expose selectionStart or selectionEnd.
+    }
+  }
+  const selection = window.getSelection();
+  if (!selection || selection.isCollapsed || selection.rangeCount === 0) return false;
+  for (let i = 0; i < selection.rangeCount; i++) {
+    if (selection.getRangeAt(i).intersectsNode(element)) return true;
+  }
+  return false;
+}
 
 /** Row and cell actions share measured placement, dismissal and keyboard focus. */
 export function ContextMenu({ x, y, label, header, opener, actions, onClose, className = "", portal = false, closeOnBlur = false }: {
@@ -1895,7 +2096,10 @@ export function DataTable<T>({
   multiSelection,
   onActivate,
   rowContextMenu,
+  rowContextMenuHeader,
+  copyCellText,
   nativeRowMenu = true,
+  contextMenuSelects = true,
   onVisibleColumns,
 }: {
   /** Stable id of the table ("indexes.unused"), for the stored column layout. */
@@ -1936,10 +2140,17 @@ export function DataTable<T>({
       close: () => void;
     }
   ) => TableContextAction[];
+  /** Optional header of the row menu (a row's key facts above its actions). */
+  rowContextMenuHeader?: (row: T) => ReactNode;
+  /** Optional click-time transform for the standard "Copy cell" action. */
+  copyCellText?: (row: T, col: Column<T> | undefined, cellText: string) => string;
   /** False when the caller draws its own row menu (the Query editor results):
    * the table then opens no "Row actions" menu on right click, Shift+F10 or
    * the ContextMenu key, so only one menu ever opens. */
   nativeRowMenu?: boolean;
+  /** False when opening a row's context menu should leave the active selection
+   * untouched (for example when changing selection prompts about pending edits). */
+  contextMenuSelects?: boolean;
   /** The keys of the columns on screen, in order, whenever they change (the
    * Columns menu hides some): a caller that selects or copies cells itself
    * (the Query editor's result grid) leaves hidden columns out. */
@@ -2022,6 +2233,7 @@ export function DataTable<T>({
     min: {},
     flags: {},
   });
+  const emptyEl = useRef<HTMLDivElement>(null);
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
@@ -2043,11 +2255,33 @@ export function DataTable<T>({
   useEffect(() => {
     if (contextMenu && !clipMod) void loadClip();
   }, [contextMenu]);
+  useEffect(() => {
+    if (contextMenu && !rows.includes(contextMenu.row)) setContextMenu(null);
+  }, [contextMenu, rows]);
+
+  const activeMenuIndex = contextMenu ? rowKeys.indexOf(contextMenu.key) : -1;
+  const activeMenuRow = activeMenuIndex >= 0 ? sorted[activeMenuIndex] : undefined;
+  useEffect(() => {
+    if (!contextMenu || activeMenuRow) return;
+    setContextMenu(null);
+    const active = document.activeElement as HTMLElement | null;
+    if (active && active !== document.body && active.isConnected) return;
+    const target =
+      table.current?.querySelector<HTMLElement>('tbody tr[data-row-key][tabindex="0"], tbody tr[data-row-key][tabindex]') ||
+      (wrap.current && wrap.current.tabIndex >= 0 ? wrap.current : null) ||
+      frameEl.current?.querySelector<HTMLElement>('button:not(:disabled), [tabindex="0"]') ||
+      emptyEl.current?.querySelector<HTMLElement>('button:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])') ||
+      emptyEl.current;
+    focusWithoutScroll(target);
+  }, [contextMenu, activeMenuRow]);
 
   const copyWithFeedback = async (text: string, msg?: string) => {
+    const hideEpoch = currentParameterHideEpoch();
     setContextMenu(null);
     const mod = await loadClip();
+    if (hideEpoch !== currentParameterHideEpoch()) return;
     const res = mod && await mod.copyToClipboardResult(text).catch(() => null);
+    if (hideEpoch !== currentParameterHideEpoch()) return;
     showToast(mod && res?.ok ? mod.copyFeedback(msg || "Copied to clipboard", res.removed) : "Could not copy to clipboard", res?.ok && res.removed > 0 ? 3200 : 1800);
   };
 
@@ -2392,8 +2626,17 @@ export function DataTable<T>({
   // A truncated cell shows its full text on hover.
   const lastHoverCell = useRef<HTMLElement | null>(null);
   function onHover(e: ReactPointerEvent<HTMLTableSectionElement>) {
-    if (performance.now() - lastScrollAt.current < 100) return;
     const td = (e.target as HTMLElement).closest?.("td");
+    // Secret text must never outlive its rendered value in a native tooltip.
+    // Clear a stale generated title even on the same cell or during scrolling.
+    if (td && (td.hasAttribute("data-secret-copy") || td.querySelector("[data-secret-copy]"))) {
+      if (td.dataset.autoTitle) {
+        td.removeAttribute("title");
+        delete td.dataset.autoTitle;
+      }
+      return;
+    }
+    if (performance.now() - lastScrollAt.current < 100) return;
     if (!td || td === lastHoverCell.current || (td.hasAttribute("title") && !td.dataset.autoTitle)) return;
     lastHoverCell.current = td;
     const clipped =
@@ -2408,7 +2651,7 @@ export function DataTable<T>({
     }
   }
 
-  if (!rows.length && empty) return <div className="table-empty">{empty}</div>;
+  if (!rows.length && empty) return <div ref={emptyEl} className="table-empty" tabIndex={-1}>{empty}</div>;
   const focusKey = selection && rowKeys.includes(selection.key) ? selection.key : rowKeys[0];
   const focusShown = rowKeys.slice(first, first + shown.length).includes(focusKey);
   const cellClass = (c: Column<T>) => [c.num ? "num" : "", c.flex ? "cell-flex" : "", c.className || ""].join(" ").trim() || undefined;
@@ -2567,6 +2810,7 @@ export function DataTable<T>({
                   } : undefined}
                   onKeyDown={selection ? (e) => onRowKey(e, key) : undefined}
                   onContextMenu={nativeRowMenu ? (e) => {
+                    if (selectionInside(e.currentTarget)) return;
                     e.preventDefault();
                     e.stopPropagation();
                     const td = (e.target as HTMLElement).closest("td[data-col]");
@@ -2575,7 +2819,7 @@ export function DataTable<T>({
                     const cellText = td ? (td.textContent || "").trim() : undefined;
 
                     const tr = e.currentTarget;
-                    if (selection) {
+                    if (selection && contextMenuSelects) {
                       selectRange(key, e.shiftKey, e.metaKey || e.ctrlKey);
                       selection.select(key, false);
                     }
@@ -2587,7 +2831,7 @@ export function DataTable<T>({
                       key,
                       col,
                       cellText,
-                      opener: selection ? tr : document.activeElement as HTMLElement | null,
+                      opener: selection && contextMenuSelects ? tr : document.activeElement as HTMLElement | null,
                     });
                   } : undefined}
                   {...(rowAttrs ? rowAttrs(row) : {})}
@@ -2649,15 +2893,19 @@ export function DataTable<T>({
           </button>
         </Popover>
       </div>
-      {contextMenu && <ContextMenu x={contextMenu.x} y={contextMenu.y} label="Row actions"
+      {contextMenu && activeMenuRow && <ContextMenu x={contextMenu.x} y={contextMenu.y} label="Row actions"
+        header={rowContextMenuHeader?.(activeMenuRow)} className={rowContextMenuHeader ? "has-facts" : ""}
         opener={contextMenu.opener} onClose={() => setContextMenu(null)} actions={[
-          ...(rowContextMenu?.(contextMenu.row, {
+          ...(rowContextMenu?.(activeMenuRow, {
             col: contextMenu.col, cellText: contextMenu.cellText,
             copy: copyWithFeedback, close: () => setContextMenu(null),
           }) || []),
           ...(contextMenu.cellText !== undefined ? [{ divider: true } as const, {
             label: "Copy cell", icon: "copy",
-            onClick: () => void copyWithFeedback(contextMenu.cellText!, "Cell value copied"),
+            onClick: () => {
+              const text = copyCellText ? copyCellText(contextMenu.row, contextMenu.col, contextMenu.cellText!) : contextMenu.cellText!;
+              void copyWithFeedback(text, "Cell value copied");
+            },
           }] : []),
         ]} />}
       {toast && <div className="table-copy-toast" role="status">{toast}</div>}
@@ -2777,155 +3025,6 @@ export function GroupedRow({
         <div className={`grouped-row is-static${wrap ? " is-wrapping" : ""}`}>{body}</div>
       )}
     </li>
-  );
-}
-
-// ---- Metric tiles ------------------------------------------------------------
-
-export function MetricTile({
-  rowKey,
-  selection,
-  label,
-  value,
-  unit,
-  tone,
-  toneLabel,
-  trend,
-  attrs,
-  compare,
-  badge,
-}: {
-  rowKey: string;
-  selection?: Selection;
-  label: string;
-  value: string;
-  unit?: string;
-  tone?: Tone;
-  toneLabel?: string;
-  trend?: ReactNode;
-  attrs?: Record<string, string | undefined>;
-  /** One short muted line under the value (a baseline's "was 12/s"). */
-  compare?: ReactNode;
-  /** A marker after the status (a changed verdict). */
-  badge?: ReactNode;
-}) {
-  const selected = !!selection && selection.key === rowKey;
-  const content = (
-    <>
-      <span className="tile-label">{label}</span>
-      <span className="tile-value">
-        {value}
-        {unit && <span className="tile-unit">{unit === "%" || unit.startsWith("/") ? unit : ` ${unit}`}</span>}
-      </span>
-      {compare && <span className="tile-compare">{compare}</span>}
-      <span className="tile-foot">
-        {/* A tile without a threshold (info, no label of its own) draws no
-            marker: a lone dash in most tiles read as missing data. */}
-        {tone && !(tone === "info" && !toneLabel) && <StatusPill tone={tone} label={toneLabel} quiet />}
-        {badge}
-        {trend}
-      </span>
-    </>
-  );
-  return (
-    <li className={`tile-item${tone ? ` is-${tone}` : ""}`} {...(attrs || {})}>
-      {selection ? (
-        <button
-          type="button"
-          className={`metric-tile${selected ? " is-selected" : ""}`}
-          data-row-key={rowKey}
-          data-row-axis="both"
-          aria-current={selected ? "true" : undefined}
-          onClick={() => selection.select(rowKey, true)}
-          onKeyDown={(e) => {
-            const next = moveRowFocus(e, "button.metric-tile[data-row-key]", ".view-main, [data-rows]");
-            if (next?.dataset.rowKey) selection.select(next.dataset.rowKey, false);
-          }}
-        >
-          {content}
-        </button>
-      ) : (
-        <div className="metric-tile is-static">{content}</div>
-      )}
-    </li>
-  );
-}
-
-/** Equal-width tiles: every tile in a grid has the same width. The frame is a
- * size container, so kit.css picks the column count from the tile count and
- * the room the grid has: up to six in one row, seven or eight as rows of
- * four, and balanced rows (three, then two) when a row does not fit. */
-export function TileGrid({ label, children }: { label: string; children: ReactNode }) {
-  const tiles = Children.toArray(children).length;
-  const columns = tiles <= 6 ? Math.max(1, tiles) : tiles <= 8 ? 4 : 6;
-  return (
-    <div className="tile-grid-frame">
-      <ul className="tile-grid" aria-label={label} data-tiles={tiles > 8 ? "many" : tiles}
-        style={{ "--tiles": columns } as CSSProperties}>
-        {children}
-      </ul>
-    </div>
-  );
-}
-
-// ---- Sparkline ----------------------------------------------------------------
-
-export type TrendPoint = { at: string; value: number };
-/** How a series of readings reads on screen: how many there are, the latest,
- * the lowest and highest as *format* writes them, and steady when two or more
- * readings all show the same text (a Min equal to its Max says nothing). Only
- * the server's values are formatted; nothing is computed from them. */
-export type TrendRange = { readings: number; current: string; low: string; high: string; steady: boolean };
-export function trendRange(points: TrendPoint[], format: (value: number) => string): TrendRange | null {
-  if (!points.length) return null;
-  const values = points.map((p) => p.value);
-  const low = format(Math.min(...values));
-  const high = format(Math.max(...values));
-  return { readings: points.length, current: format(values[values.length - 1]), low, high, steady: points.length > 1 && low === high };
-}
-/** A small single-series trend: muted line, the latest point in the accent,
- * each sample's value on hover, and a text summary for screen readers. */
-export function Sparkline({
-  points,
-  label,
-  format,
-  width = 96,
-  height = 22,
-  className = "",
-}: {
-  points: TrendPoint[];
-  label: string;
-  format: (value: number) => string;
-  width?: number;
-  height?: number;
-  className?: string;
-}) {
-  if (points.length < 2) return null;
-  const pad = 3;
-  const values = points.map((p) => p.value);
-  const min = Math.min(...values);
-  const max = Math.max(...values);
-  const span = max - min || 1;
-  const step = (width - 2 * pad) / (points.length - 1);
-  const x = (i: number) => pad + i * step;
-  const y = (v: number) => height - pad - ((v - min) / span) * (height - 2 * pad);
-  const path = points.map((p, i) => `${i ? "L" : "M"}${x(i).toFixed(1)} ${y(p.value).toFixed(1)}`).join(" ");
-  const last = points[points.length - 1];
-  const range = trendRange(points, format) as TrendRange;
-  const summary = range.steady
-    ? `${label}, last ${points.length} samples: steady at ${range.current}`
-    : `${label}, last ${points.length} samples: low ${range.low}, high ${range.high}, latest ${range.current}`;
-  return (
-    <svg className={`sparkline ${className}`} viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" role="img" aria-label={summary}>
-      <title>{summary}</title>
-      <path d={path} className="sparkline-line" vectorEffect="non-scaling-stroke" />
-      {points.map((p, i) => (
-        <rect key={i} className="sparkline-hit" x={x(i) - step / 2} y={0} width={step} height={height}>
-          <title>{`${new Date(p.at).toLocaleTimeString()}: ${format(p.value)}`}</title>
-        </rect>
-      ))}
-      <circle cx={x(points.length - 1)} cy={y(last.value)} r={2.5} className="sparkline-last" />
-    </svg>
   );
 }
 
@@ -3110,15 +3209,16 @@ export function Disclosure({
 
 // ---- Confirmation sheet ---------------------------------------------------------
 
-/** A modal confirmation for a consequential action: what happens, Cancel
- * focused first, Escape cancels. While *busy* the confirm button shows a
- * spinner and *busyLabel* and keeps focus (aria-disabled), the action row
- * counts the seconds, and Cancel and Escape send nothing more. With
- * *onLeave*, after ACTION_SLOW_AFTER_MS without a reply Cancel becomes Close:
- * the sheet closes and the request goes on (the owner shows its outcome). */
+/** A modal sheet with a title-row close control. Consequential reviews keep
+ * Cancel focused first; forms focus their first enabled control. Close and
+ * Escape share Cancel's dismissal path. While busy, dismissal does nothing
+ * until onLeave is available after ACTION_SLOW_AFTER_MS; then the request
+ * continues and its owner shows the outcome. */
 export function ConfirmSheet({
   eyebrow,
   title,
+  info,
+  infoLabel,
   description,
   busy,
   busyLabel,
@@ -3127,6 +3227,7 @@ export function ConfirmSheet({
   leaveText = "It may still be running on the server. Close does not stop it; the outcome shows in the view.",
   confirmLabel,
   confirmTone = "danger",
+  cancelButton = confirmTone === "danger",
   confirmDisabled = false,
   returnFocus,
   onCancel,
@@ -3139,6 +3240,9 @@ export function ConfirmSheet({
 }: {
   eyebrow?: string;
   title: ReactNode;
+  /** Optional (i) popover beside the title for background notes and policy details. */
+  info?: ReactNode;
+  infoLabel?: string;
   description?: ReactNode;
   busy?: boolean;
   /** The confirm button's label while busy, present tense ("Sending…", "Deleting…"). */
@@ -3150,6 +3254,8 @@ export function ConfirmSheet({
   leaveText?: string;
   confirmLabel: ReactNode;
   confirmTone?: "danger" | "primary";
+  /** Keep Cancel beside a server action or a destructive confirmation. */
+  cancelButton?: boolean;
   /** Keeps the confirm button off until the request is ready (a form inside the sheet). */
   confirmDisabled?: boolean;
   /** An asynchronous preflight may finish after focus moved from its opener. */
@@ -3168,23 +3274,55 @@ export function ConfirmSheet({
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
+  const close = useRef<HTMLButtonElement>(null);
   const done = useRef<HTMLButtonElement>(null);
   const titleId = useId();
   const descId = useId();
   const leaveId = useId();
-  const since = useSince(!!busy);
+  const confirm = useRef<HTMLButtonElement>(null);
+  // An answered sheet is never pending: busy is ignored once doneLabel is set.
+  const answered = !!doneLabel;
+  const pending = !!busy && !answered;
+  const since = useSince(pending);
   const elapsed = useElapsed(since);
-  const canLeave = !!busy && !!onLeave && elapsed * 1000 >= ACTION_SLOW_AFTER_MS;
+  const canLeave = pending && !!onLeave && elapsed * 1000 >= ACTION_SLOW_AFTER_MS;
   const dismiss = () => {
-    if (!busy) onCancel();
+    if (!pending) onCancel();
     else if (canLeave) onLeave?.();
   };
-  useFocusScope(dialog, { open: true, onClose: dismiss, initialFocus: () => cancel.current, returnFocus });
-  const answered = !!doneLabel;
+  useFocusScope(dialog, { open: true, onClose: dismiss, initialFocus: () => {
+    if (answered) return done.current;
+    if (cancelButton) return cancel.current;
+    const controls = dialog.current?.querySelectorAll<HTMLElement>(
+      '.sheet-body input, .sheet-body select, .sheet-body textarea, .sheet-body button, .sheet-body [role="combobox"]'
+    );
+    return Array.from(controls || []).find(el => !el.matches(':disabled, [aria-disabled="true"]') &&
+      el.tabIndex >= 0 && !el.closest('[hidden], [inert], [aria-hidden="true"]') &&
+      !!el.getClientRects().length && getComputedStyle(el).visibility !== "hidden") || close.current;
+  }, returnFocus });
   // Cancel leaves with the answer: focus moves to the button that closes.
   useEffect(() => { if (answered) done.current?.focus(); }, [answered]);
+  // The footer Cancel can appear or disappear on an open sheet (a form turns
+  // into a review, a variable turns out to be read-only). Focus never falls to
+  // the page, and never stays on a confirm button that just became destructive.
+  const hadCancel = useRef(cancelButton);
+  const wasDanger = useRef(confirmTone === "danger");
+  useLayoutEffect(() => {
+    const el = dialog.current;
+    const hadCancelBefore = hadCancel.current;
+    const wasDangerBefore = wasDanger.current;
+    hadCancel.current = cancelButton;
+    wasDanger.current = confirmTone === "danger";
+    if (!el || answered) return;
+    const active = document.activeElement;
+    if (!cancelButton && hadCancelBefore && !el.contains(active)) {
+      close.current?.focus();
+    } else if (cancelButton && confirmTone === "danger" && !wasDangerBefore && active === confirm.current) {
+      cancel.current?.focus();
+    }
+  }, [cancelButton, confirmTone, answered]);
   const busyText = busyLabel || (typeof confirmLabel === "string" ? confirmLabel : "");
-  const reserve = busy ? (typeof confirmLabel === "string" ? confirmLabel : undefined) : busyLabel;
+  const reserve = pending ? (typeof confirmLabel === "string" ? confirmLabel : undefined) : busyLabel;
   // Retained list views can be hidden while their selected detail is open.
   // Keep consequential reviews outside those layout ancestors so the native
   // dialog remains visible and Cancel can receive focus.
@@ -3200,14 +3338,23 @@ export function ConfirmSheet({
         e.preventDefault();
         dismiss();
       }}
-      aria-busy={busy || undefined}
+      aria-busy={pending || undefined}
     >
       {band}
       <div className="dialog-heading">
         <div>
           {eyebrow && <div className="eyebrow">{eyebrow}</div>}
-          <h2 id={titleId}>{title}</h2>
+          {info ? (
+            <span className="dialog-title-row">
+              <h2 id={titleId}>{title}</h2>
+              <InfoPopover label={infoLabel || "About this review"}>{info}</InfoPopover>
+            </span>
+          ) : (
+            <h2 id={titleId}>{title}</h2>
+          )}
         </div>
+        <DialogCloseButton ref={close} blockedReason="unavailable while the request is pending" aria-disabled={pending && !canLeave || undefined}
+          aria-describedby={canLeave ? leaveId : undefined} onClick={dismiss} />
       </div>
       {/* The body scrolls in a short window; the title and the actions stay
           in view (the 720x520 minimum window has 492 px of content). */}
@@ -3226,11 +3373,11 @@ export function ConfirmSheet({
             aloud only), then after 1 s a short line (what it waits for, then
             "No reply yet") with the seconds, drawn but never announced. It
             stays one line, so the buttons never move. */}
-        <span className="sheet-progress" role="status" aria-live="polite" data-busy={busy || undefined}>
-          {busy && elapsed * 1000 < ACTION_ELAPSED_AFTER_MS && busyText && (
+        <span className="sheet-progress" role="status" aria-live="polite" data-busy={pending || undefined}>
+          {pending && elapsed * 1000 < ACTION_ELAPSED_AFTER_MS && busyText && (
             <span className="visually-hidden">{busyText}</span>
           )}
-          {busy && elapsed * 1000 >= ACTION_ELAPSED_AFTER_MS && (
+          {pending && elapsed * 1000 >= ACTION_ELAPSED_AFTER_MS && (
             <>
               <span className="sheet-progress-text">{canLeave ? "No reply yet" : progress || "Waiting for the server"}</span>
               <span className="action-elapsed" aria-hidden="true">{elapsed} s so far</span>
@@ -3238,7 +3385,7 @@ export function ConfirmSheet({
             </>
           )}
         </span>
-        {/* The buttons share one box (display: contents), so the first is Cancel and the last confirms. */}
+        {/* The buttons share one box (display: contents), ending with confirm. */}
         <div className="sheet-buttons">
           {answered ? (
             <>
@@ -3253,16 +3400,17 @@ export function ConfirmSheet({
             </>
           ) : (
             <>
-              <button ref={cancel} type="button" className="button" disabled={busy && !canLeave} onClick={dismiss}
+              {cancelButton && <button ref={cancel} type="button" className="button" disabled={pending && !canLeave} onClick={dismiss}
                 aria-describedby={canLeave ? leaveId : undefined}>
                 {canLeave ? "Close" : "Cancel"}
-              </button>
+              </button>}
               {secondary && (
                 <button type="button" className="button" disabled={busy} onClick={secondary.onClick}>
                   {secondary.label}
                 </button>
               )}
               <button
+                ref={confirm}
                 type="button"
                 className={`button action-button ${confirmTone === "danger" ? "danger-solid" : "primary"}${busy ? " is-pending" : ""}`}
                 disabled={!busy && confirmDisabled}
@@ -3365,25 +3513,29 @@ function Inspector({
   empty,
   onClose,
   detailBackLabel,
+  hidden = false,
+  hostRef,
 }: {
   content: InspectorContent | null;
   empty: ReactNode;
   onClose: () => void;
   detailBackLabel?: string;
+  hidden?: boolean;
+  hostRef: RefObject<HTMLElement>;
 }) {
   const shared = useInspector();
   const titleId = useId();
   const body = useRef<HTMLDivElement>(null);
-  const root = useRef<HTMLElement>(null);
+  const root = hostRef;
   const sheet = !detailBackLabel && !!shared?.sheet;
   const width = shared?.width ?? INSPECTOR_DEFAULT;
   useEffect(() => {
     body.current?.scrollTo?.({ top: 0 });
-    if(detailBackLabel)focusWithoutScroll(root.current?.querySelector<HTMLButtonElement>(".detail-back"));
-  }, [content?.key]);
+    if (detailBackLabel && !hidden) focusWithoutScroll(root.current?.querySelector<HTMLButtonElement>(".detail-back"));
+  }, [content?.key, hidden]);
   // Shared scopes let nested row menus and confirmation dialogs own focus
   // without the sheet trapping their keys or closing underneath them.
-  useFocusScope(root, { open: sheet, onClose });
+  useFocusScope(root, { open: sheet && !hidden, onClose });
   const drag = useRef<{ x: number; width: number } | null>(null);
   // Key repeats can arrive before the next render: resize from the latest width.
   const latest = useRef(width);
@@ -3396,9 +3548,10 @@ function Inspector({
   }
   return (
     <>
-      {sheet && <div className="sheet-scrim" aria-hidden="true" onClick={onClose} />}
+      {sheet && !hidden && <div className="sheet-scrim" aria-hidden="true" onClick={onClose} />}
       <aside
         ref={root}
+        hidden={hidden}
         className={`view-inspector${detailBackLabel ? " is-detail" : sheet ? " is-sheet" : ""}`}
         aria-labelledby={titleId}
         role={detailBackLabel ? "region" : sheet ? "dialog" : "complementary"}
@@ -3470,8 +3623,9 @@ export const RefreshAllContext = createContext<{
 } | null>(null);
 
 /** With a Group connection, the server this place works on: the Server:
- * picker and the member's name, address and role, drawn in every view's
- * header (ViewLayout). Null without a Group connection. */
+ * picker and the member's address and role, drawn in its own row under the
+ * title row in every view's header (ViewLayout). Null without a Group
+ * connection. */
 export const ViewServerContext = createContext<ReactNode>(null);
 
 /** The anatomy every data view shares: a toolbar (title, ⓘ, controls,
@@ -3533,7 +3687,9 @@ export function ViewLayout({
    * scorecard runs the full analysis). Named in the note and its optional button. */
   otherAction?: { label: string; onClick?: () => void; disabled?: boolean;
     /** The note's sentence, when "From X. <label> to load this server." does not fit. */
-    text?: string };
+    text?: string;
+    /** False when the toolbar already holds this button and the revealed note should not repeat it. */
+    noteButton?: boolean };
 }) {
   const refreshAll = useContext(RefreshAllContext);
   const reportActivity = useContext(ViewActivityContext);
@@ -3542,7 +3698,7 @@ export function ViewLayout({
   // the narrow layout, where Back returns to the list, or for a hidden title).
   const offered = useContext(ViewSwitcherContext);
   const switcher = offered && !onBack && !hideTitle ? offered : null;
-  // A Group connection names the member this view reads, next to its title.
+  // A Group connection names the member this view reads, under the title row.
   const viewServer = useContext(ViewServerContext);
   useEffect(() => {
     reportActivity?.(id, !!loading);
@@ -3550,8 +3706,50 @@ export function ViewLayout({
   }, [reportActivity, id, loading]);
   const shared = useInspector();
   const main = useRef<HTMLDivElement>(null);
+  const inspectorHost = useRef<HTMLElement>(null);
+  const otherLoadReasonId = useId();
+  // A report read on another connection is not shown: the view says it was
+  // not read here yet, and "Show the report from <other>" reveals it greyed.
+  // The reveal belongs to one other connection on one connection in use and
+  // ends when the view reads again.
+  const inUse = useConnectionInUse();
+  const inUseLabel = inUse ? connectionLabel(inUse) : "this connection";
+  const revealToken = otherConnection ? `${otherConnection}\n${inUse ? connectionKey(inUse) : ""}` : null;
+  const [revealedToken, setRevealedToken] = useState<string | null>(null);
+  useEffect(() => { if (loading) setRevealedToken(null); }, [loading]);
+  useEffect(() => { setRevealedToken(null); }, [revealToken]);
+  const otherHidden = !!otherConnection && revealedToken !== revealToken;
   const open = !!shared?.open && ((!shared.sheet && !detailBackLabel) || !!inspector);
   const detailOpen = !!detailBackLabel && open;
+  const showInspector = open && !otherHidden;
+  const wasOtherHidden = useRef(otherHidden);
+  useLayoutEffect(() => {
+    const becameHidden = otherHidden && !wasOtherHidden.current;
+    wasOtherHidden.current = otherHidden;
+    if (!becameHidden) return;
+    const active = document.activeElement as HTMLElement | null;
+    const host = inspectorHost.current;
+    const inHidden = !active || active === document.body || !active.isConnected ||
+      (!!host && host.contains(active)) ||
+      (!!main.current && main.current.contains(active) && !active.closest(".other-connection-empty, [data-current-connection]"));
+    if (!inHidden) return;
+    const first = main.current?.querySelector<HTMLElement>(
+      '.other-connection-empty button:not(:disabled), .other-connection-empty [href], .other-connection-empty [tabindex]:not([tabindex="-1"])',
+    );
+    if (first && first.getClientRects().length > 0 && !first.closest("[hidden], [inert]")) {
+      focusWithoutScroll(first);
+    }
+  }, [otherHidden]);
+  const otherLoadHandler = otherAction?.onClick || onRefresh;
+  const otherLoadDisabled = !!loading || (otherAction
+    ? !!otherAction.disabled || !otherLoadHandler
+    : !onRefresh || !!refreshDisabled);
+  const otherNoLoadReason = !otherLoadHandler
+    ? (otherAction
+      ? `Use ${otherAction.label} in the toolbar to load ${inUseLabel}.`
+      : `No direct load action is available here; use the toolbar controls to load ${inUseLabel}.`)
+    : "";
+  const showBannerButton = !!otherAction?.onClick && otherAction.noteButton !== false;
   function close() {
     shared?.setOpen(false);
     // Return focus to the selected row once the inspector is gone, unless it
@@ -3568,14 +3766,15 @@ export function ViewLayout({
   return (
     <ViewSwitcherContext.Provider value={null}>
     <section
-      className={`server-view ${className}${otherConnection ? " is-other-connection" : ""}`}
+      className={`server-view ${className}${otherConnection ? " is-other-connection" : ""}${otherHidden ? " is-other-hidden" : ""}`}
       aria-labelledby={switcher ? `${id}-title-name` : `${id}-title`}
       data-view={id}
       data-other-connection={otherConnection ? "true" : undefined}
+      data-other-hidden={otherHidden ? "true" : undefined}
       onKeyDown={(e) => {
         // A modal dialog (the Kill sheet) handles its own Escape.
         if ((e.target as HTMLElement).closest?.("dialog")) return;
-        if (e.key === "Escape" && open && !e.defaultPrevented) {
+        if (e.key === "Escape" && showInspector && !e.defaultPrevented) {
           e.preventDefault();
           close();
         }
@@ -3597,9 +3796,9 @@ export function ViewLayout({
             </h2>
           )}
           {info && <InfoPopover label={`About ${title}`}>{info}</InfoPopover>}
-          {viewServer}
         </div>
-        <div className="toolbar-controls" hidden={detailOpen}>{controls}</div>
+        {viewServer && <div className="view-server-row">{viewServer}</div>}
+        <div className="toolbar-controls" hidden={detailOpen && !otherHidden}>{controls}</div>
         <div className="toolbar-end">
           {onRefresh && (
             // While it reads: a spinner and "Refreshing…", aria-busy, clicks
@@ -3666,20 +3865,40 @@ export function ViewLayout({
         </div>
       </header>
       {status}
-      {detailOpen&&otherConnection&&(otherAction
+      {detailOpen&&otherConnection&&!otherHidden&&(otherAction
         ? <div className="gate other-connection" role="note"><Icon name="connection" size={18}/><p>{otherAction.text || `From ${otherConnection}. ${otherAction.label} to load this server.`}</p>
-            {otherAction.onClick && <span className="gate-action"><button type="button" className="button" disabled={otherAction.disabled || loading} onClick={otherAction.onClick}>{otherAction.label}</button></span>}</div>
+            {showBannerButton && <span className="gate-action"><button type="button" className="button" disabled={otherAction.disabled || loading} onClick={otherAction.onClick}>{otherAction.label}</button></span>}</div>
         : <div className="gate other-connection" role="note"><Icon name="connection" size={18}/><p>From {otherConnection}, refresh to load this server.</p></div>)}
       <div
-        className={`view-split${open && !shared?.sheet && !detailOpen ? " has-inspector" : ""}`}
-        style={open && !shared?.sheet && !detailOpen ? ({ "--inspector-w": `${shared?.width ?? INSPECTOR_DEFAULT}px` } as CSSProperties) : undefined}
+        className={`view-split${showInspector && !shared?.sheet && !detailOpen ? " has-inspector" : ""}`}
+        style={showInspector && !shared?.sheet && !detailOpen ? ({ "--inspector-w": `${shared?.width ?? INSPECTOR_DEFAULT}px` } as CSSProperties) : undefined}
       >
-        <div className="view-main" ref={main} hidden={detailOpen}>
-          {otherConnection && otherAction ? (
+        <div className="view-main" ref={main} hidden={detailOpen && !otherHidden}>
+          {otherHidden ? (
+            <div className="view-empty other-connection-empty" role="note">
+              <Icon name="connection" size={22} />
+              <h3>Not read on {inUseLabel} yet</h3>
+              <button
+                type="button"
+                className="button primary"
+                data-action="other-connection-load"
+                disabled={otherLoadDisabled}
+                aria-describedby={otherNoLoadReason ? otherLoadReasonId : undefined}
+                onClick={otherLoadHandler}
+              >
+                {otherAction?.label || refreshLabel}
+              </button>
+              {otherNoLoadReason && <p id={otherLoadReasonId} className="hint other-connection-reason">{otherNoLoadReason}</p>}
+              <button type="button" className="text-button" data-action="other-connection-show"
+                onClick={() => setRevealedToken(revealToken)}>
+                Show the report from {otherConnection}
+              </button>
+            </div>
+          ) : otherConnection && otherAction ? (
             <div className="gate other-connection" role="note">
               <Icon name="connection" size={18} />
               <p>{otherAction.text || `From ${otherConnection}. ${otherAction.label} to load this server.`}</p>
-              {otherAction.onClick && (
+              {showBannerButton && (
                 <span className="gate-action">
                   <button type="button" className="button" disabled={otherAction.disabled || loading} onClick={otherAction.onClick}>
                     {otherAction.label}
@@ -3696,12 +3915,15 @@ export function ViewLayout({
           {children}
         </div>
         {open && (
-          <Inspector
-            content={inspector || null}
-            empty={inspectorEmpty || <p>Select a row to see its details here.</p>}
-            onClose={close}
-            detailBackLabel={detailBackLabel}
-          />
+          // Keep the inspector mounted while its report is hidden.
+            <Inspector
+              hostRef={inspectorHost}
+              content={inspector || null}
+              empty={inspectorEmpty || <p>Select a row to see its details here.</p>}
+              onClose={close}
+              detailBackLabel={detailBackLabel}
+              hidden={otherHidden}
+            />
         )}
       </div>
     </section>

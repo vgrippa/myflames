@@ -304,18 +304,40 @@ export function renderTree(context: ViewContext): ViewInstance {
     target.addEventListener(type, fn as EventListener);
     cleanups.push(() => target.removeEventListener(type, fn as EventListener));
   };
+  const onNodeContextMenu = typeof context.options.onNodeContextMenu === "function"
+    ? (context.options.onNodeContextMenu as (detail: { id: string; x: number; y: number; opener: Element }) => void)
+    : null;
   rows.forEach((row, index) => {
     byId.set(row.node.id, index);
     selection.register(row.node.id, row.element);
     // A click always selects (and tells the parent); clicking the chart
     // background or pressing Esc releases the pinned details.
     const choose = () => selection.select(row.node.id, true);
+    const openMenu = (event: MouseEvent | KeyboardEvent) => {
+      if (!onNodeContextMenu) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const rect = row.element.getBoundingClientRect();
+      const pointer = "clientX" in event && (event.clientX || event.clientY);
+      onNodeContextMenu({
+        id: row.node.id,
+        x: pointer ? event.clientX : rect.left + 24,
+        y: pointer ? event.clientY : rect.bottom + 4,
+        opener: row.element,
+      });
+    };
     listen(row.element, "click", (event: MouseEvent) => {
+      if (event.button !== 0 || event.ctrlKey) return;
       event.stopPropagation();
       if (row.toggle && event.target === row.toggle) { toggle(index); return; }
       choose();
     });
+    if (onNodeContextMenu) listen(row.element, "contextmenu", openMenu);
     listen(row.element, "keydown", (event: KeyboardEvent) => {
+      if (onNodeContextMenu && (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10"))) {
+        openMenu(event);
+        return;
+      }
       if (event.key === "Enter" || event.key === " ") { event.preventDefault(); choose(); }
       else if (event.key === "ArrowRight" && row.hasChildren) { event.preventDefault(); toggle(index, false); }
       else if (event.key === "ArrowLeft" && row.hasChildren) { event.preventDefault(); toggle(index, true); }

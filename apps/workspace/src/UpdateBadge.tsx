@@ -10,9 +10,9 @@ import { createPortal } from "react-dom";
 import { Icon } from "./components";
 import { Checkbox } from "./kit";
 import {
-  closeUpdateDialog, dismissUpdateOpenError, openUpdateDialog, setAutoCheck, stagingPercent,
-  startAutomaticChecks, UpdateDialogView, updateDialogReturnFocus, updatePhase, updatePhaseLabel,
-  useUpdateStatus,
+  closeUpdateDialog, desktopUpdate, dismissUpdateOpenError, loadUpdateStatus, openUpdateDialog,
+  setAutoCheck, stagingPercent, startAutomaticChecks, UpdateDialogView, updateDialogReturnFocus,
+  updatePhase, updatePhaseLabel, useUpdateStatus,
 } from "./updateStatus";
 
 /** Re-render once a minute so "today" and the 24-hour limit stay true. */
@@ -130,19 +130,32 @@ export function UpdateMenuItem({ onChoose }: { onChoose: () => void }) {
   );
 }
 
+const STORE_UPDATE_REASON = "The Microsoft Store installs updates for this copy of myflames.";
+
 /** The Settings page switch for the automatic check. */
 export function AutoUpdateSetting() {
   const s = useUpdateStatus();
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const mounted = useRef(true);
-  useEffect(() => () => { mounted.current = false; }, []);
+  useEffect(() => {
+    mounted.current = true;
+    loadUpdateStatus();
+    return () => { mounted.current = false; };
+  }, []);
+  const hasBridge = !!desktopUpdate();
+  const storeCopy = hasBridge && s.support?.store === true;
+  const supportPending = hasBridge && s.support === null;
+  const storeReason = s.support?.reason || STORE_UPDATE_REASON;
   return (
     <>
       <div className="settings-option-row update-option-row">
-        <Checkbox className="check-field session-toggle update-auto-toggle" checked={s.autoCheck === true}
-          disabled={s.autoCheck === null} busy={saving} describedBy="update-auto-hint"
+        <Checkbox className="check-field session-toggle update-auto-toggle"
+          checked={!storeCopy && s.autoCheck === true}
+          disabled={s.autoCheck === null || storeCopy || supportPending} busy={saving}
+          describedBy="update-auto-hint" title={storeCopy ? storeReason : undefined}
           onChange={(on) => {
+            if (storeCopy) return;
             setError("");
             setSaving(true);
             setAutoCheck(on)
@@ -152,8 +165,8 @@ export function AutoUpdateSetting() {
           Check for updates automatically
         </Checkbox>
       </div>
-      <p className={error ? "hint error" : "hint"} id="update-auto-hint" role={error ? "alert" : undefined}>
-        {error || "Asks GitHub for the latest release when myflames opens and once a day."}
+      <p className={!storeCopy && error ? "hint error" : "hint"} id="update-auto-hint" role={!storeCopy && error ? "alert" : undefined}>
+        {storeCopy ? storeReason : error || "Asks GitHub for the latest release when myflames opens and once a day."}
       </p>
     </>
   );

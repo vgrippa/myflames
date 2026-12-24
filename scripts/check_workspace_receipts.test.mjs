@@ -15,7 +15,7 @@ function fixture() {
   entries['suite-11.mjs'].quarantine = 'Known non-safety failure, tracked in QA.';
   entries['live.mjs'] = { kind: 'live' };
   entries['helper.mjs'] = { kind: 'helper' };
-  const receipts = Array.from({ length: 6 }, (_, i) => ({ exit_status: 0, commit: SHA,
+  const receipts = Array.from({ length: 6 }, (_, i) => ({ exit_status: 0, commit: SHA, clean_tree: true,
     counts: { passed: i === 5 ? 1 : 2, flaky: 0, failed: 0, timed_out: 0, quarantined_failed: i === 5 ? 1 : 0, quarantined_passed: 0 },
     suites: [i * 2, i * 2 + 1].map((n) => ({ file: `suite-${n}.mjs`, seconds: 1, attempts: 1,
       status: n === 11 ? 'quarantined-failed' : 'passed' })) }));
@@ -136,6 +136,13 @@ test('malformed receipts, mismatched counts and a different source commit cannot
     assert.throws(() => checkReceipts(manifest, changed), /counts do not match/);
   }
   assert.throws(() => checkReceipts(manifest, receipts, 'f'.repeat(40)), /commit does not match/);
+  assert.equal(checkReceipts(manifest, receipts, SHA), 12);
+  for (const cleanTree of [false, undefined, 'true', 1]) {
+    const changed = clone(receipts); changed[3].clean_tree = cleanTree;
+    assert.throws(() => checkReceipts(manifest, changed, SHA), /Receipt 4: clean_tree must be true/);
+    // Local checks without a commit keep accepting a working tree.
+    assert.equal(checkReceipts(manifest, changed), 12);
+  }
   assert.throws(() => checkReceipts({ version: 1, entries: {} }, receipts), /no suite entries/);
   assert.throws(() => checkReceipts({}, receipts), /Manifest requires/);
 });
@@ -157,6 +164,12 @@ test('CLI reads the nested download-artifact layout and fails for missing, extra
     encoding: 'utf8', env: { ...process.env, GITHUB_SHA: SHA, GITHUB_STEP_SUMMARY: summaryPath }, timeout: 5000,
   });
   assert.equal(run().status, 2);
+  const unbound = spawnSync(process.execPath, [SCRIPT, downloads, manifestPath], {
+    encoding: 'utf8', timeout: 5000,
+    env: { ...process.env, GITHUB_ACTIONS: 'true', GITHUB_SHA: '', GITHUB_STEP_SUMMARY: summaryPath },
+  });
+  assert.equal(unbound.status, 1);
+  assert.match(unbound.stderr, /GITHUB_SHA must be a full commit SHA/);
   const success = run(downloads, manifestPath);
   assert.equal(success.status, 0, success.stderr);
   assert.match(success.stdout, /all 12 suites exactly once/);
@@ -227,4 +240,31 @@ test('CLI summary keeps links, images and HTML inside code even when validation 
       "| ` '[x](https://example.com)'\\ `&#124;` ![i](https://example.com/i.png) `&#124;`  <b> ` | ` 2/6 ` |", '',
     ].join('\n'));
   }
+});
+
+test('empty shard receipts are accepted when the remaining shards cover every suite', () => {
+  const manifest = {
+    version: 1,
+    entries: { 'suite-0.mjs': { kind: 'suite' }, 'suite-1.mjs': { kind: 'suite' } },
+  };
+  const zeroCounts = { passed: 0, flaky: 0, failed: 0, timed_out: 0, quarantined_failed: 0, quarantined_passed: 0 };
+  const emptyReceipt = { exit_status: 0, commit: SHA, clean_tree: true, counts: zeroCounts, suites: [] };
+  const receipts = [
+    { exit_status: 0, commit: SHA, clean_tree: true, counts: { ...zeroCounts, passed: 1 }, suites: [{ file: 'suite-0.mjs', seconds: 1, attempts: 1, status: 'passed' }] },
+    { exit_status: 0, commit: SHA, clean_tree: true, counts: { ...zeroCounts, passed: 1 }, suites: [{ file: 'suite-1.mjs', seconds: 1, attempts: 1, status: 'passed' }] },
+    clone(emptyReceipt),
+    clone(emptyReceipt),
+    clone(emptyReceipt),
+    clone(emptyReceipt),
+  ];
+  assert.equal(checkReceipts(manifest, receipts, SHA), 2);
+  const badStatus = clone(receipts);
+  badStatus[2].exit_status = 1;
+  assert.throws(() => checkReceipts(manifest, badStatus, SHA), /exit_status must be 0/);
+  const badCounts = clone(receipts);
+  badCounts[2].counts.passed = 1;
+  assert.throws(() => checkReceipts(manifest, badCounts, SHA), /counts do not match/);
+  const missingSuite = clone(receipts);
+  missingSuite[1] = clone(emptyReceipt);
+  assert.throws(() => checkReceipts(manifest, missingSuite, SHA), /Missing suites: suite-1\.mjs/);
 });

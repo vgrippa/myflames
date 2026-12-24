@@ -28,6 +28,26 @@ import stat
 import uuid
 import zlib
 
+
+_PROFILE_CLEANUPS = []
+
+
+def register_profile_cleanup(callback):
+    """Features register local cleanup without importing them into storage."""
+    if callback not in _PROFILE_CLEANUPS:
+        _PROFILE_CLEANUPS.append(callback)
+
+
+def _cleanup_profile(store, profile_id):
+    # Cleanup runs after commit. An unavailable feature cache must not undo
+    # a profile edit/delete or prevent another feature's cleanup from running.
+    for callback in tuple(_PROFILE_CLEANUPS):
+        try:
+            callback(store, profile_id)
+        except Exception:
+            continue
+
+
 PROFILE_FIELDS = ('name', 'host', 'port', 'user', 'database', 'ssl_mode', 'ssl_ca', 'ssh_host', 'ssh_user',
                   'ssh_port')
 # Write safety (dbops.py): Production confirms every write, Development only
@@ -79,10 +99,24 @@ def _topology_probe_observation(profile):
 SESSION_MAX_BYTES = 64 * 1024 * 1024
 SESSION_MAX_DEPTH = 200
 SECRET_KEYS = ('password',)
+
+
+def _secret_session_key(key, value):
+    """Keys the session snapshot never keeps: the same rule the request-log
+    redactor uses (ui._secret_values), a name holding "password" or equal to
+    "secret" or "passphrase" with a text value; flags such as
+    remember_password stay."""
+    lowered = key.lower()
+    if lowered in SECRET_KEYS:
+        return True
+    return (("password" in lowered or lowered in ("secret", "passphrase")) and isinstance(value, str)
+            and value != "")
 #: Records of the Query editor's run history (editor_session.py).
 HISTORY_KIND = 'editor_history'
 #: Records of the Query editor's saved queries (editor_session.py).
 SAVED_QUERY_KIND = 'saved_query'
+#: Records of saved investigations (validate_bundle).
+INVESTIGATION_KIND = 'investigation'
 _RECORD_ID = re.compile(r'[0-9a-f]{32}')
 
 #: The Query editor's persisted settings (the Settings page's Query editor
@@ -117,6 +151,7 @@ UI_PREFERENCE_DEFAULTS = {'theme': 'system', 'inspector_width': 340, 'explain_fo
                           'files_show_hidden': False, 'files_transfers_open': True, 'sidebar_width': 208,
                           'server_nav_collapsed': True, 'health_auto_production': -1,
                           'health_auto_development': -1, 'diagram_zoom_speed': 100,
+                          'galera_host_commands': 'show', 'hide_secret_parameter_values': True,
                           'ui_font': 'system', 'ui_text_size': 13,
                           'code_font': 'system', 'code_text_size': 13}
 
@@ -130,7 +165,10 @@ def _valid_ui_preference(key, value):
         return type(value) is int and UI_INSPECTOR_MIN <= value <= UI_INSPECTOR_MAX
     if key == 'explain_format':
         return isinstance(value, str) and value in ('table', 'tree', 'json')
-    if key in ('server_nav_collapsed', 'files_show_hidden', 'files_transfers_open'):
+    if key == 'galera_host_commands':
+        return isinstance(value, str) and value in ('show', 'ssh_after_review')
+    if key in ('server_nav_collapsed', 'files_show_hidden', 'files_transfers_open',
+               'hide_secret_parameter_values'):
         return isinstance(value, bool)
     if key in ('health_auto_production', 'health_auto_development'):
         return type(value) is int and value in (-1, 0, 10, 30, 60)
@@ -145,6 +183,304 @@ def _valid_ui_preference(key, value):
     if key == 'code_text_size':
         return type(value) is int and UI_CODE_TEXT_SIZE_MIN <= value <= UI_CODE_TEXT_SIZE_MAX
     return False
+
+
+GALERA_NODE_KIND = 'galera_node'
+_GALERA_INSTALL_IDENTITY_FIELDS = ('engine', 'product', 'version')
+_GALERA_INSTALL_FIELDS = ('kind', 'unit', 'os_user', 'datadir', 'state_dir', 'config') + _GALERA_INSTALL_IDENTITY_FIELDS
+_GALERA_CONFIG_BOOLEANS = ('wsrep_new_cluster', 'pc.ignore_sb', 'pc.ignore_quorum', 'pc.recovery',
+                           'bootstrap_address', 'bootstrap_matches', 'bootstrap_enabled')
+_GALERA_CONFIG_FIELDS = _GALERA_CONFIG_BOOLEANS + ('wsrep_cluster_address', 'defaults_file', 'bootstrap_unit',
+                                                'systemd_helpers')
+_GALERA_NODE_FIELDS = ('profile_id', 'ssh_connection_id', 'sftp_state_dir', 'sudo', 'install',
+                       'install_provenance', 'bound', 'revision')
+_GALERA_UUID = re.compile(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}')
+
+
+def _galera_text(value, field, limit):
+    if (not isinstance(value, str) or not value or len(value) > limit
+            or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in value)):
+        raise ValueError('%s must be nonempty text of at most %d characters without controls.' % (field, limit))
+    try:
+        value.encode('utf-8')
+    except UnicodeError:
+        raise ValueError('%s must contain valid Unicode characters.' % field) from None
+    return value
+
+
+def _galera_key(profile_id):
+    _galera_text(profile_id, 'Profile ID', 200)
+    # records.id is globally unique across kinds. A derived key keeps the
+    # profile intact, including older profiles with non-UUID or long IDs.
+    return GALERA_NODE_KIND + '.' + hashlib.sha256(profile_id.encode('utf-8')).hexdigest()
+
+
+REMOTE_ACCESS_KIND = 'remote_access'
+_REMOTE_ACCESS_FIELDS = frozenset(('profile_id', 'ssh_connection_id', 'unit', 'bound', 'revision'))
+_REMOTE_STORED_FIELDS = _REMOTE_ACCESS_FIELDS | frozenset(('last_proved',))
+_REMOTE_LAST_PROVED_FIELDS = frozenset((
+    'endpoint_fingerprint', 'ssh_connection_id', 'unit',
+    'host_key_fingerprint', 'hostname', 'proved_at',
+))
+_REMOTE_PROOF_REQUIRED_FIELDS = frozenset(('ssh_connection_id', 'unit', 'host_key_fingerprint', 'hostname'))
+_HOST_KEY_FINGERPRINT = re.compile(r'SHA256:[A-Za-z0-9+/]+={0,2}(?:, SHA256:[A-Za-z0-9+/]+={0,2})*')
+_STALE_REASONS = frozenset(('ssh_target_changed',))
+REMOTE_UNIT = re.compile(r'[A-Za-z0-9][A-Za-z0-9@._-]{0,199}\.service')
+
+
+def _stale_reason(bound, current):
+    """Return the recorded stale reason when only that reason makes bound stale."""
+    reason = bound.get('stale_reason') if isinstance(bound, dict) else None
+    if not isinstance(reason, str) or reason not in _STALE_REASONS or current is None:
+        return None
+    base = {key: value for key, value in bound.items() if key != 'stale_reason'}
+    return reason if base == current else None
+
+
+class RemoteAccessConflict(ValueError):
+    """A local SSH link changed after the caller read it."""
+
+    def __init__(self):
+        super().__init__('Remote management changed; read it again before saving.')
+
+
+def _remote_key(profile_id):
+    _galera_text(profile_id, 'Profile ID', 200)
+    return REMOTE_ACCESS_KIND + '.' + hashlib.sha256(profile_id.encode('utf-8')).hexdigest()
+
+
+def remote_unit(value):
+    if value is not None and (not isinstance(value, str) or REMOTE_UNIT.fullmatch(value) is None):
+        raise ValueError('Use a service unit starting with a letter or digit, with at most 200 name characters '
+                         'and only letters, digits, @ . _ or -, followed by .service.')
+    return value
+
+
+def _remote_proof_time(value):
+    at = _galera_text(value, 'Proof time', 64)
+    try:
+        parsed = datetime.datetime.fromisoformat(at[:-1] + '+00:00' if at.endswith('Z') else at)
+        if parsed.tzinfo is None:
+            raise ValueError()
+    except ValueError:
+        raise ValueError('Proof time must be an ISO-8601 timestamp with a timezone.') from None
+    return at
+
+
+def _remote_last_proved(value):
+    from .ssh_connections import identifier
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) != _REMOTE_LAST_PROVED_FIELDS:
+        raise ValueError('Remote management proof must contain exact proof fields.')
+    endpoint = value.get('endpoint_fingerprint')
+    if not isinstance(endpoint, str) or re.fullmatch(r'[0-9a-f]{24}', endpoint) is None:
+        raise ValueError('Remote management proof has an invalid endpoint fingerprint.')
+    ssh_id = identifier(value.get('ssh_connection_id'))
+    unit = value.get('unit')
+    if not isinstance(unit, str):
+        raise ValueError('Remote management proof requires a canonical service unit.')
+    remote_unit(unit)
+    host_key = value.get('host_key_fingerprint')
+    if (not isinstance(host_key, str) or not 1 <= len(host_key) <= 2048
+            or _HOST_KEY_FINGERPRINT.fullmatch(host_key) is None):
+        raise ValueError('Remote management proof requires a pinned SHA256 host-key fingerprint.')
+    hostname = _galera_text(value.get('hostname'), 'Hostname', 255)
+    if hostname != hostname.strip() or any(ch.isspace() for ch in hostname):
+        raise ValueError('Hostname must not contain whitespace.')
+    proved_at = _remote_proof_time(value.get('proved_at'))
+    return {
+        'endpoint_fingerprint': endpoint,
+        'ssh_connection_id': ssh_id,
+        'unit': unit,
+        'host_key_fingerprint': host_key,
+        'hostname': hostname,
+        'proved_at': proved_at,
+    }
+
+
+def _remote_value(profile_id, value, stored=False):
+    from .ssh_connections import identifier
+    allowed = _REMOTE_STORED_FIELDS if stored else _REMOTE_ACCESS_FIELDS
+    if not isinstance(value, dict) or set(value) - allowed:
+        raise ValueError('Remote management must contain only remote access fields.')
+    # A stored row carries every access field (last_proved stays optional).
+    if stored and not _REMOTE_ACCESS_FIELDS <= set(value):
+        raise ValueError('The saved remote access record is incomplete.')
+    if 'profile_id' in value and value['profile_id'] != profile_id:
+        raise ValueError('Remote management belongs to a different saved profile.')
+    ssh_id = value.get('ssh_connection_id')
+    if ssh_id is not None:
+        identifier(ssh_id)
+    clean = {'profile_id': profile_id, 'ssh_connection_id': ssh_id, 'unit': remote_unit(value.get('unit'))}
+    if 'bound' in value or stored:
+        bound = value.get('bound')
+        if (not isinstance(bound, dict)
+                or 'endpoint_fingerprint' not in bound
+                or set(bound) - {'endpoint_fingerprint', 'stale_reason'}
+                or not isinstance(bound['endpoint_fingerprint'], str)
+                or re.fullmatch(r'[0-9a-f]{24}', bound['endpoint_fingerprint']) is None
+                or ('stale_reason' in bound
+                    and (not isinstance(bound['stale_reason'], str)
+                         or bound['stale_reason'] not in _STALE_REASONS))):
+            raise ValueError('Remote management must be bound to a saved endpoint.')
+        clean['bound'] = dict(bound)
+    if 'revision' in value or stored:
+        revision = value.get('revision')
+        if type(revision) is not int or revision < 1:
+            raise ValueError('The saved remote access revision is invalid.')
+        clean['revision'] = revision
+    if stored:
+        last_proved = _remote_last_proved(value.get('last_proved'))
+        if last_proved is not None:
+            if (clean['ssh_connection_id'] is None
+                    or last_proved['ssh_connection_id'] != clean['ssh_connection_id']
+                    or last_proved['endpoint_fingerprint'] != clean['bound']['endpoint_fingerprint']):
+                raise ValueError('The saved remote access proof does not match the link.')
+        clean['last_proved'] = last_proved
+    return clean
+
+
+def _galera_path(value, field):
+    from .galera_install import _path
+    if value is not None and (not isinstance(value, str) or len(value) > 4096):
+        raise ValueError('%s must be an absolute path of at most 4096 characters.' % field)
+    return _path(value, field)
+
+
+def _galera_installation(value):
+    """Only named installation facts, never arbitrary JSON or credentials."""
+    from .galera_install import _config_problem, _installation, _unit
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) - set(_GALERA_INSTALL_FIELDS):
+        raise ValueError('An installation must contain only Galera installation fields.')
+    if 'engine' in value or 'product' in value:
+        if (value.get('engine'), value.get('product')) not in (
+                ('mariadb', 'galera'), ('mysql', 'pxc'), ('mysql', 'galera')):
+            raise ValueError('Use engine mariadb with product galera, or engine mysql with product pxc or galera.')
+    if 'version' in value:
+        _galera_text(value['version'], 'Server version', 128)
+    result = _installation(value)
+    for field in ('datadir', 'state_dir'):
+        result[field] = _galera_path(result[field], field)
+    config = result.get('config')
+    if config is None:
+        return result
+    if set(config) - set(_GALERA_CONFIG_FIELDS):
+        raise ValueError('The installation config contains an unknown field.')
+    for field in _GALERA_CONFIG_BOOLEANS:
+        if field in config and config[field] is not None and type(config[field]) is not bool:
+            raise ValueError('%s must be a boolean or null.' % field)
+    if config.get('wsrep_cluster_address') is not None:
+        _galera_text(config['wsrep_cluster_address'], 'wsrep_cluster_address', 4096)
+        # Validate the address with the planner's peer-list rules. Other
+        # startup facts remain independent: a true bootstrap flag is valid
+        # evidence of an unsafe configuration, which the planner must refuse.
+        problem = _config_problem({'config': {'wsrep_new_cluster': False,
+                                              'wsrep_cluster_address': config['wsrep_cluster_address']}})
+        if problem:
+            raise ValueError(problem)
+    if 'defaults_file' in config:
+        config['defaults_file'] = _galera_path(config['defaults_file'], 'defaults_file')
+    helpers = config.get('systemd_helpers')
+    if helpers is not None:
+        if not isinstance(helpers, dict) or set(helpers) - {'unit', 'pre_start', 'recovery'}:
+            raise ValueError('systemd_helpers must contain only unit, pre_start and recovery.')
+        if 'unit' in helpers:
+            helpers['unit'] = _unit(helpers['unit'])
+        for phase in ('pre_start', 'recovery'):
+            facts = helpers.get(phase)
+            if facts is None:
+                continue
+            if not isinstance(facts, dict) or set(facts) - {'datadir', 'state_dir', 'os_user'}:
+                raise ValueError('Each systemd helper must contain only datadir, state_dir and os_user.')
+            # Reuse the installation's account/path rules for each helper.
+            checked = _installation(dict(facts, kind='unknown'))
+            for field in ('datadir', 'state_dir'):
+                if field in facts:
+                    facts[field] = _galera_path(checked[field], field)
+            if 'os_user' in facts:
+                facts['os_user'] = checked['os_user']
+    return result
+
+
+def _galera_provenance(value):
+    """Flat field-to-source map, observation times and optional gcomm_uuid.
+
+    Sources describe install fields (or config.<setting> for individual
+    facts). This is provenance only, never proof of a current host identity.
+    """
+    fields = set(_GALERA_INSTALL_FIELDS) | {'config.' + key for key in _GALERA_CONFIG_FIELDS}
+    if not isinstance(value, dict) or set(value) - (fields | {'at', 'sql_at', 'gcomm_uuid'}):
+        raise ValueError('Installation provenance must contain only field sources, at, sql_at and gcomm_uuid.')
+    if not value:
+        return {}
+    for field in fields & set(value):
+        if not isinstance(value[field], str) or value[field] not in ('sql', 'user'):
+            raise ValueError('Installation provenance sources must be sql or user.')
+    for field in ('at', 'sql_at') if 'sql_at' in value else ('at',):
+        at = _galera_text(value.get(field), 'Provenance time', 64)
+        try:
+            parsed = datetime.datetime.fromisoformat(at[:-1] + '+00:00' if at.endswith('Z') else at)
+            if parsed.tzinfo is None:
+                raise ValueError()
+        except ValueError:
+            raise ValueError('Provenance time must be an ISO-8601 timestamp with a timezone.') from None
+    gcomm = value.get('gcomm_uuid')
+    if gcomm is not None and (not isinstance(gcomm, str) or _GALERA_UUID.fullmatch(gcomm) is None):
+        raise ValueError('Provenance gcomm_uuid must be a UUID or null.')
+    return dict(value)
+
+
+def _galera_bound(value):
+    from .connection_groups import validate_group
+    if (not isinstance(value, dict)
+            or not {'endpoint_fingerprint', 'group', 'group_generation'} <= set(value)
+            or set(value) - {'endpoint_fingerprint', 'group', 'group_generation', 'stale_reason'}):
+        raise ValueError('Node access must be bound to a saved endpoint and topology.')
+    fingerprint, generation = value['endpoint_fingerprint'], value['group_generation']
+    if (not isinstance(fingerprint, str) or re.fullmatch(r'[0-9a-f]{24}', fingerprint) is None
+            or not isinstance(generation, str) or re.fullmatch(r'[0-9a-f]{32}', generation) is None):
+        raise ValueError('Node access has an invalid endpoint fingerprint or topology generation.')
+    if 'stale_reason' in value and (not isinstance(value['stale_reason'], str)
+                                    or value['stale_reason'] not in _STALE_REASONS):
+        raise ValueError('Node access has an invalid stale reason.')
+    group = validate_group(value['group'])
+    if not group or group != value['group']:
+        raise ValueError('Node access requires a named topology.')
+    return dict(value)
+
+
+def _galera_value(profile_id, value):
+    from .ssh_connections import identifier
+    if not isinstance(value, dict) or set(value) - set(_GALERA_NODE_FIELDS):
+        raise ValueError('Node access must contain only Galera node fields.')
+    if 'profile_id' in value and value['profile_id'] != profile_id:
+        raise ValueError('The Galera node belongs to a different saved profile.')
+    ssh_id = value.get('ssh_connection_id')
+    if ssh_id is not None:
+        identifier(ssh_id)
+    sudo = value.get('sudo', False)
+    if type(sudo) is not bool:
+        raise ValueError('Use sudo must be a boolean.')
+    if 'revision' in value and (type(value['revision']) is not int or value['revision'] < 0):
+        raise ValueError('Node access revision must be a non-negative integer.')
+    if 'bound' in value:
+        _galera_bound(value['bound'])
+    return {'profile_id': profile_id, 'ssh_connection_id': ssh_id,
+            'sftp_state_dir': _galera_path(value.get('sftp_state_dir'), 'sftp_state_dir'),
+            'sudo': sudo, 'install': _galera_installation(value.get('install')),
+            'install_provenance': _galera_provenance(value.get('install_provenance', {}))}
+
+
+def _galera_stored(profile_id, value):
+    """Validate persisted facts too; malformed state cannot become effective."""
+    clean = _galera_value(profile_id, value)
+    if set(value) != set(_GALERA_NODE_FIELDS) or value['revision'] < 1:
+        raise ValueError('The saved Galera node record is incomplete.')
+    clean.update(bound=_galera_bound(value['bound']), revision=value['revision'])
+    return clean
 
 
 class SessionConflict(ValueError):
@@ -182,7 +518,7 @@ def validate_session_state(state):
             for key, value in source.items():
                 if not isinstance(key, str):
                     raise ValueError('Workspace session keys must be text.')
-                if key.lower() in SECRET_KEYS:
+                if _secret_session_key(key, value):
                     continue
                 items.append((key, value))
         else:
@@ -247,7 +583,7 @@ def _validate_evidence(raw_evidence):
     if not isinstance(raw_evidence, list) or len(raw_evidence) > EVIDENCE_MAX_ITEMS:
         raise ValueError('An investigation can contain up to %d evidence items.' % EVIDENCE_MAX_ITEMS)
     from .dbops import redact, redact_value
-    from .watch import format_evidence_text
+    from .evidence_text import format_evidence_text
     seen_ids = set()
     items = []
     for raw in raw_evidence:
@@ -332,9 +668,13 @@ def validate_bundle(value):
                                'capture': item.get('capture')})
     if clean['baseline_id'] and clean['baseline_id'] not in ids:
         raise ValueError('The baseline must reference a plan in this investigation.')
+    from .dbops import redact
     from .live import normalize_capture
     for item in clean['plans']:
         item['capture'] = normalize_capture(item['capture'])
+        if item['capture'] and item['capture'].get('query'):
+            # The statement as typed, as the session copy of the plan stores it.
+            item['capture']['query'] = redact(item['capture']['query'])
     if 'evidence' in value and value.get('evidence') is not None:
         evidence = _validate_evidence(value.get('evidence'))
         if evidence:
@@ -434,15 +774,17 @@ _ORPHAN_SUMMARIES = ("SELECT s.id FROM investigation_summaries s LEFT JOIN recor
 class WorkspaceStore:
     def __init__(self, path=None):
         self.path = Path(path) if path else Path.home() / '.myflames' / 'workspace.sqlite3'
+        from . import secret_store
+        secret_store.register_private_folder(self.path.parent)
 
-    def _connect(self):
+    def _connect(self, timeout=10):
         from .secret_store import _ensure_private_directory, _open_private_file
         directory = self.path.parent
         _ensure_private_directory(directory)
         fd, _created = _open_private_file(self.path, os.O_RDWR, create=True)
         os.close(fd)
         self._protect_sidecars()
-        conn = sqlite3.connect(str(self.path), timeout=10)
+        conn = sqlite3.connect(str(self.path), timeout=timeout)
         try:
             conn.execute('CREATE TABLE IF NOT EXISTS records (id TEXT PRIMARY KEY, kind TEXT NOT NULL, updated TEXT NOT NULL, payload TEXT NOT NULL)')
             conn.execute('CREATE TABLE IF NOT EXISTS session (id INTEGER PRIMARY KEY CHECK (id = 1), '
@@ -489,11 +831,216 @@ class WorkspaceStore:
             if not getattr(self, '_audit_ssh_checked', False):
                 self._add_audit_ssh(conn)
                 self._audit_ssh_checked = True
+            try:
+                self._scrub_audit_secrets(conn)
+            except Exception:
+                self.__dict__.pop('_audit_secret_scrubbed', None)
+            self._migrate_remote_access(conn)
             self._protect_sidecars()
         except BaseException:
             conn.close()
             raise
         return conn
+
+    def _scrub_audit_secrets(self, conn):
+        """Rewrite legacy secrets in every _AUDIT_SCRUB_SOURCES copy.
+
+        Sources: the audit log, editor history, parameter snapshots, saved
+        queries, saved investigations and the saved session state.
+
+        Each inventory gets a full scan and physical cleanup. Subsequent opens
+        scan only newly appended rowids, with another cleanup if rows changed.
+        Batches and a time budget let large logs continue across opens. The
+        marker uses the existing settings table so older versions can keep
+        reading and writing the file without a STORE_VERSION change.
+        """
+        inventory = _secret_inventory_hash()
+        # An older process can append raw rows even on this same store object.
+        # The in-memory flag reports completion, but never bypasses this probe.
+        self.__dict__.pop('_audit_secret_scrubbed', None)
+        state = _load_scrub_state(conn, self)
+        if _scrub_done(state, inventory):
+            # A lower maximum also needs a pass: purge/retention can make
+            # SQLite reuse rowids below the last completed watermark.
+            if all(state[prefix + 'scrubbed_rowid'] == _scrub_max_rowid(conn, source)
+                   for prefix, *source in _AUDIT_SCRUB_SOURCES):
+                self._audit_secret_scrubbed = inventory
+                return
+        # This pass may write or roll back a new marker. Keep the old parsed
+        # state out of the cache until the final committed value is re-read.
+        self.__dict__.pop('_audit_secret_scrub_state', None)
+        import time
+        deadline = time.monotonic() + _AUDIT_SCRUB_BUDGET_SECONDS
+        prev_secure = conn.execute('PRAGMA secure_delete').fetchone()
+        prev_secure_val = prev_secure[0] if prev_secure else 0
+        prev_timeout = conn.execute('PRAGMA busy_timeout').fetchone()
+        prev_timeout_val = prev_timeout[0] if prev_timeout else None
+        prev_isolation = conn.isolation_level
+        cleanup_state = None
+        done = False
+        try:
+            conn.isolation_level = None
+            conn.execute('PRAGMA busy_timeout = 250')
+            conn.execute('PRAGMA secure_delete = ON')
+            while True:
+                conn.execute('BEGIN IMMEDIATE')
+                try:
+                    state = _load_scrub_state(conn)
+                    same_inventory = _scrub_current(state, inventory)
+                    if same_inventory and state.get('phase') == 'vacuum':
+                        # Cleanup must finish before any durable completion
+                        # marker. A crash or a busy checkpoint leaves this phase.
+                        cleanup_state = state
+                        conn.execute('COMMIT')
+                        break
+                    completed = _scrub_done(state, inventory)
+                    scrubbed_rowids, last_rowids = {}, {}
+                    # Legacy markers did not certify physical cleanup, even if
+                    # done was true. Always vacuum them once for this inventory,
+                    # including pages left by retention or purge before the scan.
+                    needs_vacuum = not completed and (
+                        not same_inventory or state.get('phase') != 'scan'
+                        or state.get('needs_vacuum') is not False)
+                    for prefix, *source in _AUDIT_SCRUB_SOURCES:
+                        watermark = state[prefix + 'scrubbed_rowid'] if same_inventory else 0
+                        last = (watermark if completed else
+                                state[prefix + 'last_rowid'] if same_inventory else 0)
+                        maximum = _scrub_max_rowid(conn, source)
+                        if watermark > maximum or last > maximum:
+                            watermark = min(watermark, maximum)
+                            # Surviving rowids may already have been reused.
+                            # Revisit them before certifying the lower watermark.
+                            last = 0
+                            needs_vacuum = True
+                        scrubbed_rowids[prefix], last_rowids[prefix] = watermark, last
+                    scanned = 0
+                    budget_exhausted = False
+                    retry = state.get('retry') if same_inventory and not completed else None
+                    for prefix, table, columns, predicate, args in _AUDIT_SCRUB_SOURCES:
+                        # Fetch one payload at a time: a batch of compressed
+                        # snapshots can be much larger than the time budget.
+                        with closing(conn.execute(
+                            'SELECT rowid, %s FROM %s WHERE rowid > ?%s ORDER BY rowid ASC LIMIT ?'
+                            % (columns, table, predicate),
+                            (last_rowids[prefix],) + args + (_AUDIT_SCRUB_BATCH - scanned,),
+                        )) as rows:
+                            for row in rows:
+                                rowid = row[0]
+                                try:
+                                    if table == 'audit':
+                                        changes = _scrub_audit_row(*row[1:7], operation=row[7],
+                                                                   status=row[8], error_code=row[9])
+                                    else:
+                                        scrub = {'history_': _scrub_history_row,
+                                                 'saved_': _scrub_saved_query_row,
+                                                 'investigations_': _scrub_investigation_row,
+                                                 'session_': _scrub_session_state,
+                                                 }.get(prefix, _scrub_parameter_snapshot)
+                                        payload = scrub(row[1])
+                                        changes = {columns: payload} if payload is not None else {}
+                                except Exception as exc:
+                                    if (not isinstance(exc, _SCRUB_DATA_ERRORS)
+                                            and retry != [prefix, rowid]):
+                                        # Maybe transient: stop before this row
+                                        # and try it once more on the next open.
+                                        retry = [prefix, rowid]
+                                        budget_exhausted = True
+                                        break
+                                    # One malformed row cannot block later rows
+                                    # (a row that failed twice counts as one).
+                                    # Invalid snapshots/history stay intact; audit
+                                    # details have an explicit blanking fallback.
+                                    changes = ({
+                                        'statements': '[]', 'target': None, 'verified': None,
+                                        'policy': None, 'after': None,
+                                        'message': 'Audit record could not be read; its details were removed.',
+                                    } if table == 'audit' else {})
+                                if changes:
+                                    cols = list(changes.keys())
+                                    conn.execute(
+                                        'UPDATE %s SET %s WHERE rowid = ?' % (
+                                            table, ', '.join('%s = ?' % c for c in cols)),
+                                        [changes[c] for c in cols] + [rowid],
+                                    )
+                                    if prefix == 'investigations_':
+                                        # The list cache copies evidence titles and
+                                        # notes: drop it so the next list rebuilds it
+                                        # from the scrubbed record.
+                                        conn.execute('DELETE FROM investigation_summaries WHERE id = '
+                                                     '(SELECT id FROM records WHERE rowid = ?)', (rowid,))
+                                    needs_vacuum = True
+                                last_rowids[prefix] = rowid
+                                if retry == [prefix, rowid]:
+                                    retry = None
+                                scanned += 1
+                                if time.monotonic() >= deadline:
+                                    budget_exhausted = True
+                                    break
+                        if budget_exhausted or scanned == _AUDIT_SCRUB_BATCH:
+                            break
+                    if not budget_exhausted and scanned < _AUDIT_SCRUB_BATCH:
+                        if needs_vacuum:
+                            cleanup_state = _scrub_progress_state(
+                                inventory, 'vacuum', last_rowids, scrubbed_rowids)
+                            _save_scrub_state(conn, cleanup_state)
+                        elif not completed or scanned:
+                            _save_scrub_state(conn, _scrub_progress_state(
+                                inventory, 'done', last_rowids, scrubbed_rowids))
+                        conn.execute('COMMIT')
+                        done = not needs_vacuum
+                        break
+                    _save_scrub_state(conn, _scrub_progress_state(
+                        inventory, 'scan', last_rowids, scrubbed_rowids, needs_vacuum, retry))
+                    conn.execute('COMMIT')
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.execute('ROLLBACK')
+                    raise
+                if budget_exhausted or time.monotonic() >= deadline:
+                    break
+            if cleanup_state is not None:
+                # Reclaim unallocated cell bytes left in interior B-tree pages from
+                # earlier splits, as well as freelist pages from deleted rows.
+                # Every error leaves the already committed vacuum phase intact.
+                conn.execute('VACUUM')
+                # Truncate pre-scrub WAL frames when the database runs in WAL mode.
+                journal_mode = conn.execute('PRAGMA journal_mode').fetchone()
+                if journal_mode and isinstance(journal_mode[0], str) and journal_mode[0].lower() == 'wal':
+                    checkpoint = conn.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
+                    if not checkpoint or checkpoint[0] != 0:
+                        return
+                conn.execute('BEGIN IMMEDIATE')
+                # Another opener may have advanced the scan while cleanup was
+                # outside a transaction. Never overwrite its newer marker.
+                if _load_scrub_state(conn) == cleanup_state:
+                    last_rowids = {prefix: cleanup_state[prefix + 'last_rowid']
+                                   for prefix, *_ in _AUDIT_SCRUB_SOURCES}
+                    _save_scrub_state(conn, _scrub_progress_state(
+                        inventory, 'done', last_rowids, last_rowids))
+                    conn.execute('COMMIT')
+                    done = True
+                else:
+                    conn.execute('ROLLBACK')
+        finally:
+            try:
+                if conn.in_transaction:
+                    conn.execute('ROLLBACK')
+            except sqlite3.Error:
+                pass
+            try:
+                if type(prev_secure_val) is int and prev_secure_val in (0, 1, 2):
+                    conn.execute('PRAGMA secure_delete = %d' % prev_secure_val)
+            except sqlite3.Error:
+                pass
+            try:
+                if type(prev_timeout_val) is int and prev_timeout_val >= 0:
+                    conn.execute('PRAGMA busy_timeout = %d' % prev_timeout_val)
+            except sqlite3.Error:
+                pass
+            conn.isolation_level = prev_isolation
+        _load_scrub_state(conn, self)
+        if done:
+            self._audit_secret_scrubbed = inventory
 
     def _add_audit_ssh(self, conn):
         """Give an audit table made before SSH tunnels its ssh column (the SSH
@@ -558,8 +1105,8 @@ class WorkspaceStore:
     def _session_transaction(self):
         return self._transaction()
 
-    def _transaction(self):
-        conn = self._connect()
+    def _transaction(self, timeout=None):
+        conn = self._connect() if timeout is None else self._connect(timeout=timeout)
         conn.isolation_level = None
         # IMMEDIATE takes the write lock first, so the revision check and the
         # write are atomic across server threads and processes.
@@ -577,8 +1124,24 @@ class WorkspaceStore:
             return {'revision': 0, 'saved_at': '', 'state': None, 'restore': True}
         with closing(self._connect()) as conn, conn:
             revision, saved_at, state, restore, _, _ = self._session_row(conn)
+            if state and not self._scrub_certified(conn, 'session_', 1):
+                try:
+                    state = _project_uncertified(_scrub_session_state, state)
+                except _SCRUB_DATA_ERRORS:
+                    state = None  # Damaged and not yet scrubbed: nothing to restore.
         return {'revision': revision, 'saved_at': saved_at,
                 'state': json.loads(state) if state else None, 'restore': bool(restore)}
+
+    def _scrub_certified(self, conn, prefix, rowid):
+        """True when the at-rest pass of this version has rewritten the row
+        *rowid* of the source *prefix* (done, at or below its watermark; or
+        scanned by the pass under way)."""
+        return rowid <= self._scrub_certified_to(conn, prefix)
+
+    def _scrub_certified_to(self, conn, prefix):
+        """The highest rowid of the source *prefix* the pass of this version
+        has rewritten (0: none yet)."""
+        return _scrub_certified_rowid(_load_scrub_state(conn, self), prefix)
 
     def save_session(self, state, revision, client_id='', seq=None):
         """Replace the stored state when *revision* is current. Returns the new
@@ -737,9 +1300,13 @@ class WorkspaceStore:
         try:
             conn.execute('DELETE FROM investigation_summaries WHERE id IN (%s)' % _ORPHAN_SUMMARIES)
             for (key,) in conn.execute(_STALE_SUMMARIES).fetchall():
-                updated, payload = conn.execute(
-                    "SELECT updated, payload FROM records WHERE id = ? AND kind = 'investigation'", (key,)).fetchone()
+                updated, payload, rowid = conn.execute(
+                    "SELECT updated, payload, rowid FROM records WHERE id = ? AND kind = 'investigation'",
+                    (key,)).fetchone()
                 try:
+                    if not self._scrub_certified(conn, 'investigations_', rowid):
+                        # Titles and notes of a row the pass has not rewritten.
+                        payload = _project_uncertified(_scrub_investigation_row, payload)
                     _save_investigation_summary(conn, key, updated, json.loads(payload))
                 except (ValueError, TypeError, KeyError, AttributeError):
                     # Not listed, and not decoded again until it changes.
@@ -758,8 +1325,12 @@ class WorkspaceStore:
         if not self.path.exists() or not isinstance(key, str):
             return None
         with closing(self._connect()) as conn, conn:
-            row = conn.execute('SELECT id, updated, payload FROM records WHERE id=? AND kind=?', (key, kind)).fetchone()
-        return _present(kind, dict(id=row[0], updated_at=row[1], **json.loads(row[2]))) if row else None
+            row = conn.execute('SELECT id, updated, payload, rowid FROM records WHERE id=? AND kind=?',
+                               (key, kind)).fetchone()
+            payload = row[2] if row else None
+            if row and kind == INVESTIGATION_KIND and not self._scrub_certified(conn, 'investigations_', row[3]):
+                payload = _project_uncertified(_scrub_investigation_row, payload)
+        return _present(kind, dict(id=row[0], updated_at=row[1], **json.loads(payload))) if row else None
 
     def find_profile(self, name_or_id):
         """Resolve a profile by ID, then by exact name. Raises ValueError if absent or ambiguous."""
@@ -770,7 +1341,8 @@ class WorkspaceStore:
         if len(matches) > 1:
             raise ValueError('Several connection profiles are named %r; use the profile ID instead.' % name_or_id)
         if not matches:
-            raise ValueError('No saved connection profile named %r. List them with: myflames profiles list' % name_or_id)
+            raise ValueError('No saved connection profile named %r. The Connections section of Home lists '
+                             'the saved connections.' % name_or_id)
         return matches[0]
 
     def save(self, kind, payload, key=None, password=None, remember=None):
@@ -788,15 +1360,144 @@ class WorkspaceStore:
         key = str(key or uuid.uuid4().hex)
         if len(key) > 200:
             raise ValueError('Invalid record ID.')
+        if kind == 'ssh_connection':
+            return self._write_ssh_connection(value, key)
         updated = _now()
         with closing(self._connect()) as conn, conn:
             existing = conn.execute('SELECT kind FROM records WHERE id=?', (key,)).fetchone()
             if existing and existing[0] != kind:
                 raise ValueError('Record type does not match.')
-            conn.execute('INSERT OR REPLACE INTO records VALUES (?, ?, ?, ?)', (key, kind, updated, json.dumps(value, allow_nan=False)))
-            if kind == 'investigation':
+            cursor = conn.execute('INSERT OR REPLACE INTO records VALUES (?, ?, ?, ?)',
+                                  (key, kind, updated, json.dumps(value, allow_nan=False)))
+            if kind == INVESTIGATION_KIND:
                 _save_investigation_summary(conn, key, updated, value)
+                _certify_scrubbed_write(conn, 'investigations_', cursor.lastrowid, self)
         return _present(kind, dict(id=key, updated_at=updated, **value))
+
+    @staticmethod
+    def _ssh_target_changed(existing, value):
+        """Return 'machine' when the host or port changed (the link may now reach
+        another machine), 'user' when only the login user changed, else None."""
+        if (existing.get('host'), existing.get('port')) != (value.get('host'), value.get('port')):
+            return 'machine'
+        if existing.get('user', '') != value.get('user', ''):
+            return 'user'
+        return None
+
+    def _invalidate_links_for_ssh(self, conn, ssh_connection_id, change='machine'):
+        """React to an SSH connection's login change. A host or port change
+        ('machine') marks its Remote management and Galera node links stale
+        with bound.stale_reason='ssh_target_changed' and resets sudo: the link
+        may now reach another machine. A user change ('user') keeps the links,
+        resets the Galera node sudo opt-in and bumps every revision, so reviews
+        made for the old login are refused."""
+        stale = change == 'machine'
+        for key, value in self._remote_access_for_ssh(conn, ssh_connection_id):
+            revision = self._cascade_revision(conn, key, value)
+            if stale:
+                value['bound'] = dict(value['bound'], stale_reason='ssh_target_changed')
+            value['revision'] = revision
+            self._write_remote_access(conn, value)
+        for key, value in self._galera_nodes_for_ssh(conn, ssh_connection_id):
+            revision = self._cascade_revision(conn, key, value)
+            if stale:
+                value['bound'] = dict(value['bound'], stale_reason='ssh_target_changed')
+            value['sudo'] = False
+            value['revision'] = revision
+            self._write_galera_node(conn, key, value)
+
+    def _cascade_revision(self, conn, key, value):
+        """The next revision for a cascade write. An unreadable clock never
+        skips the link (that would leave it effective): fall back to the
+        record's own revision plus one."""
+        try:
+            return self._galera_revision(conn, key, value) + 1
+        except (ValueError, TypeError):
+            prior = value.get('revision') if isinstance(value, dict) else None
+            return (prior if type(prior) is int and prior >= 1 else 0) + 1
+
+    def _write_ssh_connection(self, value, key):
+        """Write an SSH connection's own fields and keep its stored topology.
+
+        The read and the write share one write transaction, so saving an SSH
+        connection never undoes a topology change committed in between.
+        """
+        value = {field: item for field, item in value.items() if field != 'group'}
+        conn = self._transaction()
+        try:
+            kind, existing = self._record(conn, key)
+            if kind not in (None, 'ssh_connection'):
+                raise ValueError('Record type does not match.')
+            group = existing.get('group') if isinstance(existing, dict) else None
+            if isinstance(group, str) and group:
+                value['group'] = group
+            updated = _now()
+            conn.execute('INSERT OR REPLACE INTO records VALUES (?, ?, ?, ?)',
+                         (key, 'ssh_connection', updated, json.dumps(value, allow_nan=False)))
+            if isinstance(existing, dict):
+                # Any transport change clears saved same-machine proofs; a host,
+                # port or user change also invalidates the links (stale for host
+                # or port, sudo off and revisions bumped for both).
+                if self._ssh_transport_tuple(existing) != self._ssh_transport_tuple(value):
+                    self._clear_remote_proofs_for_ssh(conn, key)
+                change = self._ssh_target_changed(existing, value)
+                if change:
+                    self._invalidate_links_for_ssh(conn, key, change)
+            conn.execute('COMMIT')
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute('ROLLBACK')
+            raise
+        finally:
+            conn.close()
+        return _present('ssh_connection', dict(id=key, updated_at=updated, **value))
+
+    @staticmethod
+    def _ssh_members(conn):
+        """(id, payload) of every SSH connection in a topology, inside the caller's transaction."""
+        rows = []
+        for key, payload in conn.execute("SELECT id, payload FROM records WHERE kind='ssh_connection'").fetchall():
+            try:
+                value = json.loads(payload)
+            except ValueError:
+                continue
+            if isinstance(value, dict) and isinstance(value.get('group'), str) and value['group']:
+                rows.append((key, value))
+        return rows
+
+    @staticmethod
+    def _write_ssh_group(conn, key, value, group):
+        """Set or clear an SSH connection's topology. Its save time stays: open
+        file transfers key their session on it, and membership is not a
+        connection setting."""
+        if group:
+            value['group'] = group
+        else:
+            value.pop('group', None)
+        conn.execute("UPDATE records SET payload=? WHERE id=? AND kind='ssh_connection'",
+                     (json.dumps(value, allow_nan=False), key))
+
+    def _release_lone_ssh_members(self, conn):
+        """A topology needs a database connection: once the last one leaves,
+        its SSH connections leave too, in the caller's transaction."""
+        members = self._ssh_members(conn)
+        if not members:
+            return []
+        names = set()
+        for (payload,) in conn.execute("SELECT payload FROM records WHERE kind='profile'").fetchall():
+            try:
+                value = json.loads(payload)
+            except (TypeError, ValueError):
+                # A damaged store cannot prove a topology has no database member.
+                return []
+            if isinstance(value, dict) and isinstance(value.get('group'), str) and value['group']:
+                names.add(value['group'])
+        released = []
+        for key, value in members:
+            if value['group'] not in names:
+                self._write_ssh_group(conn, key, value, '')
+                released.append(key)
+        return released
 
     def _save_profile(self, payload, key, password, remember):
         from . import secret_store
@@ -835,6 +1536,7 @@ class WorkspaceStore:
             ref = _new_secret_ref(key, value)
             backend = secret_store.save_secret(ref, password)
         replaced = None
+        endpoint_changed = False
         try:
             conn = self._transaction()
             try:
@@ -892,6 +1594,10 @@ class WorkspaceStore:
                 updated = _now()
                 conn.execute('INSERT OR REPLACE INTO records VALUES (?, ?, ?, ?)',
                              (key, 'profile', updated, json.dumps(value, allow_nan=False)))
+                endpoint_changed = bool(existing and not _same_endpoint(value, existing))
+                if endpoint_changed or (existing and _endpoint_fingerprint(value) != _endpoint_fingerprint(existing)):
+                    self._clear_remote_proof_for_profile(conn, key)
+                self._release_lone_ssh_members(conn)
                 conn.execute('COMMIT')
             except BaseException:
                 if conn.in_transaction:
@@ -903,6 +1609,8 @@ class WorkspaceStore:
             if ref:
                 _delete_quietly(ref, backend)
             raise
+        if endpoint_changed:
+            _cleanup_profile(self, key)
         if replaced and _stored_ref(key, replaced) != ref:
             _delete_quietly(_stored_ref(key, replaced), replaced.get('secret_backend'))
         return _present('profile', dict(id=key, updated_at=updated, **value))
@@ -966,6 +1674,17 @@ class WorkspaceStore:
             value = None
             if delete_record:
                 conn.execute("DELETE FROM records WHERE id=? AND kind='profile'", (key,))
+                # Delete node access in the same transaction so recreating a
+                # profile cannot restore its SSH link or sudo opt-in. Legacy
+                # profile IDs outside the node ID rules never had node access.
+                try:
+                    node_key = _galera_key(key)
+                except ValueError:
+                    node_key = None
+                if node_key is not None:
+                    self._remove_galera_node(conn, node_key)
+                    self._remove_remote_access(conn, _remote_key(key))
+                self._release_lone_ssh_members(conn)
             else:
                 value = {field: existing[field] for field in PROFILE_FIELDS if field in existing}
                 value.update(_safety_fields(existing, existing))
@@ -1027,6 +1746,7 @@ class WorkspaceStore:
                     value.pop('group_generation', None)
                 conn.execute('UPDATE records SET updated=?, payload=? WHERE id=?',
                              (_now(), json.dumps(value, allow_nan=False), key))
+            self._release_lone_ssh_members(conn)
             conn.execute('COMMIT')
         except BaseException:
             if conn.in_transaction:
@@ -1036,12 +1756,18 @@ class WorkspaceStore:
             conn.close()
         return {'updated': ids, 'group': group}
 
-    def save_connection_group(self, name, profile_ids, previous_name=None):
-        """Create or edit a connection group (rename, add and remove members) in one write transaction."""
-        from .connection_groups import GROUP_MAX_MEMBERS, list_groups, validate_group
+    def save_connection_group(self, name, profile_ids, previous_name=None, ssh_ids=None):
+        """Create or edit a topology (rename, add and remove members) in one write transaction.
+
+        *ssh_ids* None keeps SSH membership (a rename moves it to the new name);
+        a list makes exactly those SSH connections the SSH members. Profiles and
+        SSH connections change together or not at all.
+        """
+        from .connection_groups import GROUP_MAX_MEMBERS, GROUP_MAX_SSH_MEMBERS, list_groups, validate_group
+        from .ssh_connections import identifier, public_list
         name = validate_group(name)
         if not name:
-            raise ValueError('Enter a connection group name.')
+            raise ValueError('Enter a topology name.')
         if previous_name is not None:
             previous_name = validate_group(previous_name) or None
         if not isinstance(profile_ids, list) or not profile_ids or any(
@@ -1049,11 +1775,26 @@ class WorkspaceStore:
             raise ValueError('Choose 1 to %d saved connection IDs.' % GROUP_MAX_MEMBERS)
         ids = list(dict.fromkeys(profile_ids))
         if len(profile_ids) > GROUP_MAX_MEMBERS or len(ids) > GROUP_MAX_MEMBERS:
-            raise ValueError('A connection group can have at most %d saved connections (1 to %d).'
+            raise ValueError('A topology can have at most %d saved connections (1 to %d).'
                              % (GROUP_MAX_MEMBERS, GROUP_MAX_MEMBERS))
         id_set = set(ids)
+        if ssh_ids is not None:
+            if not isinstance(ssh_ids, list):
+                raise ValueError('Send ssh_ids as a list of saved SSH connection IDs.')
+            if len(ssh_ids) > GROUP_MAX_SSH_MEMBERS:
+                raise ValueError('A topology can have at most %d SSH connections.' % GROUP_MAX_SSH_MEMBERS)
+            for key in ssh_ids:
+                identifier(key)
+            if len(set(ssh_ids)) != len(ssh_ids):
+                raise ValueError('Each SSH connection can be listed once in a topology.')
         conn = self._transaction()
         try:
+            ssh_targets = []
+            for key in ssh_ids or ():
+                kind, value = self._record(conn, key)
+                if kind != 'ssh_connection' or not isinstance(value, dict):
+                    raise ValueError('Unknown SSH connection ID: %s' % key)
+                ssh_targets.append((key, value))
             target_rows = []
             for key in ids:
                 kind, value = self._record(conn, key)
@@ -1071,11 +1812,14 @@ class WorkspaceStore:
             existing_in_name = {key for key, value in all_profiles if value.get('group') == name}
             if previous_name is not None:
                 if previous_name != name and existing_in_name:
-                    raise ValueError('A connection group named %r already exists.' % name)
+                    raise ValueError('A topology named %r already exists.' % name)
                 clear_groups = {previous_name, name}
             else:
-                if existing_in_name and not (existing_in_name & id_set):
-                    raise ValueError('A connection group named %r already exists.' % name)
+                if existing_in_name and (
+                        existing_in_name != id_set or
+                        (ssh_ids is not None and
+                         set(ssh_ids) != {key for key, value in self._ssh_members(conn) if value['group'] == name})):
+                    raise ValueError('A topology named %r already exists.' % name)
                 clear_groups = {name}
             # The group keeps the generation its staying members carry (a
             # rename keeps it too); a group created fresh, or one whose name
@@ -1103,6 +1847,19 @@ class WorkspaceStore:
                     conn.execute('UPDATE records SET updated=?, payload=? WHERE id=?',
                                  (now, json.dumps(value, allow_nan=False), key))
                     updated_ids.append(key)
+            if ssh_ids is not None:
+                listed = set(ssh_ids)
+                for key, value in ssh_targets:
+                    if value.get('group') != name:
+                        self._write_ssh_group(conn, key, value, name)
+                for key, value in self._ssh_members(conn):
+                    if key not in listed and value['group'] in clear_groups:
+                        self._write_ssh_group(conn, key, value, '')
+            elif previous_name is not None and previous_name != name:
+                for key, value in self._ssh_members(conn):
+                    if value['group'] == previous_name:
+                        self._write_ssh_group(conn, key, value, name)
+            self._release_lone_ssh_members(conn)
             conn.execute('COMMIT')
         except BaseException:
             if conn.in_transaction:
@@ -1112,14 +1869,17 @@ class WorkspaceStore:
             conn.close()
         profiles = self.list('profile')
         return {'group': name, 'name': name, 'profile_ids': ids, 'updated': updated_ids,
-                'groups': list_groups(profiles, {name: ids}), 'profiles': profiles}
+                'groups': list_groups(profiles, {name: ids}), 'profiles': profiles,
+                'ssh_connections': public_list(self)}
 
     def delete_connection_group(self, name):
-        """Clear a connection group on its members while keeping every saved connection and password."""
+        """Clear a topology on its members (database and SSH connections) in one
+        write transaction, keeping every saved connection and password."""
         from .connection_groups import list_groups, validate_group
+        from .ssh_connections import public_list
         name = validate_group(name)
         if not name:
-            raise ValueError('Enter a connection group name.')
+            raise ValueError('Enter a topology name.')
         cleared_ids = []
         if self.path.exists():
             conn = self._transaction()
@@ -1136,6 +1896,9 @@ class WorkspaceStore:
                         conn.execute('UPDATE records SET updated=?, payload=? WHERE id=?',
                                      (now, json.dumps(value, allow_nan=False), key))
                         cleared_ids.append(key)
+                for key, value in self._ssh_members(conn):
+                    if value['group'] == name:
+                        self._write_ssh_group(conn, key, value, '')
                 conn.execute('COMMIT')
             except BaseException:
                 if conn.in_transaction:
@@ -1145,7 +1908,7 @@ class WorkspaceStore:
                 conn.close()
         profiles = self.list('profile')
         return {'deleted': True, 'group': name, 'name': name, 'updated': cleared_ids,
-                'groups': list_groups(profiles), 'profiles': profiles}
+                'groups': list_groups(profiles), 'profiles': profiles, 'ssh_connections': public_list(self)}
 
     def _topology_clock(self, conn):
         row = conn.execute('SELECT value FROM settings WHERE key=?', (_TOPOLOGY_CLOCK_SETTING,)).fetchone()
@@ -1177,24 +1940,55 @@ class WorkspaceStore:
         finally:
             conn.close()
 
-    def record_topology_identity(self, profile_id, identity, expected=None, observation=None):
+    def invalidate_topology_identity(self, profile_id, **kwargs):
+        """Forget a proved routed/alias backend, with the same ordering and consent gate."""
+        from .connection_groups import IDENTITY_FIELDS
+        identity = dict.fromkeys(IDENTITY_FIELDS + ('source_uuids', 'router_hosts',
+                                                   'member_role', 'last_state', 'last_role'))
+        identity['_invalidate_backend'] = True
+        return self.record_topology_identity(profile_id, identity, **kwargs)
+
+    def record_topology_identity(self, profile_id, identity, expected=None, observation=None,
+                                 active=None, require_password=False):
         """Record evidence from the opened connection without touching other fields.
 
         An endpoint edit or a newer observation invalidates the evidence. The
         profile timestamp stays unchanged: this is not a credential edit.
         """
-        from .connection_groups import IDENTITY_FIELDS
+        from .connection_groups import CLUSTER_IDENTITY_FIELDS, IDENTITY_FIELDS, LAST_STATES, LAST_ROLES, _uuid
+        import unicodedata
         if not isinstance(identity, dict) or not identity:
             return
         # Refuse oversized values instead of truncating: shared prefixes must
         # never turn unrelated servers into an apparent topology match.
-        inspected = set(identity) & (set(IDENTITY_FIELDS) | {'source_uuids'})
-        clean = {key: identity[key] for key in IDENTITY_FIELDS
-                 if isinstance(identity.get(key), str) and 0 < len(identity[key]) <= 128}
+        inspected = set(identity) & (set(IDENTITY_FIELDS) | {'source_uuids', 'router_hosts', 'member_role', 'last_state', 'last_role'})
+        cluster_view_fields = (set(CLUSTER_IDENTITY_FIELDS) - {'wsrep_node_uuid'}) | {'member_role', 'router_hosts'}
+        cluster_evidence_fields = ('clusterset_id', 'wsrep_cluster_uuid', 'cluster_id', 'gr_group_name',
+                                   'cluster_kind', 'member_role', 'router_hosts')
+        def text(value, limit=128):
+            return (isinstance(value, str) and 0 < len(value) <= limit and
+                    not any(unicodedata.category(char) in ('Cc', 'Cf', 'Cs') for char in value))
+
+        clean = {key: identity[key] for key in IDENTITY_FIELDS if text(identity.get(key))}
+        for key in ('server_uuid', 'gr_group_name', 'wsrep_cluster_uuid', 'wsrep_node_uuid'):
+            value = _uuid(clean.pop(key, None))
+            if value:
+                clean[key] = value
+        if clean.get('cluster_kind') not in ('galera', 'pxc', 'group_replication', 'innodb_cluster'):
+            clean.pop('cluster_kind', None)
         sources = identity.get('source_uuids')
-        if (isinstance(sources, (list, tuple)) and len(sources) <= 32 and
-                all(isinstance(value, str) and 0 < len(value) <= 128 for value in sources)):
-            clean['source_uuids'] = list(dict.fromkeys(sources))
+        if isinstance(sources, (list, tuple)) and len(sources) <= 32:
+            clean['source_uuids'] = list(dict.fromkeys(value for raw in sources
+                                                      if (value := _uuid(raw))))
+        routers = identity.get('router_hosts')
+        if (isinstance(routers, (list, tuple)) and len(routers) <= 32 and
+                all(text(value, 255) for value in routers)):
+            clean['router_hosts'] = list(dict.fromkeys(routers))
+        if identity.get('member_role') in ('primary', 'secondary'):
+            clean['member_role'] = identity['member_role']
+        for field, allowed in (('last_state', LAST_STATES), ('last_role', LAST_ROLES)):
+            if isinstance(identity.get(field), str) and identity[field] in allowed:
+                clean[field] = identity[field]
         if not inspected:
             return
         if observation is None:
@@ -1203,11 +1997,25 @@ class WorkspaceStore:
             observation = self.begin_topology_observation()
         if not isinstance(observation, _TopologyObservation) or observation.epoch != _TOPOLOGY_EPOCH:
             return
-        clean['recorded_at'] = _now()
+        now = _now()
         conn = self._transaction()
         try:
             kind, value = self._record(conn, profile_id)
-            if kind == 'profile' and (expected is None or _same_endpoint(expected, value)):
+            def unchanged(snapshot, stored):
+                return (stored is not None and _same_endpoint(snapshot, stored) and
+                        snapshot.get('group') == stored.get('group') and
+                        snapshot.get('group_generation') == stored.get('group_generation'))
+
+            active_ok = True
+            if active is not None:
+                active_kind, active_value = self._record(conn, active['id'])
+                active_ok = (kind == 'profile' and active_kind == 'profile' and unchanged(active, active_value) and
+                             (active['id'] == profile_id or
+                              bool(active.get('group')) and active.get('group') == value.get('group') and
+                              active.get('group_generation') == value.get('group_generation')))
+            if (kind == 'profile' and active_ok and
+                    (expected is None or unchanged(expected, value)) and
+                    (not require_password or value.get('remember_password'))):
                 previous = dict(value.get('topology_identity') or {})
                 row = conn.execute('SELECT sequence, epoch, started FROM topology_observations WHERE profile_id=?',
                                    (profile_id,)).fetchone()
@@ -1242,11 +2050,55 @@ class WorkspaceStore:
                     # The same endpoint can reach another server. None of the
                     # old server's evidence belongs to the newly observed UUID.
                     previous.clear()
+                # Preserve unread metadata only against the committed row. A
+                # caller snapshot can belong to an older group on this endpoint.
+                if (identity.get('_probe_metadata_unread') and clean.get('gr_group_name') and
+                        clean['gr_group_name'] == previous.get('gr_group_name') and
+                        previous.get('cluster_kind') in ('group_replication', 'innodb_cluster')):
+                    for field in ('cluster_id', 'clusterset_id', 'clusterset_name', 'router_hosts'):
+                        inspected.discard(field)
+                        clean.pop(field, None)
+                    if previous.get('cluster_kind') == 'innodb_cluster' and clean.get('cluster_kind') == 'group_replication':
+                        inspected.discard('cluster_kind')
+                        clean.pop('cluster_kind', None)
+                    if not identity.get('cluster_name') or _uuid(identity.get('cluster_name')) == clean['gr_group_name']:
+                        inspected.discard('cluster_name')
+                        clean.pop('cluster_name', None)
                 # Otherwise each view owns only the fields it inspected. An
                 # absent or refused value clears its evidence, not other views.
                 for field in inspected:
                     previous.pop(field, None)
-                value['topology_identity'] = dict(previous, **clean)
+                merged = dict(previous, **clean)
+                if inspected & {'last_state', 'last_role'}:
+                    cluster_ids = ('wsrep_cluster_uuid', 'gr_group_name', 'cluster_id')
+                    if any(clean.get(field) for field in cluster_ids):
+                        merged['last_seen_at'] = now
+                    elif not any(merged.get(field) for field in cluster_ids):
+                        merged.pop('last_seen_at', None)
+                if inspected & cluster_view_fields:
+                    if any(merged.get(field) for field in cluster_evidence_fields):
+                        merged['cluster_recorded_at'] = now
+                    else:
+                        merged.pop('cluster_recorded_at', None)
+                elif ('cluster_recorded_at' not in merged and previous.get('recorded_at') and
+                      any(merged.get(field) for field in cluster_evidence_fields)):
+                    merged['cluster_recorded_at'] = previous['recorded_at']
+                if 'source_uuids' in inspected:
+                    merged['replication_recorded_at'] = now
+                if inspected & {'server_uuid', 'wsrep_node_uuid'}:
+                    merged['server_recorded_at'] = now
+                if any(merged.get(field) for field in ('clusterset_id', 'wsrep_cluster_uuid', 'cluster_id', 'gr_group_name')):
+                    merged['recorded_at'] = merged.get('cluster_recorded_at') or now
+                elif merged.get('source_uuids'):
+                    merged['recorded_at'] = merged.get('replication_recorded_at') or now
+                else:
+                    merged['recorded_at'] = (
+                        merged.get('replication_recorded_at') or merged.get('server_recorded_at') or now
+                    )
+                if identity.get('_invalidate_backend'):
+                    value.pop('topology_identity', None)
+                else:
+                    value['topology_identity'] = merged
                 conn.execute('UPDATE records SET payload=? WHERE id=? AND kind=?',
                              (json.dumps(value, allow_nan=False), profile_id, 'profile'))
             conn.execute('COMMIT')
@@ -1312,14 +2164,645 @@ class WorkspaceStore:
         return self.get('profile', key)
 
     def delete(self, kind, key):
+        if kind == 'ssh_connection':
+            return self._delete_ssh_connection(key)
         if self.path.exists():
             if kind == 'profile':
                 self._remove_profile_secret(str(key), delete_record=True)
+                _cleanup_profile(self, str(key))
                 return {'deleted': True}
             with closing(self._connect()) as conn, conn:
-                conn.execute('DELETE FROM records WHERE id=? AND kind=?', (str(key), kind))
-                if kind == 'investigation':
+                count = conn.execute('DELETE FROM records WHERE id=? AND kind=?', (str(key), kind)).rowcount
+                if count and kind == HISTORY_KIND:
+                    _reset_scrub_source(conn, 'history_')
+                if count and kind == SAVED_QUERY_KIND:
+                    _reset_scrub_source(conn, 'saved_')
+                if count and kind == INVESTIGATION_KIND:
+                    _reset_scrub_source(conn, 'investigations_')
+                if kind == INVESTIGATION_KIND:
                     conn.execute('DELETE FROM investigation_summaries WHERE id=?', (str(key),))
+        return {'deleted': True}
+
+    # -- Remote management link (local metadata only) ------------------------
+
+    @staticmethod
+    def _remote_access_read(conn, profile_id):
+        row = conn.execute('SELECT payload FROM records WHERE id=? AND kind=?',
+                           (_remote_key(profile_id), REMOTE_ACCESS_KIND)).fetchone()
+        if row is None:
+            return None
+        try:
+            return _remote_value(profile_id, json.loads(row[0]), stored=True)
+        except (ValueError, TypeError, KeyError):
+            return None
+
+    def remote_access_get(self, profile_id):
+        _remote_key(profile_id)
+        if not self.path.exists():
+            return None
+        with closing(self._connect()) as conn:
+            return self._remote_access_read(conn, profile_id)
+
+    def remote_access_effective(self, profile_id):
+        _remote_key(profile_id)
+        if not self.path.exists():
+            return None
+        with closing(self._connect()) as conn, conn:
+            conn.execute('BEGIN')
+            value = self._remote_access_read(conn, profile_id)
+            kind, profile = self._record(conn, profile_id)
+            if value is None or kind != 'profile':
+                return None
+            return value if value['bound'] == {'endpoint_fingerprint': _endpoint_fingerprint(profile)} else None
+
+    def remote_access_links(self):
+        """Every Remote management link to an SSH connection, by profile ID.
+
+        Saved metadata only: no secret, host key or server read. ``state`` is
+        ``stale`` when the profile's endpoint changed after the link was saved
+        (base_report's invalid_link), else ``missing`` when the SSH connection
+        no longer exists, else ``linked``.
+        """
+        if not self.path.exists():
+            return []
+        links = []
+        with closing(self._connect()) as conn, conn:
+            conn.execute('BEGIN')
+            ssh_ids = {row[0] for row in conn.execute("SELECT id FROM records WHERE kind='ssh_connection'")}
+            for key, payload in conn.execute('SELECT id, payload FROM records WHERE kind=?',
+                                             (REMOTE_ACCESS_KIND,)).fetchall():
+                try:
+                    value = json.loads(payload)
+                    profile_id = value['profile_id']
+                    if key != _remote_key(profile_id):
+                        continue
+                    value = _remote_value(profile_id, value, stored=True)
+                    if value['ssh_connection_id'] is None:
+                        continue
+                    kind, profile = self._record(conn, profile_id)
+                    if kind != 'profile' or not isinstance(profile, dict):
+                        continue
+                    bound = {'endpoint_fingerprint': _endpoint_fingerprint(profile)}
+                except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                    continue
+                stale_reason = None
+                if value['bound'] != bound:
+                    state = 'stale'
+                    stale_reason = _stale_reason(value['bound'], bound)
+                elif value['ssh_connection_id'] not in ssh_ids:
+                    state = 'missing'
+                else:
+                    state = 'linked'
+                row = {'profile_id': profile_id, 'ssh_connection_id': value['ssh_connection_id'],
+                       'unit': value['unit'], 'state': state}
+                if stale_reason is not None:
+                    row['stale_reason'] = stale_reason
+                links.append(row)
+        return sorted(links, key=lambda link: link['profile_id'])
+
+    def galera_node_links(self):
+        """Every Cluster Node access SSH setting, by profile ID.
+
+        Saved metadata only: no secret, host key or server read. ``state`` is
+        ``stale`` when the node access binding (endpoint, topology and its
+        generation) no longer matches the profile, so Cluster does not use it
+        (galera_node_effective), else ``missing`` when its SSH connection no
+        longer exists, else ``linked``. ``ssh_connection_id`` is null for node
+        access saved without an SSH connection.
+        """
+        if not self.path.exists():
+            return []
+        nodes = []
+        with closing(self._connect()) as conn, conn:
+            conn.execute('BEGIN')
+            ssh_ids = {row[0] for row in conn.execute("SELECT id FROM records WHERE kind='ssh_connection'")}
+            for key, payload in conn.execute('SELECT id, payload FROM records WHERE kind=?',
+                                             (GALERA_NODE_KIND,)).fetchall():
+                try:
+                    value = json.loads(payload)
+                    profile_id = value['profile_id']
+                    if key != _galera_key(profile_id):
+                        continue
+                    value = _galera_stored(profile_id, value)
+                    kind, profile = self._record(conn, profile_id)
+                    if kind != 'profile' or not isinstance(profile, dict):
+                        continue
+                except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                    continue
+                try:
+                    current = self._galera_profile_bound(profile)
+                except (ValueError, TypeError):
+                    current = None
+                ssh_id = value['ssh_connection_id']
+                stale_reason = None
+                if value['bound'] != current:
+                    state = 'stale'
+                    stale_reason = _stale_reason(value['bound'], current)
+                elif ssh_id is not None and ssh_id not in ssh_ids:
+                    state = 'missing'
+                else:
+                    state = 'linked'
+                row = {'profile_id': profile_id, 'ssh_connection_id': ssh_id, 'state': state}
+                if stale_reason is not None:
+                    row['stale_reason'] = stale_reason
+                nodes.append(row)
+        return sorted(nodes, key=lambda node: node['profile_id'])
+
+    @staticmethod
+    def _write_remote_access(conn, value):
+        key = _remote_key(value['profile_id'])
+        kind = conn.execute('SELECT kind FROM records WHERE id=?', (key,)).fetchone()
+        if kind is not None and kind[0] != REMOTE_ACCESS_KIND:
+            raise ValueError('Record type does not match.')
+        conn.execute('INSERT OR REPLACE INTO records VALUES (?, ?, ?, ?)',
+                     (key, REMOTE_ACCESS_KIND, _now(), json.dumps(value, allow_nan=False)))
+        conn.execute('INSERT OR REPLACE INTO settings VALUES (?, ?)', (key + '.revision', str(value['revision'])))
+
+    @staticmethod
+    def _ssh_transport_tuple(record):
+        return (record.get('host'), record.get('user'), record.get('port') or 0,
+                record.get('auth'), record.get('key_path'))
+
+    def _clear_remote_proof_for_profile(self, conn, profile_id):
+        try:
+            key = _remote_key(profile_id)
+        except ValueError:
+            return
+        previous = self._remote_access_read(conn, profile_id)
+        if previous is None or previous.get('last_proved') is None:
+            return
+        # An unreadable revision clock never keeps the proof (fail closed).
+        revision = self._cascade_revision(conn, key, previous)
+        previous.update(last_proved=None, revision=revision)
+        self._write_remote_access(conn, previous)
+
+    def _clear_remote_proofs_for_ssh(self, conn, ssh_connection_id):
+        for key, payload in conn.execute('SELECT id, payload FROM records WHERE kind=?', (REMOTE_ACCESS_KIND,)).fetchall():
+            try:
+                value = json.loads(payload)
+                if not isinstance(value, dict) or value.get('ssh_connection_id') != ssh_connection_id:
+                    continue
+                profile_id = value['profile_id']
+                if key != _remote_key(profile_id):
+                    continue
+                value = _remote_value(profile_id, value, stored=True)
+                if value.get('last_proved') is None:
+                    continue
+                # An unreadable revision clock never keeps the proof.
+                revision = self._cascade_revision(conn, key, value)
+            except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                continue
+            value.update(last_proved=None, revision=revision)
+            self._write_remote_access(conn, value)
+
+    def _remote_from_galera(self, conn, profile_id, profile, ssh_id):
+        """The shared SSH field changes under the caller's existing write lock."""
+        previous = self._remote_access_read(conn, profile_id)
+        bound = {'endpoint_fingerprint': _endpoint_fingerprint(profile)}
+        if previous is None:
+            if ssh_id is None:
+                return
+        elif previous['bound'] != bound or previous['ssh_connection_id'] == ssh_id:
+            return
+        value = {'profile_id': profile_id, 'ssh_connection_id': ssh_id,
+                 'unit': previous['unit'] if previous else None, 'bound': bound,
+                 'revision': self._galera_revision(conn, _remote_key(profile_id), previous) + 1,
+                 'last_proved': None}
+        self._write_remote_access(conn, value)
+
+    def _migrate_remote_access(self, conn):
+        # No global completion flag: older versions can add another Galera
+        # record later. Absence is checked again under the cross-process lock.
+        rows = conn.execute('SELECT id, payload FROM records WHERE kind=?', (GALERA_NODE_KIND,)).fetchall()
+        candidates = []
+        for key, payload in rows:
+            try:
+                value = json.loads(payload)
+                if not isinstance(value, dict):
+                    continue
+                profile_id = value['profile_id']
+                value = _galera_stored(profile_id, value)
+                if key == _galera_key(profile_id) and value['ssh_connection_id']:
+                    if conn.execute('SELECT 1 FROM records WHERE id=?', (_remote_key(profile_id),)).fetchone() is None:
+                        candidates.append(profile_id)
+            except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                continue
+        if not candidates:
+            return
+        conn.execute('BEGIN IMMEDIATE')
+        try:
+            for profile_id in candidates:
+                try:
+                    remote_key = _remote_key(profile_id)
+                    if conn.execute('SELECT 1 FROM records WHERE id=?', (remote_key,)).fetchone():
+                        continue
+                    node = self._galera_node_read(conn, _galera_key(profile_id), profile_id)
+                    kind, profile = self._record(conn, profile_id)
+                    if not (node and node['ssh_connection_id'] and kind == 'profile' and isinstance(profile, dict)):
+                        continue
+                    # Keep the Galera node's own endpoint binding so a link that
+                    # was already stale before the upgrade stays invalid_link.
+                    migrated_bound = {'endpoint_fingerprint': node['bound']['endpoint_fingerprint']}
+                    if 'stale_reason' in node['bound']:
+                        migrated_bound['stale_reason'] = node['bound']['stale_reason']
+                    value = _remote_value(profile_id, {
+                        'profile_id': profile_id,
+                        'ssh_connection_id': node['ssh_connection_id'],
+                        'unit': None,
+                        'bound': migrated_bound,
+                        'revision': self._galera_revision(conn, remote_key, None) + 1,
+                    }, stored=True)
+                    self._write_remote_access(conn, value)
+                except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                    continue
+            conn.commit()
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+
+    @staticmethod
+    def _remote_expect(previous, expect_revision):
+        if expect_revision is not None and (type(expect_revision) is not int or expect_revision < 1):
+            raise ValueError('expect_revision must be a positive integer or null.')
+        if (previous['revision'] if previous else None) != expect_revision:
+            raise RemoteAccessConflict()
+
+    def _sync_galera_ssh(self, conn, profile_id, ssh_id):
+        key = _galera_key(profile_id)
+        node = self._galera_node_read(conn, key, profile_id)
+        if node is not None:
+            # Sudo opt-in stays only while the synced SSH link is unchanged.
+            if ssh_id is None or node['ssh_connection_id'] != ssh_id:
+                node['sudo'] = False
+            node.update(ssh_connection_id=ssh_id, revision=self._galera_revision(conn, key, node) + 1)
+            self._write_galera_node(conn, key, node)
+
+    def remote_access_save(self, profile_id, value, expect_revision=None):
+        key = _remote_key(profile_id)
+        clean = _remote_value(profile_id, value)
+        conn = self._transaction()
+        try:
+            kind, profile = self._record(conn, profile_id)
+            if kind != 'profile':
+                raise ValueError('No saved database connection has that profile ID.')
+            if self._record(conn, key)[0] not in (None, REMOTE_ACCESS_KIND):
+                raise ValueError('Record type does not match.')
+            previous = self._remote_access_read(conn, profile_id)
+            self._remote_expect(previous, expect_revision)
+            ssh_id = clean['ssh_connection_id']
+            if ssh_id is not None and self._record(conn, ssh_id)[0] != 'ssh_connection':
+                raise ValueError('No saved SSH connection has that ID.')
+            bound = {'endpoint_fingerprint': _endpoint_fingerprint(profile)}
+            if 'bound' in clean and clean['bound'] != bound:
+                raise ValueError('This remote access belongs to an earlier endpoint; link it again.')
+            last_proved = None
+            if (previous is not None and previous.get('last_proved') is not None
+                    and previous['bound'] == bound
+                    and ssh_id is not None and previous['ssh_connection_id'] == ssh_id
+                    and previous['unit'] == clean['unit']
+                    and previous['last_proved']['endpoint_fingerprint'] == bound['endpoint_fingerprint']
+                    and previous['last_proved']['ssh_connection_id'] == ssh_id):
+                last_proved = dict(previous['last_proved'])
+            clean.update(bound=bound, revision=self._galera_revision(conn, key, previous) + 1,
+                         last_proved=last_proved)
+            self._write_remote_access(conn, clean)
+            self._sync_galera_ssh(conn, profile_id, ssh_id)
+            conn.execute('COMMIT')
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute('ROLLBACK')
+            raise
+        finally:
+            conn.close()
+        return dict(clean, bound=dict(clean['bound']),
+                    last_proved=dict(clean['last_proved']) if clean['last_proved'] is not None else None)
+
+    def remote_access_record_proof(self, profile_id, proof, expect_revision):
+        """Persist live same-server proof on an existing Remote management record.
+
+        Only live proof callers write ``last_proved``; ``remote_access_save``
+        refuses it. Any concurrent edit to the link, endpoint or SSH record
+        refuses atomically, and every write bumps ``revision``.
+        """
+        key = _remote_key(profile_id)
+        if type(expect_revision) is not int or expect_revision < 1:
+            raise ValueError('expect_revision must be a positive integer.')
+        if (not isinstance(proof, dict) or set(proof) - _REMOTE_LAST_PROVED_FIELDS
+                or _REMOTE_PROOF_REQUIRED_FIELDS - set(proof)):
+            raise ValueError('Remote management proof must contain ssh_connection_id, unit, '
+                             'host_key_fingerprint and hostname.')
+        placeholder_endpoint = proof.get('endpoint_fingerprint', '0' * 24)
+        checked = _remote_last_proved({
+            'endpoint_fingerprint': placeholder_endpoint,
+            'ssh_connection_id': proof.get('ssh_connection_id'),
+            'unit': proof.get('unit'),
+            'host_key_fingerprint': proof.get('host_key_fingerprint'),
+            'hostname': proof.get('hostname'),
+            'proved_at': proof['proved_at'] if 'proved_at' in proof else _now(),
+        })
+        conn = self._transaction()
+        try:
+            kind, profile = self._record(conn, profile_id)
+            if kind != 'profile':
+                raise ValueError('No saved database connection has that profile ID.')
+            if self._record(conn, key)[0] not in (None, REMOTE_ACCESS_KIND):
+                raise ValueError('Record type does not match.')
+            previous = self._remote_access_read(conn, profile_id)
+            self._remote_expect(previous, expect_revision)
+            bound = {'endpoint_fingerprint': _endpoint_fingerprint(profile)}
+            if previous['bound'] != bound:
+                raise ValueError('This remote access belongs to an earlier endpoint; link it again.')
+            if 'endpoint_fingerprint' in proof and proof['endpoint_fingerprint'] != bound['endpoint_fingerprint']:
+                raise ValueError('The live proof belongs to a different database endpoint.')
+            ssh_id = checked['ssh_connection_id']
+            if previous['ssh_connection_id'] != ssh_id or self._record(conn, ssh_id)[0] != 'ssh_connection':
+                raise ValueError('The live proof does not match the saved SSH connection.')
+            last_proved = _remote_last_proved(dict(checked, endpoint_fingerprint=bound['endpoint_fingerprint']))
+            updated = {
+                'profile_id': profile_id,
+                'ssh_connection_id': ssh_id,
+                'unit': previous['unit'],
+                'bound': dict(bound),
+                'revision': self._galera_revision(conn, key, previous) + 1,
+                'last_proved': last_proved,
+            }
+            self._write_remote_access(conn, updated)
+            conn.execute('COMMIT')
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute('ROLLBACK')
+            raise
+        finally:
+            conn.close()
+        return dict(updated, bound=dict(updated['bound']), last_proved=dict(updated['last_proved']))
+
+    def _remove_remote_access(self, conn, key):
+        kind, previous = self._record(conn, key)
+        if kind not in (None, REMOTE_ACCESS_KIND):
+            raise ValueError('Record type does not match.')
+        if kind == REMOTE_ACCESS_KIND:
+            revision = self._cascade_revision(conn, key, previous)
+            conn.execute('DELETE FROM records WHERE id=? AND kind=?', (key, REMOTE_ACCESS_KIND))
+            conn.execute('INSERT OR REPLACE INTO settings VALUES (?, ?)', (key + '.revision', str(revision)))
+
+    def remote_access_delete(self, profile_id, expect_revision=None):
+        key = _remote_key(profile_id)
+        conn = self._transaction()
+        try:
+            if self._record(conn, key)[0] not in (None, REMOTE_ACCESS_KIND):
+                raise ValueError('Record type does not match.')
+            previous = self._remote_access_read(conn, profile_id)
+            self._remote_expect(previous, expect_revision)
+            self._remove_remote_access(conn, key)
+            self._sync_galera_ssh(conn, profile_id, None)
+            conn.execute('COMMIT')
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute('ROLLBACK')
+            raise
+        finally:
+            conn.close()
+        return {'deleted': True}
+
+    # -- Galera node access --------------------------------------------------
+
+    def galera_node_get(self, profile_id):
+        """Saved node access, including stale bindings; no login or secret read.
+
+        Use galera_node_effective for current access. Reads never create the
+        store, and malformed persisted records are treated as absent.
+        """
+        key = _galera_key(profile_id)
+        if not self.path.exists():
+            return None
+        with closing(self._connect()) as conn:
+            return self._galera_node_read(conn, key, profile_id)
+
+    @staticmethod
+    def _galera_node_read(conn, key, profile_id):
+        row = conn.execute('SELECT payload FROM records WHERE id=? AND kind=?',
+                           (key, GALERA_NODE_KIND)).fetchone()
+        if row is None:
+            return None
+        try:
+            return _galera_stored(profile_id, json.loads(row[0]))
+        except (ValueError, TypeError, KeyError):
+            return None
+
+    @staticmethod
+    def _galera_profile_bound(profile):
+        if not isinstance(profile, dict):
+            raise ValueError('Node access requires a saved database connection in a topology.')
+        return _galera_bound({'endpoint_fingerprint': _endpoint_fingerprint(profile),
+                              'group': profile.get('group'), 'group_generation': profile.get('group_generation')})
+
+    def galera_node_effective(self, profile_id):
+        """Access only while endpoint, group and generation still match.
+
+        Both records are read in one SQLite snapshot. This is not permission
+        to log in later: callers recheck group consent immediately at login.
+        """
+        key = _galera_key(profile_id)
+        if not self.path.exists():
+            return None
+        with closing(self._connect()) as conn, conn:
+            conn.execute('BEGIN')
+            record = self._galera_node_read(conn, key, profile_id)
+            if record is None:
+                return None
+            kind, profile = self._record(conn, profile_id)
+            if kind != 'profile':
+                return None
+            try:
+                current = self._galera_profile_bound(profile)
+            except (ValueError, TypeError):
+                return None
+            return record if record['bound'] == current else None
+
+    @staticmethod
+    def _galera_revision(conn, key, previous=None):
+        # Keep the clock outside the record so delete/recreate never makes an
+        # earlier review's revision usable again. BEGIN IMMEDIATE serializes
+        # save, delete and SSH-delete cascades across all store instances.
+        row = conn.execute('SELECT value FROM settings WHERE key=?', (key + '.revision',)).fetchone()
+        try:
+            revision = int(row[0]) if row else 0
+        except (TypeError, ValueError):
+            raise ValueError('The saved Galera node revision is invalid.') from None
+        if revision < 0:
+            raise ValueError('The saved Galera node revision is invalid.')
+        if previous is not None:
+            prior = previous.get('revision')
+            if type(prior) is not int or prior < 1:
+                raise ValueError('The saved Galera node revision is invalid.')
+            revision = max(revision, prior)
+        return revision
+
+    @staticmethod
+    def _write_galera_node(conn, key, value):
+        conn.execute('INSERT OR REPLACE INTO records VALUES (?, ?, ?, ?)',
+                     (key, GALERA_NODE_KIND, _now(), json.dumps(value, allow_nan=False)))
+        conn.execute('INSERT OR REPLACE INTO settings VALUES (?, ?)',
+                     (key + '.revision', str(value['revision'])))
+
+    def galera_node_save(self, profile_id, value, *, clear_stale=False):
+        """Replace node access with validated facts and bump its revision.
+
+        Missing fields use safe defaults (including sudo=False). The binding
+        is derived from the saved profile in this transaction. Optional bound
+        and revision fields are compare-and-save guards, never overrides.
+        A record whose stored bound carries stale_reason is refused unless
+        clear_stale=True (passed only from Cluster's Node access save path).
+        Saving links reads only local records and never retrieves credentials.
+        """
+        key = _galera_key(profile_id)
+        clean = _galera_value(profile_id, value)
+        conn = self._transaction()
+        try:
+            kind, profile = self._record(conn, profile_id)
+            if kind != 'profile':
+                raise ValueError('No saved database connection has that profile ID.')
+            bound = self._galera_profile_bound(profile)
+            if 'bound' in value and value['bound'] != bound:
+                raise ValueError('This node access belongs to an earlier endpoint or topology; link it again.')
+            old_kind, previous = self._record(conn, key)
+            if old_kind not in (None, GALERA_NODE_KIND):
+                raise ValueError('Record type does not match.')
+            if not clear_stale and isinstance(previous, dict):
+                prev_bound = previous.get('bound')
+                if isinstance(prev_bound, dict) and 'stale_reason' in prev_bound:
+                    if prev_bound.get('stale_reason') == 'ssh_target_changed':
+                        raise ValueError("The SSH connection's host or port changed. Link it again.")
+                    raise ValueError('This node access is stale; link it again from Node access.')
+            revision = self._galera_revision(conn, key, previous)
+            if 'revision' in value and value['revision'] != revision:
+                raise ValueError('Node access changed; read it again before saving.')
+            shared = self._remote_access_read(conn, profile_id)
+            remote_bound = {'endpoint_fingerprint': _endpoint_fingerprint(profile)}
+            shared_stale = shared is not None and shared['bound'] != remote_bound
+            if 'ssh_connection_id' not in value and shared is not None and not shared_stale:
+                clean['ssh_connection_id'] = shared['ssh_connection_id']
+            ssh_id = clean['ssh_connection_id']
+            if shared_stale and ssh_id is not None:
+                if _stale_reason(shared['bound'], remote_bound) == 'ssh_target_changed':
+                    raise ValueError("The SSH connection's host or port changed. Link it again.")
+                raise ValueError('The Remote management endpoint changed; save the SSH link again.')
+            if ssh_id is not None:
+                ssh_kind, _ssh_record = self._record(conn, ssh_id)
+                if ssh_kind != 'ssh_connection':
+                    raise ValueError('No saved SSH connection has that ID.')
+            clean.update(bound=bound, revision=revision + 1)
+            self._write_galera_node(conn, key, clean)
+            if not shared_stale:
+                self._remote_from_galera(conn, profile_id, profile, ssh_id)
+            conn.execute('COMMIT')
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute('ROLLBACK')
+            raise
+        finally:
+            conn.close()
+        return clean
+
+    def _remove_galera_node(self, conn, key):
+        """Remove node access inside the caller's transaction and retire its revision."""
+        kind, previous = self._record(conn, key)
+        if kind not in (None, GALERA_NODE_KIND):
+            raise ValueError('Record type does not match.')
+        if kind == GALERA_NODE_KIND:
+            revision = self._cascade_revision(conn, key, previous)
+            conn.execute('DELETE FROM records WHERE id=? AND kind=?', (key, GALERA_NODE_KIND))
+            conn.execute('INSERT OR REPLACE INTO settings VALUES (?, ?)', (key + '.revision', str(revision)))
+            return revision
+        try:
+            return self._galera_revision(conn, key, None)
+        except (ValueError, TypeError):
+            return 0
+
+    def galera_node_delete(self, profile_id):
+        """Remove access and advance its durable revision, without a login."""
+        key = _galera_key(profile_id)
+        if not self.path.exists():
+            return {'deleted': True, 'revision': 0}
+        conn = self._transaction()
+        try:
+            revision = self._remove_galera_node(conn, key)
+            conn.execute('COMMIT')
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute('ROLLBACK')
+            raise
+        finally:
+            conn.close()
+        return {'deleted': True, 'revision': revision}
+
+    @staticmethod
+    def _remote_access_for_ssh(conn, ssh_connection_id):
+        result = []
+        for key, payload in conn.execute('SELECT id, payload FROM records WHERE kind=?', (REMOTE_ACCESS_KIND,)).fetchall():
+            try:
+                value = json.loads(payload)
+                if not isinstance(value, dict) or value.get('ssh_connection_id') != ssh_connection_id:
+                    continue
+                profile_id = value['profile_id']
+                if key != _remote_key(profile_id):
+                    continue
+                result.append((key, _remote_value(profile_id, value, stored=True)))
+            except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                continue
+        return result
+
+    @staticmethod
+    def _galera_nodes_for_ssh(conn, ssh_connection_id):
+        result = []
+        for key, payload in conn.execute('SELECT id, payload FROM records WHERE kind=?', (GALERA_NODE_KIND,)).fetchall():
+            try:
+                value = json.loads(payload)
+                if not isinstance(value, dict) or value.get('ssh_connection_id') != ssh_connection_id:
+                    continue
+                profile_id = value['profile_id']
+                if key != _galera_key(profile_id):
+                    continue
+                result.append((key, _galera_stored(profile_id, value)))
+            except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                continue
+        return result
+
+    def galera_nodes_by_ssh_connection(self, ssh_connection_id):
+        """All links to an SSH connection, including stale group bindings."""
+        from .ssh_connections import identifier
+        identifier(ssh_connection_id)
+        if not self.path.exists():
+            return []
+        with closing(self._connect()) as conn:
+            rows = self._galera_nodes_for_ssh(conn, ssh_connection_id)
+        return sorted((value for _key, value in rows), key=lambda value: value['profile_id'])
+
+    def _delete_ssh_connection(self, ssh_connection_id):
+        """Delete the SSH record and clear every Remote management and Galera link in one commit."""
+        from .ssh_connections import identifier
+        identifier(ssh_connection_id)
+        if not self.path.exists():
+            return {'deleted': True}
+        conn = self._transaction()
+        try:
+            conn.execute("DELETE FROM records WHERE id=? AND kind='ssh_connection'", (ssh_connection_id,))
+            for key, value in self._remote_access_for_ssh(conn, ssh_connection_id):
+                revision = self._cascade_revision(conn, key, value)
+                value.update(ssh_connection_id=None, last_proved=None, revision=revision)
+                self._write_remote_access(conn, value)
+            for key, value in self._galera_nodes_for_ssh(conn, ssh_connection_id):
+                revision = self._cascade_revision(conn, key, value)
+                value.update(ssh_connection_id=None, sudo=False, revision=revision)
+                self._write_galera_node(conn, key, value)
+            conn.execute('COMMIT')
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute('ROLLBACK')
+            raise
+        finally:
+            conn.close()
         return {'deleted': True}
 
     # -- Application update checks (app_update.py) ----------------------------
@@ -1605,16 +3088,20 @@ class WorkspaceStore:
             conn.set_progress_handler(stop, 1000)
             try:
                 rows = conn.execute(
-                    "SELECT %s FROM audit WHERE lower(host || ':' || port) = ? "
+                    # The scrub marker in the same statement: a row the pass
+                    # has not rewritten yet is shown as it would store it.
+                    "SELECT %s, rowid, (SELECT value FROM settings WHERE key = ?) FROM audit "
+                    "WHERE lower(host || ':' || port) = ? "
                     "AND COALESCE(ssh, '') = ? AND status IN ('ok', 'unknown') "
                     "AND audit_object_match(operation, target, engine) "
                     "ORDER BY attempted_at DESC, rowid DESC LIMIT 5" % ', '.join(AUDIT_COLUMNS),
-                    (server.lower(), ssh or '')).fetchall()
+                    (_AUDIT_REDACTION_SETTING, server.lower(), ssh or '')).fetchall()
             except sqlite3.OperationalError as exc:
                 if str(exc) == 'interrupted':
                     raise ValueError('Local change history took too long to read. Open the Audit log.')
                 raise
-        return [_audit_record(dict(zip(AUDIT_COLUMNS, row))) for row in rows]
+        scrubbed_to = _scrub_certified_rowid(_scrub_state_of(rows[0][-1], self), '') if rows else 0
+        return [_audit_record(dict(zip(AUDIT_COLUMNS, row)), uncertified=row[-2] > scrubbed_to) for row in rows]
 
     def audit_records(self, since_days=None, server=None, limit=None, status=None, before=None, record_id=None):
         """Audit records, newest first (audit-1.0 shape). *server* matches the
@@ -1659,12 +3146,17 @@ class WorkspaceStore:
                     raise ValueError('That audit record is no longer kept. Refresh the list.')
                 where.append('(attempted_at < ? OR (attempted_at = ? AND rowid < ?))')
                 args.extend([mark[0], mark[0], mark[1]])
-            sql = 'SELECT %s FROM audit%s ORDER BY attempted_at DESC, rowid DESC' % (
+            sql = 'SELECT %s, rowid FROM audit%s ORDER BY attempted_at DESC, rowid DESC' % (
                 ', '.join(AUDIT_COLUMNS), ' WHERE ' + ' AND '.join(where) if where else '')
             if limit:
                 sql += ' LIMIT %d' % limit
+            # A row the at-rest pass has not rewritten yet is shown as the pass
+            # would store it: the audit source is scanned after the small ones
+            # (FXSEC-R2 R4). The marker is read first: a row it certifies was
+            # rewritten before the rows are read.
+            scrubbed_to = self._scrub_certified_to(conn, '')
             rows = conn.execute(sql, args).fetchall()
-        return [_audit_record(dict(zip(AUDIT_COLUMNS, row))) for row in rows]
+        return [_audit_record(dict(zip(AUDIT_COLUMNS, row)), uncertified=row[-1] > scrubbed_to) for row in rows]
 
     def audit_purge(self, older_than_days):
         """Delete audit records older than *older_than_days* (0 deletes all). Returns the count."""
@@ -1675,7 +3167,15 @@ class WorkspaceStore:
             return 0
         with closing(self._connect()) as conn, conn:
             if older_than_days == 0:
-                return conn.execute('DELETE FROM audit').rowcount
+                count = conn.execute('DELETE FROM audit').rowcount
+                state = _load_scrub_state(conn)
+                if state and (state['scrubbed_rowid'] or state['last_rowid']):
+                    # Reset atomically with a full purge. If an old writer
+                    # inserts rowid 1 before the next open, MAX(rowid) alone
+                    # cannot distinguish it from an already scrubbed row 1.
+                    state.update(scrubbed_rowid=0, last_rowid=0)
+                    _save_scrub_state(conn, state)
+                return count
             return conn.execute('DELETE FROM audit WHERE attempted_at < ?', (_cutoff(older_than_days),)).rowcount
 
     # -- Query editor history (records of kind 'editor_history', editor_session.py) ----
@@ -1704,6 +3204,8 @@ class WorkspaceStore:
                 part = drop[start:start + 500]
                 conn.execute('DELETE FROM records WHERE kind = ? AND id IN (%s)' % ', '.join('?' * len(part)),
                              [HISTORY_KIND] + part)
+            if drop:
+                _reset_scrub_source(conn, 'history_')
             conn.execute('COMMIT')
         except BaseException:
             if conn.in_transaction:
@@ -1715,6 +3217,7 @@ class WorkspaceStore:
 
     def history_list(self, limit=200, profile_id=None):
         """Query editor history, newest first; *profile_id* keeps one saved connection's runs."""
+        from .dbops import redact
         if not self.path.exists():
             return []
         with closing(self._connect()) as conn, conn:
@@ -1728,6 +3231,10 @@ class WorkspaceStore:
                 continue
             if profile_id and (value.get('connection') or {}).get('profile_id') != profile_id:
                 continue
+            if isinstance(value.get('sql'), str):
+                # Older versions may have saved a variable before its name
+                # joined the secret inventory. Reapply today's policy on read.
+                value['sql'] = redact(value['sql'])
             value['id'] = key
             items.append(value)
             if len(items) >= limit:
@@ -1739,7 +3246,10 @@ class WorkspaceStore:
         if not self.path.exists():
             return 0
         with closing(self._connect()) as conn, conn:
-            return conn.execute('DELETE FROM records WHERE kind = ?', (HISTORY_KIND,)).rowcount
+            count = conn.execute('DELETE FROM records WHERE kind = ?', (HISTORY_KIND,)).rowcount
+            if count:
+                _reset_scrub_source(conn, 'history_')
+            return count
 
     # -- Query editor saved queries (records of kind 'saved_query') ------------
 
@@ -1776,6 +3286,7 @@ class WorkspaceStore:
 
     def saved_query_list(self, limit=500):
         """Saved queries, the most recently saved, renamed or moved first."""
+        from .dbops import redact
         if not self.path.exists():
             return []
         with closing(self._connect()) as conn, conn:
@@ -1787,6 +3298,11 @@ class WorkspaceStore:
                 value = json.loads(payload)
             except ValueError:
                 continue
+            # Older versions stored a query before its credential shape was
+            # redacted. Reapply today's policy on read, as history_list does.
+            for field in ('sql', 'name', 'note'):
+                if isinstance(value.get(field), str):
+                    value[field] = redact(value[field])
             value['id'] = key
             items.append(value)
             if len(items) >= limit:
@@ -1836,8 +3352,11 @@ class WorkspaceStore:
         if not self.path.exists():
             return 0
         with closing(self._connect()) as conn, conn:
-            return conn.execute('DELETE FROM records WHERE kind = ? AND id = ?',
-                                (SAVED_QUERY_KIND, record_id)).rowcount
+            count = conn.execute('DELETE FROM records WHERE kind = ? AND id = ?',
+                                 (SAVED_QUERY_KIND, record_id)).rowcount
+            if count:
+                _reset_scrub_source(conn, 'saved_')
+            return count
 
     # -- Schema versions (schema_versions.py) ----------------------------------
 
@@ -1846,7 +3365,7 @@ class WorkspaceStore:
         host, port and database). Returns its summary with ``same_as``: the
         latest earlier version of that database when it has the same
         checksum (nothing changed since), else null."""
-        from .schema_versions import encode_snapshot, source_key, version_summary, validate_snapshot
+        from .schema_snapshot import encode_snapshot, source_key, version_summary, validate_snapshot
         snapshot = validate_snapshot(snapshot)
         name, note = _version_label(name, note)
         key, payload, source = uuid.uuid4().hex, encode_snapshot(snapshot), source_key(snapshot)
@@ -1905,7 +3424,7 @@ class WorkspaceStore:
 
     def schema_version_get(self, key):
         """One saved version: its summary plus ``snapshot``, or None."""
-        from .schema_versions import decode_snapshot
+        from .schema_snapshot import decode_snapshot
         if not self.path.exists() or not isinstance(key, str):
             return None
         with closing(self._connect()) as conn, conn:
@@ -1954,7 +3473,8 @@ class WorkspaceStore:
             items = self._versions(where, args, 'ORDER BY number DESC, saved_at DESC LIMIT 1' if source is not None
                                    else 'ORDER BY saved_at DESC, number DESC LIMIT 1')
             if not items:
-                raise ValueError('No saved schema version of %s yet. Save one with: myflames schema save'
+                raise ValueError('No saved schema version of %s yet. Save one with Save version… in '
+                                 'Schema versions.'
                                  % (source or 'this database'))
             return items[0]
         exact = self._versions(['id = ?'], [ref])
@@ -1967,16 +3487,16 @@ class WorkspaceStore:
         if not matches:
             matches = self._versions(['name = ?'], [ref], 'LIMIT 2')
         if len(matches) > 1:
-            raise ValueError('%d saved schema versions match %r; use the ID instead (myflames schema list).'
+            raise ValueError('%d saved schema versions match %r; choose the exact one in Schema versions.'
                              % (len(matches), ref))
         if not matches:
-            raise ValueError('No saved schema version matches %r. List them with: myflames schema list' % ref)
+            raise ValueError('No saved schema version matches %r; Schema versions lists them.' % ref)
         return matches[0]
 
-    # -- Parameter snapshots (param_compare.py) -------------------------------
+    # -- Parameter snapshots (param_snapshot.py) -------------------------------
 
     def parameter_snapshot_save(self, snapshot, label=''):
-        from .param_compare import validate_snapshot, source_key
+        from .param_snapshot import validate_snapshot, source_key
         snapshot = dict(snapshot, label=label or snapshot.get('label', ''))
         snapshot = validate_snapshot(snapshot)
         key, source, saved_at = uuid.uuid4().hex, source_key(snapshot), _now()
@@ -2016,7 +3536,7 @@ class WorkspaceStore:
         return result
 
     def parameter_snapshot_get(self, key):
-        from .param_compare import validate_snapshot, MAX_FILE_BYTES
+        from .param_snapshot import validate_snapshot
         if not self.path.exists() or not isinstance(key, str):
             return None
         with closing(self._connect()) as conn, conn:
@@ -2024,11 +3544,7 @@ class WorkspaceStore:
                                'FROM parameter_snapshots WHERE id = ?', (key,)).fetchone()
         if row is None:
             return None
-        decoder = zlib.decompressobj()
-        raw = decoder.decompress(row[6], MAX_FILE_BYTES + 1)
-        if len(raw) > MAX_FILE_BYTES or not decoder.eof or decoder.unused_data:
-            raise ValueError('Invalid or excessive saved parameter snapshot.')
-        snapshot = validate_snapshot(json.loads(raw.decode('utf-8')))
+        snapshot = validate_snapshot(_parameter_snapshot_json(row[6]))
         return dict(json.loads(row[5]), id=row[0], saved_at=row[1], source_key=row[2], number=row[3], label=row[4],
                     snapshot=snapshot)
 
@@ -2037,7 +3553,8 @@ class WorkspaceStore:
         if not ref:
             raise ValueError('Choose a parameter snapshot ID or latest.')
         if not self.path.exists():
-            raise ValueError('No saved parameter snapshots. Save one with: myflames config snapshot save')
+            raise ValueError('No saved parameter snapshots. Save one with Save snapshot… in the Compare tab '
+                             'of the Parameters view.')
         # Match IDs in SQLite, without imposing the list endpoint's page limit.
         with closing(self._connect()) as conn, conn:
             if ref == 'latest':
@@ -2047,14 +3564,17 @@ class WorkspaceStore:
             else:
                 row = conn.execute('SELECT id FROM parameter_snapshots WHERE id = ?', (ref,)).fetchone()
         if row is None:
-            raise ValueError('No saved parameter snapshot matches this ID; use myflames config snapshot list.')
+            raise ValueError('No saved parameter snapshot matches this ID; the Compare tab of the Parameters '
+                             'view lists them.')
         return self.parameter_snapshot_get(row[0])
 
     def parameter_snapshot_delete(self, key):
         if self.parameter_snapshot_get(key) is None:
             raise ValueError('That parameter snapshot no longer exists.')
         with closing(self._connect()) as conn, conn:
-            conn.execute('DELETE FROM parameter_snapshots WHERE id = ?', (key,))
+            count = conn.execute('DELETE FROM parameter_snapshots WHERE id = ?', (key,)).rowcount
+            if count:
+                _reset_scrub_source(conn, 'snapshots_')
         return {'deleted': True, 'id': key}
 
     # -- Baselines (baselines.py) ---------------------------------------------
@@ -2192,7 +3712,7 @@ class WorkspaceStore:
             if profile is None:
                 raise ValueError('The saved connection profile no longer exists. Choose it again or enter the password.')
         if group_name is not None and (not group_name or profile.get('group') != group_name):
-            raise ValueError('This saved connection is outside the current connection group.')
+            raise ValueError('This saved connection is outside the current topology.')
         if value.get('password'):
             request_secrets.capture(value['password'])
             return value
@@ -2284,6 +3804,667 @@ AUDIT_COLUMNS = ('id', 'attempted_at', 'finished_at', 'status', 'outcome', 'surf
                  'rows_affected', 'after', 'duration_ms', 'ssh')
 AUDIT_DEFAULT_RETENTION_DAYS = 90
 AUDIT_MAX_RETENTION_DAYS = 3650
+_AUDIT_REDACTION_SETTING = 'audit.redaction_inventory'
+_AUDIT_SCRUB_BATCH = 200
+_AUDIT_SCRUB_BUDGET_SECONDS = 0.5
+# Version 3 revisits truncation previews that earlier scans treated as safe.
+# Version 4 redacts every audit row (not only rows naming an inventory
+# variable), stores the credential message for failed credential statements,
+# and adds saved queries as a scrub source.
+# Version 5 (3.7.1) re-scrubs copies stored by 3.7.0 with the wider redaction:
+# RDS 8.4 procedure names, hex and bit call arguments, call values behind
+# balanced groups and SSL material.
+# Version 6 (3.7.1) adds saved investigations (evidence title, text, note and
+# data) and the saved session state (editor tabs) as scrub sources.
+# Version 7 (3.7.1) projects the applier texts of replication skip rows as
+# the Replication view does (_project_skip_audit): 3.7.0 stored them through
+# dbops.redact only. It also reaches stores a 3.7.1 pre-release left at 6.
+# Version 8 (3.7.1) also projects the skip messages 3.7.0 stored without
+# their closing mark (a statement that ends at the password: the text runs to
+# the end of the message), and rescans stores a 3.7.1 pre-release marked
+# done at 7 before its scan projected skip rows (FXSEC-R2 R1, R2).
+# SQL fragments here are constants, never data loaded from the marker. A
+# source other than the audit table names exactly one column: the one the
+# scrub rewrites.
+_AUDIT_SCRUB_VERSION = 8
+# Scan order: the small sources first, so one open cleans them even behind a
+# large audit log (FXSEC-AB L2); parameter snapshots, the largest, last.
+_AUDIT_SCRUB_SOURCES = (
+    # One row (id 1, never deleted), rewritten in place by save_session.
+    ('session_', 'session', 'state', '', ()),
+    ('investigations_', 'records', 'payload', ' AND kind = ?', (INVESTIGATION_KIND,)),
+    ('saved_', 'records', 'payload', ' AND kind = ?', (SAVED_QUERY_KIND,)),
+    ('history_', 'records', 'payload', ' AND kind = ?', (HISTORY_KIND,)),
+    ('', 'audit', 'statements, target, verified, policy, message, after, operation, status, error_code', '', ()),
+    ('snapshots_', 'parameter_snapshots', 'payload', '', ()),
+)
+#: What a damaged row raises while it is scrubbed: the row is skipped (an
+#: audit row blanked). Anything else (MemoryError) may pass: the pass stops
+#: before that row and the next open tries it once more (``retry``).
+_SCRUB_DATA_ERRORS = (ValueError, TypeError, KeyError, AttributeError, IndexError, RecursionError,
+                      OverflowError, UnicodeError, zlib.error)
+_SENSITIVE_AUDIT_MESSAGE = 'Sensitive variable change: values are redacted.'
+
+
+def _secret_inventory_hash():
+    from .dbops import _SECRET_VARIABLES
+    payload = '\n'.join(sorted(_SECRET_VARIABLES)).encode('utf-8')
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _load_scrub_state(conn, store=None):
+    """Read the marker every time, reusing only an unchanged raw value's parse."""
+    row = conn.execute('SELECT value FROM settings WHERE key = ?', (_AUDIT_REDACTION_SETTING,)).fetchone()
+    return _scrub_state_of(row[0] if row else None, store)
+
+
+def _scrub_state_of(raw, store=None):
+    """A copy of the marker text *raw* parsed, reusing *store*'s parse of
+    the same text."""
+    cached = getattr(store, '_audit_secret_scrub_state', None)
+    if cached is not None and cached[0] == raw:
+        value = cached[1]
+    else:
+        value = _parse_scrub_state(raw)
+        if store is not None:
+            store._audit_secret_scrub_state = (raw, value)
+    # Callers update progress in place. Never let those edits alter the parse
+    # associated with the cached text; purge/other writers change the raw key.
+    return dict(value) if value is not None else None
+
+
+def _parse_scrub_state(raw):
+    if not isinstance(raw, str):
+        return None
+    try:
+        value = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(value, dict):
+        return None
+    for key in (prefix + suffix for prefix, *_ in _AUDIT_SCRUB_SOURCES
+                for suffix in ('last_rowid', 'scrubbed_rowid')):
+        rowid = value.get(key)
+        # SQLite binds signed 64-bit rowids. Booleans, floats and oversized
+        # integers in an untrusted marker must not fail every subsequent open.
+        if type(rowid) is int and 0 <= rowid <= 2 ** 63 - 1:
+            value[key] = rowid
+        else:
+            value[key] = 0
+            if key.endswith('last_rowid') and value.get('phase') == 'vacuum':
+                # Invalid scan progress cannot certify that the live rows were
+                # visited. Restart them before attempting physical cleanup.
+                value.update(phase='scan', done=False, needs_vacuum=True)
+    retry = value.get('retry')
+    if not (isinstance(retry, list) and len(retry) == 2
+            and retry[0] in [prefix for prefix, *_ in _AUDIT_SCRUB_SOURCES]
+            and type(retry[1]) is int and 0 < retry[1] <= 2 ** 63 - 1):
+        value.pop('retry', None)
+    return value
+
+
+def _scrub_current(state, inventory):
+    return (state is not None and state.get('inventory') == inventory
+            and state.get('version') == _AUDIT_SCRUB_VERSION)
+
+
+def _scrub_certified_rowid(state, prefix):
+    """The highest rowid of the source *prefix* the pass of this version has
+    rewritten, by the marker *state* (done: its watermark; under way: the
+    scan's last_rowid; another version or inventory: 0)."""
+    if not _scrub_current(state, _secret_inventory_hash()):
+        return 0
+    if state.get('phase') == 'done' and state.get('done') is True:
+        return state[prefix + 'scrubbed_rowid']
+    return state[prefix + 'last_rowid']
+
+
+def _scrub_done(state, inventory):
+    return (_scrub_current(state, inventory) and state.get('phase') == 'done'
+            and state.get('done') is True)
+
+
+def _scrub_max_rowid(conn, source):
+    table, _columns, predicate, args = source
+    return conn.execute('SELECT COALESCE(MAX(rowid), 0) FROM %s WHERE 1 = 1%s'
+                        % (table, predicate), args).fetchone()[0]
+
+
+def _scrub_progress_state(inventory, phase, last_rowids, scrubbed_rowids, needs_vacuum=True, retry=None):
+    state = {'inventory': inventory, 'version': _AUDIT_SCRUB_VERSION,
+             'phase': phase, 'done': phase == 'done'}
+    if retry and phase == 'scan':
+        state['retry'] = list(retry)
+    for prefix, *_ in _AUDIT_SCRUB_SOURCES:
+        state[prefix + 'scrubbed_rowid'] = (last_rowids[prefix] if phase == 'done'
+                                           else scrubbed_rowids[prefix])
+        if phase != 'done':
+            state[prefix + 'last_rowid'] = last_rowids[prefix]
+    if phase == 'scan':
+        state['needs_vacuum'] = needs_vacuum
+    return state
+
+
+def _save_scrub_state(conn, state):
+    """Write progress inside the caller's transaction with its row updates."""
+    conn.execute('INSERT OR REPLACE INTO settings VALUES (?, ?)',
+                 (_AUDIT_REDACTION_SETTING, json.dumps(state, sort_keys=True)))
+
+
+def _reset_scrub_source(conn, prefix):
+    """Reset a source in the deletion transaction before SQLite can reuse rowids."""
+    state = _load_scrub_state(conn)
+    if state and (state[prefix + 'scrubbed_rowid'] or state[prefix + 'last_rowid']):
+        state[prefix + 'scrubbed_rowid'] = 0
+        state[prefix + 'last_rowid'] = 0
+        if state.get('phase') == 'vacuum':
+            # The next open must rescan reused rowids before completing the
+            # cleanup that was pending when these records were deleted.
+            state.update(phase='scan', done=False, needs_vacuum=True)
+        _save_scrub_state(conn, state)
+
+
+def _certify_scrubbed_write(conn, prefix, rowid, store=None):
+    """Move a completed source's watermark over a row this version just wrote.
+
+    The save path applied the redaction the scrub would, so the next open
+    need not decode the row again (a bundle can be 10 MiB). Called inside the
+    write's transaction. The watermark moves only when no row of the source
+    lies between it and *rowid*: a row an older process appended stays
+    unscanned until the next open reaches it.
+    """
+    state = _load_scrub_state(conn)
+    if not _scrub_done(state, _secret_inventory_hash()):
+        return
+    table, _columns, predicate, args = next(source[1:] for source in _AUDIT_SCRUB_SOURCES
+                                            if source[0] == prefix)
+    watermark = state[prefix + 'scrubbed_rowid']
+    if not isinstance(rowid, int) or rowid <= watermark or conn.execute(
+            'SELECT 1 FROM %s WHERE rowid > ? AND rowid < ?%s LIMIT 1' % (table, predicate),
+            (watermark, rowid) + args).fetchone() is not None:
+        return
+    state[prefix + 'scrubbed_rowid'] = rowid
+    _save_scrub_state(conn, state)
+    if store is not None:
+        # The cache is keyed on the raw text: a rolled-back write never matches.
+        store._audit_secret_scrub_state = (json.dumps(state, sort_keys=True), dict(state))
+
+
+def _scrub_history_row(payload):
+    """Rewrite only the stored SQL, preserving run metadata and clean bytes."""
+    from .dbops import redact
+    value = json.loads(payload)
+    if not isinstance(value, dict) or not isinstance(value.get('sql'), str):
+        return None
+    sql = redact(value['sql'])
+    if sql == value['sql']:
+        return None
+    value['sql'] = sql
+    return json.dumps(value, ensure_ascii=False, allow_nan=False)
+
+
+def _scrub_saved_query_row(payload):
+    """Rewrite a saved query's SQL, name and note, preserving clean bytes."""
+    from .dbops import redact
+    value = json.loads(payload)
+    if not isinstance(value, dict):
+        return None
+    changed = False
+    for field in ('sql', 'name', 'note'):
+        text = value.get(field)
+        if isinstance(text, str):
+            clean = redact(text)
+            if clean != text:
+                value[field] = clean
+                changed = True
+    if not changed:
+        return None
+    return json.dumps(value, ensure_ascii=False, allow_nan=False)
+
+
+EVIDENCE_UNREADABLE_NOTE = 'This evidence item could not be read, so its details were removed.'
+
+
+def _scrub_evidence_item(item):
+    """(item as _validate_evidence stores it, changed). Title, text and note
+    get the text redaction; data gets the session-state validation and
+    redact_value. Raises one of _SCRUB_DATA_ERRORS for a damaged item."""
+    from .dbops import redact, redact_value
+    if not isinstance(item, dict):
+        clean = redact_value(item)
+        return clean, clean != item
+    changed = False
+    for field in ('title', 'text', 'note'):
+        text = item.get(field)
+        if isinstance(text, str):
+            clean = redact(text)
+            if clean != text:
+                item[field] = clean
+                changed = True
+    data = item.get('data')
+    if data is not None:
+        clean = redact_value(validate_session_state(data) if isinstance(data, dict) else data)
+        if clean != data:
+            item['data'] = clean
+            changed = True
+    return item, changed
+
+
+def _blank_evidence_item(item):
+    """A damaged evidence item with its details replaced by a fixed note."""
+    from .dbops import redact
+    item = item if isinstance(item, dict) else {}
+    blank = {field: redact(item[field][:200]) for field in ('id', 'kind', 'captured_at')
+             if isinstance(item.get(field), str)}
+    kind = blank.get('kind')
+    blank.update(title=kind.capitalize() if kind in EVIDENCE_KINDS else 'Evidence',
+                 text=EVIDENCE_UNREADABLE_NOTE, data=None, note=EVIDENCE_UNREADABLE_NOTE)
+    return blank
+
+
+def _scrub_investigation_row(payload):
+    """Rewrite evidence as _validate_evidence stores it, item by item, and
+    each plan capture's statement as validate_bundle does, preserving clean
+    bytes. An evidence item that cannot be processed is blanked
+    (_blank_evidence_item) rather than kept, so it never holds back the
+    redaction of its neighbours."""
+    from .dbops import redact
+    value = json.loads(payload)
+    if not isinstance(value, dict):
+        return None
+    changed = False
+    evidence = value.get('evidence')
+    for index, item in enumerate(evidence if isinstance(evidence, list) else ()):
+        try:
+            evidence[index], item_changed = _scrub_evidence_item(item)
+        except _SCRUB_DATA_ERRORS:
+            evidence[index], item_changed = _blank_evidence_item(item), True
+        changed = changed or item_changed
+    plans = value.get('plans')
+    for plan in plans if isinstance(plans, list) else ():
+        capture = plan.get('capture') if isinstance(plan, dict) else None
+        if isinstance(capture, dict) and isinstance(capture.get('query'), str):
+            query = redact(capture['query'])
+            if query != capture['query']:
+                capture['query'] = query
+                changed = True
+    if not changed:
+        return None
+    return json.dumps(value, allow_nan=False)
+
+
+def _project_uncertified(scrub, stored):
+    """What the at-rest pass would store for a row it has not rewritten yet
+    (FXSEC-AB L2): *scrub*'s answer, or the stored text when it changes
+    nothing. A damaged row raises, as reading it would."""
+    clean = scrub(stored)
+    return stored if clean is None else clean
+
+
+def _scrub_session_state(state):
+    """Re-apply save_session's validation to the stored state, preserving clean bytes."""
+    if state is None:
+        return None
+    value = json.loads(state)
+    if not isinstance(value, dict):
+        return None
+    clean = validate_session_state(value)
+    if clean == value:
+        return None
+    return json.dumps(clean, allow_nan=False, separators=(',', ':'))
+
+
+def _parameter_snapshot_json(payload):
+    """Bound inflation identically for snapshot reads and the at-rest scrub."""
+    from .param_snapshot import MAX_FILE_BYTES
+    decoder = zlib.decompressobj()
+    raw = decoder.decompress(payload, MAX_FILE_BYTES + 1)
+    if len(raw) > MAX_FILE_BYTES or not decoder.eof or decoder.unused_data:
+        raise ValueError('Invalid or excessive saved parameter snapshot.')
+    return json.loads(raw.decode('utf-8'))
+
+
+def _scrub_parameter_snapshot(payload):
+    from .param_snapshot import validate_snapshot
+    value = _parameter_snapshot_json(payload)
+    clean = validate_snapshot(value)
+    if clean == value:
+        return None
+    return zlib.compress(json.dumps(clean, ensure_ascii=False, allow_nan=False).encode('utf-8'))
+
+
+_UNREADABLE_AUDIT_DETAILS = '[redacted: unreadable audit details]'
+_AUDIT_DETAIL_COLUMNS = ('statements', 'target', 'verified', 'policy', 'message', 'after')
+
+
+def _audit_text_has_secret(text):
+    """Recognize inventory names even in truncated JSON and quoted SQL names."""
+    from .dbops import _SECRET_VARIABLES
+    if isinstance(text, bytes):
+        text = text.decode('utf-8', errors='replace')
+    if not isinstance(text, str):
+        return False
+    folded = text.lower()
+    if any(name in folded for name in _SECRET_VARIABLES):
+        return True
+    # Dotted SQL names can quote their parts separately. Include JSON's
+    # escaped quotes here; this is only a candidate check, never SQL parsing.
+    compact = '.'.join(part.strip(' \t\r\n\f\v`"\'\\') for part in folded.split('.'))
+    return compact != folded and any(name in compact for name in _SECRET_VARIABLES)
+
+
+def _is_secret_target(target, sensitive, operation=None, raw_fields=()):
+    from .variable_ops import OPERATIONS
+    if operation is not None and operation not in OPERATIONS.values():
+        return False
+    if isinstance(target, dict):
+        name = target.get('name')
+        if isinstance(name, str):
+            cleaned = name.strip()
+            if sensitive(cleaned) or sensitive(cleaned.replace('-', '_')):
+                return True
+    # A truncated target can lose its name after the preview cutoff while
+    # retaining earlier values. Any detail column can identify the variable.
+    # A known non-variable operation returned above and only gets text redaction.
+    return any(_audit_text_has_secret(raw) for raw in raw_fields) or _audit_text_has_secret(target)
+
+
+def _safe_sensitive_audit_message(message):
+    """Keep only the fixed stale-cancel warning or fixed refusal texts."""
+    from .variable_ops import _SENSITIVE_PROBLEM_TEXT
+    if message == ("Cancelled. This review had already been used or had expired, "
+                   "so check the change's result before retrying."):
+        return message
+    if not isinstance(message, str) or not message.startswith(_SENSITIVE_AUDIT_MESSAGE):
+        return _SENSITIVE_AUDIT_MESSAGE
+    remaining = message[len(_SENSITIVE_AUDIT_MESSAGE):]
+    allowed = set(_SENSITIVE_PROBLEM_TEXT.values())
+    while remaining:
+        for text in allowed:
+            part = ' ' + text
+            if remaining.startswith(part):
+                remaining = remaining[len(part):]
+                allowed.remove(text)
+                break
+        else:
+            return _SENSITIVE_AUDIT_MESSAGE
+    return message
+
+
+def _redact_strings(value, redact_fn):
+    """Copy/redact strings without recursion; discard details beyond 64 levels."""
+    if isinstance(value, str):
+        return redact_fn(value)
+    if not isinstance(value, (list, dict)):
+        return value
+    out = {} if isinstance(value, dict) else []
+    stack = [(value, out, 1)]
+    changed = False
+    while stack:
+        source, dest, depth = stack.pop()
+        if depth > 64:
+            # Drop this whole field so downstream serializers and the
+            # sensitive-value visitor also receive a bounded object.
+            return _UNREADABLE_AUDIT_DETAILS
+        items = source.items() if isinstance(source, dict) else enumerate(source)
+        for key, item in items:
+            if isinstance(item, (list, dict)):
+                clean = {} if isinstance(item, dict) else []
+                stack.append((item, clean, depth + 1))
+            else:
+                clean = redact_fn(item) if isinstance(item, str) else item
+                if clean != item:
+                    changed = True
+            if isinstance(dest, dict):
+                dest[key] = clean
+            else:
+                dest.append(clean)
+    return out if changed else value
+
+
+def _redact_audit_fields(statements, target, verified, policy, message, after,
+                         operation=None, raw_fields=None, unreadable=(), always=False):
+    """Redact secret rows, preserving unrelated historical values exactly.
+
+    Raw fields identify secret rows even when a JSON column is truncated.
+    Only variable operations get value-based redaction; other rows mentioning
+    inventory names still get the shared SQL/diagnostic text redaction.
+    ``always`` (the at-rest scrub) applies the text redaction to the
+    statements of every row: copies stored before a redactor fix name no
+    inventory variable at all. Other columns of a row that names no secret
+    keep their bytes (a value that merely looks like a credential clause).
+    """
+    from .dbops import redact, sensitive
+    from .variable_ops import OPERATIONS, _SensitiveAudit
+
+    fields = (statements, target, verified, policy, message, after)
+    raw_fields = fields if raw_fields is None else raw_fields
+    secret_target = _is_secret_target(target, sensitive, operation=operation,
+                                      raw_fields=raw_fields)
+    candidate = secret_target or any(_audit_text_has_secret(v) for v in raw_fields)
+    if not candidate:
+        # Decoded SQL may contain JSON escapes in an inventory name. Check
+        # those strings too, without applying redaction to unrelated values.
+        def check_text(text):
+            if _audit_text_has_secret(text):
+                found[0] = True
+            return text
+        found = [False]
+        for value in fields:
+            _redact_strings(value, check_text)
+        candidate = found[0]
+        if candidate and operation in OPERATIONS.values():
+            secret_target = True
+    if not candidate and not always:
+        return fields
+    statements_only = always and not candidate
+
+    clean = []
+    for column, value in zip(_AUDIT_DETAIL_COLUMNS, fields):
+        if statements_only and column != 'statements':
+            clean.append(value)
+            continue
+        # The wrapper is valid JSON, but its preview has lost the structure
+        # needed by _safe to distinguish secret values from harmless metadata.
+        truncated = (column in ('target', 'verified', 'after') and isinstance(value, dict)
+                     and value.get('truncated') is True
+                     and set(value) == {'truncated', 'original_length', 'preview'})
+        if secret_target and (column in unreadable or truncated):
+            clean.append(_UNREADABLE_AUDIT_DETAILS)
+        elif column == 'message' and secret_target:
+            clean.append(_safe_sensitive_audit_message(value))
+        else:
+            if isinstance(value, bytes):
+                # SQLite can hold a BLOB in a TEXT column. Decode malformed
+                # legacy details before the text visitor so it cannot skip
+                # an assignment merely because its UTF-8 was invalid.
+                value = value.decode('utf-8', errors='replace')
+            # Bound the object before _safe, which is itself recursive.
+            value = _redact_strings(value, redact)
+            if secret_target and column in ('target', 'verified', 'after'):
+                value = _SensitiveAudit._safe(value)
+            clean.append(value)
+    return tuple(clean)
+
+
+def _reject_audit_constant(value):
+    raise ValueError('Non-finite audit JSON value')
+
+
+def _audit_loads(text):
+    """Return a decoded column and whether it was valid JSON, independently."""
+    if text is None:
+        return None, True
+    try:
+        return json.loads(text, parse_constant=_reject_audit_constant), True
+    except RecursionError:
+        return _UNREADABLE_AUDIT_DETAILS, False
+    except (ValueError, TypeError):
+        return text, False
+
+
+def _audit_details(raw_fields, operation=None, always=False):
+    fields, unreadable = [], set()
+    for column, raw in zip(_AUDIT_DETAIL_COLUMNS, raw_fields):
+        if column == 'message':
+            value, readable = raw, True  # The message column is plain text.
+        else:
+            value, readable = _audit_loads(raw)
+        fields.append(value)
+        if not readable:
+            unreadable.add(column)
+    clean = _redact_audit_fields(*fields, operation=operation,
+                                 raw_fields=raw_fields, unreadable=unreadable,
+                                 always=always)
+    if operation in _SKIP_OPERATIONS:
+        clean = _project_skip_audit(fields, clean, operation)
+    return fields, clean, unreadable
+
+
+# Replication skips (myflames.replication OPERATION_SKIP, OPERATION_LOOP):
+# rows stored by 3.7.0 keep the applier's text as dbops.redact left it, where
+# a 1064 or 1231 echo can start at the password (FXSEC-CE N1). The text sits
+# in target and after (last_sql_error beside last_sql_errno, worker_error's
+# message beside its errno) and in three message forms of 3.7.0
+# (myflames/replication.py at v3.7.0): the skip result "(error N: <text>)."
+# (:2390-2392), the loop's "Error N: <text>" (:3316) and the refusal's
+# "<label> is now <text>" diffs (:2268-2290).
+_SKIP_OPERATIONS = ('replication_skip', 'replication_skip_loop')
+_SKIP_RESULT_TEXT = re.compile(r"(?:Skipped|The skip script completed for) .*? \(error (\d+): ", re.S)
+_SKIP_LOOP_TEXT = re.compile(r"Error (\d+): ")
+_SKIP_REFUSAL_END = '): someone may have fixed or skipped it already.'
+#: The last sentence of a 3.7.0 skip result (replication._skip_message at v3.7.0, :2406-2407).
+_SKIP_RESULT_ENDS = (' The skipped transaction is missing on this replica now; verify the affected tables.',
+                     ' Inspect replication and the counter before retrying; no progress was verified.')
+_SKIP_REFUSAL_NEXT = re.compile(
+    r"; the (?:error time|worker error (?:number|message|time|table)|failing GTID|relay log (?:file|position)|"
+    r"applied source (?:log file|position)|source (?:host|port|UUID|server ID)) is now ")
+#: ER_PARSE_ERROR stands in for a number the row does not hold: the echo
+#: rule for 1064 and 1231 applies.
+_SKIP_UNKNOWN_ERRNO = 1064
+
+
+def _stored_error_text(text, number):
+    """*text*, an applier error as a 3.7.0 audit row stored it, projected as
+    applier_errors.display_error projects a raw text: the error number and
+    applier_errors.TEXT_HIDDEN when the rule hides the text (TEXT_HIDDEN alone
+    for a number the row does not hold), else None (the text stays). The
+    stored copy went through dbops.redact, so [redacted] stands where a
+    credential was; a same-length stand-in puts one back for the rule."""
+    from .dbops import CREDENTIAL_MESSAGE_OMITTED, REDACTED
+    from .applier_errors import TEXT_HIDDEN, display_error
+    if (not isinstance(text, str) or not text or TEXT_HIDDEN in text
+            or CREDENTIAL_MESSAGE_OMITTED in text):
+        return None
+    known = isinstance(number, int) and not isinstance(number, bool) and number > 0
+    for probe in (text, text.replace(REDACTED, 'x' * len(REDACTED))):
+        shown = display_error(probe, number if known else _SKIP_UNKNOWN_ERRNO)
+        if TEXT_HIDDEN in shown:
+            return shown if known else TEXT_HIDDEN
+    return None
+
+
+def _skip_message_spans(message, operation, target):
+    """[(start, end, number)] of the applier texts a 3.7.0 skip message quotes."""
+    target = target if isinstance(target, dict) else {}
+    worker = target.get('worker_error') if isinstance(target.get('worker_error'), dict) else {}
+    spans = []
+    loop = _SKIP_LOOP_TEXT.match(message)
+    result = _SKIP_RESULT_TEXT.match(message)
+    if operation == 'replication_skip_loop' and loop:
+        spans.append((loop.end(), len(message), int(loop.group(1))))
+    elif result:
+        # The sentences after the text hold no ")."; a later one only hides more.
+        # 3.7.0 stored the message through redact, which hides the rest of a
+        # message whose statement ends at the credential (the server's closing
+        # quote reads as a doubled one), the ")." and the closing sentences
+        # included: without them the text runs to the end of the message.
+        end = message.rfind(').')
+        if end <= result.end() or not message.endswith(_SKIP_RESULT_ENDS):
+            end = len(message)
+        spans.append((result.end(), end, int(result.group(1))))
+    elif ' changed since you confirmed (' in message:
+        tail, start = message.rfind(_SKIP_REFUSAL_END), 0
+        if tail <= 0:
+            tail = len(message)  # The closing sentence was hidden with the text (see above).
+        for label, number_label, number in (
+                ('the error message is now ', 'the error number is now ', target.get('last_sql_errno')),
+                ('the worker error message is now ', 'the worker error number is now ', worker.get('errno'))):
+            begin = message.find(label, start, tail)
+            if begin < 0:
+                continue
+            given = re.compile(re.escape(number_label) + r'(\d+)').search(message, 0, begin)
+            nxt = _SKIP_REFUSAL_NEXT.search(message, begin + len(label), tail)
+            end = nxt.start() if nxt else tail
+            spans.append((begin + len(label), end, int(given.group(1)) if given else number))
+            start = end
+    return spans
+
+
+def _project_skip_audit(fields, clean, operation):
+    """*clean* with the applier texts of a replication skip row projected
+    (_stored_error_text); decisions read the stored *fields*."""
+    from .dbops import redact
+    clean = list(clean)
+    target = fields[1]
+    for index in (1, 5):
+        stored, value = fields[index], clean[index]
+        if not isinstance(stored, dict) or not isinstance(value, dict):
+            continue
+        shown = _stored_error_text(stored.get('last_sql_error'), stored.get('last_sql_errno'))
+        if shown is not None:
+            value = dict(value, last_sql_error=shown)
+        worker = stored.get('worker_error')
+        if isinstance(worker, dict) and isinstance(value.get('worker_error'), dict):
+            shown = _stored_error_text(worker.get('message'), worker.get('errno'))
+            if shown is not None:
+                value = dict(value, worker_error=dict(value['worker_error'], message=shown))
+        clean[index] = value
+    message = fields[4]
+    if isinstance(message, str) and message:
+        projected = message
+        for start, end, number in reversed(_skip_message_spans(message, operation, target)):
+            shown = _stored_error_text(projected[start:end], number)
+            if shown is not None:
+                projected = projected[:start] + shown + projected[end:]
+        if projected != message:
+            clean[4] = redact(projected)
+    return tuple(clean)
+
+
+def _scrub_audit_row(statements, target, verified, policy, message, after, *, operation=None,
+                     status=None, error_code=None):
+    """Return only changed columns, without one malformed field blocking others.
+
+    Every row goes through text redaction: copies stored before a redactor
+    fix can carry a credential in any shape. When a statement changed and the
+    outcome is error or unknown, the message keeps only the error code prefix
+    and the credential sentence, as AuditTrail.complete stores it now.
+    """
+    from .dbops import _credential_message
+    raw_fields = (statements, target, verified, policy, message, after)
+    fields, clean, unreadable = _audit_details(raw_fields, operation=operation, always=True)
+    changes = {}
+    for column, raw, parsed, value in zip(_AUDIT_DETAIL_COLUMNS, raw_fields, fields, clean):
+        original = raw if column in unreadable else parsed
+        # Identity avoids recursively comparing an unchanged deep container.
+        if value is original or value == original:
+            continue
+        if column == 'message':
+            changes[column] = value
+        elif column in unreadable and value != _UNREADABLE_AUDIT_DETAILS:
+            # Unreadable non-secret details stay text, with any recognized
+            # SQL credentials removed, rather than becoming invented JSON.
+            changes[column] = value
+        else:
+            try:
+                changes[column] = (None if value is None else
+                                   json.dumps(value, ensure_ascii=False, allow_nan=False))
+            except (ValueError, TypeError, RecursionError):
+                changes[column] = json.dumps(_UNREADABLE_AUDIT_DETAILS)
+    if 'statements' in changes and status in ('error', 'unknown') and isinstance(message, str) and message:
+        changes['message'] = _credential_message(message, error_code)
+    return changes
 
 
 def _cutoff(days):
@@ -2301,17 +4482,14 @@ def _retention(conn):
 
 
 def _loads(text):
-    if text is None:
-        return None
-    try:
-        return json.loads(text)
-    except ValueError:
-        return text
+    return _audit_loads(text)[0]
 
 
-def _audit_record(row):
+def _audit_record(row, uncertified=False):
     """One audit row in the audit-1.0 record shape; ``connection.ssh`` (the
-    SSH target) only for a connection through SSH."""
+    SSH target) only for a connection through SSH. An *uncertified* row (the
+    at-rest pass has not rewritten it yet) is shown as _scrub_audit_row would
+    store it."""
     record = {
         'id': row['id'], 'attempted_at': row['attempted_at'], 'finished_at': row['finished_at'],
         'status': row['status'], 'outcome': row['outcome'],
@@ -2325,13 +4503,27 @@ def _audit_record(row):
                        'read_only': None if row['read_only'] is None else bool(row['read_only']),
                        'host': row['host'], 'port': row['port'], 'user': row['db_user'],
                        'engine': row['engine'], 'server_version': row['server_version']},
-        'statements': _loads(row['statements']) or [], 'target': _loads(row['target']),
-        'verified': _loads(row['verified']), 'policy': _loads(row['policy']),
-        'error_code': row['error_code'], 'message': row['message'], 'rows_affected': row['rows_affected'],
-        'after': _loads(row['after']), 'duration_ms': row['duration_ms'],
+        'statements': [], 'target': None, 'verified': None, 'policy': None,
+        'error_code': row['error_code'],
+        'message': 'Audit record could not be read; its details were removed.',
+        'rows_affected': row['rows_affected'], 'after': None, 'duration_ms': row['duration_ms'],
     }
     if row.get('ssh'):
         record['connection']['ssh'] = row['ssh']
+    try:
+        raw_fields = tuple(row[column] for column in _AUDIT_DETAIL_COLUMNS)
+        if uncertified:
+            changes = _scrub_audit_row(*raw_fields, operation=row['operation'], status=row['status'],
+                                       error_code=row['error_code'])
+            raw_fields = tuple(changes.get(column, raw) for column, raw in zip(_AUDIT_DETAIL_COLUMNS, raw_fields))
+        _fields, clean, _unreadable = _audit_details(raw_fields, operation=row['operation'])
+        record.update(zip(_AUDIT_DETAIL_COLUMNS, clean))
+        if record['statements'] is None:
+            record['statements'] = []
+    except Exception:
+        # A corrupt historical row must not break the Audit log or expose its
+        # raw details through an exception or a partially redacted result.
+        pass
     return record
 
 

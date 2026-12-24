@@ -4,6 +4,9 @@ Use these guides to compare execution plans, keep investigations and inspect or 
 
 - [Compare before and after execution plans](howto-plans.md#compare-before-and-after-execution-plans)
 - [Find the slowest operator in a plan](howto-plans.md#find-the-slowest-operator-in-a-plan)
+- [Read a VillageSQL nearest-neighbor (KNN) scan](howto-plans.md#read-a-villagesql-nearest-neighbor-knn-scan)
+- [See what DuckDB ran for a MariaDB query](howto-plans.md#see-what-duckdb-ran-for-a-mariadb-query)
+- [Show DuckDB's plan on AliSQL](howto-plans.md#show-duckdbs-plan-on-alisql)
 - [Save and reopen an investigation](howto-plans.md#save-and-reopen-an-investigation)
 - [Export a plan report with literal values hidden](howto-plans.md#export-a-plan-report-with-literal-values-hidden)
 - [Import a CSV file into a table](howto-plans.md#import-a-csv-file-into-a-table)
@@ -50,6 +53,43 @@ Good to know:
 - Self time excludes the time attributed to children. Stats adds self times across occurrences and loops, so it does not add inclusive parent and child times together.
 - An estimated plan cannot identify the slowest measured operator. Its missing timings stay unavailable.
 - Stats covers the whole original plan even when a chart branch is focused or collapsed.
+- Right-click any operator node in **Visual Explain**, **Flame graph**, **Execution tree** or **Bar chart** (or press Shift+F10) to inspect it, zoom or focus its branch, jump to **All occurrences**, open its linked lesson or copy its details.
+
+## Read a VillageSQL nearest-neighbor (KNN) scan
+
+Use this when a VillageSQL plan uses a custom-index nearest-neighbor scan and you want to read its requested K against the measured rows.
+
+1. Open **Plans** in the sidebar.
+2. Choose **Import plan** and pick the plan file. The plan opens in the current **Chart view** (**Visual Explain** by default).
+3. Find the **KNN SCAN** card: the requested K is part of its label (K=10 here, inherited from the Limit directly above the scan), while **Rows/loop** under the card keeps the measured rows apart from it.
+4. Select the card to inspect its measurements, then switch **Chart view** to **Flame graph** to place the scan's time in the plan.
+
+![Open Plans, click Import plan and choose the villagesql-nearest-products.json plan file, see the KNN SCAN card with K=10 in its label and the measured rows below it in Visual Explain, select the card to inspect its measurements, then switch Chart view to Flame graph with the KNN SCAN frame selected.](../screenshots/howto-villagesql-knn-plan.gif)
+
+## See what DuckDB ran for a MariaDB query
+
+Use this when a MariaDB query reads DuckDB tables and you want the plan DuckDB ran, not MariaDB's own row-by-row plan. The connection must not be **Read-only**, its account needs `SUPER`, and the server needs `duckdb_allow_run_in_duckdb` ON.
+
+1. Open **Query editor**, choose the MariaDB connection that has the DuckDB plugin, pick the database in **Database** and type the query.
+2. Click **Run analysis**, then **Run analysis** again in the confirmation.
+3. Click **Explore** in the analysis result. The plan screen shows a banner that names the DuckDB tables and says MariaDB's `EXPLAIN` is not what DuckDB runs.
+4. Click **Show DuckDB's plan** in the banner. The exact `SELECT run_in_duckdb(...)` statement opens in a new Query editor tab, selected and not run. Read it: running it executes the query inside DuckDB.
+5. Click **Run selection**, then **Run statement** in the confirmation (myflames treats this statement as risky).
+6. Click **Open as plan** above the result. DuckDB's profile opens in **Plans** and its **How to read it** note says the widths are CPU time summed over DuckDB's threads, next to the query's wall time.
+
+![Open Query editor with the query on the duck_lab database, click Run analysis and confirm it, click Explore to see the DuckDB banner, click Show DuckDB's plan in it to open the run_in_duckdb statement in a new tab, click Run selection and then Run statement, click Open as plan on the result to see DuckDB's plan, and open How to read it.](../screenshots/howto-duckdb-plan-mariadb.gif)
+
+## Show DuckDB's plan on AliSQL
+
+Use this when **Explain** on AliSQL (with `duckdb_mode` on) fails on a query that reads DuckDB tables and you want DuckDB's plan. The connection must not be **Read-only**, and its account needs `SUPER`.
+
+1. Open **Query editor**, choose the AliSQL connection, pick the database in **Database** and type the query.
+2. Click **Explain**. AliSQL sends the `EXPLAIN` to DuckDB, which does not accept MySQL's `FORMAT=` syntax, so the **Messages** tab explains this and offers **Show DuckDB's plan**. **Server details** under it keeps the server's own error.
+3. Click **Show DuckDB's plan**. The exact `CALL dbms_duckdb.query(...)` statement opens in a new Query editor tab, selected and not run. Read it: running it executes the query inside DuckDB.
+4. Click **Run selection**, then **Run statement** in the confirmation (myflames treats this statement as risky).
+5. Click **Open as plan** above the result. DuckDB's profile opens in **Plans**, and **How to read it** explains the CPU time widths.
+
+![Open Query editor with the query on the duck_lab database, click Explain to see the explanation in Messages, click Show DuckDB's plan to open the CALL dbms_duckdb.query statement in a new tab, click Run selection and then Run statement, click Open as plan on the result to see DuckDB's plan, and open How to read it.](../screenshots/howto-duckdb-plan-alisql.gif)
 
 ## Save and reopen an investigation
 
@@ -81,6 +121,8 @@ Use this when you need to share a plan while hiding its SQL literal values.
 2. Open **Export** in the plan header.
 3. Turn on **Hide literal values**.
 4. Choose **HTML report** for a readable report, or **JSON** for a data file.
+
+![With the sample plan open in Plans > Explore, open Export in the plan header, check that Hide literal values is on, and choose HTML report: the status line reads Saved sample-plan-report.html.](../screenshots/howto-report-hide-literals.gif)
 
 What you see: the app downloads a copy with literal values hidden while keeping the open plan unchanged.
 
@@ -145,6 +187,8 @@ Use this before a schema change when you want to keep the current definitions fo
 3. Select **Database** in **Save the schema of a database**.
 4. Enter a useful **Name**, such as the release the schema belongs to.
 5. Choose **Save version**.
+
+![Open Schema versions > Saved versions, click Save version…, keep shop in Database, type release 42 as the Name, and click Save version: the new version appears in Saved versions and its inspector opens.](../screenshots/howto-schema-version-save.gif)
 
 What you see: a new version appears in **Saved versions**, with the database's definitions saved on this computer. Reading the definitions does not change the server or copy its table rows.
 

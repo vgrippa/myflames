@@ -8,13 +8,16 @@ const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { promisify } = require('node:util');
+// A first start may take the shell's whole backend readiness wait.
+const { BACKEND_READY_TIMEOUT_MS } = require('../backend.cjs');
 const execFileAsync = promisify(execFile);
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const SIDEBAR = '.sidebar-resizer';
 const SPLITTER = '.query-lab .editor-splitter';
 const DEFAULTS = { theme: 'system', sidebar_width: 208, server_nav_collapsed: true,
   health_auto_production: -1, health_auto_development: -1, inspector_width: 340,
-  explain_format: 'table', files_show_hidden: false, files_transfers_open: true, diagram_zoom_speed: 100,
+  explain_format: 'table', files_show_hidden: false, hide_secret_parameter_values: true, files_transfers_open: true, diagram_zoom_speed: 100,
+  galera_host_commands: 'show',
   ui_font: 'system', ui_text_size: 13, code_font: 'system', code_text_size: 13 };
 const DEFAULT_HEIGHT = 260;
 let stage = 'preflight', active = null, interrupted = null, check = 0;
@@ -89,7 +92,10 @@ async function launch(executable, backendExecutable, data, puppeteer) {
   assertNotInterrupted();
   const env = { ...process.env, HOME: data, USERPROFILE: data,
     MYFLAMES_DESKTOP_DATA: data, MYFLAMES_SECRET_BACKEND: 'vault',
-    MYFLAMES_DESKTOP_PYTHON: '/missing/python-must-not-be-used' };
+    MYFLAMES_DESKTOP_PYTHON: '/missing/python-must-not-be-used',
+    // This smoke attaches through the debugging endpoint; the packaged app's
+    // remote debugging guard refuses the switch without this explicit opt-in.
+    MYFLAMES_DESKTOP_AUTOMATION: '1' };
   for (const key of Object.keys(env)) if (key.toUpperCase() === 'PATH') delete env[key];
   env.PATH = '/usr/bin:/bin:/usr/sbin:/sbin';
   for (const key of ['ELECTRON_RUN_AS_NODE', 'NODE_OPTIONS', 'MYFLAMES_DESKTOP_SMOKE', 'MYFLAMES_VAULT_PASSPHRASE']) delete env[key];
@@ -115,7 +121,7 @@ async function launch(executable, backendExecutable, data, puppeteer) {
     } catch { return false; }
   });
   run.browser = await puppeteer.connect({ browserURL, defaultViewport: null, protocolTimeout: 10000 });
-  run.page = await until('Workspace page', 45000, async () => {
+  run.page = await until('Workspace page', BACKEND_READY_TIMEOUT_MS + 45000, async () => {
     await alive();
     for (const target of run.browser.targets()) {
       if (target.type() === 'page' && /^http:\/\/127\.0\.0\.1:\d+\//.test(target.url())) {
@@ -362,7 +368,8 @@ async function cleanup(run) {
   process.on('SIGTERM', onTerm);
   process.on('SIGINT', onInt);
   const heartbeat = setInterval(() => console.log(`preferences-smoke: ${stage}; app ${active?.exited ? 'exited' : 'alive'}; backend ${active?.backendPid || 'pending'}`), 30000);
-  const watchdog = setTimeout(() => onSignal('overall 6-minute timeout'), 360000);
+  const overall = 360000 + BACKEND_READY_TIMEOUT_MS;
+  const watchdog = setTimeout(() => onSignal(`overall ${overall / 1000} s timeout`), overall);
   const changed = { ...DEFAULTS, theme: 'dracula', sidebar_width: 280, server_nav_collapsed: false };
   const changedHeight = 160;
   try {

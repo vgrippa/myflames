@@ -104,6 +104,8 @@ export const SERVER_KINDS = [
   "memory",
   "waits",
   "io",
+  "host",
+  "recordings",
   "locks",
   "indexes",
   "tables",
@@ -112,6 +114,7 @@ export const SERVER_KINDS = [
   "instruments",
   "extensions",
   "maintenance",
+  "service",
   "accounts",
 ] as const;
 export type ServerKind = (typeof SERVER_KINDS)[number];

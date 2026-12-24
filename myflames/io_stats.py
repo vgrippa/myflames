@@ -1,7 +1,7 @@
 """I/O hot spots: the tables and files with the most I/O over a short window.
 
-:func:`io_report` returns the ``io-1.0`` envelope shared by ``myflames io``
-and the workspace's Server > I/O tab. It takes two snapshots *interval*
+:func:`io_report` returns the ``io-1.0`` envelope behind
+the workspace's Server > I/O tab. It takes two snapshots *interval*
 seconds apart (2 to 60, default 10) of:
 
 * ``SHOW GLOBAL STATUS`` InnoDB counters (bytes and operations on data files,
@@ -295,7 +295,7 @@ def io_report(conn, interval=DEFAULT_WINDOW, schema=None, limit=DEFAULT_LIMIT, s
     if state["omitted"]:
         notes.append("I/O instance count or collection budget exceeded for %s; both snapshots omit these "
                      "families. Limit: %d instances, collection budget: %g seconds plus the sampling interval. "
-                     "Run myflames io --all-instances (all_instances in the API) for a full instance scan, still within "
+                     "Read all anyway in the I/O view runs a full instance scan, still within "
                      "the budget." %
                      (", ".join(sorted(state["omitted"])), INSTANCE_LIMIT, COLLECTION_BUDGET_S))
     report = compute_io(server, first, second, state["source"], interval, schema, limit, notes,
@@ -528,7 +528,7 @@ def _notes(server, report, source, schema, notes):
     if report["uptime_s"] is not None and source != "status":
         notes.append("Since server start covers %s of uptime." % _duration_text(report["uptime_s"]))
 
-# ---- text output for the CLI -------------------------------------------------------
+# ---- text output ------------------------------------------------------------
 
 
 def _rate_text(metric):

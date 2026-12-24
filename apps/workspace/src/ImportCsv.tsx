@@ -25,7 +25,7 @@ import { api, ApiError, recordDeclined, type CatalogColumn, type CatalogTable, t
 import { connectionKey, connectionLabel } from "./binding";
 import { ConnectionTypeBand, TYPE_LABEL, useWritePolicy } from "./Connections";
 import {
-  ACTION_SLOW_AFTER_MS, ActionButton, ActionStatus, Checkbox, Disclosure, Fields, IDLE_ACTION, NotesButton, NumberField, Segmented, Select,
+  ACTION_SLOW_AFTER_MS, ActionButton, ActionStatus, Checkbox, DialogCloseButton, Disclosure, Fields, IDLE_ACTION, NotesButton, NumberField, Segmented, Select,
   StatusPill, errorText, useElapsed, useFocusScope, writeFailure, type ActionState, type Tone,
 } from "./kit";
 import { CopySql, bytes, useSchemaCatalog } from "./PerfShared";
@@ -637,6 +637,7 @@ export function ImportCsv({ session, currentKey, show, onRunning, onEnd }: {
           <div className="eyebrow">{step === 4 && p ? (p.statements.create ? "CREATE TABLE · " : "") + (p.method.chosen === "load_data" ? "LOAD DATA LOCAL INFILE" : "INSERT") : "Import CSV"}</div>
           <h2 id={titleId}>{title}</h2>
         </div>
+        <DialogCloseButton blockedReason="available when the import finishes" aria-disabled={(step === 5 && running && !canLeave) || undefined} onClick={cancel} />
       </div>
       <ol className="import-csv-steps" aria-label="Steps" ref={stepsRef}>
         {STEPS.map((name, i) => (

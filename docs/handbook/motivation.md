@@ -2,7 +2,7 @@
 
 Performance work is a sequence of questions. Where does this statement spend time? Which operator deserves attention? What changed between two runs? What was the server doing at the same time?
 
-myflames gives those questions one desktop workspace for MySQL, MariaDB and Percona Server for MySQL. **Visual Explain**, **Flame graph**, **Execution tree**, **Bar chart** and **Stats** views make plan hierarchies and operator timings easier to read. Saved investigations and side-by-side comparisons keep context around a change, while **Query editor**, **Query digest**, **Schema versions**, **Server**, **Workload** and the topology places connect a slow statement to live sessions, locks, parameters, I/O and replication.
+myflames gives those questions one desktop workspace for MySQL, MariaDB, Percona Server for MySQL and VillageSQL. **Visual Explain**, **Flame graph**, **Execution tree**, **Bar chart** and **Stats** views make plan hierarchies and operator timings easier to read. Saved investigations and side-by-side comparisons keep context around a change, while **Query editor**, **Query digest**, **Schema versions**, **Server**, **Workload** and the topology places connect a slow statement to live sessions, locks, parameters, I/O and replication.
 
 ## A tool for understanding
 

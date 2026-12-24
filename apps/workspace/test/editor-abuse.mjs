@@ -119,7 +119,7 @@ try {
   const saveProfile=value=>page.evaluate(async value=>{const token=(await(await fetch('/api/auth/session',{method:'POST',headers:{'Content-Type':'application/json','X-Myflames-Bootstrap':'1','X-Myflames-Token':localStorage.getItem('myflames.session-proof')||''},body:'{}'})).json()).token;return(await(await fetch('/api/profiles/save',{method:'POST',headers:{'Content-Type':'application/json','X-Myflames-Token':token},body:JSON.stringify({value})})).json()).id;},value);
   const A=await saveProfile({name:'Abuse',host:'127.0.0.1',port:3306,user:'a',database:''});
   await page.evaluate(()=>window.dispatchEvent(new Event('focus')));await openConnectionPicker(page);
-  await page.waitForFunction(A=>!!document.querySelector(`.window-toolbar option[value="${A}"]`),{},A);await page.keyboard.press('Escape');await chooseConnection(page,A);
+  await page.waitForFunction(A=>!!document.querySelector(`.window-toolbar .picker-choice[data-profile-id="${A}"]`),{},A);await page.keyboard.press('Escape');await chooseConnection(page,A);
 
   // 1. A schema name: completion label is the raw name; accepting quotes it.
   await setEditorText(page,'USE ');await selectEditor(page,4);await ctrlSpace();

@@ -1,5 +1,4 @@
 """scripts/gen_sysvar_history.py: version scope, lineage, merge, evidence, output."""
-import ast
 import contextlib
 import io
 import importlib.util
@@ -8,7 +7,6 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tempfile
 import types
 import unittest
@@ -1098,12 +1096,6 @@ class TestOutput(unittest.TestCase):
         self.assertIn("HAVE_LIBNUMA", module.BUILD_ONLY["innodb_numa_interleave"])
         self.assertEqual(list(module.HISTORY), sorted(module.HISTORY))
 
-    def test_python_37_syntax(self):
-        if sys.version_info < (3, 8):
-            self.skipTest("ast.parse feature_version needs Python 3.8")
-        ast.parse(_SCRIPT.read_text(encoding="utf-8"), feature_version=(3, 7))
-        text = gen.render_module(self.catalog(), gen.generated_info("mariadb", "2026-10-28", {}))
-        ast.parse(text, feature_version=(3, 7))
 
 
 @unittest.skipUnless(shutil.which("git"), "git is not installed")

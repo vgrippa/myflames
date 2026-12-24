@@ -1,0 +1,178 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Remote management service action responses (1.0)",
+  "description": "Every JSON body answered by POST /api/remote/action/plan (remote-action-plan-1.0), POST /api/remote/action/run (remote-action-result-1.0) and their error shapes: the HTTP 400 refusal (no token issued, nothing sent to the host) and the HTTP 500 unknown outcome after a host command was spawned. cancel answers {cancelled} and acknowledge answers {acknowledged, audit_id}; see the cancel and acknowledge definitions. The client never supplies argv, command or unit: the server builds every command at plan and the review token binds it.",
+  "oneOf": [
+    {"$ref": "#/$defs/plan"},
+    {"$ref": "#/$defs/result"},
+    {"$ref": "#/$defs/refusal"},
+    {"$ref": "#/$defs/unknown_outcome"}
+  ],
+  "$defs": {
+    "plan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema", "action", "label", "danger", "profile_id", "profile_name", "unit", "ssh_target",
+        "host_key_fingerprint", "runs_as", "commands", "proof", "sudo", "cluster_impact", "warnings",
+        "typed_guard", "progress_id", "review_token", "expires_in", "policy"
+      ],
+      "properties": {
+        "schema": {"const": "remote-action-plan-1.0"},
+        "action": {"$ref": "#/$defs/action"},
+        "label": {"type": "string", "minLength": 1},
+        "danger": {"const": true},
+        "profile_id": {"type": "string", "minLength": 1, "maxLength": 200},
+        "profile_name": {"type": "string", "minLength": 1},
+        "unit": {"type": "string", "minLength": 1, "maxLength": 200},
+        "ssh_target": {"type": "string", "minLength": 1},
+        "host_key_fingerprint": {"type": "string", "pattern": "^SHA256:"},
+        "runs_as": {"const": "root via sudo -n"},
+        "commands": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/plan_command"}},
+        "proof": {"$ref": "#/$defs/proof"},
+        "sudo": {"$ref": "#/$defs/sudo"},
+        "cluster_impact": {
+          "type": ["object", "null"],
+          "properties": {
+            "requires_ack": {"type": ["string", "null"], "enum": ["no_separate_bootstrap", null]},
+            "acknowledgement": {"type": ["string", "null"]}
+          }
+        },
+        "warnings": {"type": "array", "items": {"type": "string"}},
+        "typed_guard": {"type": ["string", "null"]},
+        "progress_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{8,64}$"},
+        "review_token": {"type": "string", "minLength": 1},
+        "expires_in": {"type": "integer", "minimum": 1},
+        "policy": {"$ref": "#/$defs/policy"}
+      }
+    },
+    "plan_command": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["profile_id", "profile_name", "unit", "argv", "command"],
+      "properties": {
+        "profile_id": {"type": "string", "minLength": 1},
+        "profile_name": {"type": "string", "minLength": 1},
+        "unit": {"type": "string", "minLength": 1},
+        "argv": {"type": "array", "minItems": 4, "items": {"type": "string", "minLength": 1}},
+        "command": {"type": "string", "minLength": 1}
+      }
+    },
+    "proof": {
+      "type": "object",
+      "required": ["mode", "status"],
+      "properties": {
+        "mode": {"type": "string", "enum": ["live", "last_proved"]},
+        "status": {"type": "string"},
+        "detail": {"type": ["string", "null"]}
+      }
+    },
+    "sudo": {
+      "type": "object",
+      "required": ["status", "verb"],
+      "properties": {
+        "status": {"type": "string"},
+        "verb": {"type": "string", "minLength": 1},
+        "matched_command": {"type": ["string", "null"]}
+      }
+    },
+    "policy": {
+      "type": "object",
+      "required": ["action", "kind", "connection_type", "read_only"],
+      "properties": {
+        "action": {"type": ["string", "null"]},
+        "kind": {"const": "risky"},
+        "category": {"type": ["string", "null"]},
+        "connection_type": {"type": ["string", "null"]},
+        "read_only": {"type": ["boolean", "null"]},
+        "tone": {"type": ["string", "null"]},
+        "title": {"type": ["string", "null"]},
+        "text": {"type": ["string", "null"]}
+      }
+    },
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "action", "status", "outcome", "message", "audit_id", "progress_id", "steps", "after_report"],
+      "properties": {
+        "schema": {"const": "remote-action-result-1.0"},
+        "action": {"$ref": "#/$defs/action"},
+        "status": {"type": "string", "enum": ["done", "failed", "refused", "unknown", "partial"]},
+        "outcome": {"type": "string", "minLength": 1},
+        "message": {"type": "string"},
+        "audit_id": {"type": ["string", "integer", "null"]},
+        "progress_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{8,64}$"},
+        "steps": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/step"}},
+        "after_report": {
+          "type": ["object", "null"],
+          "properties": {"schema": {"const": "remote-service-1.1"}}
+        }
+      }
+    },
+    "step": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["profile_id", "unit", "command", "exit_code", "outcome", "output", "truncated", "reason", "verification"],
+      "properties": {
+        "profile_id": {"type": ["string", "null"]},
+        "unit": {"type": ["string", "null"]},
+        "command": {"type": ["string", "null"]},
+        "exit_code": {"type": ["integer", "null"]},
+        "outcome": {"type": "string", "enum": ["ok", "error", "unknown", "not_sent", "cancelled"]},
+        "output": {"type": "string"},
+        "truncated": {"type": "boolean"},
+        "reason": {"type": ["string", "null"]},
+        "verification": {
+          "type": ["object", "null"],
+          "required": ["state"],
+          "properties": {
+            "state": {"type": "string", "enum": ["verified", "joining", "timeout", "cancelled", "failed"]},
+            "detail": {"type": ["string", "null"]}
+          }
+        }
+      }
+    },
+    "refusal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["error", "code", "fix", "sudoers_line"],
+      "properties": {
+        "error": {"type": "string", "minLength": 1},
+        "code": {"type": "string", "minLength": 1},
+        "fix": {"type": ["string", "null"]},
+        "sudoers_line": {"type": ["string", "null"]}
+      }
+    },
+    "unknown_outcome": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["error", "status", "outcome", "audit_id", "progress_id"],
+      "properties": {
+        "error": {"type": "string", "minLength": 1},
+        "status": {"const": "unknown"},
+        "outcome": {"const": "unknown"},
+        "audit_id": {"type": ["string", "integer", "null"]},
+        "progress_id": {"type": ["string", "null"]}
+      }
+    },
+    "cancel": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cancelled"],
+      "properties": {"cancelled": {"type": "boolean"}}
+    },
+    "acknowledge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["acknowledged", "audit_id"],
+      "properties": {"acknowledged": {"const": true}, "audit_id": {"type": ["string", "integer"]}}
+    },
+    "action": {
+      "type": "string",
+      "enum": [
+        "service_restart", "service_stop", "service_start",
+        "galera_bootstrap", "galera_rejoin", "galera_rolling_restart", "ic_restart_member"
+      ]
+    }
+  }
+}

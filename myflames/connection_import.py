@@ -11,6 +11,8 @@ import threading
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from . import secret_store
+
 MAX_BYTES = 2 * 1024 * 1024
 MAX_CONNECTIONS = 1000
 FILENAMES = {'workbench': 'connections.xml', 'dbeaver': 'data-sources.json'}
@@ -231,7 +233,8 @@ try { if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-O
 '''
             system_root = os.environ.get('SystemRoot') or r'C:\Windows'
             executable = os.path.join(system_root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-            return folder_picker._run_dialog([executable, '-NoProfile', '-NonInteractive', '-STA', '-Command', script])
+            return folder_picker._run_dialog([executable, '-NoProfile', '-NonInteractive', '-STA', '-Command', script],
+                                             env=folder_picker.chooser_environment())
         if sys.platform.startswith('linux'):
             return folder_picker._run_dialog(['zenity', '--file-selection', '--title=Choose a connection file',
                                              '--file-filter=Connection files | connections.xml data-sources.json'], cancel_codes=(1,))
@@ -248,6 +251,7 @@ def read_file(path, tool):
     raw = str(path)
     if not os.path.isabs(raw) or any(ord(c) < 32 or ord(c) == 127 for c in raw):
         raise ValueError('Choose an absolute connection file path without control characters.')
+    secret_store.check_public_path(os.path.realpath(raw))
     path = Path(raw)
     if path.name != FILENAMES[tool] or path.is_symlink():
         raise ValueError('Choose %s, not a password store or a symbolic link.' % FILENAMES[tool])

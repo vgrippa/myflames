@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Saved groups authorize reads; topology evidence only suggests membership.
 
-Nothing in this module retrieves credentials or performs a database query.
+Nothing in this module retrieves credentials or opens a connection.
 The decorator scopes every public topology reader, including early returns.
 """
 import datetime
@@ -15,8 +15,223 @@ import unicodedata
 IDENTITY_FIELDS = ('server_uuid', 'gr_group_name', 'cluster_kind', 'cluster_name',
                    'cluster_id', 'clusterset_id', 'clusterset_name', 'wsrep_cluster_uuid', 'wsrep_node_uuid')
 CLUSTER_IDENTITY_FIELDS = tuple(key for key in IDENTITY_FIELDS if key != 'server_uuid')
+# Exact provider comments already used by remote_cluster_actions; GR states
+# match cluster.GR_STATES. Arbitrary server text must never become saved state.
+LAST_STATES = frozenset(('Destroyed', 'Joining: State Transfer request failed',
+    'Joining: State Transfer failed', 'Initialized', 'Joining: receiving State Transfer',
+    'Joining', 'Joined', 'Synced', 'Donor/Desynced', 'Inconsistent',
+    'ONLINE', 'RECOVERING', 'OFFLINE', 'ERROR', 'UNREACHABLE'))
+LAST_ROLES = frozenset(('node', 'primary', 'secondary', 'proxy', 'cache', 'replica', 'source', 'standalone'))
+
+
+def _uuid(value):
+    """Canonical non-nil UUID, shared by saved identity publishers."""
+    return (value.lower() if isinstance(value, str) and
+            re.fullmatch(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', value)
+            and value != '00000000-0000-0000-0000-000000000000' else None)
+
+
+def identity_from_probe(probe, previous=None):
+    """Only this bound probe's own cluster and local state, never peer state.
+
+    A successful kind probe clears incompatible evidence from earlier reads.
+    Missing or failed probes cannot establish a kind and publish nothing.
+    """
+    if probe.get('routed') or probe.get('duplicate_of'):
+        return {}
+    endpoint_kind = probe.get('kind')
+    if probe.get('available') is False or endpoint_kind not in ('database', 'proxysql', 'readyset'):
+        return {}
+    if endpoint_kind == 'database' and probe.get('cluster_kind') not in (
+            'none', 'galera', 'pxc', 'group_replication', 'innodb_cluster'):
+        return {'server_uuid': _uuid(probe.get('server_uuid'))} if 'server_uuid' in probe else {}
+    identity = dict.fromkeys(CLUSTER_IDENTITY_FIELDS + ('member_role', 'router_hosts',
+                                                       'last_state', 'last_role'))
+    if endpoint_kind != 'database':
+        identity.update(server_uuid=None, source_uuids=None,
+                        last_role={'proxysql': 'proxy', 'readyset': 'cache'}[endpoint_kind])
+        return identity
+    identity['server_uuid'] = _uuid(probe.get('server_uuid'))
+    kind = probe.get('cluster_kind')
+    cluster_id = _uuid(probe.get('cluster_identity'))
+    node_uuid = _uuid(probe.get('wsrep_node_uuid'))
+    proved = (cluster_id or node_uuid) if kind in ('galera', 'pxc') else cluster_id
+    if kind in ('galera', 'pxc', 'group_replication', 'innodb_cluster') and proved:
+        identity.update(cluster_kind=kind, cluster_name=probe.get('cluster_name'),
+                        last_state=probe.get('last_state'), last_role=probe.get('last_role'))
+        identity['wsrep_cluster_uuid' if kind in ('galera', 'pxc') else 'gr_group_name'] = cluster_id
+        if kind in ('galera', 'pxc'):
+            identity['wsrep_node_uuid'] = _uuid(probe.get('wsrep_node_uuid'))
+        elif identity['last_state'] in ('OFFLINE', 'ERROR'):
+            identity['last_role'] = None
+        elif identity['last_role'] in ('primary', 'secondary'):
+            identity['member_role'] = identity['last_role']
+    elif kind == 'none' and 'channels' in probe:
+        identity['last_role'] = (probe.get('last_role') if probe.get('last_role') in ('source', 'replica', 'standalone')
+                                 else 'replica' if probe.get('channels') else 'standalone')
+    if 'channels' in probe:
+        identity['source_uuids'] = [_uuid(ch.get('source_uuid')) for ch in probe.get('channels') or ()
+                                   if isinstance(ch, dict) and _uuid(ch.get('source_uuid'))] or None
+    if kind in ('group_replication', 'innodb_cluster'):
+        identity['_probe_metadata_unread'] = True
+    return identity
+
+
+def alias_sets(entries, facts=None):
+    """Connected sets of observed server or Galera node UUIDs, never cluster UUIDs."""
+    facts = facts or {}
+    groups = []
+    for entry in entries:
+        if entry.get('outcome', 'read') != 'read' or entry.get('available') is False:
+            continue
+        own = facts.get(entry['profile_id'], entry)
+        if own.get('available') is False:
+            continue
+        keys = {('server', _uuid(entry.get('server_uuid'))),
+                ('wsrep', _uuid(own.get('wsrep_node_uuid')))}
+        keys = {key for key in keys if key[1]}
+        if not keys:
+            continue
+        overlaps = [group for group in groups if group[0] & keys]
+        rows = [entry]
+        for group in overlaps:
+            keys.update(group[0])
+            rows.extend(group[1])
+            groups.remove(group)
+        groups.append((keys, rows))
+    return [rows for _, rows in groups if len(rows) > 1]
+
+
+def alias_choice(aliases, profiles, facts=None, linked=()):
+    """One deterministic election shared by connect, probes and topology views."""
+    facts = facts or {}
+    stored = {profile['id']: profile for profile in profiles}
+    def rank(entry):
+        own = facts.get(entry['profile_id'], entry)
+        profile = stored.get(entry['profile_id'], entry)
+        routed = entry.get('routed', own.get('routed'))
+        # Missing Router attributes do not establish a direct node connection.
+        # An explicit saved node link outranks that negative routing evidence.
+        trust = (1 if routed is True else 0,
+                 0 if entry['profile_id'] in linked or profile.get('ssh_host') else 1,
+                 0 if routed is False else 1)
+        port = own.get('port')
+        port_match = isinstance(port, int) and 0 < port < 65536 and (profile.get('port') or 3306) == port
+        hosts = {str(host).lower().rstrip('.') for host in
+                 (own.get('hostname'), own.get('report_host')) if host}
+        host_match = str(profile.get('host') or '').lower().rstrip('.') in hosts
+        return trust + (0 if port_match and host_match else 1 if port_match else 2,)
+
+    best_rank = min(map(rank, aliases))
+    eligible = [entry for entry in aliases if rank(entry) == best_rank]
+    first = min(eligible, key=lambda entry: (stored.get(entry['profile_id'], {}).get('updated_at') or '',
+                                             entry['profile_id']))
+    # A stable display representative is not proof of identity ownership.
+    port = facts.get(first['profile_id'], first).get('port')
+    return first, len(eligible) > 1, port
+
+
+def linked_node_profiles(store):
+    """Only current saved SSH node links affect alias preference; no login."""
+    linked = set()
+    for name in ('remote_access_links', 'galera_node_links'):
+        try:
+            rows = getattr(store, name)()
+            if isinstance(rows, (list, tuple)):
+                linked.update(row['profile_id'] for row in rows if isinstance(row, dict)
+                              and row.get('profile_id') and row.get('state') == 'linked'
+                              and row.get('ssh_connection_id'))
+        except Exception:
+            pass
+    return linked
+
+
+def mark_probe_aliases(probes, profiles, linked=()):
+    # Callers pass request-local copies, never mutable shared cache entries.
+    for aliases in alias_sets(probes):
+        first, ambiguous, _ = alias_choice(aliases, profiles, linked=linked)
+        for probe in aliases:
+            if ambiguous:
+                probe['_alias_ambiguous'] = True
+            if probe is not first:
+                probe['duplicate_of'] = first['profile_id']
+
+
+def routing_evidence(conn, variables=None, reader=None):
+    """Read this bound MySQL session's Router evidence once, never probe a peer.
+
+    Empty or disabled attribute storage is unknown, not proof of a direct route.
+    """
+    from .perf_common import Reader, _number
+    from .server_info import product_identity, is_readyset_comment
+    from .connector import ConnectorError
+    values = dict(variables or getattr(conn, 'variables', None) or {})
+    if (is_readyset_comment(values.get('version_comment') or '') or
+            is_readyset_comment((getattr(conn, 'variables', None) or {}).get('version_comment') or '')):
+        raise ConnectorError('The member identity changed during the read.')
+    identity = product_identity(values.get('version') or '', values.get('version_comment') or '')
+    result = dict(hostname=values.get('hostname'), report_host=values.get('report_host'),
+                  port=_number(values.get('port')), server_uuid=_uuid(values.get('server_uuid')),
+                  routed=None)
+    if identity['engine'] != 'mysql' or identity['product'] in ('Readyset', 'ProxySQL Admin') or not values.get('server_uuid'):
+        return result
+    reader = reader or Reader(conn, "/*myflames:topology*/ ")
+    try:
+        if str(values.get('performance_schema')).upper() not in ('ON', '1') or _number(values.get('performance_schema_session_connect_attrs_size')) in (None, 0):
+            return result
+        rows = reader.rows("SELECT COUNT(*), COALESCE(SUM(ATTR_NAME IN ('_client_ip','_client_socket')),0) "
+                           "FROM performance_schema.session_connect_attrs WHERE PROCESSLIST_ID = CONNECTION_ID()",
+                           timeout=2)
+        if rows and len(rows[0]) >= 2:
+            total, routers = _number(rows[0][0]), _number(rows[0][1])
+            if (isinstance(total, int) and total > 0 and
+                    isinstance(routers, int) and 0 <= routers <= total):
+                result['routed'] = routers > 0
+    except ConnectorError:
+        pass
+    return result
+
+
+def publish_identity(store, profile, probe, *, profiles=(), probes=(), identity=None,
+                     observation=None, active=None, require_password=False):
+    """The sole publication gate for a successful bound observation.
+
+    Cached peers participate in election, never publication. No query or login
+    occurs here. Storage rechecks both consent snapshots atomically. Return
+    whether node identity reached storage; required reads also verify the row.
+    """
+    if (not probe or probe.get('available') is False or
+            probe.get('outcome', 'read') not in ('read', 'skipped_active', 'duplicate_of') or
+            observation is None or observation is False):
+        return False
+    candidates = list(probes)
+    if not any(item is probe for item in candidates):
+        candidates.append(probe)
+    mark_probe_aliases(candidates, profiles, linked=linked_node_profiles(store))
+    kwargs = dict(expected=profile, observation=observation, active=active,
+                  require_password=require_password)
+    try:
+        if probe.get('routed') is True:
+            store.invalidate_topology_identity(profile['id'], **kwargs)
+        elif probe.get('_alias_ambiguous'):
+            return False
+        elif probe.get('duplicate_of'):
+            store.invalidate_topology_identity(profile['id'], **kwargs)
+        else:
+            candidate = identity if identity is not None else identity_from_probe(probe)
+            if candidate:
+                store.record_topology_identity(profile['id'], candidate, **kwargs)
+                return True
+    except Exception:
+        # Optional stored evidence must never fail the user's status read.
+        pass
+    return False
+
+
 GROUP_MAX_LEN = 80
 GROUP_MAX_MEMBERS = 16
+#: SSH connections drawn with a topology; never read when it opens.
+GROUP_MAX_SSH_MEMBERS = 16
 
 #: Strictness order of connection types for a group's effective safety:
 #: production first, then staging, development, local; anything else is unset.
@@ -67,19 +282,27 @@ class ProfileReadError(ValueError):
     """An app-built refusal, safe to show without copying database/client text."""
 
 
+class ProfileStoreUnavailable(ProfileReadError):
+    """The saved connections could not be read just now: a transient refusal,
+    not a change of group consent (request_profiles strict mode)."""
+
+
 def validate_group(value):
-    if not isinstance(value, str) or any(unicodedata.category(c) in ('Cc', 'Cf', 'Cs') for c in value):
-        raise ValueError('A connection group must be text without control characters.')
+    if not isinstance(value, str):
+        raise ValueError('A topology name must be text without control characters.')
+    # The length comes first so a huge name costs no per-character work.
     if len(value) > 200:
-        raise ValueError('A connection group must have at most 80 characters.')
+        raise ValueError('A topology name must have at most 80 characters.')
+    if any(unicodedata.category(c) in ('Cc', 'Cf', 'Cs') for c in value):
+        raise ValueError('A topology name must be text without control characters.')
     value = value.strip()
     if len(value) > GROUP_MAX_LEN:
-        raise ValueError('A connection group must have at most 80 characters.')
+        raise ValueError('A topology name must have at most 80 characters.')
     return value
 
 
 def list_groups(profiles, preferred_order=None):
-    """Distinct non-empty connection groups across *profiles*, ordered by name."""
+    """Distinct non-empty topologies across *profiles*, ordered by name."""
     by_name = {}
     for profile in profiles or ():
         if not isinstance(profile, dict) or not isinstance(profile.get('id'), str):
@@ -122,6 +345,29 @@ def members(profiles, current):
             and p.get('id') != current.get('id') and p.get('group') == group]
 
 
+def read_group_members(store, group_name, active_member_profile_id,
+                       expected_current, expected_generation, read_name='topology'):
+    """Validate a whole-group read against the endpoint's consent snapshot.
+
+    This only reads saved profiles. Callers still use ``open_group_member``
+    and an active-member guard to recheck consent at every client login.
+    Keep Topology's existing refusals; another reader may name its read.
+    """
+    from .workspace_store import _same_endpoint
+    group_name = validate_group(group_name)
+    profiles = [p for p in store.list('profile') if isinstance(p, dict) and isinstance(p.get('id'), str)]
+    members = [p for p in profiles if group_name and p.get('group') == group_name]
+    active = next((p for p in members if p['id'] == active_member_profile_id), None)
+    if (active is None or not isinstance(expected_current, dict) or
+            not isinstance(expected_generation, str) or not expected_generation or
+            not _same_endpoint(active, expected_current) or
+            any(p.get('group_generation') != expected_generation for p in members)):
+        raise ValueError('This saved connection is outside the current topology.')
+    if len(members) > GROUP_MAX_MEMBERS:
+        raise ValueError('A %s read supports at most 16 saved topology members.' % read_name)
+    return group_name, profiles, members, active
+
+
 def safe_problem(exc):
     """Never copy a client error: it can contain SQL, credentials or server text."""
     text = str(exc).lower()
@@ -134,13 +380,14 @@ def safe_problem(exc):
         return 'the read budget was reached.'
     if 'password' in text:
         return 'the saved password was unavailable.'
-    if 'group' in text or 'consent' in text:
-        return 'group membership changed; refresh and try again.'
+    if ('group' in text or 'consent' in text or 'outside the current topology' in text
+            or 'the topology changed' in text or 'confirm this topology' in text):
+        return 'topology membership changed; refresh and try again.'
     return 'the connection could not be read.'
 
 
 def probe_note(profile, exc):
-    return 'Saved connection %s in group %s could not be read: %s' % (
+    return 'Saved connection %s in topology %s could not be read: %s' % (
         profile.get('name') or profile.get('id') or 'unnamed', profile.get('group') or '', safe_problem(exc))
 
 
@@ -161,6 +408,7 @@ class _ProfileRead(dict):
                                            type=profile.get('type') or 'production')
         self.profile = dict(profile)
         self.identity = {}
+        self.alias_probe = None
 
 
 class GroupScope(object):
@@ -180,6 +428,7 @@ class GroupScope(object):
             self.read.append(item)
         if outcome == 'read' and identity:
             item.identity.update(identity)
+            item.alias_probe = identity.get('_topology_probe') or identity.get('_alias_probe') or item.alias_probe
         if item.get('outcome') == 'read':
             return
         item.update(outcome=outcome, message=message)
@@ -194,7 +443,7 @@ class GroupScope(object):
             prof = {'id': profile} if isinstance(profile, str) else profile
             if not isinstance(prof, dict) or prof.get('id') not in allowed or (
                     'group' in prof and prof.get('group') != self.current.get('group')):
-                raise ProfileReadError('This saved connection is outside the current connection group.')
+                raise ProfileReadError('This saved connection is outside the current topology.')
             if callable(consent):
                 consent(profile)
 
@@ -284,6 +533,13 @@ def identity_from_report(report, extra=None):
     A proxy can expose its backend's UUID. It must never become the proxy
     profile's identity, including when an auxiliary query supplied it.
     """
+    if report.get('available') is False:
+        return {}
+    kind = report.get('kind') or report.get('cluster_kind')
+    if kind in ('galera', 'pxc') and getattr(report, '_galera_bound', False) is not True:
+        # A mixed-node report cannot supply persisted identity, even when an
+        # auxiliary read supplied additional fields from the same route.
+        return {}
     server = report.get('server') or {}
     products = (report.get('server_product'), report.get('flavor'),
                 server.get('product'), server.get('flavor'))
@@ -294,33 +550,59 @@ def identity_from_report(report, extra=None):
     cluster = report.get('cluster') or {}
     metadata = report.get('metadata') or {}
     cs = report.get('clusterset') or {}
-    kind = report.get('kind') or report.get('cluster_kind')
     cluster_read = report.get('schema_version') in ('cluster-1.0', 'cluster-1.1') or kind in (
         'none', 'group_replication', 'innodb_cluster', 'galera', 'pxc')
     identity = dict.fromkeys(CLUSTER_IDENTITY_FIELDS) if cluster_read else {}
     uuid = server.get('server_uuid') or report.get('server_uuid')
     if uuid:
-        identity['server_uuid'] = uuid
+        identity['server_uuid'] = _uuid(uuid)
     if cluster_read:
         identity.update(cluster_kind=kind if kind and kind != 'none' else None,
                         cluster_name=cluster.get('name'), cluster_id=metadata.get('cluster_id'),
-                        clusterset_id=cs.get('id'), clusterset_name=cs.get('name'))
+                        clusterset_id=cs.get('id'), clusterset_name=cs.get('name'),
+                        member_role=None, router_hosts=None, last_state=None, last_role='standalone' if kind == 'none' else None)
     if kind in ('group_replication', 'innodb_cluster') and metadata.get('local_copy') != 'read_replica':
-        identity['gr_group_name'] = cluster.get('uuid')
+        identity['gr_group_name'] = _uuid(cluster.get('uuid'))
+        group_members = [m for m in report.get('members') or () if isinstance(m, dict)]
+        local = next((m for m in group_members if m.get('local') is True), None)
+        if local is None and uuid:
+            local = next((m for m in group_members if _uuid(m.get('uuid')) == _uuid(uuid)), None)
+        identity['last_state'] = (local or {}).get('state')
+        role = (local or {}).get('role')
+        if identity['last_state'] not in ('OFFLINE', 'ERROR') and isinstance(role, str) and role.lower() in ('primary', 'secondary'):
+            identity['member_role'] = role.lower()
+            identity['last_role'] = role.lower()
     if kind in ('galera', 'pxc'):
-        identity['wsrep_cluster_uuid'] = cluster.get('uuid')
-        identity['wsrep_node_uuid'] = (report.get('galera') or {}).get('gcomm_uuid')
+        identity['last_state'] = ((report.get('galera') or {}).get('metrics') or {}).get('local_state_comment')
+        identity['last_role'] = 'node'
+        identity['wsrep_cluster_uuid'] = _uuid(cluster.get('uuid'))
+        identity['wsrep_node_uuid'] = _uuid((report.get('galera') or {}).get('gcomm_uuid'))
     for key in IDENTITY_FIELDS:
         if (extra or {}).get(key):
-            identity[key] = extra[key]
+            identity[key] = (_uuid(extra[key]) if key in ('server_uuid', 'gr_group_name', 'wsrep_cluster_uuid', 'wsrep_node_uuid') else extra[key])
     # Keep absent Cluster fields as explicit clears. Other views leave them
     # out so, for example, a Replication read preserves verified GR evidence.
     if metadata.get('local_copy') == 'read_replica':
         identity['gr_group_name'] = None
-    sources = [ch.get('source', {}).get('uuid') for ch in report.get('channels') or ()
-               if ch.get('source', {}).get('uuid')]
+    sources = [_uuid(ch.get('source', {}).get('uuid')) for ch in report.get('channels') or ()
+               if _uuid(ch.get('source', {}).get('uuid'))]
     if 'channels' in report:
         identity['source_uuids'] = sources
+    if kind == 'innodb_cluster' and isinstance(report.get('routers'), list):
+        # Router hosts as the cluster metadata names them (v2_routers.address);
+        # the Connections area labels an SSH member on one of them a Router host.
+        identity['router_hosts'] = list(dict.fromkeys(
+            row['address'] for row in report['routers']
+            if isinstance(row, dict) and isinstance(row.get('address'), str) and row['address']))
+    if extra and 'source_uuids' in extra:
+        identity['source_uuids'] = [value for raw in extra['source_uuids'] or ()
+                                    for value in (_uuid(raw),) if value]
+    if kind in ('galera', 'pxc', 'group_replication', 'innodb_cluster'):
+        proved = (identity.get('wsrep_cluster_uuid') or identity.get('wsrep_node_uuid')
+                  if kind in ('galera', 'pxc') else _uuid(cluster.get('uuid')))
+        if not proved:
+            for key in CLUSTER_IDENTITY_FIELDS + ('member_role', 'router_hosts', 'last_state', 'last_role'):
+                identity[key] = None
     if identity:
         identity['recorded_at'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
     return identity
@@ -328,7 +610,7 @@ def identity_from_report(report, extra=None):
 
 def _addresses(report):
     """Only addresses named by the open server, not addresses from probed peers."""
-    from .topology_links import split_host_port
+    from .endpoints import split_host_port
     rows = list(report.get('members') or ()) + list(report.get('routers') or ())
     rows += list((report.get('metadata') or {}).get('instances') or ())
     rows += [ch.get('source') or {} for ch in report.get('channels') or ()]
@@ -371,7 +653,7 @@ def suggested_name(report, current=None):
 
 
 def describe(report, profiles=(), current=None, reads=(), observer_host=None, identity=None):
-    from .topology_links import _endpoint_matches_profile, format_endpoint, split_host_port
+    from .endpoints import _endpoint_matches_profile, format_endpoint, split_host_port
     identity = identity_from_report(report, identity)
     name = (current or {}).get('group') or ''
     suggestions, joins = [], []
@@ -427,11 +709,24 @@ def describe(report, profiles=(), current=None, reads=(), observer_host=None, id
             'join': joins, 'suggested_name': suggested_name(report, current)}
 
 
-def request_profiles(store, connection):
-    """An edited endpoint cannot borrow a saved connection's group consent."""
+def request_profiles(store, connection, strict=False):
+    """An edited endpoint cannot borrow a saved connection's group consent.
+
+    With *strict* (per-login consent checks), a store that cannot be read
+    raises ProfileStoreUnavailable instead of reading as "no saved
+    connection", so a caller can tell a transient read failure from lost
+    consent; both still send nothing.
+    """
     from .workspace_store import _same_endpoint
     try:
         profiles = store.list('profile')
+    except Exception:
+        if strict:
+            raise ProfileStoreUnavailable(
+                'The saved connections could not be read to confirm this topology just now; '
+                'nothing was sent.') from None
+        return [], None
+    try:
         # Also fail closed for an incomplete store adapter. Never infer consent
         # from a request profile ID or an unconfigured mock's return value.
         if not isinstance(profiles, (list, tuple)):
@@ -468,29 +763,33 @@ def begin_read(store, current):
 
 def finish_read(store, report, connection, profiles, current, identity=None):
     """Persist direct observations only; suggestions never cause a login."""
-    from .replication import reached_host
+    from .endpoints import reached_host
     reads = (report.get('connection_group') or {}).get('read') or []
     report['connection_group'] = describe(report, profiles, current, reads,
                                           reached_host(connection), identity=identity)
     if current:
-        try:
-            store.record_topology_identity(current['id'], identity_from_report(report, identity), expected=current,
-                                            observation=(identity or {}).get('_topology_observation'))
-        except Exception:
-            # Saving non-secret evidence is best effort, just like reading it.
-            pass
-        if any(isinstance(read, _ProfileRead) and read.identity for read in reads):
-            # Recheck consent after the probes, and bind each observation to
-            # the endpoint it actually read. Revoked or edited profiles cannot
-            # gain evidence from another member's report or from a stale read.
-            fresh_profiles, fresh_current = request_profiles(store, connection)
-            allowed = {p['id']: p for p in members(fresh_profiles, fresh_current)}
-            for read in reads:
-                if (not isinstance(read, _ProfileRead) or not read.identity or
-                        read['id'] not in allowed or read.profile.get('group') != fresh_current.get('group')):
-                    continue
-                try:
-                    store.record_topology_identity(read['id'], read.identity, expected=read.profile)
-                except Exception:
-                    pass
+        fresh_profiles, fresh_current = request_profiles(store, connection)
+        if (not fresh_current or fresh_current.get('group') != current.get('group') or
+                fresh_current.get('group_generation') != current.get('group_generation')):
+            return report
+        own_identity = identity_from_report(report, identity)
+        server = report.get('server') or {}
+        own_probe = dict((identity or {}).get('_topology_probe') or {}, profile_id=current['id'])
+        for key in ('server_uuid', 'wsrep_node_uuid'):
+            own_probe.setdefault(key, own_identity.get(key))
+        for key in ('hostname', 'report_host', 'port'):
+            own_probe.setdefault(key, server.get(key))
+        own_probe['available'] = own_probe.get('available') is not False and report.get('available') is not False and bool(own_identity)
+        probe_reads = [read for read in reads if isinstance(read, _ProfileRead) and read.alias_probe]
+        probes = ([own_probe] if own_probe['available'] else []) + [read.alias_probe for read in probe_reads]
+        publish_identity(store, current, own_probe, profiles=profiles, probes=probes,
+                         identity=own_identity, observation=(identity or {}).get('_topology_observation'),
+                         active=current)
+        for read in probe_reads:
+            # Cache hits retain election evidence but have no publishable token.
+            if not read.identity.get('_topology_probe'):
+                continue
+            publish_identity(store, read.profile, read.alias_probe, profiles=profiles, probes=probes,
+                             observation=read.identity.get('_topology_observation'), active=current,
+                             require_password=True)
     return report

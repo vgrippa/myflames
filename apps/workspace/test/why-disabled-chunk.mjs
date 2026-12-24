@@ -3,7 +3,7 @@
 // clicked, and retries cleanly on the next open once the chunk is allowed.
 // Run: node test/why-disabled-chunk.mjs
 import assert from "node:assert/strict";
-import { load, open, pause, privilegeAnswer } from "./perf-harness.mjs";
+import { load, open, pause, privilegeAnswer, useDefaultConnection } from "./perf-harness.mjs";
 
 const active = await load("sessions-mysql-8.4-active.json");
 active.server_identity = { server_uuid: "sessions-server-uuid" };
@@ -58,6 +58,9 @@ try {
   state.failAssets = chunkPattern;
   await page.setCacheEnabled(false);
   await page.reload({ waitUntil: "networkidle0" });
+  // The reload returns the untouched default form: Use it, as a person does,
+  // so the connection's privileges are read.
+  await useDefaultConnection(page);
 
   await h.workload();
   await h.view("sessions");

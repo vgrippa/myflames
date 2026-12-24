@@ -105,7 +105,9 @@ function assertNoStaticLazyImports(text, file) {
       `${file} imports ${m[1]} statically and dynamically`);
   }
 }
-for (const file of ["main.tsx", "Server.tsx", "QueryLab.tsx", "PlanScreen.tsx"])
+assert.doesNotMatch(await read("uiPreferences.ts"), /(?:from\s*|import\s*\(\s*)["']\.\/clipboard["']/,
+  "preferences must not import clipboard, even to clear its lazy notice");
+for (const file of ["main.tsx", "ConnectionsView.tsx", "Server.tsx", "QueryLab.tsx", "PlanScreen.tsx"])
   assertNoStaticLazyImports(await read(file), file);
 
 // Prove the guard covers all three shell imports, with both value forms,
@@ -243,6 +245,61 @@ assert.match(main, /className="notice loop-polling-error" role="alert"/, "pollin
 assert.match(main, /Status not refreshed: skip-loop polling could not be loaded/);
 console.log("Failed polling imports, eager Stop, aborts and empty restores passed.");
 
+// Pending Home actions survive loading but never a visit to another place.
+const focusRequest = cell(0), addRequest = cell(0), editRequest = cell(null), places = [];
+const homeEnv = {
+  go: place => places.push(place),
+  setFocusConnections: focusRequest.set.bind(focusRequest),
+  setAddConnection: addRequest.set.bind(addRequest), setEditConnection: editRequest.set.bind(editRequest),
+  linkOrigin: () => 'server', finishLink() {},
+};
+for (const name of ['manageConnections', 'newConnection', 'openRemoteSetup']) {
+  const node = find(syntax, n => ts.isFunctionDeclaration(n) && n.name?.text === name);
+  assert.ok(node, name);
+  execute(node.getText(syntax), homeEnv)('saved-profile');
+}
+assert.deepEqual(places, ['home', 'home', 'home']);
+assert.equal(focusRequest.value, 1, 'Manage queues focus instead of racing a timer against the chunk');
+assert.equal(addRequest.value, 1, 'New connection queues one Add request');
+assert.equal(editRequest.value.profileId, 'saved-profile', 'Remote management retains its target');
+const clearHomeRequests = effect('setFocusConnections(0)');
+execute(clearHomeRequests, { ...homeEnv, mode: 'home' })();
+assert.equal(focusRequest.value, 1, 'loading on Home keeps the request');
+for (const mode of ['server', 'query', 'inspect', 'compare', 'settings', 'audit', 'learn']) {
+  focusRequest.value = 1; addRequest.value = 1; editRequest.value = { profileId: 'saved-profile' };
+  execute(clearHomeRequests, { ...homeEnv, mode })();
+  assert.equal(focusRequest.value, 0, `${mode} cancels focus`);
+  assert.equal(addRequest.value, 0, `${mode} cancels Add`);
+  assert.equal(editRequest.value, null, `${mode} cancels Remote management`);
+}
+const view = await read('ConnectionsView.tsx');
+const viewSyntax = ts.createSourceFile('ConnectionsView.tsx', view, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+const mountFocus = find(viewSyntax, n => ts.isFunctionDeclaration(n) && n.name?.text === 'focusConnectionsTable');
+assert.ok(mountFocus, 'focus is consumed when the List DOM mounts');
+const focusCalls = [], tableRef = { current: null };
+const focusOnMount = request => execute(mountFocus.getText(viewSyntax), {
+  tableRef, focusRequest: request, onFocusHandled: () => focusCalls.push('handled'),
+});
+focusOnMount(1)(null);
+assert.deepEqual(focusCalls, [], 'an unmounted or still loading List cannot consume focus');
+const tableNode = { scrollIntoView: () => focusCalls.push('scroll'), focus: () => focusCalls.push('focus') };
+focusOnMount(1)(tableNode);
+assert.deepEqual(focusCalls, ['scroll', 'focus', 'handled'], 'the delayed List receives focus once mounted');
+focusCalls.length = 0;
+focusOnMount(0)(tableNode);
+assert.deepEqual(focusCalls, [], 'returning to Home cannot replay a cancelled focus request');
+assert.match(view, /ref=\{focusConnectionsTable\} id="connections-table"/);
+assert.match(main, /focusRequest=\{focusConnections\}/);
+assert.match(main, /onManage=\{manageConnections\}/);
+assert.match(main, /onAdd=\{newConnection\}/);
+assert.match(main, /onOpenRemoteSetup=\{openRemoteSetup\}/);
+assert.match(main, /lazyComponent\(\(\) => import\("\.\/ConnectionsView"\).*undefined, ConnectionsPlaceholder\)/,
+  'the lazy Home view reserves its grid slot for both loading and failure');
+const reference = await fs.readFile(path.join(here, '../../../docs/DEVELOPER_REFERENCE.md'), 'utf8');
+assert.match(reference, /\(`topologiesNodeFor`,[^\n]+\) in\s+`ConnectionsView.tsx`/,
+  'the List contract names the owning module');
+console.log('Lazy Home focus on mount, cancelled navigation requests and placeholder wiring passed.');
+
 // The committed build: one stylesheet, and the entry chunk stays small.
 const assets = path.join(here, "../../../myflames/ui_assets");
 const html = await fs.readFile(path.join(assets, "index.html"), "utf8").catch(() => "");
@@ -252,19 +309,25 @@ if (html) {
   const entry = html.match(/<script type="module" crossorigin src="\/assets\/([^"]+\.js)"/)?.[1];
   assert.ok(entry, "index.html loads the entry chunk");
   const size = (await fs.stat(path.join(assets, "assets", entry))).size;
-  // The 474,000-byte limit is a ceiling, not a target. Home, the connections
-  // manager, startup theme handling and the shell's Stop stay eager; the
-  // Import form and loop pollers stay lazy to preserve release headroom.
+  // The 474,000-byte limit is a ceiling, not a target. Home, connection policy
+  // and picker, startup theme handling and the shell's Stop stay eager; the
+  // Connections view, Import form, loop pollers and Home's News pane stay lazy to preserve
+  // release headroom.
   // A place or view belongs in a lazy chunk.
   assert.ok(size < 474_000, `entry chunk ${entry} is ${size} bytes; keep places and views out of it (lazy.tsx)`);
 
   const entryText = await fs.readFile(path.join(assets, "assets", entry), "utf8");
+  assert.ok(!entryText.includes("Refreshing news…"), "Home's News pane (HomeNews.tsx) stays out of the entry chunk");
   for (const marker of [".cm-content", ".cm-editor"])
     assert.ok(!entryText.includes(marker), `entry chunk ${entry} includes CodeMirror marker ${marker}`);
 
   for (const [name, markers] of [
+    ["ConnectionsView", ["Loading the form…", "Remove connection?"]],
     ["PlanScreen", ["No plan is open", "Comparison measurements"]],
     ["Teach", ["myflames-lesson-focus", "Loading lesson"]],
+    ["RemoteSettings", ["Remote management link saved.", "remote-check-result"]],
+    ["FreshWorkspaceSheet", ["Start fresh without a backup", "fresh-workspace-title"]],
+    ["tiles", ["tile-grid-frame", "sparkline-last"]],
   ]) {
     const chunk = files.find((f) => f.startsWith(`${name}-`) && f.endsWith(".js"));
     assert.ok(chunk, `build has a ${name} chunk`);
@@ -274,7 +337,10 @@ if (html) {
       assert.ok(!entryText.includes(marker), `entry chunk ${entry} includes ${name} marker ${marker}`);
     }
   }
-  console.log(`Entry chunk: ${entry} (${size} bytes); Plans and Learn remain lazy.`);
+  assert.ok(!entryText.includes("remote/access/get"), `entry chunk ${entry} includes remoteApi endpoint marker`);
+  // Privilege action labels (privilegeLabels.ts) load with the account privileges sheet.
+  assert.ok(!entryText.includes("Where settings come from"), `entry chunk ${entry} includes privilege action labels`);
+  console.log(`Entry chunk: ${entry} (${size} bytes); Plans, Learn, RemoteSettings, Start fresh, metric tiles and privilege labels remain lazy.`);
 
   const queryLab = files.find((f) => /^QueryLab.*\.js$/.test(f));
   assert.ok(queryLab, "build has a QueryLab chunk");

@@ -3,7 +3,7 @@
 // stand-in for ProxySQL Admin shaped like the live 3.0.11 lab), mocked plan
 // and action endpoints answering backend-computed plans and results, and the
 // real Python server for the session, saved connections and the Audit log.
-// Covers: the place right after Cluster with its own icon, nothing read until
+// Covers: the place right after Replication with its own icon, nothing read until
 // it is on screen, one read on open, the summary, tiles and tabs, the servers
 // table and inspector (runtime, pool, configuration row, monitor), changes in
 // the inspector only, the review sheet (exact statements, connection, policy,
@@ -230,9 +230,9 @@ try {
   await api("/api/profiles/save", { value: { name: "Plain MySQL", host: "mysql.test", port: 3306, user: "dba", database: "", ssl_mode: "PREFERRED", ssl_ca: "" } });
   await page.reload({ waitUntil: "networkidle0" });
 
-  // The place sits right after Cluster with its own glyph, and reads nothing until it is on screen.
+  // The place sits right after Replication (the Cluster place moved into Topology) with its own glyph, and reads nothing until it is on screen.
   const places = await page.$$eval(".main-nav button[data-place]", (els) => els.map((e) => e.dataset.place));
-  assert.equal(places[places.indexOf("cluster") + 1], "proxysql", `ProxySQL follows Cluster: ${places}`);
+  assert.equal(places[places.indexOf("replication") + 1], "proxysql", `ProxySQL follows Replication: ${places}`);
   assert.equal(await page.$eval(nav, (b) => (b.childNodes[1]?.textContent || "").trim()), "ProxySQL");
   const glyphs = await page.$$eval('.main-nav button[data-place="proxysql"] svg path, .main-nav button[data-place="replication"] svg path',
     (els) => els.map((e) => e.getAttribute("d")));
@@ -371,6 +371,18 @@ try {
   for (let i = 0; i < 50 && declined.length < 2; i++) await pause(20);
   assert.equal(declined.length, 2, "Cancel records a declined attempt");
 
+  // The heading close follows the same audited decline as Cancel and Escape.
+  await clickAction("Set OFFLINE_SOFT…");
+  await waitSheet();
+  assert.equal(await page.$eval(`${sheet} .sheet-buttons button`, b => b.textContent), "Cancel");
+  await page.click(`${sheet} .dialog-heading [aria-label="Close"]`);
+  await noSheet();
+  for (let i = 0; i < 50 && declined.length < 3; i++) await pause(20);
+  assert.equal(declined.length, 3, "heading close records exactly one declined attempt");
+  assert.deepEqual({ operation: declined[2].operation, statements: declined[2].statements },
+    { operation: declined[1].operation, statements: declined[1].statements }, "same audited statements as Cancel");
+  assert.equal(sends.length, 0, "heading close sends no statements");
+
   // Confirm: the sheet follows the send. While the server works on it the
   // button reads Sending… and cannot be clicked twice, Cancel and Escape do
   // nothing, and each statement is Sent, never Done; then the outcome, what
@@ -505,8 +517,8 @@ try {
   assert.ok(declined.slice(declinedAtPolicy).some((d) => d.reason === "policy_changed" || d.reason === undefined),
     `the stopped review is recorded: ${JSON.stringify(declined.slice(declinedAtPolicy))}`);
   // Either the sheet's own check refused it, or the app saw the new policy
-  // first and greyed the report (another connection key).
-  assert.match(await page.$eval(view, (e) => e.textContent), /Nothing was sent|refresh to load this server/);
+  // first and hid the report (another connection key).
+  assert.match(await page.$eval(view, (e) => e.textContent), /Nothing was sent|Not read on .* yet|refresh to load this server/);
   await api("/api/profiles/save", { id: lab.id, value: { ...lab, type: "development" } });
   await page.reload({ waitUntil: "networkidle0" });
   await page.click(nav);
@@ -832,6 +844,7 @@ try {
   await refreshTo(R.lab);
   await chooseConnection(page, await connectionOption(page, "Plain MySQL"));
   await page.waitForFunction((sel) => [...document.querySelectorAll(sel)].some((e) => e.offsetParent && e.hasAttribute("data-other-connection")), {}, view);
+  await page.click(`${view} [data-action=other-connection-show]`);
   await selectRow("rt|32|mf-ic-2|3306");
   assert.equal(await page.$eval(".view-inspector .review-actions button", (b) => b.getAttribute("aria-disabled")), "true");
   assert.match(await page.$eval(".view-inspector .review-actions", (e) => e.textContent), /read on ProxySQL lab/);
@@ -1273,6 +1286,138 @@ try {
   }, ptopo);
   assert.ok(fitRow.scrollWidth <= fitRow.clientWidth + 1, `two backends fit without scroll: ${JSON.stringify(fitRow)}`);
   assert.ok(Math.abs(fitRow.left - fitRow.right) <= 2, `a row that fits stays centred: ${JSON.stringify(fitRow)}`);
+
+  // Right-click and Shift+F10 context menus on Servers, Query rules, and Query digests.
+  await backToList();
+  digestOverride = null;
+  await refreshTo(R.lab);
+  await tab("Servers");
+  const pCtx = ".context-menu[role=menu]";
+  const pCtxItems = () => page.$$eval(`${pCtx} [role=menuitem]`, (els) => els.map((e) => ({
+    label: (e.querySelector(".context-menu-text > span, :scope > span:not(.context-menu-icon):not(.context-menu-text)")?.textContent || "").trim(),
+    off: e.getAttribute("aria-disabled") === "true" || e.disabled,
+    disabledAttr: e.disabled,
+    hint: e.querySelector(".context-menu-hint")?.textContent || "",
+  })));
+  const pCtxClick = async (label) => {
+    const handle = await page.evaluateHandle((m, l) => [...document.querySelectorAll(`${m} [role=menuitem]`)]
+      .find((e) => (e.querySelector(".context-menu-text > span, :scope > span:not(.context-menu-icon):not(.context-menu-text)")?.textContent || "").trim() === l), pCtx, label);
+    await handle.asElement().click();
+  };
+
+  await page.evaluate(() => {
+    window.__proxyMenuCopied = [];
+    window.__prevClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: (t) => { window.__proxyMenuCopied.push(t); return Promise.resolve(); } },
+    });
+  });
+
+  const srv1 = rowSelector("rt|10|mf-galera-1|3306");
+  await page.click(`${srv1} td[data-col="server"]`, { button: "right" });
+  await page.waitForSelector(pCtx);
+  assert.deepEqual((await pCtxItems()).map((i) => i.label), ["Set OFFLINE_HARD…", "Change weight…", "Copy address", "Copy cell"]);
+  await pCtxClick("Copy address");
+  await page.waitForSelector(".table-copy-toast");
+  assert.equal(await page.evaluate(() => window.__proxyMenuCopied.at(-1)), "mf-galera-1:3306");
+
+  planAnswer = () => ({ status: 200, body: R["plan-offline-hard"] });
+  const pPlansBefore = plans.length;
+  const pSendsBefore = sends.length;
+  const pDeclinedBefore = declined.length;
+  await page.focus(srv1);
+  await page.keyboard.down("Shift"); await page.keyboard.press("F10"); await page.keyboard.up("Shift");
+  await page.waitForSelector(pCtx);
+  await pCtxClick("Set OFFLINE_HARD…");
+  await waitSheet();
+  assert.equal(plans.length, pPlansBefore + 1);
+  assert.equal(plans.at(-1).action, "server_offline_hard");
+  await page.keyboard.press("Escape");
+  await noSheet();
+  while (declined.length <= pDeclinedBefore) await pause(25);
+  assert.equal(sends.length, pSendsBefore, "cancelling Set OFFLINE_HARD… sends nothing");
+
+  await tab("Query rules");
+  const rule30 = rowSelector("rule:30");
+  await page.click(`${rule30} td[data-col="match"]`, { button: "right" });
+  await page.waitForSelector(pCtx);
+  assert.deepEqual((await pCtxItems()).map((i) => i.label), ["Show its digests", "Copy pattern", "Disable rule…", "Copy cell"]);
+  await pCtxClick("Copy pattern");
+  await page.waitForSelector(".table-copy-toast");
+  assert.equal(await page.evaluate(() => window.__proxyMenuCopied.at(-1)), "^SELECT");
+
+  planAnswer = () => ({ status: 200, body: R["plan-rule-disable"] });
+  await page.focus(rule30);
+  await page.keyboard.down("Shift"); await page.keyboard.press("F10"); await page.keyboard.up("Shift");
+  await page.waitForSelector(pCtx);
+  await pCtxClick("Disable rule…");
+  await waitSheet();
+  assert.equal(plans.at(-1).action, "rule_disable");
+  await page.keyboard.press("Escape");
+  await noSheet();
+
+  await page.click(`${rule30} td[data-col="match"]`, { button: "right" });
+  await page.waitForSelector(pCtx);
+  await pCtxClick("Show its digests");
+  await page.waitForSelector(`${view} .proxysql-chip`);
+  assert.match(await h.text(`${view} .proxysql-chip`), /Rule 30/);
+
+  await page.click(`${view} .proxysql-chip .text-button`);
+  const dgMatch = rowSelector(digestKey(32, "0xA8027DF9CE26E2FF"));
+  await page.waitForSelector(dgMatch);
+  await page.click(`${dgMatch} td[data-col="text"]`, { button: "right" });
+  await page.waitForSelector(pCtx);
+  const dgMenu = await pCtxItems();
+  assert.deepEqual(dgMenu.map((i) => i.label), ["Open matching rule", "Copy digest", "Copy digest hash", "Copy cell"]);
+  assert.equal(dgMenu[0].off, false);
+  await pCtxClick("Copy digest hash");
+  await page.waitForSelector(".table-copy-toast");
+  assert.equal(await page.evaluate(() => window.__proxyMenuCopied.at(-1)), "0xA8027DF9CE26E2FF");
+  await page.evaluate(() => {
+    if (window.__prevClipboard) Object.defineProperty(navigator, "clipboard", window.__prevClipboard);
+    else delete navigator.clipboard;
+    delete window.__proxyMenuCopied;
+    delete window.__prevClipboard;
+  });
+
+  await page.focus(dgMatch);
+  await page.keyboard.down("Shift"); await page.keyboard.press("F10"); await page.keyboard.up("Shift");
+  await page.waitForSelector(pCtx);
+  await pCtxClick("Open matching rule");
+  await page.waitForFunction((sel) => document.querySelector(`${sel}.is-selected`) !== null, {}, rule30);
+  assert.match(await h.text(".view-inspector .inspector-title"), /^Query rule 30/);
+
+  // Respect !report.config_readable: no admin actions offered.
+  await backToList();
+  const statsOnly = structuredClone(R.lab);
+  statsOnly.config_readable = false;
+  await refreshTo(statsOnly);
+  await tab("Servers");
+  await page.click(`${srv1} td[data-col="server"]`, { button: "right" });
+  await page.waitForSelector(pCtx);
+  assert.deepEqual((await pCtxItems()).map((i) => i.label), ["Copy address", "Copy cell"]);
+  await page.keyboard.press("Escape");
+  await page.waitForFunction((m) => !document.querySelector(m), {}, pCtx);
+
+  // Respect stale other-connection block: admin actions stay listed disabled with reason.
+  await refreshTo(R.lab);
+  await chooseConnection(page, await connectionOption(page, "Plain MySQL"));
+  await page.waitForFunction((sel) => [...document.querySelectorAll(sel)].some((e) => e.offsetParent && e.hasAttribute("data-other-connection")), {}, view);
+  await page.click(`${view} [data-action=other-connection-show]`);
+  await page.click(`${srv1} td[data-col="server"]`, { button: "right" });
+  await page.waitForSelector(pCtx);
+  const staleMenu = await pCtxItems();
+  assert.equal(staleMenu[0].label, "Set OFFLINE_HARD…");
+  assert.equal(staleMenu[0].off, true);
+  assert.equal(staleMenu[0].disabledAttr, false);
+  assert.match(staleMenu[0].hint, /read on ProxySQL lab/);
+  const stalePlansBefore = plans.length;
+  await pCtxClick("Set OFFLINE_HARD…");
+  await pause(150);
+  assert.equal(plans.length, stalePlansBefore, "clicking disabled menu item on stale report sends no plan");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction((m) => !document.querySelector(m), {}, pCtx);
 
   assert.deepEqual(h.errors, []);
   console.log("proxysql: ok");

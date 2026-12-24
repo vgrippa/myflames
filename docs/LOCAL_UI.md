@@ -16,27 +16,20 @@ wait events, index health, table health, I/O hot spots, and server parameters). 
 local saves, live capture, execution context, and the Server views. See the
 [UI testing checklist](UI_TESTING.md) for screen and interaction coverage.
 
-Launch the workspace from an installed package:
+Run the backend from a source checkout (this is the entry the desktop app starts):
 
 ```bash
-myflames ui
+python3 -m myflames ui --port 0 --no-browser
 ```
 
-From a source checkout:
+The command starts a server on `127.0.0.1`. Keep the terminal running while
+using the workspace. Press Ctrl+C to stop it. Python is the only runtime
+requirement; the frontend is bundled with the package.
 
 ```bash
-python3 -m myflames ui
-```
-
-The command starts a server on `127.0.0.1`, chooses an available port, and opens
-your browser. Keep the terminal running while using the workspace. Press Ctrl+C
-to stop it. Python is the only runtime requirement; the frontend is bundled with
-the package.
-
-```bash
-myflames ui --no-browser           # print the URL without opening a browser
-myflames ui --port 8765            # choose a fixed local port
-myflames ui --no-restore           # start clean once; the saved session is kept
+python3 -m myflames ui --no-browser           # print the URL without opening a browser
+python3 -m myflames ui --port 8765            # choose a fixed local port
+python3 -m myflames ui --no-restore           # start clean once; the saved session is kept
 ```
 
 The workspace autosaves and reopens where you left off: open plans, query tabs,
@@ -72,9 +65,9 @@ The sidebar separates where you go from what you have open:
 | **Query digest** | Right below the Query editor: statement rankings with a named source, totals, a sortable table and a shared inspector. **Open in Query editor** and **Explain** are in the inspector and row menu; **Export** offers Text report and CSV. See [Query digest](#query-digest) |
 | **Database diagram** | After Query digest: the tables, columns and relationships of a database, read from the connection in use or imported without executing SQL, with a Diagram \| Mermaid view. See [Database diagram](#database-diagram) |
 | **Schema versions** | After Database diagram: versions of a database's schema saved on this computer, and comparisons of any two schemas (saved versions, or databases read now through any connection): what differs between a source and a target, and the sync script that would change the target to match the source. See [Schema versions](#schema-versions) |
-| **Server** | Views of the connection in use that only read (the exceptions are **Kill** in Locks or Sessions, which ends one session after you confirm and needs the privilege, parameter changes in **Parameters**, runtime instrument or consumer updates in **Instruments**, a dump, restore or clone in **Maintenance**, and account changes in **Users and roles**, each after its own confirmation), in a grouped sub-navigation: **Overview** (Health, which opens first, InnoDB, Error log), **Contention** (Locks), **Schema** (Indexes, Tables), **Setup** (Parameters, Instruments, Maintenance), and **Security** (Users and roles). See [The Server place](#the-server-place) |
+| **Server** | Views of the connection in use that only read (the exceptions are **Kill** in Locks or Sessions, which ends one session after you confirm and needs the privilege, parameter changes in **Parameters**, runtime instrument or consumer updates in **Instruments**, a dump, restore or clone in **Maintenance**, and account changes in **Users and roles**, each after its own confirmation), in a grouped sub-navigation: **Overview** (Health, which opens first, InnoDB, Error log), **Contention** (Locks), **Schema** (Indexes, Tables), **Setup** (Parameters, Instruments, Maintenance, Service), and **Security** (Users and roles). See [The Server place](#the-server-place) |
 | **Workload** | The same kind of views for the statements and resources: **Queries** (Top statements, Processlist) and **Resources** (Waits, I/O, Memory) |
-| **Topology** | The whole **Group connection** in use without background polling: **Map** (verified links and outside peers), **Members**, and **Parameters**, **Accounts** and **Plugins** drift comparisons with **Change on every member…** for rolling parameter changes (or offers **Open group connection** / **New group…** for a single saved connection) |
+| **Topology** | The whole topology in use without background polling: **Map** (verified links and outside peers), **Members**, and **Parameters**, **Accounts** and **Plugins** drift comparisons with **Change on every member…** for rolling parameter changes (or offers **Open topology** / **New topology…** for a single saved connection) |
 | **Replication** | Replication channels or connections of the connection in use, with a skip after its own confirmation. A server with no asynchronous channel reads **Not a replica** (never Unknown), and the item is greyed in the sidebar once a read says so |
 | **Cluster** | The MariaDB Galera Cluster, Galera Cluster for MySQL, Percona XtraDB Cluster or MySQL InnoDB Cluster (or Group Replication) the connection in use belongs to: members, roles, state, quorum, failures tolerated and routers, with a member's changes (Make primary, Stop or Start Group Replication, Desync, Resync, Bootstrap a Primary component) in its inspector, each after its own confirmation. Greyed in the sidebar once the connection is known not to be part of a cluster |
 | **ProxySQL** | The ProxySQL Admin interface the connection in use reaches: backends as ProxySQL runs them with their connection pool, hostgroups, query rules and query digests, with a server's or rule's changes in its inspector and Load and Save to disk on the Configuration line, each after its own confirmation. Greyed in the sidebar once the connection is known not to be a ProxySQL Admin interface |
@@ -82,7 +75,7 @@ The sidebar separates where you go from what you have open:
 | **Tuning** | A place of its own (for MySQL and MariaDB; the command palette also finds "mysql tuning"): the tuning scorecard full width, without Server's list of views, and the **Full analysis** as its second tab. Links to the Full analysis open it there |
 | **File transfer** | A place of its own, after Tuning: saved **SSH connections** on the left and, for the one chosen, two panes side by side (**This computer** and the server) with the **Transfers** panel below, to move files over SSH/SFTP like FileZilla. It does not use the database connection in use. See [The File transfer place](#the-file-transfer-place) |
 | **Investigations** | Saved investigations: search, open, delete; an investigation saved by Health's **Capture when…** lists its **Evidence** (processlist, InnoDB status, locks) with Copy and Download. With none saved, the empty list is hidden. If plans are open, **Save N open plans as an investigation…** opens the notebook sheet; with no plans open, the empty state offers **Import plan** |
-| **Learn** | The lesson catalog and player (`myflames teach` on the command line) |
+| **Learn** | The lesson catalog and player |
 
 System follows the operating system light or dark appearance. Search (⌘K / Ctrl+K) offers `Theme: <name>` for every app-wide palette. Check chart labels,
 Compare highlights, tables, dialogs, and Audit status colors in each theme;
@@ -196,7 +189,7 @@ Every Server view has the same anatomy, after the Apple apps DBAs already know
   Isolation in Locks transactions; Parameters does the same with Allowed
   values, Data type and Description while its inspector is a sheet. In every
   Tables list the Table column keeps at least 220 px for `schema.table` names.
-  Durations read the same everywhere, as the CLI writes them: "36 s",
+  Durations read the same everywhere: "36 s",
   "4 min 12 s", "4 h 5 min", "18 d 12 h". Exact seconds, including decimals,
   are on hover in table duration cells and these facts: Processlist's Time in
   state, Open for and Lock wait; Locks' Longest wait and Oldest transaction
@@ -315,8 +308,7 @@ large-schema consent applies only to the same connection and scope.
 While it runs the top bar shows its progress and **Stop**
 (Escape also stops it) and each view waiting or reading shows a spinner in the
 list of views; a view whose own Refresh is already reading the same thing is
-joined, not read twice. Afterwards one line says "4 of 5 views refreshed; Locks
-failed"; it opens the list of views with each outcome and when it was refreshed.
+joined, not read twice. Afterwards one line says "4 of 5 refreshed · 1 failed" (naming the failed views in its tooltip); it opens the list of views with each outcome and when it was refreshed.
 A view that failed or was not reached keeps its previous report, gets a mark in
 the list of views, and shows the reason in one line above it, until a newer
 report replaces it (its own Refresh); the list keeps what the run did. A view
@@ -404,7 +396,7 @@ Full analysis yet.
 **Full analysis** (the second tab in the Tuning place) composes a report from
 Health, Waits, I/O, Parameters, InnoDB, Processlist, Instruments, server checks,
 Tables and Indexes on request. Error log and Locks are outside its coverage.
-It is the MySQLTuner-style checklist that `myflames report` prints, implemented
+It is a MySQLTuner-style checklist implemented
 with myflames' own modules. **Run full analysis** takes about 10 to 20 seconds and
 only reads. The view then shows one summary line, the server facts (version,
 host, uptime, when it was taken and how long it took, the databases, how many
@@ -536,9 +528,7 @@ PERSIST, Read-only refuses); right before sending it reads the variable again
 and sends nothing if it changed; the answer shows the value before and after
 (the server may round it). Permission
 details appear inside the review dialog without an Unverified badge on the
-buttons. The CLI `myflames config` is unchanged, and `config set --session`
-still uses a one-off connection to test a value and explains this on stderr
-(unless quiet). Parameter edits are off while the report is from another
+buttons. Parameter edits are off while the report is from another
 connection.
 
 **Compare** is the second tab of Parameters (**Parameters | Compare |
@@ -578,8 +568,7 @@ edits survive a switch to another Server view. **Save snapshot…** in the Param
 toolbar reads the connection in use and keeps its global parameters on this
 computer, numbered per server address with an optional label ("Saved snapshot
 #3 · db1:3306"); **Manage snapshots** lists them and deletes one after a
-confirmation. The same comparison runs as `myflames config compare` and
-`myflames config snapshot`.
+confirmation.
 
 **Versions** is the third tab of Parameters and answers from the release
 catalogs shipped with myflames; nothing in it reads a server, so it has no
@@ -615,19 +604,17 @@ parameter that only some builds have (innodb_numa_interleave) is never shown
 as added or removed; its history says why in one line. One-line notes say when a Percona connection uses the MySQL
 catalog (variables Percona Server adds are not cataloged), when the connected
 server is newer than the catalog, and when the From release was skipped or is
-missing (naming the fallback used). The same answers run as `myflames config
-versions list`, `config versions compare FROM TO` and `config versions
-history NAME`.
+missing (naming the fallback used).
 
-**Topology** (a place of its own in the sidebar, right after Workload) reads a whole **Group connection** without
+**Topology** (a place of its own in the sidebar, right after Workload) reads a whole topology without
 background polling: **Map** (topology diagram and server, peer, link and cluster lists), **Members** (roles, states,
 read-only status, lag and GTID distance behind the primary or source), and **Parameters**, **Accounts** and
 **Plugins** drift tables. Each tab sends one bounded read when it first comes on screen and on **Refresh** (at most
 4 logins at once, 30 s per query, 2 s for the replication, cluster, ProxySQL and Readyset queries that **Map** shares with those places' topology bars, 120 s per tab and 300 s on **Accounts**).
 On **Parameters**, **Change on every member…** plans a sequential rolling parameter change under one review; on a
-single saved connection, the place offers to open its **Group connection** or start **New group…**. See
-[Read a whole group in Topology](handbook/howto-topology.md#read-a-whole-group-in-topology) and
-[Topology: Group connection reads and rolling changes](DEVELOPER_REFERENCE.md#topology-group-connection-reads-and-rolling-changes).
+single saved connection, the place offers to open its topology or start **New topology…**. See
+[Read a whole topology](handbook/howto-topology.md#read-a-whole-topology) and
+[Topology: Reads and rolling changes](DEVELOPER_REFERENCE.md#topology-reads-and-rolling-changes).
 
 **Replication** (a place of its own in the sidebar) lists each replication channel
 (MySQL) or connection (MariaDB) of the connection in use: status, source,
@@ -679,8 +666,17 @@ unknown** with the reason and "Add a saved connection for host:port to show its
 version." Where the version came from is in the tooltip, the connector's
 details and the inspector's **Source version** row. Selecting a channel opens
 the side inspector while keeping the list on screen in a wide window. Long
-GTID sets wrap after commas and remain selectable. The inspector shows the threads, the last error once (code, time,
-table, failing GTID, the server's text), the lag signals with their caveats
+GTID sets wrap after commas and remain selectable. On a multi-threaded MySQL
+replica where `Last_SQL_Error` is the coordinator's summary, myflames matches
+the failing worker in `performance_schema.replication_applier_status_by_worker`
+(and keeps the first-failed-worker rule for error 3030), falling back to the
+status error when no exact match with the same error number is found. The
+**Recovery** tab's **Last error** column shows `Error <errno>: <reason>`, and
+the inspector shows the threads, the last error once (**Error** with number
+and time, **Worker**, **Reason**, **Default database**, **Table**, **Failing
+GTID**, **Failed statement** or the full error text for row events with a hint
+when the server may have cut the end of the text, and the coordinator summary
+in a closed **Status message** disclosure), the lag signals with their caveats
 (Seconds_Behind_Source alone never says a replica is caught up), the
 positions and GTID state in one list (GTID mode and Enforce GTID consistency
 named in full), what recovery needs, and the raw channel status behind a
@@ -689,9 +685,14 @@ are not listed (a note names them when the server also has an asynchronous
 channel) and cannot be skipped here. A healthy channel shows no
 recovery actions. When the applier stopped
 on an error, the inspector offers two changes, each with its own confirmation
-sheet that reads the failure again before it opens and shows the exact
-statements, the privileges they need, and the drift warning (a skipped
-transaction is missing on the replica):
+sheet that reads the failure again before it opens and shows the **Error**
+(number, reason and table), a **Worker** row and **Default database** when
+present, the **Failed statement** (or **Error message**, with a hint when the
+server may have cut the end of the text), the exact statements, the privileges
+they need, and the drift warning (a skipped transaction is missing on the
+replica); its review token binds the worker's error whenever the error comes
+from a worker, so a plan reviewed before that error changed is refused and
+planned again:
 
 - **Skip this transaction…** skips the one failed transaction (an empty GTID
   transaction, or the skip counter where that is the safe method) and starts
@@ -738,7 +739,7 @@ what they say on that server (see [Cluster changes](#cluster-changes)).
 For an InnoDB ClusterSet (metadata 2.1.0 or later), **Cluster** opens on the
 zoomable **ClusterSet map** (including when connected to an InnoDB Cluster read
 replica through its replicated metadata copy) and leads with the ClusterSet
-rather than one cluster's summary. Above the map sit the connection group bar
+rather than one cluster's summary. Above the map sit the topology bar
 and **Changes · the ClusterSet**. The map shows the set status line (**Healthy**
 when every cluster is **OK**, **Available** when the primary cluster is **OK**
 or **Misconfigured**, **Unavailable** when the primary cluster is **Writes
@@ -763,13 +764,13 @@ error). SQL reads do not check GTID consistency; run **Check with MySQL Shell
 cluster card's **Open** button, double-clicking, or pressing Enter or Space
 zooms into that cluster's **Topology**, **Members**, **Routers** and
 **Changes · the whole cluster** (for another cluster with a verified saved
-member in the active **Group connection**, routing **Cluster** to that member
-and showing `Using <server> from group <group>.` in the top bar; without a saved
+member in the active topology, routing **Cluster** to that member
+and showing `Using <server> from topology <topology>.` in the top bar; without a saved
 route, showing **Metadata only** with actions disabled and **Use
-`<connection>`** or **Edit group…**). **Zoom out** (`⌘↑` on macOS, `Ctrl+↑`
+`<connection>`** or **Edit topology…**). **Zoom out** (`⌘↑` on macOS, `Ctrl+↑`
 elsewhere) returns to the map on **Topology** with your scroll position and card
 selection preserved, and a fresh read after dissolution or removal leaves the
-zoom automatically. In a Group connection, ClusterSet reads follow a secondary
+zoom automatically. In a topology, ClusterSet reads follow a secondary
 to its primary through saved member connections (retaining the secondary's group
 state with missing facts explained if the primary cannot be read). Findings flag
 invalidated clusters, a missing primary cluster, or a stopped, reconnecting or
@@ -782,7 +783,7 @@ unreachable), a member is in transition (Donor/Desynced, Joiner, Joined,
 RECOVERING), or one more failure would stop the cluster; **Problem** without
 quorum or outside a Primary component, for a member in error, or when the
 member you are connected to is offline or in error. The same word reaches the
-sidebar, `myflames cluster` and its `--fail-on`.
+sidebar.
 
 The summary line names the cluster and its state. When something is wrong the
 findings come next, one line each (the state's shape and word, the title with
@@ -839,8 +840,7 @@ Cluster stays on screen greys the old report until **Refresh**, and a failed
 read keeps the last report greyed with the time it was read and one sentence
 saying why; either way its member is marked **Read here**, never **This
 connection**. Terms such as Primary component, flow control, failures
-tolerated, queues and the router ports explain themselves on hover. The command
-line twin is `myflames cluster` (it only reads).
+tolerated, queues and the router ports explain themselves on hover.
 
 #### Cluster changes
 
@@ -917,7 +917,7 @@ A member's inspector shows the changes it offers as buttons, and only these:
     or `secondaries`, Shell 8.1.0+). `tags` and `guideline` stay in MySQL Shell.
   - **Create replica cluster on `<connection>`…** (typed new cluster name,
     primary available and confirmed unfenced): picks a direct, non-**Read-only**
-    saved connection in the active group outside cluster metadata whose reported
+    saved connection in the active topology outside cluster metadata whose reported
     address (`report_host`/`report_port`) matches its saved endpoint, a new
     cluster name, and **Clone** or **Incremental** recovery. Review checks the
     direct spare (MySQL 8.0.27+, stopped GR, no metadata, GTID subset,
@@ -947,8 +947,9 @@ A member's inspector shows the changes it offers as buttons, and only these:
   `wsrep_last_committed`, or two components take writes. You type the node's
   name.
 
-Percona XtraDB Cluster and Galera Cluster for MySQL offer no change yet, and
-`SET GLOBAL wsrep_on` is never offered. Every change works like ProxySQL's
+MariaDB Galera, Percona XtraDB Cluster and Galera Cluster for MySQL (8.0 and
+8.4) offer node changes (Desync, Resync, Bootstrap a Primary component; PXC
+also maintenance), and `SET GLOBAL wsrep_on` is never offered. Every change works like ProxySQL's
 (below): the review, the policy, the typed name, the check right before
 sending, the result panel and the Audit log (with **Check with MySQL Shell**
 permitted on **Read-only** connections).
@@ -985,10 +986,11 @@ locking-service UDFs without binary logging before failing). Connect ClusterSet
 members directly by host and port (no load balancer or statement-routing proxy
 such as ProxySQL or Readyset), because AdminAPI opens internal member sessions,
 SQL reads check the UUID and facts in separate packets, and Shell opens its own
-target connection after the replica-creation or member-rejoin UUID probe; note
-also that replicated metadata copies can lag, the in-session Shell guard does
-not recheck routing options after the fresh read, and a Routing Guideline's
-document content can change without its stored guideline ID changing.
+target connection after the replica-creation or member-rejoin UUID probe. For
+switchover, failover, removal and routing reviews, the in-session Shell guard
+rechecks stored global and per-Router routing options plus active Routing
+Guideline content hashes, but a replicated metadata copy can still lag behind
+the primary cluster.
 
 **ProxySQL** (a place of its own, right after Cluster) reads the ProxySQL
 Admin interface the connection in use reaches (port 6032 by default; save a
@@ -1001,7 +1003,7 @@ server, an active rule ProxySQL runs that sends to a hostgroup with no server;
 when what runs cannot be read the status is unknown, with the reason), then
 tiles and five tabs:
 
-- **Topology**: the connection group bar above a multi-tier routing diagram
+- **Topology**: the topology bar above a multi-tier routing diagram
   linking the connected ProxySQL Admin card (**This connection**) to any
   **Readyset cache & mirror tier** (with QueryPilot routing mode, cache count,
   upstream addresses and **Open Readyset**) and the **MySQL & MariaDB backend
@@ -1014,7 +1016,7 @@ tiles and five tabs:
   `ONLINE` in runtime, and configuration-only or unreported rows read **Not
   read**); selecting a backend card opens its inspector with its runtime, pool,
   configuration and changes, and cards matched by the backend to a saved
-  connection in the group offer **Use `<connection>`**.
+  connection in the topology offer **Use `<connection>`**.
 - **Servers**: each backend as ProxySQL runs it (runtime), with its hostgroup,
   its role in a Galera, Group Replication, replication or Aurora monitor's
   hostgroups, status (with the shared status dot), weight, connections in use and free, connection errors
@@ -1157,7 +1159,7 @@ which shows any replication error from the replicator's last error or a literal
 **Topology** (linking ProxySQL frontends, Readyset, and upstream MySQL or
 MariaDB servers, cluster peers and async replicas with **Open ProxySQL**,
 **Open Cluster** and **Open Replication** jumps, **Use `<connection>`** only for
-saved connections matched by the backend in the group, links that run only on
+saved connections matched by the backend in the topology, links that run only on
 reported `Running` or runtime `ONLINE` states, `Replication error` whenever a
 replicator error is reported, `Replication disabled · query fallback` when
 disabled, **Not read** for configuration-only ProxySQL rows, unknown active CDC
@@ -1298,6 +1300,34 @@ never saved, and a clone always requires TLS to the donor (the donor address
 can differ when the recipient reaches it by another name). Clone is MySQL
 only; MariaDB is pointed to mariadb-backup on the server host.
 
+**Service** (Setup) reads the database host's `systemd` service over the
+saved SSH connection linked in **Remote management** (Linux hosts running
+`systemd` only; phase 1 is read-only and changes nothing on the host). It reads
+only when opened on screen or when you click **Refresh** (never polled and
+never included in **Refresh all**); on an open topology it reads the member
+chosen in the **Server:** picker. When ready, it shows the canonical unit name
+and status pill (**Active (running)**, **Active (`<sub_state>`)**, **Activating**,
+**Reloading**, **Deactivating**, **Failed**, **Inactive**, **Unknown**, or
+**Not detected** with **Choose unit in Remote management** and any loaded
+candidate units when no single unit could be chosen), **Since** (local time,
+with the raw timestamp on hover), **Main PID**, **Restarts**, **Unit file**,
+**SSH**, and **Same server** (**Proved**, **Warning**, **Failed** or **Unknown**)
+with collapsible **Same-server checks** (**Process ID**, **Start time** and
+**Hostname**, each marked **Matched**, **Mismatch** or **Unavailable**), plus a
+notes button when read notes exist. Status reads do not use `sudo`; when the
+SSH account lacks passwordless `sudo` for `systemctl restart <unit>`, or when
+`sudo` is missing or cannot be confirmed, **Service actions unavailable** gives
+the reason and the exact `sudoers` line beside **Copy** (omitted if the SSH
+username is `ALL`). Empty and error states guide the next step: **Set up Remote
+management** (not linked) and **Remote management link needs review** (saved
+endpoint changed or active route mismatch) jump straight to that connection's
+**Remote management** section on **Home**; **Could not reach host over SSH**
+offers **Open File transfer**; and **Remote management is not available**
+reports hosts that do not run Linux with `systemd`. Its sub-navigation marker
+reflects the loaded state (red for failed or inactive service, failed proof or
+SSH error; amber for transitional states, proof warning or link needing review;
+neutral for not set up or not `systemd`).
+
 **Show statements** links a server number to the statements behind it.
 Health's "Joins without an index", "Full scans of the first table", and "Rows
 read by full scans", and a table in Indexes > Full scans, have it in their
@@ -1335,12 +1365,10 @@ passwords are never saved in it),
 every news read; its hint says the headlines come from Planet MySQL and the
 MariaDB Foundation, read over HTTPS while Home is open), the **Audit log** (see
 [Audit log](#audit-log)), and **About myflames**, a window
-with the version, the license, one privacy line (myflames contacts only your
-database servers, official release pages when it checks for updates (at start
-and once a day while that setting is on, or when you ask),
-and news feeds when shown and turned on), and the credits (Brendan Gregg's
-FlameGraph and Tanel Poder's SQL Plan FlameGraphs). Close is its default button, and in a
-short window its text scrolls while Close stays in view. The
+with the version, the license and credits (Brendan Gregg's FlameGraph and
+Tanel Poder's SQL Plan FlameGraphs). The close button is at the top right.
+An (i) popover explains what myflames contacts: your database servers, official
+release pages for update checks, and news feeds when shown and turned on. The
 top bar names the place once (Server and Workload name the view in the view
 header, Plans names the plan in the plan header, and Replication, Cluster,
 Tuning, Query digest and Database diagram, one view each, name the place in their view header only) and has one sidebar
@@ -1361,8 +1389,7 @@ the Add connection form ready (the command palette's **New connection** does the
 same). Account and privileges opens a sheet for the connection in use:
 the account new sessions connect as, the note that an editor tab can have
 different active roles, the active roles, the grants, the denied and
-unverified actions with their reasons, and **Refresh privileges**. Close is its
-default button, Escape closes it, and focus returns to the picker. The command
+unverified actions with their reasons, and **Refresh privileges**. Its top-right close button opens focused, Escape closes it, and focus returns to the picker. The command
 palette opens the same sheet as **Account and privileges** (keywords include
 privileges, grants and roles) from any place. Greyed actions keep their reasons
 where they appear, in their tooltips, descriptions and review dialogs. The sidebar keeps the same width across places at a given window size.
@@ -1700,6 +1727,30 @@ type. CLONE is not offered through SSH, and the MariaDB error log file is
 read only for a server on this computer, so not through SSH. From the command
 line: `myflames profiles set NAME --ssh HOST [--ssh-user USER] [--ssh-port
 PORT]` or `--no-ssh`.
+
+**Remote management** (a collapsed section below **Connect through SSH**) pairs
+a saved database connection with a saved SSH connection from **File transfer**
+and an optional `systemd` service unit on a Linux host running `systemd`. An
+unsaved connection shows `Save the connection first.`. Once saved, **SSH
+connection** pre-selects a matching saved SSH connection when its host equals
+the database host (`Suggested: Same host as this connection. Not saved until
+you click Save link.`) or the SSH tunnel host (`Suggested: The SSH tunnel's
+host. Not saved until you click Save link.`), never saving automatically, and
+**Open File transfer** jumps to **File transfer** to add or trust a host key
+first. Leave **Service unit** empty to auto-detect (`mysqld.service`,
+`mysql.service`, `mariadb.service`) or enter a unit ending in `.service`.
+**Save link** stores the link locally (allowed on **Read-only** connections,
+audited without secrets, and reloading the latest settings on a revision
+conflict) and **Remove link** removes it; neither opens SQL or SSH. **Check**
+(enabled once a link is saved; it tests the saved link) opens SQL and SSH once
+to show **Same server: Proved** / **Warning** / **Failed** / **Unknown**,
+**Sudo ready** / **Sudo denied** / **sudo missing** / **Sudo unknown**, or
+**SSH error** / **Not systemd** / **Link needs review** / **Not linked**, and
+fills the **Service unit** pick list with detected units. Editing the saved
+connection's endpoint fields marks the link `needs review` until saved again,
+deleting the linked SSH connection clears it, deleting the database connection
+removes it, and Galera's Node access shares the same SSH link.
+
 Recent work stays beside the table at desktop widths and follows it on phones;
 the phone table starts with selection and names, with more columns available
 from Columns. Wide tables scroll inside their frame.
@@ -1828,7 +1879,7 @@ that matches the filters as CSV or JSON. **Kept 90 days** in the toolbar
 changes how long records stay (1 to 3,650 days; a shorter period deletes older
 records at once). With nothing recorded yet the screen says so ("No changes
 recorded yet. Every change myflames sends, refuses or you decline is listed
-here.") and **Export** waits for a record. From the command line: `myflames audit`.
+here.") and **Export** waits for a record.
 
 ## Inspect a plan
 
@@ -1909,7 +1960,7 @@ an import is not running. Browser regression checks include the open dialog at
 
 The HTML export uses the existing report renderer. Its core charts and analysis
 are self-contained; links to additional teaching pages may require the adjacent
-`teach/` bundle generated by the CLI.
+`teach/` bundle generated by the backend.
 
 ## Visual Explain
 
@@ -2016,7 +2067,7 @@ and MariaDB's radix sort for short sort keys, with each server's default
 sort_buffer_size, and Buffer pool warmup's dump rule follows MySQL (a share of
 the cached pages) or MariaDB (a share of the pool).
 
-Lesson pages and the standalone catalog (`myflames teach --index`, which
+Lesson pages and the standalone catalog (which
 includes a lesson filter) use the workspace's light and dark tokens
 (`prefers-color-scheme`, `data-theme` overrides, and `?theme=` / `?embedded=1`
 URL parameters), restyled controls, and semantic `--svg-*` drawing colors
@@ -2032,11 +2083,11 @@ lessons appear without maintaining a separate frontend list.
 ## Session and scope
 
 The workspace saves its session automatically to `~/.myflames/workspace.sqlite3`
-and restores it the next time you run `myflames ui`: open plans, query tabs, the
+and restores it the next time you run `python3 -m myflames ui`: open plans, query tabs, the
 current view, selections, and the Server view (sessions saved with the old
 Running queries tab open on Sessions). Choose **Start fresh** to clear it, turn off
 **Restore workspace on startup** in **Settings** to stop saving, or launch with
-`myflames ui --no-restore` to start clean once without deleting it. Save
+`python3 -m myflames ui --no-restore` to start clean once without deleting it. Save
 investigations to keep named copies in the library. Downloads are saved through your browser. Your session and
 saved investigations stay on this computer. Apart from your database servers,
 myflames contacts only official release pages when it checks for updates (at
@@ -2096,14 +2147,14 @@ files and a file or folder swapped for a link after selection, and enforces the
 the file binding, Save opens Save as within the same operation and reports the
 outcome. Cancelling or failing a save or close keeps unsaved edits.
 
-Connections store settings (the API and CLI call them profiles). When you save
+Connections store settings (the API calls them profiles). When you save
 one with a typed password, myflames asks whether to save the password too; it is saved only if you choose
 **Save with password**, and then in the operating system's credential store or
 an encrypted local file, never in the workspace database or the saved session.
 Each saved connection is Production (asks before every write, the default) or
 Development (asks only before risky writes), and can be read-only (refuses
 every write); every write attempt goes into a local audit trail
-(**Settings > Audit log**, or `myflames audit`). See
+(**Settings > Audit log**). See
 [Production, Development, Read-only](#production-development-read-only) and
 [Audit log](#audit-log).
 See the [query investigation guide](QUERY_WORKSPACE.md) for capture modes,
@@ -2125,9 +2176,9 @@ npm run build
 
 The build writes `myflames/ui_assets/index.html` and `myflames/ui_assets/assets/`.
 These workspace files are not tracked, so a source checkout needs the commands
-above before opening the workspace. Publish and desktop release flows build
-them before packaging; installed PyPI packages and the desktop app include the
-build and need no Node.js. Packaging refuses missing output or a source stamp
+above before opening the workspace. Desktop release flows build
+them before packaging; the desktop app includes the
+build and needs no Node.js. Packaging refuses missing output or a source stamp
 that does not match the current sources. A running local server whose index
 is missing returns a plain-text 503 naming the build commands.
 
@@ -2135,7 +2186,7 @@ The same build also writes the chart runtime `myflames/assets/myflames-charts.js
 (sources in `apps/workspace/src/charts/`), which HTML reports and explore pages
 inline. That chart bundle stays tracked and must be committed with chart source
 changes; a Python test fails when it is older than its sources. `npm run dev`
-watches and rebuilds the app assets; run `myflames ui --no-browser` in another
+watches and rebuilds the app assets; run `python3 -m myflames ui --no-browser` in another
 terminal and reload the page after a rebuild.
 
 With **Slow log table**, opening a statement reads its **Tables** section immediately (metadata only, no table rows).
@@ -2302,7 +2353,10 @@ Once a diagram is shown, a **Diagram | Mermaid** switch toggles between the inte
 on first use as separate chunks with `securityLevel: "strict"`, following light
 and dark appearances, with zoom in, zoom out, fit, and inline render errors)
 beside the Mermaid code, **Copy**, **Download .mmd** and the export notes.
-Mermaid export uses Mermaid entity escaping (`#quot;`, `#39;`), readable
+Mermaid export escapes with an allowlist: letters, digits, space, `_`, `.` and `-`
+stay literal and every other character becomes a Mermaid entity `#<decimal code point>;`
+(`"` is `#34;`, `'` is `#39;`, `$` is `#36;`; the first letter of `direction
+TB|BT|RL|LR|TD` and of the C4 keywords is encoded too), readable
 sanitized types (`int_unsigned`, `decimal(15-5)`), PK, FK and single-column UK
 markers, readable column aliases with the original name in a comment, and
 comments only where information would otherwise be lost (enum or set values,
@@ -2343,7 +2397,7 @@ its next version (numbered per server address and database); the line under
 the toolbar says "No changes since version N" when nothing changed. Reading
 only looks at `information_schema` and `SHOW CREATE` output; nothing on the
 server changes. **Import…** saves a version file exported earlier (from
-**Export** or `myflames schema export`). Select a version to see its objects
+**Export**). Select a version to see its objects
 and definitions in the inspector, with **Compare with the database now**,
 **Compare with…**, **Export**, **Rename…** and **Delete…**. A version read by
 an account that may not see every object (no TRIGGER, EVENT or routine
@@ -2359,7 +2413,6 @@ definers without a connection to the same server) is listed under Details as
 **Not judged** with the reason, never as clean. It uses the connection in use
 for the live parts (the server's current reserved words, and definers when it
 is the version's own server) and never changes anything.
-`myflames schema lint` runs the same checks.
 
 **Compare** takes a **Source**, the schema to match, and a **Target**, the
 schema that would change. Each is a **Saved version** or a **Database now**,
@@ -2430,7 +2483,7 @@ directly, and the reason says so. The Query editor runs each statement after
 its own confirmation.
 **Export** saves the comparison as Markdown, JSON or the sync script.
 
-**Export as SQL…** (a saved version's inspector, and the Saved versions toolbar for a database of the connection in use, read now) opens a sheet with a script that recreates the schema on another server. **Name in the script** defaults to the source's name, **Create the database** adds `CREATE DATABASE`, and **Keep definers** keeps the DEFINER of views, routines, triggers and events (left out by default, so the account that runs the script becomes the definer). Tables come in foreign key order (keys among tables that refer to each other are added afterwards with `ALTER TABLE`), views in dependency order, and routines, triggers and events in `DELIMITER` blocks under the sql_mode, character set and collation they were created with. **Review before running** lists what the script cannot recreate as captured (`-- WARNING:` lines). The script only creates objects. **Copy script**, **Download .sql** and **Open in Query editor** (a new tab; nothing runs) are the only ways it leaves; a changed option rebuilds it from the read already made. CLI: `myflames schema export VERSION --sql`.
+**Export as SQL…** (a saved version's inspector, and the Saved versions toolbar for a database of the connection in use, read now) opens a sheet with a script that recreates the schema on another server. **Name in the script** defaults to the source's name, **Create the database** adds `CREATE DATABASE`, and **Keep definers** keeps the DEFINER of views, routines, triggers and events (left out by default, so the account that runs the script becomes the definer). Tables come in foreign key order (keys among tables that refer to each other are added afterwards with `ALTER TABLE`), views in dependency order, and routines, triggers and events in `DELIMITER` blocks under the sql_mode, character set and collation they were created with. **Review before running** lists what the script cannot recreate as captured (`-- WARNING:` lines). The script only creates objects. **Copy script**, **Download .sql** and **Open in Query editor** (a new tab; nothing runs) are the only ways it leaves; a changed option rebuilds it from the read already made.
 
 ## Import CSV
 
@@ -2528,6 +2581,7 @@ Workspace routing in `myflames/ui.py` (`api_response`) dispatches across dedicat
 - CSV import (`/api/import/csv/choose`, `open-path`, `inspect`, `plan`, `apply`, `progress` and `stop`; apply is a reviewed write).
 - Parameter snapshots and server comparison (`/api/config/snapshots/list`, `save`, `get`, `delete`, `/api/config/compare`, `/api/accounts/compare`, `/api/accounts/export`; each side reads with its own connection and nothing is executed).
 - Baselines (`/api/baselines/list`, `save`, `get`, `delete`; Health and Query digest readings kept on this computer, tied to the server's identity; `list` probes the server's identity, and `save` verifies the server's identity in one bounded probe).
+- Remote management (`/api/remote/access/list` (takes no fields and returns `links`: each saved link with `profile_id`, `ssh_connection_id`, `unit` and `state` as `linked`, `stale` or `missing`, from saved metadata only), `/api/remote/access/get`, `save`, `delete`, `/api/remote/service`, `/api/remote/check`, and the reviewed host actions `/api/remote/action/plan`, `run`, `cancel` and `acknowledge` (`remote-action-1.0`); phase 1 is read-only for Linux `systemd` hosts and returns `remote-service-1.0`).
 - Live diagnostics, Server views, and actions (`/api/live/*`, including `health`, `watch` and `watch/capture`, `innodb`, `error-log`, `top`, `index-suggestion`, `digest-histogram`, `digest-tables`, `table-structure`, `slow-log`, `sessions`, `sessions/history`, `ddl-progress`, `running`, `locks`, `kill/prepare`, `kill`, `waits`, `indexes`, `tables`, `io`, `memory`, `config`, `variable`, `instruments`, `replication`, `cluster`, `proxysql`, `readyset`, `privileges`, `catalog`, `schemas`, and `object-search`).
 
 Detailed schemas and request/response payloads are documented in [QUERY_WORKSPACE.md](QUERY_WORKSPACE.md#api-additions).
@@ -2621,8 +2675,7 @@ only in source** (which leaves System accounts out and says how many), with the 
 without a password, GRANT and SET DEFAULT ROLE statements. It reads that side
 again, keeps the text in memory with **Copy** and **Download .sql**, says that
 passwords are not included, and runs nothing; built-in system accounts are left
-out unless ticked. The same work runs as `myflames accounts compare` and
-`myflames accounts export`.
+out unless ticked.
 
 ### Tables and indexes: browse and export
 
@@ -2642,7 +2695,7 @@ HTML escapes server-provided text and contains no scripts.
 The workspace requests complete scoped metadata rather than truncating at 200
 rows. Existing schema-size consent still applies. Reports above 100,000 rows
 in a category are refused with a request to narrow the database selection;
-client-output limits also remain in force. CLI row limits are unchanged.
+client-output limits also remain in force.
 
 Reusable space in Tables is an InnoDB tablespace metric. Its minimum-percent
 filter applies only where file-per-table ownership and all denominator values

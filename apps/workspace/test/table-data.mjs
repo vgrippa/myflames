@@ -45,7 +45,7 @@ try {
  assert.equal(await page.$eval('input[aria-label="payload for first"]',e=>e.value),'00FF');
  await page.locator('input[aria-label="name for first"]').fill('Bob');
  await openConnectionPicker(page);
- const original=await page.$eval('.window-toolbar select[aria-label="Connection"]',e=>e.value);
+ const original=await page.$eval('.window-toolbar .picker-choice[aria-current="true"]',e=>e.dataset.profileId);
  await chooseConnection(page,other);
  await page.waitForFunction(()=>document.querySelector('.table-data-panel')?.textContent.includes('another connection'));
  assert.equal(await page.$eval('input[aria-label="name for first"]',e=>e.value),'Bob','draft survives connection changes');

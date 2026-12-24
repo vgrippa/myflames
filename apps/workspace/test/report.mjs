@@ -47,18 +47,24 @@ if (process.argv.includes("--unit")) {
   new Function("module", viewsCode)(viewModule);
   const { ALL_SERVER_VIEWS } = viewModule.exports;
   const taskCode = (await transform(tasks, { loader: "ts" })).code;
-  for (const diagram of documents) {
-    const scope = { latestConnection: { current: {} }, connectionKey: () => "current", lastViewRead: () => null,
-      readRunning: () => false, ALL_SERVER_VIEWS, READ_LABELS: {}, healthInterval: 5, memoryInterval: 5, waitsInterval: 10,
-      ioInterval: 10, schema: "", order: "total", topStatements: { table: null },
-      topRead: () => ({ params: "top", body: () => ({}) }), sessionsScope: "active", minSeconds: 0,
-      locks: null, tables: null, indexesSchemas: [], tablesSchemas: [], ERROR_LOG_READ: "error-log",
-      errorLogBody: () => ({}), diagram, diagramDatabase: "selected", refreshDiagramDatabase: database,
-      WINDOWED: ["health", "memory", "waits", "io"] };
-    const actual = new Function("scope", `with (scope) { ${taskCode}; return refreshTasks(); }`)(scope);
-    assert.equal(actual.length, ALL_SERVER_VIEWS.length + 3 + (database(diagram, "selected", "current") ? 1 : 0));
-    assert.deepEqual(actual.slice(0, 5).map(t => t.view), ["health", "memory", "waits", "io", "innodb"],
-      "four sampling views precede the first non-sampling read");
+  for (const villagesql of [false, true]) {
+    for (const diagram of documents) {
+      const scope = { latestConnection: { current: {} },
+        latestPlaceConnections: { current: { cluster: {}, replication: {} } },
+        villagesql, connectionKey: () => "current", lastViewRead: () => null,
+        readRunning: () => false, ALL_SERVER_VIEWS, READ_LABELS: {}, healthInterval: 5, memoryInterval: 5, waitsInterval: 10,
+        ioInterval: 10, schema: "", order: "total", topStatements: { table: null },
+        topRead: () => ({ params: "top", body: () => ({}) }), sessionsScope: "active", minSeconds: 0,
+        locks: null, tables: null, indexesSchemas: [], tablesSchemas: [], ERROR_LOG_READ: "error-log",
+        errorLogBody: () => ({}), diagram, diagramDatabase: "selected", refreshDiagramDatabase: database,
+        WINDOWED: ["health", "memory", "waits", "io"] };
+      const actual = new Function("scope", `with (scope) { ${taskCode}; return refreshTasks(); }`)(scope);
+      // Service reads over SSH only on open, Refresh or Check, never in Refresh all.
+      assert.equal(actual.some(t => t.view === "service"), false, "Service is excluded from Refresh all");
+      assert.equal(actual.length, ALL_SERVER_VIEWS.length - 1 - (villagesql ? 0 : 1) + 3 + (database(diagram, "selected", "current") ? 1 : 0));
+      assert.deepEqual(actual.slice(0, 5).map(t => t.view), ["health", "memory", "waits", "io", "innodb"],
+        "four sampling views precede the first non-sampling read");
+    }
   }
   assert.doesNotMatch(source, /badges\.(replication|report|tuning)/);
   assert.doesNotMatch(source, /click Load or Refresh|Top statements, Sessions|Kill in Sessions/);
@@ -159,7 +165,7 @@ if (process.argv.includes("--unit")) {
       // no UI timer, but provides the merged action-feedback dependencies.
       stopArmedAt: { current: 0 }, setStopArmed() {}, STOP_ARM_MS: 600, window: { setTimeout() {} },
       connectionKey: c => c.key, connectionLabel: c => c.key, refreshSeq: { current: 0 },
-      refreshTasks: () => [{ view: "report", label: "Full analysis", params: "report", request() {}, accept() {} }],
+      refreshTasks: () => [{ connection: refreshScope.latestConnection.current, view: "report", label: "Full analysis", params: "report", request() {}, accept() {} }],
       setRefresh: value => { refresh = typeof value === "function" ? value(refresh) : value; },
       analysisStarted: null, readRunning: () => false, nextGeneration: () => ++generation, latestGeneration: () => generation,
       sharedRead: () => new Promise(resolve => globalPending.push(resolve)), reportOfRef: { current: () => null }, REFRESH_CONCURRENCY: 3,
@@ -405,6 +411,19 @@ const refreshView = async () => {
   await h.refresh();
 };
 const statusText = () => page.$eval(".server-place .refresh-all-status", (e) => e.textContent).catch(() => "");
+async function checkRefreshStatus(longText, shortText, screenshot) {
+  for (const width of [1440, 1040, 720]) {
+    await page.setViewport({ width, height: 1000 });
+    const state = await page.$eval(".server-place .refresh-all-status", (button) => {
+      const spans = [...button.querySelectorAll(":is(.refresh-all-progress-long, .refresh-all-progress-short, .refresh-all-finished-long, .refresh-all-finished-short)")];
+      const visible = spans.filter((span) => getComputedStyle(span).display !== "none");
+      return { text: visible.map((span) => span.textContent), width: button.clientWidth, scroll: button.scrollWidth };
+    });
+    assert.deepEqual(state.text, [width >= 1280 ? longText : shortText], `${width}px visible status`);
+    assert.ok(state.scroll <= state.width, `${width}px status fits`);
+  }
+  await page.setViewport({ width: 1440, height: 1000 });
+}
 const downloads = await fs.mkdtemp(path.join(os.tmpdir(), "myflames-report-downloads-"));
 try {
   // Saved connections to switch to later (Staging, Archive); the page starts on the unsaved default.
@@ -429,7 +448,7 @@ try {
   assert.match(await page.$eval(refreshAll, (e) => e.title), /Reads all 18 sections/);
   await page.keyboard.press("Escape");
   await h.fullAnalysis();
-  assert.match(await text(`${view} .view-empty`), /Runs every Server view once and ranks what to look at first, about 10 to 20 s\. It only reads\./);
+  assert.match(await text(`${view} .view-empty`), /Reads every Server view once \(~10–20 s\)\./);
   assert.match(await h.popover("About Tuning"), /never applies them/);
   assert.equal(state.seen.length, 0, "nothing runs until asked");
   assert.equal(await page.$(`${view} .report-export`), null, "no export before a report");
@@ -559,6 +578,30 @@ try {
   await h.select(`${view} .report-sections li[data-section="indexes"]`);
   await inspectorTitle("Indexes");
   assert.deepEqual(await page.$$eval(".view-inspector li[data-finding]", (els) => els.map((e) => e.dataset.finding)), ["indexes.redundant", "indexes.full_scans", "indexes.unused"]);
+  // Each finding is a full-width row with its status, title and value apart, not a bare button.
+  const rowLayout = await page.$$eval(".view-inspector li[data-finding] .report-section-link", (els) => els.map((b) => {
+    const style = getComputedStyle(b);
+    const pill = b.querySelector(".status-pill").getBoundingClientRect();
+    const title = b.querySelector(".report-section-title").getBoundingClientRect();
+    const list = b.closest("ul").getBoundingClientRect();
+    return { display: style.display, background: style.backgroundColor, full: Math.abs(b.getBoundingClientRect().width - b.parentElement.getBoundingClientRect().width) < 1, apart: title.left - pill.right >= 8, flush: Math.abs(b.getBoundingClientRect().left - list.left) <= 1 };
+  }));
+  assert.ok(rowLayout.length > 0, "the section lists its findings as rows");
+  for (const row of rowLayout) {
+    assert.equal(row.display, "flex", "a section finding row lays out its parts");
+    assert.match(row.background, /rgba\(0, 0, 0, 0\)|transparent/, "a section finding row has no button background");
+    assert.ok(row.full, "a section finding row spans the list");
+    assert.ok(row.apart, "the status and the title are apart");
+    assert.ok(row.flush, "a section finding row starts at the list's edge (no list indent)");
+  }
+  // The findings block spans every column of the inspector's grid, not one of two.
+  const span = await page.$eval(".view-inspector .inspector-block:has(> .report-section-findings)", (b) => {
+    const grid = b.parentElement;
+    const cs = getComputedStyle(grid);
+    const inner = grid.getBoundingClientRect().width - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+    return { columns: cs.display === "grid" ? cs.gridTemplateColumns.split(" ").length : 1, full: Math.abs(b.getBoundingClientRect().width - inner) < 1 };
+  });
+  assert.ok(span.full, `the findings block spans the inspector's full width (${span.columns} column(s))`);
   // Enter on a finding there: the inspector shows it, and focus moves to its title (not lost to the page).
   await page.focus('.view-inspector li[data-finding="indexes.full_scans"] button');
   await page.keyboard.press("Enter");
@@ -670,7 +713,10 @@ try {
   assert.equal(held[0].body.interval, 5, "Health keeps its window");
   assert.equal(held[1].body.interval, 5, "unopened Memory uses its configured window");
   // It names the views it reads now, so a slow one is never hidden behind a count.
-  assert.match(await statusText(), /^Refreshing 1 of 18 · Health, Memory, Waits…$/);
+  // The toolbar keeps a count; the title names the views read now.
+  assert.equal(await page.$eval(".server-place .refresh-all-status .refresh-all-progress-long", (e) => e.textContent), "Refreshing 1 of 18");
+  assert.match(await page.$eval(".server-place .refresh-all-status", (e) => e.title), /^Refreshing 1 of 18 · Health, Memory, Waits$/);
+  await checkRefreshStatus("Refreshing 1 of 18", "1/18", "running");
   assert.equal(await page.$eval('.server-view[data-view=config] [aria-label="Refresh options"]',
     e => e.getAttribute('aria-disabled')), 'true', "the menu cannot start another wider read");
   assert.equal(await page.$$eval(".source-list .source-refreshing", (els) => els.length), 10); // the Server list: 10 views (Database diagram and the Full analysis are places of their own)
@@ -714,7 +760,9 @@ try {
   assert.equal(calls("/api/live/indexes").at(-1).body.all_schemas, undefined, "unopened Indexes never grants large-schema consent");
   assert.equal(calls("/api/live/tables").at(-1).body.all_schemas, undefined, "unopened Tables never grants large-schema consent");
   assert.equal(traffic.peak, 3, "at most three reads at once");
-  await page.waitForFunction(() => /^17 of 18 views refreshed; Locks failed$/.test(document.querySelector(".server-place .refresh-all-status")?.textContent || ""));
+  await page.waitForFunction(() => /^17 of 18 refreshed · 1 failed$/.test(document.querySelector(".server-place .refresh-all-status :is(.refresh-all-progress-long, .refresh-all-finished-long)")?.textContent || ""));
+  await checkRefreshStatus("17 of 18 refreshed · 1 failed", "1 failed", "failed");
+  assert.match(await page.$eval(".server-place .refresh-all-status", (e) => e.title), /: Locks$/, "the title names the failed view");
   // The failure, per view: a mark in the list of views, the list, a note above the view.
   assert.ok(await page.$("#server-nav-locks .source-stale[data-refresh=failed]"));
   // The compact status marker has its own screen-reader text before the
@@ -756,14 +804,15 @@ try {
   assert.equal(held[0].body.waits_only, true);
   traffic.peak = traffic.inflight;
   await clickRefreshAll();
-  await page.waitForFunction(() => /^Refreshing/.test(document.querySelector(".server-place .refresh-all-status")?.textContent || ""));
+  await page.waitForFunction(() => /^Refreshing/.test(document.querySelector(".server-place .refresh-all-status :is(.refresh-all-progress-long, .refresh-all-finished-long)")?.textContent || ""));
   await until(() => calls("/api/live/config").length >= 3, "the other views refresh");
   await pause(200);
   assert.equal(calls("/api/live/locks").length, locksBefore + 1, "one Locks read for both, with Waits only");
   assert.ok(traffic.peak <= 3, "already running individual reads occupy refresh worker slots");
   release("/api/live/locks");
   hold.clear();
-  await page.waitForFunction(() => /^18 of 18 views refreshed$/.test(document.querySelector(".server-place .refresh-all-status")?.textContent || ""));
+  await page.waitForFunction(() => /^18 of 18 refreshed$/.test(document.querySelector(".server-place .refresh-all-status :is(.refresh-all-progress-long, .refresh-all-finished-long)")?.textContent || ""));
+  await checkRefreshStatus("18 of 18 refreshed", "18/18");
   await page.click(".server-view[data-view=locks] .lock-check input");
 
   // A newer read of a view that fails, then the older Refresh all answer: not counted as refreshed.
@@ -777,7 +826,7 @@ try {
   await refreshView();
   await page.waitForSelector(".server-view[data-view=health] [role=alert]");
   release("/api/live/health");
-  await page.waitForFunction(() => /^17 of 18 views refreshed$/.test(document.querySelector(".server-place .refresh-all-status")?.textContent || ""));
+  await page.waitForFunction(() => /^17 of 18 refreshed$/.test(document.querySelector(".server-place .refresh-all-status :is(.refresh-all-progress-long, .refresh-all-finished-long)")?.textContent || ""));
   await page.click(".server-place .refresh-all-status");
   assert.match(await page.$eval('.popover .refresh-all-list li[data-view="health"]', (e) => `${e.dataset.state} ${e.textContent}`),
     /^replaced Replaced\s*Health\s*A newer read of this view was asked for/);
@@ -797,12 +846,12 @@ try {
   await refreshView();
   await until(() => held.length === 1, "Health's own read starts");
   await clickRefreshAll();
-  await page.waitForFunction(() => /^Refreshing/.test(document.querySelector(".server-place .refresh-all-status")?.textContent || ""));
+  await page.waitForFunction(() => /^Refreshing/.test(document.querySelector(".server-place .refresh-all-status :is(.refresh-all-progress-long, .refresh-all-finished-long)")?.textContent || ""));
   await until(() => calls("/api/live/config").length >= 3, "the other views refresh");
   await pause(200);
   assert.equal(calls("/api/live/health").length, healthBefore + 1, "one Health read for both");
   release("/api/live/health");
-  await page.waitForFunction(() => /^18 of 18 views refreshed$/.test(document.querySelector(".server-place .refresh-all-status")?.textContent || ""));
+  await page.waitForFunction(() => /^18 of 18 refreshed$/.test(document.querySelector(".server-place .refresh-all-status :is(.refresh-all-progress-long, .refresh-all-finished-long)")?.textContent || ""));
   assert.equal(await page.$$eval(".source-list .source-stale", (els) => els.length), 0, "no view is marked any more");
   assert.equal(await page.$(".refresh-note"), null);
 
@@ -822,7 +871,8 @@ try {
   while (held.length) release();
   await pause(300);
   assert.equal(state.other.length - stopBefore, 3, "nothing more starts after Escape");
-  await page.waitForFunction(() => /^0 of 18 views refreshed; stopped$/.test(document.querySelector(".server-place .refresh-all-status")?.textContent || ""));
+  await page.waitForFunction(() => /^0 of 18 refreshed · stopped$/.test(document.querySelector(".server-place .refresh-all-status :is(.refresh-all-progress-long, .refresh-all-finished-long)")?.textContent || ""));
+  await checkRefreshStatus("0 of 18 refreshed · stopped", "Stopped");
   assert.equal(await page.$$eval(".source-list .source-stale[data-refresh=stopped]", (els) => els.length), 10);
   await h.workload();
   assert.equal(await page.$$eval(".source-list .source-stale[data-refresh=stopped]", (els) => els.length), 5);
@@ -831,6 +881,38 @@ try {
   // itself while on screen); let that read finish before the next run.
   await h.view("health");
   assert.ok(await page.$(".server-view[data-view=health] .summary-line"), "Health keeps its report");
+  await pause(100);
+  while (held.length) release();
+
+  // A failure remains visible when the run is subsequently stopped.
+  await h.view("config");
+  fail.set("/api/live/health", "Health failed");
+  await clickRefreshAll();
+  await until(() => held.length === 3, "three reads start before failure");
+  release("/api/live/health");
+  await until(() => held.some((entry) => entry.path === "/api/live/io"), "the next read starts after failure");
+  await pause(700);
+  await page.click(".server-place .refresh-all-stop");
+  await page.waitForFunction(() => !document.querySelector(".refresh-all-stop"));
+  while (held.length) release();
+  await page.waitForFunction(() => document.querySelector(".refresh-all-finished-long")?.textContent === "0 of 18 refreshed · 1 failed · stopped");
+  await checkRefreshStatus("0 of 18 refreshed · 1 failed · stopped", "1 failed", "failed-stopped");
+  assert.match(await page.$eval(".server-place .refresh-all-status", (e) => e.title), /Health/);
+  fail.clear();
+  // Keep the eleventh read pending long enough to show the elapsed timer.
+  await clickRefreshAll();
+  await until(() => held.length === 3, "three reads start for the long run");
+  for (let i = 0; i < 10; i++) {
+    release();
+    await until(() => held.length === 3, "the next read starts");
+  }
+  await page.waitForFunction(() => document.querySelector(".refresh-all-progress-long")?.textContent === "Refreshing 11 of 18");
+  await page.waitForFunction(() => /^\d{2,} s so far$/.test(document.querySelector(".refresh-all-status .action-elapsed")?.textContent || ""), { timeout: 15000 });
+  await checkRefreshStatus("Refreshing 11 of 18", "11/18", "running-timer");
+  await page.click(".server-place .refresh-all-stop");
+  await page.waitForFunction(() => !document.querySelector(".refresh-all-stop"));
+  while (held.length) release();
+  await h.view("health");
   await pause(100);
   while (held.length) release();
 
@@ -861,8 +943,25 @@ try {
 
   // The Full analysis from the other connection: greyed, server actions off, export still offered.
   await h.fullAnalysis();
+  const revealOther = async () => {
+    const show = await page.$(`${view} [data-action=other-connection-show]`);
+    if (show) await show.click();
+  };
+  assert.match(await text(`${view} .other-connection-empty`), /Not read on .* yet/, "the old report is replaced by an empty state");
+  assert.equal(await page.$$eval(`${view} .report-first li`, (els) => els.some((e) => e.offsetParent !== null)), false, "the report of the other connection is not shown");
+  // Tuning wires its run handler and disabled rules into otherAction, so the
+  // empty-state Run full analysis button is enabled when idle and keeps the
+  // revealed note free of a duplicate button.
+  assert.deepEqual(
+    await page.$eval(`${view} [data-action=other-connection-load]`, (b) => ({ text: b.textContent.trim(), disabled: b.disabled })),
+    { text: "Run full analysis", disabled: false },
+    "Tuning empty state offers an enabled Run full analysis button",
+  );
+  assert.equal(await page.$(`${view} .other-connection-reason`), null, "wired load handler needs no unavailable explanation");
+  await revealOther();
   assert.match(await text(`${view} .other-connection`), /From Local MySQL \(127\.0\.0\.1:3306\)\. Run full analysis to load this server\./);
   await page.click("#tuning-tab-scorecard");
+  await revealOther();
   await page.waitForSelector("#tuning-panel-scorecard .tuning-score");
   // The scorecard has no Refresh: its note names the toolbar read that loads
   // this server (Run full analysis), without a third duplicate button, and its
@@ -876,6 +975,7 @@ try {
   await page.waitForFunction((v) => [...document.querySelectorAll(`${v} .other-connection`)].some((b) => b.offsetParent && /Run full analysis to load this server/.test(b.textContent || "")), {}, view);
   await page.click(`${view} .detail-back`);
   await h.fullAnalysis();
+  await revealOther();
   await h.select(`${view} .report-first li`);
   await inspectorTitle("Joins without an index");
   assert.equal(await page.$eval('.view-inspector [aria-label="Explain statement 1 with joins without an index"]', (e) => e.disabled), true);
@@ -905,7 +1005,7 @@ try {
   await page.reload({ waitUntil: "networkidle0" });
   await page.keyboard.press("Escape");
   await h.fullAnalysis();
-  assert.match(await text(`${view} .view-empty`), /A full analysis ran in your last session\. Reports are not saved: run it again, about 10 to 20 s\./);
+  assert.match(await text(`${view} .view-empty`), /Reports are not saved between sessions; run again \(~10–20 s\)\./);
 
   // 390 px: no horizontal page scroll; details use the full work area.
   await chooseConnection(page, staging);
@@ -965,6 +1065,39 @@ try {
   assert.doesNotMatch(await text(`${view} .summary-line`), /Late answer/);
   assert.equal(await page.$(`${view} .capture-status`), null, "nothing is loading any more");
 
+  // With a retained detail page open on Staging, switching to Archive hides
+  // the detail page while keeping the toolbar controls visible and reachable;
+  // clicking the empty-state Run full analysis runs the report, and while
+  // Refresh all runs on Server the empty-state button follows runBlocked.
+  await h.select(`${view} .report-first li`);
+  await page.waitForSelector(".view-inspector.is-detail");
+  await chooseConnection(page, archive);
+  await page.waitForSelector(`${view} .other-connection-empty`);
+  assert.equal(await page.$eval(`${view} .toolbar-controls`, (el) => el.hidden), false, "toolbar stays reachable with a retained detail page while report is hidden");
+  assert.equal(await page.$eval(`${view} [data-action="run-analysis"]`, (el) => el.offsetParent !== null), true, "toolbar Run full analysis is visible");
+  assert.equal(await page.$eval(`${view} [data-action="other-connection-load"]`, (b) => b.disabled), false, "empty-state Run full analysis is enabled");
+  const reportReadsBeforeEmptyLoad = state.seen.length;
+  await page.click(`${view} [data-action="other-connection-load"]`);
+  await until(() => state.seen.length > reportReadsBeforeEmptyLoad, "empty-state Run full analysis runs the report");
+  await page.waitForSelector(`${view}:not([data-other-connection])`);
+  await h.idle(view);
+  await page.click(`${view} .detail-back`);
+  await page.waitForFunction(() => !document.querySelector(".view-inspector.is-detail"));
+  // Switch back to Staging (Archive's report is now hidden) and verify runBlocked.
+  await chooseConnection(page, staging);
+  await page.waitForSelector(`${view} .other-connection-empty`);
+  hold.add("/api/live/health");
+  await h.server();
+  await clickRefreshAll();
+  await until(() => held.some((r) => r.path === "/api/live/health"), "Refresh all holds Health");
+  await h.fullAnalysis();
+  await page.waitForSelector(`${view} .other-connection-empty`);
+  assert.equal(await page.$eval(`${view} [data-action="other-connection-load"]`, (b) => b.disabled), true, "empty-state Run full analysis is disabled while Refresh all runs");
+  hold.clear();
+  while (held.length) release();
+  await h.server();
+  await page.waitForFunction(() => !!document.querySelector(".refresh-all-status .refresh-all-finished-long, .refresh-all-status .refresh-all-finished-short"));
+
   // A database chosen in the diagram picker participates before any diagram
   // exists. Switching views preserves that choice for the global refresh.
   await h.view("diagram");
@@ -979,7 +1112,7 @@ try {
   assert.equal(await page.$('.server-place.is-diagram-place [data-action=refresh-all]'), null, "no Refresh all in the diagram place");
   await h.server();
   await clickRefreshAll();
-  await page.waitForFunction(() => /^19 of 19 views refreshed$/.test(document.querySelector(".refresh-all-status")?.textContent || ""));
+  await page.waitForFunction(() => /^19 of 19 refreshed$/.test(document.querySelector(".refresh-all-status :is(.refresh-all-progress-long, .refresh-all-finished-long)")?.textContent || ""));
   assert.equal(calls("/api/schema-diagram/read").length, diagramReads + 1);
   assert.equal(calls("/api/schema-diagram/read").at(-1).body.database, "shop");
   await h.view("diagram");
@@ -1006,7 +1139,7 @@ try {
     return parseFloat(added.style.top) >= parseFloat(existing.style.top) + parseFloat(existing.style.height);
   }), true, "global refresh places new tables below the latest arrangement");
   await h.server();
-  await page.waitForFunction(() => /^19 of 19 views refreshed$/.test(document.querySelector(".refresh-all-status")?.textContent || ""));
+  await page.waitForFunction(() => /^19 of 19 refreshed$/.test(document.querySelector(".refresh-all-status :is(.refresh-all-progress-long, .refresh-all-finished-long)")?.textContent || ""));
 
   // Raw names must reach CopySql for every account and index action. SQL is
   // kept visible for inspection, but refused copies expose their reason and

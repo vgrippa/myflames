@@ -29,9 +29,9 @@ class MemberClient(Writes):
         if guard is not None:
             guard()
 
-    def run(self, sql, extra_flags=None, timeout=None):
+    def run(self, sql, extra_flags=None, timeout=None, **kwargs):
         self.check_consent()
-        return super().run(sql, extra_flags, timeout)
+        return super().run(sql, extra_flags, timeout, **kwargs)
 
     def run_write(self, sql, extra_flags=None, timeout=None):
         self.check_consent()
@@ -54,7 +54,7 @@ CLUSTER_ACTION_IDS = (
     'switch_to_single_primary', 'switch_to_multi_primary',
     'set_primary_cluster', 'set_primary_cluster:east', 'force_primary_cluster',
     'rejoin_cluster', 'rejoin_cluster:east',
-    'desync_node', 'resync_node', 'bootstrap_pc',
+    'desync_node', 'resync_node', 'bootstrap_pc', 'maint_on', 'maint_off',
 )
 
 
@@ -90,6 +90,14 @@ class GroupActionTests(unittest.TestCase):
         def factory(**options):
             self.opened.append(dict(options))
             conn = self.clients[options['host']]
+            # Older captures predate the action planner's routing projection.
+            # Reuse their captured variable rows; missing attribute capacity
+            # remains unknown, never synthetic proof of a direct connection.
+            if hasattr(conn.conn, 'answers'):
+                from myflames.topology_links import _DB_VARS_SQL
+                answers = conn.conn.answers
+                answers.setdefault(cluster.CLUSTER_TAG + _DB_VARS_SQL,
+                                   answers[cluster.CLUSTER_TAG + cluster._preflight_variables_sql()])
             # As in the real connector, action_checks sees the target's SSH.
             conn.ssh_host = options.get('ssh_host')
             return conn
@@ -130,7 +138,9 @@ class GroupActionTests(unittest.TestCase):
                 if sql.startswith(cluster.CLUSTER_TAG + 'SHOW GLOBAL VARIABLES WHERE'):
                     return F.set_pairs(text, {'hostname': node['host'], 'report_host': node['host'],
                         'server_uuid': F.SERVER_UUIDS[index], 'wsrep_node_name': node['name'],
-                        'wsrep_node_incoming_address': node['address']})
+                        'wsrep_node_incoming_address': node['address'],
+                        # Explicit synthetic addition to the historical recording.
+                        'pxc_maint_transition_period': '10'})
                 if sql.startswith(cluster.CLUSTER_TAG + 'SHOW GLOBAL STATUS WHERE Variable_name LIKE'):
                     return F.set_pairs(text, {'wsrep_gcomm_uuid': node['uuid']})
                 return text
@@ -152,10 +162,12 @@ class GroupActionTests(unittest.TestCase):
         self.assertEqual(len(report['members']), 3)
         return report
 
-    def test_pxc_group_refuses_every_action_member_and_target_without_recording_identity(self):
+    def test_pxc_group_refuses_other_cluster_families_without_recording_identity(self):
         report = self.pxc_group()
         refusal = 'That change is not offered for this member now. Refresh and try again.'
         for action in CLUSTER_ACTION_IDS:
+            if action in ('desync_node', 'resync_node', 'bootstrap_pc', 'maint_on', 'maint_off'):
+                continue
             for member in report['members']:
                 for target in (None, self.active, self.target):
                     with self.subTest(action=action, member=member['name'],
@@ -174,6 +186,70 @@ class GroupActionTests(unittest.TestCase):
                                          [(target or self.active)['host']])
                         self.assertEqual(len(ui._review_tokens(self.workspace).entries), 0)
                         self.assert_no_writes()
+
+    def test_pxc_group_routes_review_and_guarded_write_to_the_saved_member(self):
+        report = self.pxc_group()
+        member = next(row for row in report['members'] if row['name'] == 'pxc-2')
+        for action in ('desync_node', 'maint_on'):
+            with self.subTest(action=action):
+                self.opened.clear()
+                client = self.clients[self.target['host']]
+                before = len(client.writes)
+                plan = self.plan(action=action, member_key=member['key'])
+                self.assertEqual(plan['expect']['target']['profile_id'], self.target['id'])
+                self.assertEqual(plan['expect']['target']['server_identity'], {'wsrep_node_uuid': member['uuid']})
+                self.assertEqual(plan['expect']['server']['server_uuid'], F.SERVER_UUIDS[1])
+                self.assertEqual(plan['expect']['server']['wsrep_gcomm_uuid'], member['uuid'])
+                result = self.apply(plan, action=action, member_key=member['key'])
+                self.assertEqual(result['status'], 'done', result)
+                self.assertEqual([options['host'] for options in self.opened], [self.target['host']] * 2)
+                self.assertEqual([options['password'] for options in self.opened], ['secret-db-2'] * 2)
+                self.assertEqual(self.clients[self.active['host']].writes, [])
+                self.assertEqual(len(client.writes), before + 1)
+                packet = guarded_packets(client.writes[-1])[0]
+                self.assertEqual(packet[0], plan['session_guard'][0])
+                self.assertIn(F.SERVER_UUIDS[1], packet[0])
+                self.assertIn(member['uuid'], packet[0])
+                record = next(row for row in self.records() if row['id'] == result['audit_id'])
+                self.assertEqual((record['status'], record['connection']['profile_id']), ('ok', self.target['id']))
+                self.assertEqual(record['target']['target'], plan['expect']['target'])
+
+    def test_pxc_group_wrong_target_refuses_review_without_identity_recording(self):
+        report = self.pxc_group()
+        member = next(row for row in report['members'] if row['name'] == 'pxc-2')
+        with mock.patch.object(self.store, 'record_topology_identity',
+                               wraps=self.store.record_topology_identity) as record:
+            with self.assertRaisesRegex(ValueError, 'it reports a different server'):
+                self.plan(action='desync_node', member_key=member['key'], target_profile_id=self.active['id'])
+        record.assert_not_called()
+        self.assertEqual(len(ui._review_tokens(self.workspace).entries), 0)
+        self.assert_no_writes()
+
+    def test_pxc_group_target_read_only_refuses_before_login(self):
+        report = self.pxc_group()
+        member = next(row for row in report['members'] if row['name'] == 'pxc-2')
+        plan = self.plan(action='maint_on', member_key=member['key'])
+        self.store.set_profile_safety(self.target['id'], read_only=True)
+        self.opened.clear()
+        with mock.patch.object(secret_store, 'get_secret') as lookup:
+            result = self.apply(plan, action='maint_on', member_key=member['key'])
+        self.assertEqual(result['status'], 'refused')
+        lookup.assert_not_called()
+        self.assertEqual(self.opened, [])
+        self.assert_no_writes()
+
+    def test_pxc_group_last_login_identity_guard_refuses_write(self):
+        report = self.pxc_group()
+        member = next(row for row in report['members'] if row['name'] == 'pxc-2')
+        plan = self.plan(action='desync_node', member_key=member['key'])
+        client = self.clients[self.target['host']]
+        client.fail = ConnectorError('ERROR 1242 (21000) at line 2: Subquery returns more than 1 row')
+        result = self.apply(plan, action='desync_node', member_key=member['key'])
+        self.assertEqual((result['status'], result['outcome'], result['sent']), ('refused', 'identity_mismatch', []))
+        guard = guarded_packets(client.writes[0])[0][0]
+        self.assertIn(F.SERVER_UUIDS[1], guard)
+        self.assertIn(member['uuid'], guard)
+        self.assertEqual(self.records()[0]['outcome'], 'identity_mismatch')
 
     def test_pxc_group_forged_actions_refuse_before_login_or_identity_recording(self):
         report = self.pxc_group()
@@ -312,7 +388,7 @@ class GroupActionTests(unittest.TestCase):
         with mock.patch.object(self.store, 'record_topology_identity', wraps=self.store.record_topology_identity) as record:
             plan = self.plan(target_profile_id=action['target']['profile_id'])
         record.assert_called_once_with(self.target['id'], {'server_uuid': F.SERVER_UUIDS[1]},
-                                       expected=before, observation=mock.ANY)
+                                       expected=before, observation=mock.ANY, active=self.active, require_password=True)
         self.assertIsNotNone(record.call_args[1]['observation'])
         self.assertEqual(self.store.get('profile', self.target['id'])['topology_identity']['server_uuid'],
                          F.SERVER_UUIDS[1])
@@ -390,7 +466,7 @@ class GroupActionTests(unittest.TestCase):
                 self.assertEqual((action['enabled'], action['target']['profile_id']), (False, None))
                 self.assertEqual(action['why_not'], "prod-db-2 and prod-db-3 both use this member's address.")
                 self.assertEqual(action['fix'],
-                                 'Keep one saved connection for this member in the group, or correct their addresses.')
+                                 'Keep one saved connection for this member in the topology, or correct their addresses.')
                 self.assertIsNone(cluster._member_profile(report, next(m for m in report['members']
                                                     if m['key'] == self.member_key), checks))
                 with self.assertRaisesRegex(ValueError, "both use this member's address"):
@@ -435,9 +511,9 @@ class GroupActionTests(unittest.TestCase):
                 action = next(a for a in cluster.available_actions(report, member['key'], checks)
                               if a['id'] == 'stop_member')
                 self.assertEqual((action['enabled'], action['target']['profile_id']), (False, None))
-                self.assertEqual(action['why_not'], 'No saved connection in this group is confirmed as mf-ic-2 yet.')
+                self.assertEqual(action['why_not'], 'No saved connection in this topology is confirmed as mf-ic-2 yet.')
                 self.assertEqual(action['fix'], 'Open the one that reaches mf-ic-2 (cluster-ic-2 or cluster-ic-3) '
-                                 'on its own and view Cluster once to confirm it.')
+                                 'on its own and open Topology once to confirm it.')
                 with self.assertRaises(cluster.ActionUnavailable) as caught:
                     cluster.plan_action(report, 'stop_member', member['key'], checks)
                 self.assertEqual(str(caught.exception), action['why_not'] + ' ' + action['fix'])
@@ -458,9 +534,9 @@ class GroupActionTests(unittest.TestCase):
                 action = next(a for a in cluster.available_actions(report, self.member_key, checks)
                               if a['id'] == 'stop_member')
                 self.assertEqual((action['enabled'], action['target']['profile_id']), (False, None))
-                self.assertEqual(action['why_not'], 'No saved connection in this group is confirmed as db-2 yet.')
+                self.assertEqual(action['why_not'], 'No saved connection in this topology is confirmed as db-2 yet.')
                 self.assertEqual(action['fix'], 'Open the one that reaches db-2 (prof-db-2) on its own '
-                                 'and view Cluster once to confirm it.')
+                                 'and open Topology once to confirm it.')
 
     def test_unconfirmed_choices_show_at_most_three_saved_names_in_sorted_order(self):
         report = cluster.read_status(self.clients['db-1'])
@@ -477,7 +553,7 @@ class GroupActionTests(unittest.TestCase):
                               if a['id'] == 'stop_member')
                 self.assertEqual((action['enabled'], action['target']['profile_id']), (False, None))
                 self.assertEqual(action['fix'], 'Open the one that reaches db-2 (%s) on its own '
-                                 'and view Cluster once to confirm it.' % choices)
+                                 'and open Topology once to confirm it.' % choices)
 
     def test_no_unconfirmed_or_matching_connections_still_requests_a_saved_connection(self):
         report = cluster.read_status(self.clients['db-1'])
@@ -491,7 +567,7 @@ class GroupActionTests(unittest.TestCase):
                 action = next(a for a in cluster.available_actions(report, self.member_key, checks)
                               if a['id'] == 'stop_member')
                 self.assertEqual((action['enabled'], action['target']['profile_id']), (False, None))
-                self.assertEqual(action['why_not'], 'Add a saved connection for db-2 to this group.')
+                self.assertEqual(action['why_not'], 'Add a saved connection for db-2 to this topology.')
                 self.assertEqual(action['fix'], action['why_not'])
 
     def test_duplicate_uuid_first_in_store_order_never_selects_a_route_or_plans(self):
@@ -500,7 +576,7 @@ class GroupActionTests(unittest.TestCase):
         profiles = [duplicate, self.target, self.active]
         reason = 'prod-db-2 and prod-db-3 both reach this member.'
         fix = ('A MySQL Router or ProxySQL connection reaches whichever server is primary. '
-               'Connect to prod-db-2 to act on this member, or keep only one of them in the group.')
+               'Connect to prod-db-2 to act on this member, or keep only one of them in the topology.')
         report = cluster.read_status(self.clients['db-1'])
         checks = dict(group_profiles=profiles, current_profile=self.active, group_name='G')
         member = next(m for m in report['members'] if m['key'] == self.member_key)
@@ -539,7 +615,7 @@ class GroupActionTests(unittest.TestCase):
                 self.assertEqual(action['why_not'], '%s %s reach this member.' % (names, quantifier))
                 self.assertEqual(action['fix'], 'A MySQL Router or ProxySQL connection reaches whichever server '
                                  'is primary. Connect to cluster-ic-1 to act on this member, or keep only one '
-                                 'of them in the group.')
+                                 'of them in the topology.')
                 with self.assertRaises(cluster.ActionUnavailable) as caught:
                     cluster.plan_action(report, 'stop_member', self.member_key, checks)
                 self.assertEqual(str(caught.exception), action['why_not'] + ' ' + action['fix'])
@@ -554,7 +630,7 @@ class GroupActionTests(unittest.TestCase):
             result = self.apply(plan)
         self.assertEqual((result['status'], result['sent']), ('refused', []))
         self.assertIn('prod-db-2 and prod-db-3 both reach this member.', result['message'])
-        self.assertIn('Connect to prod-db-2 to act on this member, or keep only one of them in the group.',
+        self.assertIn('Connect to prod-db-2 to act on this member, or keep only one of them in the topology.',
                       result['message'])
         lookup.assert_not_called()
         self.assertEqual(self.opened, [])
@@ -580,7 +656,7 @@ class GroupActionTests(unittest.TestCase):
         action = next(a for a in cluster.available_actions(report, member['key'], checks)
                       if a['id'] == 'desync_node')
         self.assertEqual((action['enabled'], action['target']['profile_id']), (False, None))
-        self.assertEqual(action['why_not'], 'Add a saved connection for %s to this group.' % member['name'])
+        self.assertEqual(action['why_not'], 'Add a saved connection for %s to this topology.' % member['name'])
         self.assertEqual(action['fix'], action['why_not'])
 
     def test_catalog_cannot_use_another_group_or_an_unsaved_password(self):
@@ -643,6 +719,170 @@ class GroupActionTests(unittest.TestCase):
         self.assertEqual(stored['topology_identity']['server_uuid'], F.SERVER_UUIDS[1])
         self.assertEqual(plan['expect']['target'], ui._action_target_binding(stored, self.connection))
         self.assertEqual(self.apply(plan)['status'], 'done')
+
+    def routing_attributes(self, routers):
+        """Supply this session's Router attributes through the real SQL reader."""
+        client = self.clients['db-2'].conn
+        client.scenario['variables'].update(performance_schema='ON',
+                                           performance_schema_session_connect_attrs_size='512')
+        answer = client._answer
+
+        def with_attributes(sql):
+            if sql.startswith('SELECT COUNT(*), COALESCE(SUM(ATTR_NAME IN'):
+                return '4\t%d\n' % routers
+            return answer(sql)
+
+        patcher = mock.patch.object(client, '_answer', side_effect=with_attributes)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_planning_router_never_stores_backend_identity_or_issues_token(self):
+        self.routing_attributes(1)
+        error = None
+        try:
+            self.plan()
+        except ValueError as exc:
+            error = exc
+        self.assertNotIn('topology_identity', self.store.get('profile', self.target['id']))
+        self.assertEqual(len(ui._review_tokens(self.workspace).entries), 0)
+        self.assert_no_writes()
+        self.assertIsInstance(error, ValueError)
+        self.assertEqual(str(error), 'This connection goes through MySQL Router. Nothing was sent. '
+                         'Review node actions on a saved connection to the node itself.')
+
+    def test_planning_alias_never_stores_backend_identity_or_issues_token(self):
+        # A saved node claim blocks publication by an alias with unknown routing.
+        self.store.record_topology_identity(self.target['id'], {'server_uuid': None})
+        node = self.store.save('profile', dict(name='node', host='node', port=3306, user='dba',
+                                             group='G', ssh_host='bastion'), 'node')
+        before = self.store.get('profile', self.target['id'])['topology_identity']
+        plan_action = ui._action_plan
+
+        def claim_during_plan(*args, **kwargs):
+            plan = plan_action(*args, **kwargs)
+            # A concurrent read can publish the node after action checks finish.
+            self.store.record_topology_identity(node['id'], {'server_uuid': F.SERVER_UUIDS[1]})
+            return plan
+
+        error = None
+        with mock.patch.object(ui, '_action_plan', side_effect=claim_during_plan):
+            try:
+                self.plan()
+            except ValueError as exc:
+                error = exc
+        self.assertEqual(self.store.get('profile', self.target['id'])['topology_identity'], before)
+        self.assertEqual(self.store.get('profile', node['id'])['topology_identity']['server_uuid'], F.SERVER_UUIDS[1])
+        self.assertEqual([entry['host'] for entry in self.opened], ['db-2'])
+        self.assertEqual(len(ui._review_tokens(self.workspace).entries), 0)
+        self.assert_no_writes()
+        self.assertIsInstance(error, ValueError)
+        self.assertEqual(str(error), 'node already identifies this server. Nothing was sent. Review the action there.')
+
+    def test_planning_direct_session_stores_backend_identity_before_token(self):
+        self.routing_attributes(0)
+        self.store.record_topology_identity(self.target['id'], {'server_uuid': None})
+        plan = self.plan()
+        self.assertEqual(self.store.get('profile', self.target['id'])['topology_identity']['server_uuid'],
+                         F.SERVER_UUIDS[1])
+        self.assertTrue(plan['review_token'])
+        self.assert_no_writes()
+
+    def test_planning_silent_storage_refusal_issues_no_token(self):
+        self.store.record_topology_identity(self.target['id'], {'server_uuid': None})
+        with mock.patch.object(self.store, 'record_topology_identity', return_value=None), \
+                self.assertRaisesRegex(ValueError, 'Could not save the target server'):
+            self.plan()
+        self.assertNotIn('server_uuid', self.store.get('profile', self.target['id'])['topology_identity'])
+        self.assertEqual(len(ui._review_tokens(self.workspace).entries), 0)
+        self.assert_no_writes()
+
+    def test_g7_planning_storage_rechecks_active_and_saved_password(self):
+        for revoke in ('active_group', 'target_password'):
+            with self.subTest(revoke=revoke):
+                self.store.assign_profile_group([self.active['id']], 'G')
+                self.store.save('profile', dict(self.target), self.target['id'],
+                                password='secret-db-2', remember=True)
+                self.store.record_topology_identity(self.target['id'], {'server_uuid': None})
+                before = self.store.get('profile', self.target['id'])['topology_identity']
+                record = self.store.record_topology_identity
+
+                def revoke_at_storage(*args, **kwargs):
+                    if revoke == 'active_group':
+                        self.store.assign_profile_group([self.active['id']], 'Elsewhere')
+                    else:
+                        self.store.forget_password(self.target['id'])
+                    return record(*args, **kwargs)
+
+                with mock.patch.object(self.store, 'record_topology_identity', side_effect=revoke_at_storage), \
+                        self.assertRaisesRegex(ValueError, 'Could not save the target server'):
+                    self.plan()
+                self.assertEqual(self.store.get('profile', self.target['id'])['topology_identity'], before)
+                self.assertEqual(len(ui._review_tokens(self.workspace).entries), 0)
+                self.assert_no_writes()
+
+    def test_g7_saved_unlinked_claim_refuses_unknown_and_negative_routing(self):
+        node = self.store.save('profile', dict(name='Saved node name', host='node', port=3306,
+                                             user='dba', group='G'), 'node')
+        plan_action = ui._action_plan
+        for routed in (None, False):
+            with self.subTest(routed=routed):
+                if routed is False:
+                    self.routing_attributes(0)
+                self.store.record_topology_identity(node['id'], {'server_uuid': None})
+                self.store.record_topology_identity(self.target['id'], {'server_uuid': None})
+                before = self.store.get('profile', self.target['id'])['topology_identity']
+
+                def claim_after_plan(*args, **kwargs):
+                    plan = plan_action(*args, **kwargs)
+                    self.store.record_topology_identity(node['id'], {'server_uuid': F.SERVER_UUIDS[1]})
+                    return plan
+
+                with mock.patch.object(ui, '_action_plan', side_effect=claim_after_plan), \
+                        self.assertRaises(ValueError) as caught:
+                    self.plan()
+                self.assertEqual(str(caught.exception), 'Saved node name already identifies this server. '
+                                 'Nothing was sent. Review the action there.')
+                self.assertEqual(self.store.get('profile', self.target['id'])['topology_identity'], before)
+                self.assertEqual(len(ui._review_tokens(self.workspace).entries), 0)
+                self.assertEqual({entry['host'] for entry in self.opened}, {'db-2'})
+                self.assert_no_writes()
+
+    def test_g7_saved_galera_node_claim_refuses_before_publication(self):
+        client = self.clients['db-2'] = MemberClient(F.conn('galera-11.8-healthy'))
+        report = cluster.read_status(client)
+        local = next(member for member in report['members'] if member['local'])
+        node = self.store.save('profile', dict(name='Saved Galera node', host='node', user='dba', group='G'), 'node')
+        before = self.store.get('profile', self.target['id'])['topology_identity']
+        plan_action = ui._action_plan
+
+        def claim_after_plan(*args, **kwargs):
+            plan = plan_action(*args, **kwargs)
+            self.store.record_topology_identity(node['id'], {'wsrep_node_uuid': local['uuid']})
+            return plan
+
+        with mock.patch.object(ui, '_action_plan', side_effect=claim_after_plan), \
+                self.assertRaisesRegex(ValueError, 'Saved Galera node already identifies this server'):
+            self.plan(action='desync_node', member_key=local['key'])
+        self.assertEqual(self.store.get('profile', self.target['id'])['topology_identity'], before)
+        self.assertEqual(len(ui._review_tokens(self.workspace).entries), 0)
+        self.assertEqual([entry['host'] for entry in self.opened], ['db-2'])
+        self.assert_no_writes()
+
+    def test_planning_routing_read_changed_node_never_publishes(self):
+        before = self.store.get('profile', self.target['id'])['topology_identity']
+        plan_action = ui._action_plan
+
+        def change_after_plan(*args, **kwargs):
+            plan = plan_action(*args, **kwargs)
+            self.clients['db-2'].conn.scenario['variables']['server_uuid'] = F.SERVER_UUIDS[2]
+            return plan
+
+        with mock.patch.object(ui, '_action_plan', side_effect=change_after_plan), \
+                self.assertRaisesRegex(ValueError, "The target server's identity changed"):
+            self.plan()
+        self.assertEqual(self.store.get('profile', self.target['id'])['topology_identity'], before)
+        self.assertEqual(len(ui._review_tokens(self.workspace).entries), 0)
+        self.assert_no_writes()
 
     def test_f6_omitting_target_does_not_turn_db2_review_into_db1_write(self):
         plan = self.plan()
@@ -962,11 +1202,17 @@ class GroupActionTests(unittest.TestCase):
         self.assertEqual(self.records()[0]['connection']['profile_name'], 'prod-db-2')
 
     def test_galera_local_flag_and_node_name_do_not_replace_wsrep_uuid(self):
-        report = cluster.read_status(MemberClient(F.conn('galera-11.8-healthy')))
+        client = self.clients['db-2'] = MemberClient(F.conn('galera-11.8-healthy'))
+        report = cluster.read_status(client)
         local = next(m for m in report['members'] if m['local'])
         report['galera']['gcomm_uuid'] = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
-        with mock.patch.object(cluster, 'read_status', return_value=report), self.assertRaises(ValueError):
+        tokens = ui._review_tokens(self.workspace)
+        with mock.patch.object(cluster, 'read_status', return_value=report), \
+                mock.patch.object(tokens, 'issue', wraps=tokens.issue) as issue, \
+                self.assertRaisesRegex(ConnectorError, 'server identity changed while checking action privileges') as caught:
             self.plan(action='desync_node', member_key=local['key'])
+        self.assertEqual(caught.exception.identity_outcome, 'identity_unavailable')
+        issue.assert_not_called()
         self.assert_no_writes()
 
     def test_first_server_uuid_record_after_galera_review_still_sends(self):
@@ -1002,6 +1248,154 @@ class GroupActionTests(unittest.TestCase):
         stop = next(a for a in local['actions'] if a['id'] == 'stop_member')
         self.assertTrue(stop['enabled'], stop)
         self.assertEqual(stop['target']['profile_id'], active['id'])
+
+    def _pxc_non_primary_group(self, version='8.4.11-11.1', peer_states=None):
+        """Two-node non-Primary PXC group whose member list comes from
+        wsrep_incoming_addresses (no mysql.wsrep_cluster_members) and whose keys
+        upgrade to node:<uuid> via performance_schema.pxc_cluster_view."""
+        peer_states = peer_states or {}
+        base_members = F.report('pxc-8.4-healthy')['members']
+        nodes = [next(m for m in base_members if m['name'] == 'pxc-%d' % i) for i in (1, 2)]
+        incoming = ','.join(m['address'] for m in nodes)
+        pxc_view_rows = '\n'.join(
+            '%s\t%s\tNON_PRIMARY\t%d\t0' % (m['name'], m['uuid'], idx)
+            for idx, m in enumerate(nodes)
+        ) + '\n'
+        self.clients = {}
+        profiles = []
+        for index, node in enumerate(nodes):
+            profile = self.profiles[index]
+            override = peer_states.get(node['name']) or {}
+
+            def node_read(sql, text, count, node=node, index=index, override=override):
+                if sql.startswith(cluster.CLUSTER_TAG + 'SHOW GLOBAL VARIABLES WHERE'):
+                    return F.set_pairs(text, {
+                        'version': version, 'hostname': node['host'], 'report_host': node['host'],
+                        'server_uuid': F.SERVER_UUIDS[index], 'wsrep_node_name': node['name'],
+                        'wsrep_node_incoming_address': node['address'],
+                        'pxc_maint_transition_period': '10',
+                    })
+                if sql.startswith(cluster.CLUSTER_TAG + 'SHOW GLOBAL STATUS WHERE Variable_name LIKE'):
+                    updates = {
+                        'wsrep_gcomm_uuid': node['uuid'],
+                        'wsrep_local_index': str(index),
+                        'wsrep_cluster_status': override.get('component', 'non-Primary'),
+                        'wsrep_cluster_size': str(override.get('size', 2)),
+                        'wsrep_ready': override.get('ready', 'OFF'),
+                        'wsrep_local_state_comment': override.get('comment', 'Initialized'),
+                        'wsrep_incoming_addresses': incoming,
+                        'wsrep_last_committed': str(override.get('seqno', 42)),
+                    }
+                    return F.set_pairs(text, updates)
+                if 'mysql.wsrep_cluster_members' in sql:
+                    raise ConnectorError("ERROR 1146 (42S02): Table 'mysql.wsrep_cluster_members' doesn't exist")
+                if 'performance_schema.pxc_cluster_view' in sql:
+                    return pxc_view_rows
+                return text
+
+            recorded = F.recorded('pxc-8.4-healthy', edit=node_read)[0]
+            orig_recorded_run = recorded.run
+
+            def peers_aware_run(sql, extra_flags=None, timeout=None,
+                                orig=orig_recorded_run, node=node, index=index, override=override, **kwargs):
+                if "SHOW GLOBAL STATUS LIKE 'wsrep%'" in sql and 'SHOW GLOBAL VARIABLES WHERE' in sql:
+                    # galera_peers.READ_SQL combines both SHOWs in one body.
+                    if sql.startswith('DELIMITER '):
+                        from test_topology_links import answer_evidence
+                        v_text = orig(cluster.CLUSTER_TAG + cluster._preflight_variables_sql(),
+                                      extra_flags=['--comments'], timeout=timeout)
+                        s_text = orig(cluster.CLUSTER_TAG + cluster.WSREP_STATUS_SQL,
+                                      extra_flags=['--comments'], timeout=timeout)
+                        v_lines = [line for line in v_text.splitlines()
+                                   if not line.startswith('myflames_current_user\t')]
+                        pairs = {}
+                        for line in v_lines + s_text.splitlines():
+                            if '\t' in line:
+                                k, v = line.split('\t', 1)
+                                pairs[k] = v
+                        ev_vars = {k: pairs[k] for k in dbops._EVIDENCE_VARIABLES + dbops._EVIDENCE_STATUS if k in pairs}
+                        return answer_evidence(sql, extra_flags, timeout,
+                                               lambda inner, flags, to: '\n'.join(v_lines) + '\n' + s_text, ev_vars)
+                return orig(sql, extra_flags=extra_flags, timeout=timeout, **kwargs)
+
+            recorded.run = peers_aware_run
+            client = MemberClient(recorded)
+            orig_write = client.run_write
+
+            def detached_aware_write(sql, extra_flags=None, timeout=None, orig=orig_write, c=client):
+                if dbops._DETACHED_WSREP_FROM in sql:
+                    c.writes.append(sql)
+                    return orig(sql.replace(dbops._DETACHED_WSREP_FROM, ''), extra_flags=extra_flags, timeout=timeout)
+                return orig(sql, extra_flags=extra_flags, timeout=timeout)
+
+            if version.startswith('5.7'):
+                def _write_57(sql, extra_flags=None, timeout=None, orig=orig_write, c=client):
+                    out = orig(sql.replace(dbops._DETACHED_WSREP_FROM, ''), extra_flags=extra_flags, timeout=timeout)
+                    c.writes[-1] = sql
+                    return out
+                client.run_write = _write_57
+            self.clients[node['host']] = client
+            self.store.save('profile', dict(profile, host=node['host']), profile['id'],
+                            password='secret-db-%d' % (index + 1), remember=True)
+            self.store.record_topology_identity(profile['id'], {'wsrep_node_uuid': node['uuid']})
+            profiles.append(self.store.get('profile', profile['id']))
+        # Remove the 3rd profile from this topology so only the 2-node group is read.
+        if len(self.profiles) > 2:
+            self.store.save('profile', dict(self.profiles[2], group=''), self.profiles[2]['id'],
+                            password='secret-db-3', remember=True)
+        self.profiles = profiles
+        self.active, self.target = profiles[0], profiles[1]
+        self.connection = dict({k: self.active.get(k) for k in ENDPOINT_FIELDS},
+                               profile_id=self.active['id'], group_name='G', password='active-request-secret')
+        report = cluster.read_status(self.clients[self.active['host']])
+        self.assertEqual(report['galera']['members_source'], 'wsrep_incoming_addresses')
+        return report
+
+    def test_pxc_non_primary_routed_bootstrap_writes_one_packet_to_target_only(self):
+        for version in ('8.4.11-11.1', '8.0.43-34.1', '5.7.44-48-57'):
+            with self.subTest(version=version):
+                report = self._pxc_non_primary_group(version=version)
+                target_member = next(m for m in report['members'] if m['name'] == 'pxc-2')
+                self.assertEqual(target_member['key'], 'node:' + target_member['uuid'])
+                self.opened.clear()
+                plan = self.plan(action='bootstrap_pc', member_key=target_member['key'])
+                self.assertEqual(plan['expect']['target']['profile_id'], self.target['id'])
+                self.assertEqual(plan['statements'],
+                                 [cluster.CLUSTER_ACTION_TAG + "SET GLOBAL wsrep_provider_options = 'pc.bootstrap=YES';"])
+                self.assertEqual(plan['typed_guard'], self.target['name'])
+                result = self.apply(plan, action='bootstrap_pc', member_key=target_member['key'])
+                self.assertEqual(result['status'], 'done', result)
+                self.assertEqual(len(self.clients[self.target['host']].writes), 1)
+                self.assertEqual(self.clients[self.active['host']].writes, [])
+
+    def test_pxc_non_primary_routed_bootstrap_refuses_when_peer_primary_or_ahead(self):
+        for case, peer_states, reason_rx in (
+            ('peer_primary', {'pxc-1': {'component': 'Primary', 'ready': 'ON', 'comment': 'Synced'}}, 'Primary'),
+            ('peer_ahead', {'pxc-1': {'seqno': 99}, 'pxc-2': {'seqno': 42}}, 'ahead|42|99'),
+        ):
+            with self.subTest(case=case):
+                report = self._pxc_non_primary_group(peer_states=peer_states)
+                target_member = next(m for m in report['members'] if m['name'] == 'pxc-2')
+                with self.assertRaisesRegex(ValueError, reason_rx):
+                    self.plan(action='bootstrap_pc', member_key=target_member['key'])
+                self.assertEqual(len(ui._review_tokens(self.workspace).entries), 0)
+                self.assert_no_writes()
+
+    def test_pxc_non_primary_outside_topology_profile_with_same_uuid_is_never_opened(self):
+        report = self._pxc_non_primary_group()
+        target_member = next(m for m in report['members'] if m['name'] == 'pxc-2')
+        # Move target out of group G and create an outside-topology profile with the exact same node UUID.
+        self.store.save('profile', dict(self.target, group='OTHER'), self.target['id'],
+                        password='secret-outside', remember=True)
+        self.store.record_topology_identity(self.target['id'], {'wsrep_node_uuid': target_member['uuid']})
+        outside_host = self.target['host']
+        self.opened.clear()
+        with self.assertRaises(ValueError):
+            self.plan(action='bootstrap_pc', member_key=target_member['key'],
+                      target_profile_id=self.target['id'])
+        self.assertFalse(any(o['host'] == outside_host for o in self.opened),
+                         'outside-topology profile must never be opened: %r' % (self.opened,))
+        self.assert_no_writes()
 
 
 if __name__ == '__main__':

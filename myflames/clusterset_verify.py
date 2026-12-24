@@ -70,7 +70,7 @@ def _number(value):
 
 
 def _endpoint(value):
-    from .cluster import _split_address
+    from .shell_guard import _split_address
     host, port = _split_address(value or "")
     return ((host or "").lower(), port or 3306)
 
@@ -540,7 +540,7 @@ def _verify_cleanup(conn, evidence, plan, before, options):
         item, member = wanted[uuid]
         label = member.get("label") or member.get("address") or uuid
         evidence.unavailable(label, "%s cleanup" % item.get("name"), failures.get(uuid) or
-                             "No saved connection in this group was verified as a route to this member")
+                             "No saved connection in this topology was verified as a route to this member")
 
 
 def verify(conn, plan, before_report, read_options=None):

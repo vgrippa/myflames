@@ -54,7 +54,7 @@ export type ReviewedPlan = {
   target_text: string;
   statements: string[];
   /** Automatically derived identity check sent first on the same session
-   * (reviewed_writes.session_guard: SQL or MySQL Shell JavaScript). */
+   * (reviewed_writes.session_guard: SQL or MySQL Shell Python). */
   session_guard?: string[];
   /** Execution transport when present (sql, udf, mysqlsh). */
   via?: string;
@@ -175,15 +175,15 @@ function progressId(): string {
 /**
  * The review flow of one place. *operation* names declined attempts in the
  * Audit log (proxysql_action, cluster_action, like the backend). *send*
- * posts the reviewed plan with the progress id; *onSent* runs after a send,
- * answered or not (read the place again); *onNext* starts the change a done
+ * posts the reviewed plan with the progress id; *onSent* runs after a send
+ * with its result, answered or not (read the place again); *onNext* starts the change a done
  * result offers next (Save … to disk…).
  */
 export function useReviewedActions({ connection, operation, send, onSent, onNext, resetKey = "" }: {
   connection: Connection;
   operation: string;
   send: SendReviewed;
-  onSent?: () => void;
+  onSent?: (result: ReviewedResult) => void;
   onNext?: (action: string) => void;
   /** A caller-scoped generation that closes an open review the same way a
    * connection switch does (Readyset: the report turned database-stale). */
@@ -215,13 +215,14 @@ export function useReviewedActions({ connection, operation, send, onSent, onNext
   function decline(p: Pending) {
     void recordDeclined(operation, p.plan.statements, p.connection, {
       action: p.plan.action, target: p.plan.target_text, expect: p.plan.expect,
-    });
+    }, p.plan.review_token);
   }
   /** A confirmed sheet stopped here before sending (the saved connections
    * could not be read, or name another policy): recorded as refused. */
   function refuseLocally(p: Pending, reason: "policy_changed" | "policy_unknown") {
     void api("audit/declined", { operation, statements: p.plan.statements, connection: p.connection, reason,
-      target: { action: p.plan.action, target: p.plan.target_text, expect: p.plan.expect } }).catch(() => null);
+      target: { action: p.plan.action, target: p.plan.target_text, expect: p.plan.expect },
+      ...(p.plan.review_token ? { review_token: p.plan.review_token } : {}) }).catch(() => null);
   }
   // Another connection closes (and audits) an open review, and closes an
   // answered result; a request already sent belongs to its own connection.
@@ -341,7 +342,7 @@ export function useReviewedActions({ connection, operation, send, onSent, onNext
       const value = await send(checked, reviewed as ReviewedPlan, token || "", typed, id);
       stopped = true;
       finish(value);
-      if (live()) sentRef.current?.();
+      if (live()) sentRef.current?.(value);
     } catch (e) {
       stopped = true;
       // A refusal with a reply happened before anything was sent (the
@@ -358,7 +359,7 @@ export function useReviewedActions({ connection, operation, send, onSent, onNext
           `No reply arrived (${(e as Error).message}), so whether it ran is unknown. Nothing will be sent again: refresh and check the state, and the Audit log, before you do anything else.`,
           (e as Error).message);
         finish(value);
-        if (live()) sentRef.current?.();
+        if (live()) sentRef.current?.(value);
       }
     } finally {
       stopped = true;
@@ -573,7 +574,7 @@ function ReviewSheet({ p, run, busy, typed, onTyped, confirmDisabled, blocked, o
       band={<ConnectionTypeBand connection={p.connection} label={p.label} type={type} readOnly={readOnly} />}
       eyebrow={plan.eyebrow} title={title}
       description={run ? undefined : plan.description}
-      busy={busy} confirmTone={plan.policy?.tone || "danger"} confirmDisabled={confirmDisabled}
+      busy={busy} cancelButton confirmTone={plan.policy?.tone || "danger"} confirmDisabled={confirmDisabled}
       busyLabel="Sending…" progress="Waiting for the server to run the statements" onLeave={onLeave}
       leaveText="Close keeps the request running. Its outcome appears in the view; nothing is sent again."
       confirmLabel={plan.confirm_label} onCancel={onCancel} onConfirm={onConfirm}

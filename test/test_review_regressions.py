@@ -1,11 +1,8 @@
-"""Regression coverage for malformed reports, unit conversion and CLI errors."""
+"""Regression coverage for malformed reports and unit conversion."""
 import copy
 import json
 import os
 import re
-import subprocess
-import sys
-import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 
@@ -14,7 +11,6 @@ from myflames.output_html_report import _sanitize_for_jsonld, render_html_report
 from myflames.parser import parse_explain
 from myflames.render import render_explain
 
-REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PLAN = json.dumps({
     "operation": "Filter: (t.id > 0)",
     "actual_last_row_ms": 0.5, "actual_rows": 1, "actual_loops": 1,
@@ -67,55 +63,6 @@ class TestReportRegressions(unittest.TestCase):
                                     html, re.S).group(1))
         self.assertEqual(data['display_unit'], 'µs')
         self.assertEqual([(n['self_ms'], n['total_ms']) for n in data['nodes']], [(0.3, 0.5), (0.2, 0.2)])
-
-
-class TestCliInputRegressions(unittest.TestCase):
-    def run_cli(self, *args, **kwargs):
-        return subprocess.run([sys.executable, '-m', 'myflames'] + list(args),
-                              cwd=REPO, input=kwargs.get('stdin'),
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              universal_newlines=True, encoding="utf-8")
-
-    def assert_bad_input(self, result):
-        self.assertEqual(result.returncode, 2, result.stderr)
-        self.assertEqual(result.stdout, '')
-        self.assertNotIn('Traceback', result.stderr)
-
-    def test_render_missing_file(self):
-        with tempfile.TemporaryDirectory() as folder:
-            self.assert_bad_input(self.run_cli(os.path.join(folder, 'missing.json')))
-
-    def test_html_invalid_input_does_not_write_report(self):
-        with tempfile.TemporaryDirectory() as folder:
-            target = os.path.join(folder, 'report.html')
-            self.assert_bad_input(self.run_cli('-o', target, '-', stdin='{bad json'))
-            self.assertFalse(os.path.exists(target))
-
-    def test_compare_missing_and_malformed_files_all_formats(self):
-        with tempfile.TemporaryDirectory() as folder:
-            good = os.path.join(folder, 'good.json')
-            bad = os.path.join(folder, 'bad.json')
-            missing = os.path.join(folder, 'missing.json')
-            with open(good, 'w') as f:
-                f.write(PLAN)
-            with open(bad, 'w') as f:
-                f.write('{bad json')
-            for cmd in ['compare', 'diff']:
-                for flags in [[], ['--json'], ['--digest']]:
-                    for invalid in [bad, missing]:
-                        for pair in [(good, invalid), (invalid, good)]:
-                            with self.subTest(cmd=cmd, flags=flags, pair=pair):
-                                self.assert_bad_input(self.run_cli(cmd, *pair, *flags))
-
-    def test_unwritable_output_is_usage_error(self):
-        with tempfile.TemporaryDirectory() as folder:
-            self.assert_bad_input(self.run_cli('digest', '-', '-o', folder, stdin=PLAN))
-
-    def test_cli_microseconds(self):
-        result = self.run_cli('--type', 'bargraph', '-', stdin=PLAN)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('Self: 300.0 µs', result.stdout)
-        self.assertIn('Total: 500.0 µs', result.stdout)
 
 
 class TestCompareRegressions(unittest.TestCase):

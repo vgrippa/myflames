@@ -17,6 +17,7 @@ process.env.MYFLAMES_TEST_UPDATE = "99.0.0";
 let statusMock = null; // {status, body} or () => it, for /api/app/update/status
 let checkMock = null;  // {status, body} for /api/app/update/check
 let stageMock = null;  // {status, body} for /api/app/update/stage
+let downloadMock = null; // {status, body} for /api/app/update/download
 let saveFails = false; // session saves refused: the workspace then holds unsaved changes
 const h = await open("/api/unused-update-install-test", "update-install", {
   "/api/session/save": (body, request) => {
@@ -37,6 +38,11 @@ const h = await open("/api/unused-update-install-test", "update-install", {
   },
   "/api/app/update/stage": (body, request) => {
     if (stageMock) return stageMock;
+    request.continue();
+    return null;
+  },
+  "/api/app/update/download": (body, request) => {
+    if (downloadMock) return downloadMock;
     request.continue();
     return null;
   },
@@ -80,11 +86,13 @@ async function waitFor(check, what, timeout = 10000) {
     await pause(50);
   }
 }
-async function openSettings() {
+async function openSettings({ allowDisabled = false } = {}) {
   await page.click(".settings-button");
   await page.waitForSelector(".settings-page .source-item");
   await page.locator(".settings-page .source-item ::-p-text(Updates and news)").click();
-  await page.waitForSelector(".settings-page .update-auto-toggle input:not([disabled])");
+  await page.waitForSelector(
+    allowDisabled ? ".settings-page .update-auto-toggle input" : ".settings-page .update-auto-toggle input:not([disabled])",
+  );
 }
 async function closeSettings() {
   await page.keyboard.press("Escape");
@@ -243,7 +251,7 @@ try {
   assert.equal(countPath("/api/app/update/check"), checksBeforeBadge + 1, "a check runs before the dialog opens");
   assert.match(await page.$eval("dialog.update-dialog", (e) => e.textContent), /myflames 3\.2\.0 is available\./);
   await page.screenshot({ path: path.join(shots, "update-install-dialog-available-light-1440.png") });
-  await page.locator("dialog.update-dialog button ::-p-text(Later)").click();
+  await page.click('dialog.update-dialog [aria-label="Close"]');
   await page.waitForFunction(() => !document.querySelector("dialog.update-dialog"));
 
   // B4. A result 25 hours old is a past result: no badge; Settings shows it
@@ -266,11 +274,39 @@ try {
         return raw === null ? fallback : JSON.parse(raw);
       } catch { return fallback; }
     };
+    const origNow = Date.now.bind(Date);
+    window.__clockOffsetMs = 0;
+    Date.now = () => origNow() + window.__clockOffsetMs;
+    const origSetTimeout = window.setTimeout.bind(window);
+    const origSetInterval = window.setInterval.bind(window);
+    window.__autoUpdateTimers = { start: [], hourly: [] };
+    window.setTimeout = (fn, ms, ...args) => {
+      if (ms === 10_000 && typeof fn === "function") window.__autoUpdateTimers.start.push(() => fn(...args));
+      return origSetTimeout(fn, ms, ...args);
+    };
+    window.setInterval = (fn, ms, ...args) => {
+      if (ms === 60 * 60 * 1000 && typeof fn === "function") window.__autoUpdateTimers.hourly.push(() => fn(...args));
+      return origSetInterval(fn, ms, ...args);
+    };
     window.__bridgeCalls = [];
+    // A Linux client, for the copies whose install kind decides the update path.
+    const platform = read("__navigatorPlatform", null);
+    if (platform) Object.defineProperty(Navigator.prototype, "platform", { get: () => platform, configurable: true });
     window.myflamesDesktop = {
       pathForFile: (file) => file,
       update: {
-        support: () => { window.__bridgeCalls.push("support"); return Promise.resolve(read("__bridgeSupport", { ok: true, supported: true, reason: null, ready: null })); },
+        support: () => {
+          window.__bridgeCalls.push("support");
+          const answer = read("__bridgeSupport", { ok: true, supported: true, reason: null, ready: null });
+          const mode = read("__bridgeSupportMode", "immediate");
+          if (mode === "deferred") {
+            return new Promise((resolve, reject) => {
+              window.__settleBridgeSupport = (err) => (err ? reject(new Error(err)) : resolve(answer));
+            });
+          }
+          if (mode === "reject") return Promise.reject(new Error("bridge failed"));
+          return Promise.resolve(answer);
+        },
         prepare: () => { window.__bridgeCalls.push("prepare"); return Promise.resolve(read("__bridgePrepare", { ok: true, version: "3.2.0" })); },
         restart: () => { window.__bridgeCalls.push("restart"); return Promise.resolve(read("__bridgeRestart", { ok: true })); },
       },
@@ -301,7 +337,7 @@ try {
   await page.waitForFunction(() => /Downloading: 40%/.test(
     document.querySelector("dialog.update-dialog .update-progress")?.textContent || ""), { timeout: 10000 });
   await page.screenshot({ path: path.join(shots, "update-install-dialog-downloading-light-1440.png") });
-  await page.locator("dialog.update-dialog button ::-p-text(Later)").click();
+  await page.click('dialog.update-dialog [aria-label="Close"]');
   await page.waitForFunction(() => !document.querySelector("dialog.update-dialog"));
   await hiddenSidebarAlert("downloading", "Downloading myflames 3.2.0: 40%", { restore: false });
   stagingState = staging("running", 60, 100);
@@ -342,7 +378,7 @@ try {
 
   // C3. With nothing running, Restart to update calls restart at once.
   activeOps = [];
-  await page.locator("dialog.update-dialog button ::-p-text(Later)").click();
+  await page.click('dialog.update-dialog [aria-label="Close"]');
   await page.waitForFunction(() => !document.querySelector("dialog.update-dialog"));
   await page.click(".sidebar .brand-group .update-badge");
   await page.waitForSelector("dialog.update-dialog[open]");
@@ -352,7 +388,7 @@ try {
 
   // C3b. Unsaved changes: the desktop app closes the window to restart, so
   // the same rule as the page's beforeunload guard asks first.
-  await page.locator("dialog.update-dialog button ::-p-text(Later)").click();
+  await page.click('dialog.update-dialog [aria-label="Close"]');
   await page.waitForFunction(() => !document.querySelector("dialog.update-dialog"));
   saveFails = true;
   await page.locator(".main-nav button ::-p-text(Query editor)").click();
@@ -413,9 +449,225 @@ try {
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => !document.querySelector("dialog.update-dialog"));
 
+  // C5b. A Linux .deb or .rpm copy: the new package comes from the release
+  // page. The dialog gives the reason only and its one action opens the
+  // release page: it never downloads the AppImage (asset_url is null).
+  const packageReason = "Installed from a .deb or .rpm package: download the new version from https://github.com/vgrippa/myflames/releases/latest";
+  await page.evaluate((reason) => {
+    localStorage.setItem("__bridgeSupport", JSON.stringify({ ok: true, supported: false, store: false, releasePage: true,
+      reason, ready: null }));
+  }, packageReason);
+  downloadMock = { status: 200, body: { status: "release_page", message: "Opened release page: https://github.com/vgrippa/myflames/releases",
+    html_url: "https://github.com/vgrippa/myflames/releases" } };
+  await page.reload({ waitUntil: "networkidle0" });
+  await page.waitForSelector(".sidebar .brand-group button.update-badge[data-phase=available]");
+  await page.click(".sidebar .brand-group .update-badge");
+  await page.waitForSelector("dialog.update-dialog[open]");
+  await page.waitForSelector("dialog.update-dialog p.update-in-place-hint");
+  assert.equal(await page.$eval("dialog.update-dialog p.update-in-place-hint", (e) => e.textContent), packageReason,
+    "no sentence about saving an installer for a package copy");
+  const packageButtons = await dialogButtons();
+  assert.ok(packageButtons.includes("Open download page"), `Open download page offered: ${packageButtons}`);
+  assert.ok(!packageButtons.includes("Download update") && !packageButtons.includes("Update"), `no download or Update: ${packageButtons}`);
+  const packageDownloadsBefore = countPath("/api/app/update/download");
+  await page.locator("dialog.update-dialog .dialog-actions button ::-p-text(Open download page)").click();
+  await waitFor(() => countPath("/api/app/update/download") === packageDownloadsBefore + 1, "the release page request");
+  const packageRequest = state.other.filter((r) => r.path === "/api/app/update/download").at(-1);
+  assert.equal(packageRequest.body.asset_url, null, "a package copy never asks for the AppImage");
+  assert.equal(packageRequest.body.release_url, "https://github.com/vgrippa/myflames/releases");
+  await page.waitForSelector("dialog.update-dialog .update-download-result");
+  await page.screenshot({ path: path.join(shots, "update-install-dialog-package-light-1440.png") });
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector("dialog.update-dialog"));
+  downloadMock = null;
+  // Settings names the next step Details…, as for a Store copy.
+  await openSettings({ allowDisabled: true });
+  await page.waitForSelector(".settings-page .settings-update-status .update-check-download");
+  assert.equal(await page.$eval(".settings-page .settings-update-status .update-check-download", (e) => e.textContent.trim()), "Details…");
+  await closeSettings();
+  // C5c. A Linux copy whose support answer failed: its install kind is
+  // unknown, so it gets the release page too, never the AppImage.
+  await page.evaluate(() => {
+    localStorage.setItem("__navigatorPlatform", JSON.stringify("Linux x86_64"));
+    localStorage.setItem("__bridgeSupportMode", JSON.stringify("reject"));
+  });
+  downloadMock = { status: 200, body: { status: "release_page", message: "Opened release page: https://github.com/vgrippa/myflames/releases",
+    html_url: "https://github.com/vgrippa/myflames/releases" } };
+  await page.reload({ waitUntil: "networkidle0" });
+  await page.waitForSelector(".sidebar .brand-group button.update-badge[data-phase=available]");
+  await page.click(".sidebar .brand-group .update-badge");
+  await page.waitForSelector("dialog.update-dialog[open]");
+  await page.waitForFunction(() => [...document.querySelectorAll("dialog.update-dialog .dialog-actions button")]
+    .some((b) => b.textContent.trim() === "Open download page"));
+  const unknownLinuxButtons = await dialogButtons();
+  assert.ok(!unknownLinuxButtons.includes("Download update"), `no Download update: ${unknownLinuxButtons}`);
+  const unknownDownloadsBefore = countPath("/api/app/update/download");
+  await page.locator("dialog.update-dialog .dialog-actions button ::-p-text(Open download page)").click();
+  await waitFor(() => countPath("/api/app/update/download") === unknownDownloadsBefore + 1, "the release page request");
+  assert.equal(state.other.filter((r) => r.path === "/api/app/update/download").at(-1).body.asset_url, null,
+    "an unknown Linux copy never asks for the AppImage");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector("dialog.update-dialog"));
+  downloadMock = null;
+  await page.evaluate(() => {
+    localStorage.removeItem("__navigatorPlatform");
+    localStorage.removeItem("__bridgeSupportMode");
+  });
+
+  // C6. A Microsoft Store copy: the Store updates it, so the dialog gives the
+  // reason only and offers neither Update nor Download update (the GitHub
+  // installer would add a second copy).
+  await page.evaluate(() => {
+    localStorage.setItem("__bridgeSupport", JSON.stringify({ ok: true, supported: false, store: true,
+      reason: "The Microsoft Store installs updates for this copy of myflames.", ready: null }));
+  });
+  await page.reload({ waitUntil: "networkidle0" });
+  await page.waitForSelector(".sidebar .brand-group button.update-badge[data-phase=available]");
+  await page.click(".sidebar .brand-group .update-badge");
+  await page.waitForSelector("dialog.update-dialog[open]");
+  await page.waitForSelector("dialog.update-dialog p.update-in-place-hint");
+  assert.equal(await page.$eval("dialog.update-dialog p.update-in-place-hint", (e) => e.textContent),
+    "The Microsoft Store installs updates for this copy of myflames.");
+  const storeButtons = await dialogButtons();
+  assert.ok(!storeButtons.includes("Download update") && !storeButtons.includes("Download instead"),
+    `no download for a Store copy: ${storeButtons}`);
+  assert.ok(!storeButtons.includes("Update"), `no Update button: ${storeButtons}`);
+  await page.screenshot({ path: path.join(shots, "update-install-dialog-store-light-1440.png") });
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector("dialog.update-dialog"));
+  // Settings names the next step Details…, never Download…, for a Store copy,
+  // and disables "Check for updates automatically" with the Store reason without
+  // writing to the stored setting.
+  const storeSettingsBefore = countPath("/api/app/update/settings");
+  await openSettings({ allowDisabled: true });
+  await page.waitForSelector(".settings-page .settings-update-status .update-check-download");
+  assert.equal(await page.$eval(".settings-page .settings-update-status .update-check-download", (e) => e.textContent.trim()), "Details…");
+  await page.waitForSelector(".settings-page .update-auto-toggle input[disabled]");
+  const storeAutoState = await page.evaluate(() => {
+    const input = document.querySelector(".settings-page .update-auto-toggle input");
+    const hint = document.querySelector("#update-auto-hint");
+    return {
+      disabled: !!input?.disabled,
+      checked: !!input?.checked,
+      describedBy: input?.getAttribute("aria-describedby"),
+      hint: hint?.textContent?.trim(),
+    };
+  });
+  assert.deepEqual(storeAutoState, {
+    disabled: true,
+    checked: false,
+    describedBy: "update-auto-hint",
+    hint: "The Microsoft Store installs updates for this copy of myflames.",
+  }, "Settings disables the automatic check with the Store reason");
+  await page.click(".settings-page .update-auto-toggle");
+  await pause(150);
+  assert.equal(countPath("/api/app/update/settings"), storeSettingsBefore, "clicking the disabled Store control does not change the stored setting");
+  await closeSettings();
+
+  // C6b. A Store copy never checks GitHub automatically at start or after the
+  // daily interval, including when update-support arrives after the first tick.
+  // A manual click on "Check for updates" still works.
+  statusMock = statusBody(null, { auto_check: true });
+  checkMock = { status: 200, body: info(record("available"), updateFields) };
+  await page.evaluate(() => {
+    localStorage.setItem("__bridgeSupport", JSON.stringify({ ok: true, supported: false, store: true,
+      reason: "The Microsoft Store installs updates for this copy of myflames.", ready: null }));
+    localStorage.setItem("__bridgeSupportMode", JSON.stringify("deferred"));
+  });
+  const storeRaceChecksBefore = countPath("/api/app/update/check");
+  const storeRaceSettingsBefore = countPath("/api/app/update/settings");
+  await page.reload({ waitUntil: "networkidle0" });
+  await page.waitForFunction(() => window.__bridgeCalls.includes("support") && window.__autoUpdateTimers.start.length > 0);
+  // First tick fires while update-support is still pending: must wait, never race.
+  await page.evaluate(() => window.__autoUpdateTimers.start.forEach((fn) => fn()));
+  await pause(300);
+  assert.equal(countPath("/api/app/update/check"), storeRaceChecksBefore, "Store copy waits for update-support on the first tick");
+  // Now the Store support answer arrives after the first tick: still no automatic check.
+  await page.evaluate(() => window.__settleBridgeSupport());
+  await pause(300);
+  assert.equal(countPath("/api/app/update/check"), storeRaceChecksBefore, "Store copy makes no automatic check after late support answer");
+  // Advance past the 24-hour daily interval and run the hourly tick: still no automatic check.
+  await page.evaluate(() => {
+    window.__clockOffsetMs = 25 * 60 * 60 * 1000;
+    window.__autoUpdateTimers.hourly.forEach((fn) => fn());
+  });
+  await pause(300);
+  assert.equal(countPath("/api/app/update/check"), storeRaceChecksBefore, "Store copy makes no automatic check after the daily interval");
+  assert.equal(countPath("/api/app/update/settings"), storeRaceSettingsBefore, "Store copy never changes the stored auto_check value");
+  // Manual click on "Check for updates" keeps working in a Store copy.
+  await openSettings({ allowDisabled: true });
+  await page.waitForSelector(".settings-page .update-auto-toggle input[disabled]");
+  assert.equal(await page.$eval("#update-auto-hint", (e) => e.textContent.trim()),
+    "The Microsoft Store installs updates for this copy of myflames.");
+  await page.click(".settings-page .settings-update-status .update-check-button");
+  await settingsText(/3\.2\.0 available/);
+  assert.equal(countPath("/api/app/update/check"), storeRaceChecksBefore + 1, "manual Check for updates still works in a Store copy");
+  await page.click(".settings-page .settings-update-status .update-check-download");
+  await page.waitForSelector("dialog.update-dialog[open]");
+  await page.waitForSelector("dialog.update-dialog p.update-in-place-hint");
+  assert.equal(await page.$eval("dialog.update-dialog p.update-in-place-hint", (e) => e.textContent),
+    "The Microsoft Store installs updates for this copy of myflames.");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector("dialog.update-dialog"));
+  await closeSettings();
+  // Also verify with a stale (>24 h) last check and the real 10 s start-up timer.
+  statusMock = statusBody(record("up_to_date", { checked_at: iso(25 * 60 * 60 * 1000) }), { auto_check: true });
+  await page.evaluate(() => { localStorage.removeItem("__bridgeSupportMode"); });
+  const storeRealTimerBefore = countPath("/api/app/update/check");
+  await page.reload({ waitUntil: "networkidle0" });
+  await pause(11500);
+  assert.equal(countPath("/api/app/update/check"), storeRealTimerBefore, "Store copy makes no automatic check on the real 10 s start-up tick");
+
+  // C6c. A non-Store desktop copy still checks automatically: when update-support
+  // arrives after the first tick, when update-support fails to be read, and after
+  // the daily interval; Settings keeps the switch enabled.
+  statusMock = statusBody(null, { auto_check: true });
+  await page.evaluate(() => {
+    localStorage.setItem("__bridgeSupport", JSON.stringify({ ok: true, supported: true, store: false, reason: null, ready: null }));
+    localStorage.setItem("__bridgeSupportMode", JSON.stringify("deferred"));
+  });
+  const nonStoreLateBefore = countPath("/api/app/update/check");
+  await page.reload({ waitUntil: "networkidle0" });
+  await page.waitForFunction(() => window.__bridgeCalls.includes("support") && window.__autoUpdateTimers.start.length > 0);
+  await page.evaluate(() => window.__autoUpdateTimers.start.forEach((fn) => fn()));
+  await pause(300);
+  assert.equal(countPath("/api/app/update/check"), nonStoreLateBefore, "non-Store desktop copy waits for update-support before checking");
+  await page.evaluate(() => window.__settleBridgeSupport());
+  await waitFor(() => countPath("/api/app/update/check") === nonStoreLateBefore + 1, "non-Store automatic check after late support");
+  await openSettings();
+  assert.equal(await autoChecked(), true, "non-Store desktop copy keeps automatic check enabled in Settings");
+  assert.equal(await page.$eval("#update-auto-hint", (e) => e.textContent.trim()),
+    "Asks GitHub for the latest release when myflames opens and once a day.");
+  await closeSettings();
+  // When update-support fails to be read, a non-Store copy still runs automatic checks.
+  await page.evaluate(() => { localStorage.setItem("__bridgeSupportMode", JSON.stringify("reject")); });
+  const nonStoreFailBefore = countPath("/api/app/update/check");
+  await page.reload({ waitUntil: "networkidle0" });
+  await page.waitForFunction(() => window.__bridgeCalls.includes("support") && window.__autoUpdateTimers.start.length > 0);
+  await page.evaluate(() => window.__autoUpdateTimers.start.forEach((fn) => fn()));
+  await waitFor(() => countPath("/api/app/update/check") === nonStoreFailBefore + 1, "automatic check after failed support read");
+  // Daily interval on a non-Store desktop copy: fresh at start, checks after 25 hours.
+  statusMock = statusBody(record("up_to_date"), { auto_check: true });
+  await page.evaluate(() => { localStorage.removeItem("__bridgeSupportMode"); });
+  const nonStoreDailyBefore = countPath("/api/app/update/check");
+  await page.reload({ waitUntil: "networkidle0" });
+  await page.waitForFunction(() => window.__bridgeCalls.includes("support") && window.__autoUpdateTimers.hourly.length > 0);
+  await page.evaluate(() => window.__autoUpdateTimers.start.forEach((fn) => fn()));
+  await pause(300);
+  assert.equal(countPath("/api/app/update/check"), nonStoreDailyBefore, "fresh non-Store copy skips start tick");
+  await page.evaluate(() => {
+    window.__clockOffsetMs = 25 * 60 * 60 * 1000;
+    window.__autoUpdateTimers.hourly.forEach((fn) => fn());
+  });
+  await waitFor(() => countPath("/api/app/update/check") === nonStoreDailyBefore + 1, "non-Store automatic check after daily interval");
+
   // R1 (review C1). A refresh that fails when the dialog opens: the dialog
   // says why and offers Check again, never "up to date".
-  await page.evaluate(() => { localStorage.removeItem("__bridgeSupport"); localStorage.removeItem("__bridgePrepare"); });
+  await page.evaluate(() => {
+    localStorage.removeItem("__bridgeSupport");
+    localStorage.removeItem("__bridgeSupportMode");
+    localStorage.removeItem("__bridgePrepare");
+  });
   statusMock = statusBody(record("available"));
   checkMock = { status: 200, body: info(record("failed", { reason: "GitHub could not be reached" }),
     { error: "Could not check for updates: GitHub could not be reached.", reason: "GitHub could not be reached" }) };

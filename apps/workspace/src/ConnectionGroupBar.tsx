@@ -103,8 +103,8 @@ export function ConnectionGroupBar({
         return res;
       },
       {
-        pending: `Adding to group ${groupName}…`,
-        done: () => `Added to group ${groupName}.`,
+        pending: `Adding to topology ${groupName}…`,
+        done: () => `Added to topology ${groupName}.`,
       },
     );
   }
@@ -190,12 +190,12 @@ export function ConnectionGroupBar({
     <div
       className="connection-group-bar"
       role="region"
-      aria-label="Connection group"
+      aria-label="Topology"
     >
       {!currentProfileId && (
         <div className="connection-group-line is-quiet" data-state="unsaved-connection">
           <span className="connection-group-summary">
-            Save this connection to add it to a group.
+            Save this connection to add it to a topology.
           </span>
         </div>
       )}
@@ -204,8 +204,8 @@ export function ConnectionGroupBar({
           <div className="connection-group-copy">
             <span className="connection-group-summary">
               {readOk.length > 0
-                ? `Group ${currentGroupName} · read ${readOk.map((r) => r.name).join(", ")}`
-                : `Group ${currentGroupName}`}
+                ? `Topology ${currentGroupName} · read ${readOk.map((r) => r.name).join(", ")}`
+                : `Topology ${currentGroupName}`}
             </span>
             {readProblems.length > 0 && (
               <span className="connection-group-outcomes">
@@ -237,7 +237,7 @@ export function ConnectionGroupBar({
         >
           <div className="connection-group-copy">
             <span>
-              {`This connection is part of the topology of group ${j.group}${j.evidence_text ? ` (${j.evidence_text})` : ""}. Add it to ${j.group}?`}
+              {`This connection is part of the ${j.group} topology${j.evidence_text ? ` (${j.evidence_text})` : ""}. Add it to ${j.group}?`}
             </span>
           </div>
           <div className="connection-group-actions">
@@ -290,7 +290,7 @@ export function ConnectionGroupBar({
         <div className="connection-group-line is-quiet" data-state="no-group">
           <div className="connection-group-copy">
             <span className="connection-group-summary">
-              No connection group: myflames reads only this connection.
+              No topology: myflames reads only this connection.
             </span>
           </div>
           <div className="connection-group-actions">
@@ -301,7 +301,7 @@ export function ConnectionGroupBar({
               disabled={disabled || action.pending}
               onClick={openCreateSheet}
             >
-              Create a group…
+              Create a topology…
             </button>
           </div>
         </div>
@@ -314,14 +314,14 @@ export function ConnectionGroupBar({
           className="connection-group-sheet"
           title={
             sheetMode === "create"
-              ? "Create a connection group"
+              ? "Create a topology"
               : currentGroupName
                 ? `Add connections to ${currentGroupName}`
                 : "Review topology connections"
           }
-          description="Connections in the same group may be read together to draw a cluster or replication topology. myflames never reads a saved connection outside the group of the connection in use."
+          description="Connections in the same topology may be read together to draw a cluster or replication environment. myflames never reads a saved connection outside the topology of the connection in use."
           confirmTone="primary"
-          confirmLabel={`Add ${confirmCount} to ${trimmedGroup || "group"}`}
+          confirmLabel={`Add ${confirmCount} to ${trimmedGroup || "topology"}`}
           busy={action.pending}
           busyLabel="Saving…"
           confirmDisabled={confirmDisabled}
@@ -331,14 +331,14 @@ export function ConnectionGroupBar({
           onConfirm={handleConfirmSheet}
         >
           <label className="connection-group-field">
-            <span>Group</span>
+            <span>Topology</span>
             <input
               type="text"
               list={datalistId}
               maxLength={80}
               value={targetGroup}
               disabled={action.pending}
-              placeholder="Group name"
+              placeholder="Topology name"
               onChange={(e) => setTargetGroup(e.target.value)}
             />
           </label>
@@ -350,7 +350,7 @@ export function ConnectionGroupBar({
 
           <ul
             className="connection-group-list"
-            aria-label="Connections for this group"
+            aria-label="Connections for this topology"
           >
             {includeCurrent && (
               <li
@@ -392,8 +392,8 @@ export function ConnectionGroupBar({
                   {s.group ? (
                     <span className="connection-group-current">
                       {s.group.trim() !== trimmedGroup
-                        ? `Moves it from group ${s.group}`
-                        : `Group ${s.group}`}
+                        ? `Moves it from topology ${s.group}`
+                        : `Topology ${s.group}`}
                     </span>
                   ) : null}
                 </div>

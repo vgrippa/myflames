@@ -1,4 +1,4 @@
-import { villageSQLLabel } from "./serverIdentity";
+import { namedProductLabel } from "./serverIdentity";
 import type { SqlOpenOptions } from "./statementThread";
 // The Server, Workload and Tuning places: live views of the connection in use.
 // Server uses a grouped sub-navigation (Overview, Contention, Schema, Setup,
@@ -19,7 +19,7 @@ import type { SqlOpenOptions } from "./statementThread";
 // own Refresh (binding.ts sharedRead) and dropped when the connection changes
 // or a newer read of the view started. Stop or Escape ends it; a view that
 // failed keeps its previous report and is marked in the list of views.
-import { useUiPreferences } from "./uiPreferences";
+import { currentUiPreferences, subscribeUiPreferences, useUiPreferences } from "./uiPreferences";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AnalysisFinding,
@@ -27,6 +27,7 @@ import type {
   AnalysisReport,
   AnalysisSource,
   Capture,
+  CaptureOrigin,
   ConfigReport,
   Connection,
   ConnectionPlan,
@@ -50,7 +51,7 @@ import type {
   MemoryReport,
   WaitsReport,
 } from "./api";
-import { api } from "./api";
+import { ApiError, api } from "./api";
 import { useReadiness } from "./readiness";
 import { validateDiagram, rebuildDiagramLayout, type DiagramDocument, type SchemaDiagram } from "./schemaDiagramModel";
 import type { AccountsReport } from "./accountsApi";
@@ -91,21 +92,24 @@ import {
 import { Icon } from "./components";
 import { serverKind, loopMemberIds, type ServerKind, type SlowState } from "./session";
 import {
+  abortViewReads,
   connectionKey,
   connectionLabel,
   endpointKey,
+  hasRevealedConfigSecrets,
   keyGroupName,
   keyProfileId,
   lastViewRead,
   latestGeneration,
   nextGeneration,
   readRunning,
+  redactConfigReport,
   sharedRead,
   useConnectionReads,
   type Bound,
 } from "./binding";
 import { HealthView, emptyHealth, rememberHealth, switchHealthConnection, type HealthMemory } from "./Health";
-import { GroupServerPicker, groupMemberLabel } from "./GroupServerPicker";
+import { GroupServerPicker, groupMemberDetail, groupMemberLabel } from "./GroupServerPicker";
 import { ErrorLogView, ERROR_LOG_READ, errorLogBody } from "./ErrorLog";
 import { analysisSource as reportSource } from "./Report";
 import {
@@ -120,6 +124,9 @@ import { LocksView } from "./Locks";
 import type { TableFocus } from "./Tables";
 import { InstrumentsLinkContext, InstrumentsView } from "./Instruments";
 import { MaintenanceView, adoptJobs, emptyMaintenance, lifecycleJobLabel, type MaintenanceMemory, type MaintenanceSection } from "./Maintenance";
+import { ServiceView, serviceNavMarker } from "./ServiceView";
+import type { RemoteServiceReport } from "./remoteApi";
+import type { HostResponse } from "./hostTypes";
 import { ReplicationLoopBanner } from "./Replication";
 import {
   JOB_POLL_MS,
@@ -152,13 +159,15 @@ const SessionsView = lazyComponent(() => import("./Sessions").then((m) => m.Sess
 const MemoryView = lazyComponent(() => import("./Memory").then((m) => m.MemoryView));
 const WaitsView = lazyComponent(() => import("./Waits").then((m) => m.WaitsView));
 const IoView = lazyComponent(() => import("./IoStats").then((m) => m.IoView));
+const HostView = lazyComponent(() => import("./Host").then((m) => m.HostView));
+const RecordingsView = lazyComponent(() => import("./Recordings").then((m) => m.RecordingsView));
 const IndexesView = lazyComponent(() => import("./Indexes").then((m) => m.IndexesView));
 const TablesView = lazyComponent(() => import("./Tables").then((m) => m.TablesView));
 const ConfigView = lazyComponent(() => import("./Config").then((m) => m.ConfigView));
 const SchemaDiagramView = lazyComponent(() => import("./SchemaDiagram").then((m) => m.SchemaDiagramView));
 const AccountsView = lazyComponent(() => import("./Accounts").then((m) => m.AccountsView));
 const ExtensionsView = lazyComponent(() => import("./Extensions").then((m) => m.ExtensionsView));
-const LAZY_VIEWS = [InnodbView, TuningView, SessionsView, MemoryView, WaitsView, IoView, IndexesView, TablesView, ConfigView, SchemaDiagramView, AccountsView];
+const LAZY_VIEWS = [InnodbView, TuningView, SessionsView, MemoryView, WaitsView, IoView, HostView, RecordingsView, IndexesView, TablesView, ConfigView, SchemaDiagramView, AccountsView];
 /** Focuses the element with *id* after this task, or once it appears: a view
  * whose chunk is still loading mounts its heading a moment later (up to 2 s). */
 /** A view's title, for focus. A view with tabs keeps every tab mounted
@@ -201,9 +210,9 @@ const SHEET_WIDTH = 1040;
  * and a server connection; the server may cap max_user_connections). */
 export const REFRESH_CONCURRENCY = 3;
 /** Views that sample over a window start first, so the total is the longest window. */
-const WINDOWED: ServerKind[] = ["health", "memory", "waits", "io"];
+const WINDOWED: ServerKind[] = ["health", "memory", "waits", "io", "host"];
 
-type RefreshState = "queued" | "loading" | "ok" | "failed" | "stopped" | "replaced";
+type RefreshState = "queued" | "loading" | "ok" | "failed" | "stopped" | "replaced" | "skipped";
 type RefreshItem = {
   view: ServerKind;
   label: string;
@@ -212,11 +221,11 @@ type RefreshItem = {
   at?: string;
   /** When this section started reading, rather than when it was queued. */
   startedAt?: number;
-  /** The view's report when this read failed, stopped or was replaced: a newer
-   * report (its own Refresh) means the view is no longer stale. */
-  report?: unknown;
-  /** A replaced read's answer: when the view shows it anyway (a joined read), it counts as refreshed. */
-  result?: unknown;
+  /** Identity token of the view's report when this read failed, stopped or was
+   * replaced: avoids retaining raw report objects (and secrets) in refresh state. */
+  report?: number | null;
+  /** Identity token of a replaced read's answer (joined read detection without retaining it). */
+  result?: number | null;
 };
 /** Stop in the progress strip takes clicks only after this long. */
 const STOP_ARM_MS = 600;
@@ -246,6 +255,7 @@ const REFRESH_TEXT: Record<RefreshState, [Tone, string]> = {
   failed: ["problem", "Failed"],
   stopped: ["unknown", "Not refreshed"],
   replaced: ["info", "Replaced"],
+  skipped: ["unknown", "Not refreshed"],
 };
 function ago(iso: string | null | undefined, now: number) {
   if (!iso) return "";
@@ -330,6 +340,8 @@ export function Server({
   onOpenLesson,
   onOpenSql,
   onOpenInvestigation,
+  onOpenRemoteSetup,
+  onOpenFiles,
   link,
   instrumentsLink,
   navigation,
@@ -369,7 +381,7 @@ export function Server({
   onToggleNavCollapsed: () => void;
   picker: React.ReactNode;
   connection: Connection;
-  /** The members the Replication and Cluster places read (their own choices
+  /** The members Replication and Topology's Cluster tab read (their own choices
    * on a Group connection): Refresh all reads their reports on those members,
    * and a skip loop running on the replication member stays visible here.
    * Absent, both places read this place's connection. */
@@ -394,7 +406,7 @@ export function Server({
    * the connection in use is still *expect* (connectionKey). */
   onDigest: (row: TopStatement, rank: number, action: DigestAction, expect: string) => void;
   onShowPlan: (capture: Capture, name: string) => Promise<unknown>;
-  onAddPlan: (capture: Capture, name: string, cancelled?: () => boolean) => Promise<Plan | undefined>;
+  onAddPlan: (capture: Capture, name: string, cancelled?: () => boolean, origin?: CaptureOrigin) => Promise<Plan | undefined>;
   onOpenPlan: (id: string) => void;
   onBatchChange: (running: boolean) => void;
   /** Open a Learn lesson linked from Health. */
@@ -403,6 +415,10 @@ export function Server({
   onOpenSql?: (sql: string, options?: SqlOpenOptions) => void;
   /** Open a saved investigation in Investigations (e.g. from Health's Capture when…). */
   onOpenInvestigation?: (id: string) => void;
+  /** Open the connection form at the Remote management section (for a saved or active connection). */
+  onOpenRemoteSetup?: (profileId?: string | null) => void;
+  /** Open the File transfer place to add or trust an SSH connection. */
+  onOpenFiles?: () => void;
   /** A link from the Query editor's schema browser: open Indexes or Tables
    * on one table (n changes per click; from is the key it was read with). */
   link?: { view: "indexes" | "tables" | "health"; schema: string; table: string; from: string; n: number } | null;
@@ -427,7 +443,7 @@ export function Server({
    * replication once and the place shows that answer. */
   replication?: Bound<ReplicationReport> | null;
   onReplication?: (report: Bound<ReplicationReport>) => void;
-  /** The Cluster place's report, owned by the shell like Replication's:
+  /** The cluster view's report (Topology's Cluster tab), owned by the shell like Replication's:
    * Refresh all reads it, and the sidebar learns when the connection in use
    * is not part of a cluster. */
   cluster?: Bound<ClusterReport> | null;
@@ -435,7 +451,7 @@ export function Server({
   /** Refresh all could not read the cluster (the place greys its last report). */
   onClusterFailed?: (key: string, message: string) => void;
   /** Column layouts by table id, owned by the shell when given, so tables
-   * outside Server (the Cluster place) keep theirs in the same saved state;
+   * outside Server (Topology's Cluster tab) keep theirs in the same saved state;
    * otherwise kept here, restored from *initial*. */
   columns?: Record<string, ColumnPrefs>;
   onColumns?: (update: (all: Record<string, ColumnPrefs>) => Record<string, ColumnPrefs>) => void;
@@ -598,7 +614,7 @@ export function Server({
   }, []);
   // Column widths and hidden columns of every Server table, by table id,
   // restored with the workspace (session.ts validates them). The shell owns
-  // them when it passes them (shared with the Cluster place's tables).
+  // them when it passes them (shared with the cluster view's tables).
   const [ownColumns, setOwnColumns] = useState<Record<string, ColumnPrefs>>(initial?.columns_v1 || {});
   const columns = propColumns ?? ownColumns;
   const columnStore = useColumnStore(columns, propOnColumns ?? setOwnColumns);
@@ -697,6 +713,9 @@ export function Server({
   const [memory, setMemory] = useState<Bound<MemoryReport> | null>(null);
   const [waits, setWaits] = useState<Bound<WaitsReport> | null>(null);
   const [io, setIo] = useState<Bound<IoReport> | null>(null);
+  // Host: read only on a click (it opens SSH). Its seconds are not saved with the session.
+  const [host, setHost] = useState<Bound<HostResponse> | null>(null);
+  const [hostInterval, setHostInterval] = useState(10);
   const [locks, setLocks] = useState<Bound<LocksReport> | null>(null);
   const [indexes, setIndexes] = useState<Bound<IndexesReport> | null>(null);
   const [tables, setTables] = useState<Bound<TablesReport> | null>(null);
@@ -713,9 +732,31 @@ export function Server({
     setDiagramSelection({ key, defaultDatabase: latestConnection.current.database || "", database });
   }, []);
   const [config, setConfig] = useState<Bound<ConfigReport> | null>(null);
+  const acceptConfig = useCallback((next: Bound<ConfigReport>) => {
+    if (currentUiPreferences().hide_secret_parameter_values && hasRevealedConfigSecrets(next.report)) {
+      setConfig({ ...next, report: redactConfigReport(next.report) });
+      return;
+    }
+    setConfig(next);
+  }, []);
+  const lastHideSecrets = useRef(preferences.hide_secret_parameter_values);
+  useEffect(() => {
+    const scrub = (hide: boolean) => {
+      if (lastHideSecrets.current !== hide) {
+        lastHideSecrets.current = hide;
+        abortViewReads("config");
+      }
+      if (hide) {
+        setConfig((old) => (old && hasRevealedConfigSecrets(old.report) ? { ...old, report: redactConfigReport(old.report) } : old));
+      }
+    };
+    scrub(currentUiPreferences().hide_secret_parameter_values);
+    return subscribeUiPreferences((next) => scrub(next.hide_secret_parameter_values));
+  }, []);
   const [accounts, setAccounts] = useState<Bound<AccountsReport> | null>(null);
   const [instruments, setInstruments] = useState<Bound<InstrumentsReport> | null>(null);
   const [extensions, setExtensions] = useState<Bound<ExtensionsReport> | null>(null);
+  const [service, setService] = useState<Bound<RemoteServiceReport> | null>(null);
   const [localReplication, setLocalReplication] = useState<Bound<ReplicationReport> | null>(null);
   const replication = propReplication !== undefined ? propReplication : localReplication;
   const setReplication = useCallback(
@@ -777,10 +818,10 @@ export function Server({
   useEffect(() => {
     const reports = [!readiness.stale && readiness.facts ? { key: activeKey, report: readiness.facts } : null,
       health.report ? { key: health.key, report: health.report } : null,
-      innodb, errorlog, sessions, memory, waits, io, locks, indexes, tables, config, instruments, extensions, replication, cluster,
+      innodb, errorlog, sessions, memory, waits, io, host, locks, indexes, tables, config, instruments, extensions, replication, cluster,
       accounts,
       diagram && diagram.source.key === activeKey ? { key: activeKey, report: diagram.diagram } : null,
-      maintenance.tools, maintenance.upgrade, analysis, topStatements.top];
+      maintenance.tools, maintenance.upgrade, service, analysis, topStatements.top];
     let at: number | undefined;
     let engineVersion: string | undefined;
     let versionAt = -1;
@@ -806,7 +847,7 @@ export function Server({
         const product = "server_product" in report && typeof report.server_product === "string" ? report.server_product
           : "product" in report && typeof report.product === "string" ? report.product : null;
         const base = 'server_base' in report && typeof report.server_base === "string" ? report.server_base : null;
-        engineVersion = villageSQLLabel(version, base, product)
+        engineVersion = namedProductLabel(version, base, product)
           || `${product || (engine === "mariadb" ? "MariaDB" : engine === "mysql" ? "MySQL" : "Server")} ${version}`;
         versionAt = seen.order;
       }
@@ -814,8 +855,8 @@ export function Server({
     setLastRead((old) => old.key === activeKey && old.at === at && old.engineVersion === engineVersion
       ? old : { key: activeKey, at, engineVersion });
     setServerFlavor((old) => old.key === activeKey && old.flavor === flavor ? old : { key: activeKey, flavor });
-  }, [activeKey, readiness.facts, readiness.stale, health.report, health.key, innodb, errorlog, sessions, memory, waits, io, locks, indexes, tables,
-    config, instruments, extensions, replication, cluster, accounts, diagram, maintenance.tools, maintenance.upgrade, analysis, topStatements.top, topStatements.refreshedAt]);
+  }, [activeKey, readiness.facts, readiness.stale, health.report, health.key, innodb, errorlog, sessions, memory, waits, io, host, locks, indexes, tables,
+    config, instruments, extensions, replication, cluster, accounts, diagram, maintenance.tools, maintenance.upgrade, service, analysis, topStatements.top, topStatements.refreshedAt]);
 
   // Links between views.
   const [instrumentsTarget, setInstrumentsTarget] = useState<{ row: string; n: number } | null>(null);
@@ -837,6 +878,8 @@ export function Server({
     memory: memory?.key || "",
     waits: waits?.key || "",
     io: io?.key || "",
+    host: host?.key || "",
+    recordings: "",
     locks: locks?.key || "",
     indexes: indexes?.key || "",
     tables: tables?.key || "",
@@ -847,6 +890,7 @@ export function Server({
     accounts: accounts?.key || "",
     maintenance:
       (maintenanceSection === "upgrade" ? maintenance.upgrade?.key : maintenance.tools?.key) || "",
+    service: service?.key || "",
   };
   // The selected row of each view (kept while switching views), bound to the
   // report it was chosen in: once the view holds a report from another
@@ -992,11 +1036,11 @@ export function Server({
   // shell, so Refresh all and the loop banner below still cover it.
   const [keptViews, setKeptViews] = useState<ServerKind[]>(() => {
     const list: ServerKind[] = [];
-    if (initial?.kind && ["maintenance", "tables", "instruments", "accounts", "config"].includes(initial.kind)) list.push(initial.kind);
+    if (initial?.kind && ["maintenance", "service", "tables", "instruments", "accounts", "config", "recordings"].includes(initial.kind)) list.push(initial.kind);
     return list;
   });
   function keepMounted(view: ServerKind) {
-    if (["maintenance", "tables", "instruments", "accounts", "config"].includes(view))
+    if (["maintenance", "service", "tables", "instruments", "accounts", "config", "recordings"].includes(view))
       setKeptViews((list) => (list.includes(view) ? list : [...list, view]));
   }
   /** A link from a report may read with that report's schema or table only
@@ -1137,33 +1181,56 @@ export function Server({
   const stopArmedAt = useRef(0);
   const [stopArmed, setStopArmed] = useState(true);
   const [clock, setClock] = useState(0);
-  /** The report object each view shows now (identity, never compared by value). */
-  const reportOf = (view: ServerKind): unknown =>
-    ({
-      health: health.report,
-      innodb: innodb?.report,
-      errorlog: errorlog?.report,
-      tuning: analysis?.report,
-      report: analysis?.report,
-      top: topStatements.top?.report,
-      sessions: sessions?.report,
-      replication: replication?.report,
-      cluster: cluster?.report,
-      memory: memory?.report,
-      waits: waits?.report,
-      io: io?.report,
-      locks: locks?.report,
-      indexes: indexes?.report,
-      tables: tables?.report,
-      diagram: diagram?.diagram,
-      config: config?.report,
-      instruments: instruments?.report,
-      extensions: extensions?.report,
-      accounts: accounts?.report,
-      maintenance: maintenanceSection === "upgrade" ? maintenance.upgrade?.report : maintenance.tools?.report,
-    })[view] ?? null;
+  const reportTokens = useRef(new WeakMap<object, number>());
+  const nextReportToken = useRef(0);
+  const reportToken = (value: unknown): number | null => {
+    if (!value || typeof value !== "object") return null;
+    let token = reportTokens.current.get(value);
+    if (token === undefined) {
+      token = ++nextReportToken.current;
+      reportTokens.current.set(value, token);
+    }
+    return token;
+  };
+  /** Identity token of the report object each view shows now (never retains raw reports). */
+  const reportOf = (view: ServerKind): number | null =>
+    reportToken(
+      ({
+        health: health.report,
+        innodb: innodb?.report,
+        errorlog: errorlog?.report,
+        tuning: analysis?.report,
+        report: analysis?.report,
+        top: topStatements.top?.report,
+        sessions: sessions?.report,
+        replication: replication?.report,
+        cluster: cluster?.report,
+        memory: memory?.report,
+        waits: waits?.report,
+        io: io?.report,
+        host: host?.report,
+        recordings: null,
+        locks: locks?.report,
+        indexes: indexes?.report,
+        tables: tables?.report,
+        diagram: diagram?.diagram,
+        config: config?.report,
+        instruments: instruments?.report,
+        extensions: extensions?.report,
+        accounts: accounts?.report,
+        maintenance: maintenanceSection === "upgrade" ? maintenance.upgrade?.report : maintenance.tools?.report,
+        service: service?.report,
+      })[view] ?? null,
+    );
   const reportOfRef = useRef(reportOf);
   reportOfRef.current = reportOf;
+  /** Host is in Refresh all whenever it was read successfully on this
+   * connection by a click; Refresh all always sends open: false (never opens
+   * SSH), regardless of Health's host line. */
+  function hostRefreshes(key: string): boolean {
+    // Host metrics need no bpftrace or sudo: a successful read is enough.
+    return !!host && host.key === key && !!host.report.host;
+  }
   /** Read every section with its current settings, whether or not it has
    * been opened. Imported diagrams remain local documents and are never replaced. */
   function refreshTasks(): RefreshTask[] {
@@ -1267,15 +1334,24 @@ export function Server({
         } : old);
       });
     }
+    // Host reads over SSH, so Refresh all includes it only after a click read it;
+    // it always sends open: false and never opens an SSH session itself.
+    if (hostRefreshes(key)) {
+      add("host", `host:${hostInterval}`, "remote/host", (c) => ({ connection: c, interval: hostInterval, open: false }), (b) => setHost(b as Bound<HostResponse>));
+    }
     add("accounts", "accounts", "accounts/list", (c) => ({ connection: c }), (b) => setAccounts(b as Bound<AccountsReport>));
-    add("config", "config", "live/config", (c) => ({ connection: c }), (b) => setConfig(b as Bound<ConfigReport>));
+    add("config", `config:${currentUiPreferences().hide_secret_parameter_values}`, "live/config", (c) => ({ connection: c }), (b) => {
+      const bound = b as Bound<ConfigReport>;
+      if (currentUiPreferences().hide_secret_parameter_values && hasRevealedConfigSecrets(bound.report)) return false;
+      setConfig(bound);
+    });
     add("instruments", "instruments", "live/instruments", (c) => ({ connection: c }), (b) => setInstruments(b as Bound<InstrumentsReport>));
     if (villagesql) add("extensions", "extensions", "live/extensions", (c) => ({ connection: c }), (b) => setExtensions(b as Bound<ExtensionsReport>));
     // Replication status and detected maintenance tools refresh like the other
     // views; loop starts, preflights, jobs and the upgrade check never run in
     // Refresh all.
     add("replication", "replication", "live/replication", (c) => ({ connection: c }), (b) => setReplication(b as Bound<ReplicationReport>));
-    // The Cluster place's status (read-only); it also tells the sidebar when
+    // The cluster view's status (read-only); it also tells the sidebar when
     // the connection in use is not part of a cluster.
     add("cluster", "cluster", "live/cluster", (c) => ({ connection: c }), (b) => setCluster(b as Bound<ClusterReport>));
     add("maintenance", "maintenance-tools", "lifecycle/tools", (c) => ({ connection: c }), (b) =>
@@ -1343,13 +1419,21 @@ export function Server({
           if (connectionKey(currentConnection()) === readKey && latestGeneration(current.view) === generation) {
             const accepted = current.accept({ key: readKey, label: connectionLabel(current.connection), report: result as never });
             update(current.view, accepted === false
-              ? { state: "replaced", result, report: reportOfRef.current(current.view) }
+              ? { state: "replaced", result: reportToken(result), report: reportOfRef.current(current.view) }
               : { state: "ok", at: new Date().toISOString(), error: undefined });
-          } else update(current.view, { state: "replaced", result, report: reportOfRef.current(current.view) });
+          } else update(current.view, { state: "replaced", result: reportToken(result), report: reportOfRef.current(current.view) });
         } catch (e) {
           const stopped = controller.signal.aborted || (e as Error).name === "AbortError";
+          const noSession = !stopped && current.view === "host" && e instanceof ApiError && e.code === "no_session";
           const report = reportOfRef.current(current.view);
-          update(current.view, stopped ? { state: "stopped", report } : { state: "failed", error: (e as Error).message, report });
+          update(
+            current.view,
+            stopped
+              ? { state: "stopped", report }
+              : noSession
+                ? { state: "skipped", error: "SSH session closed. Read host on Host to reopen it.", report }
+                : { state: "failed", error: (e as Error).message, report },
+          );
           if (!stopped && current.view === "cluster" && connectionKey(currentConnection()) === readKey) propOnClusterFailed?.(readKey, (e as Error).message);
         }
       }
@@ -1563,6 +1647,11 @@ export function Server({
     badges.maintenance = count(maintenanceFailed.length, "danger", `${maintenanceFailed.length} failed`);
   const accountsNow = current(accounts);
   if (accountsNow) badges.accounts = count(accountsNow.accounts.length, "neutral", `${accountsNow.accounts.length} accounts read${accountsNow.complete ? "" : " (partial list)"}`);
+  const serviceNow = current(service);
+  if (serviceNow) {
+    const marker = serviceNavMarker(serviceNow);
+    badges.service = dot(marker.tone, marker.text);
+  }
   // Refresh all on this connection: a spinner while a view waits or reads, and
   // a mark on a view it could not refresh (its report is the previous one).
   const refreshHere = refresh && refresh.key === activeKey ? refresh : null;
@@ -1573,7 +1662,7 @@ export function Server({
   /** The view still shows the report it had when Refresh all could not refresh it
    * (a newer report from its own Refresh clears the mark; the run's list keeps the outcome). */
   const staleNow = (v: RefreshItem | undefined) =>
-    !!v && (v.state === "failed" || v.state === "stopped" || outcome(v) === "replaced") && reportOf(v.view) === v.report;
+    !!v && (v.state === "failed" || v.state === "stopped" || v.state === "skipped" || outcome(v) === "replaced") && reportOf(v.view) === v.report;
   const marked = (view: ServerKind): Pick<SourceItem, "badge" | "badgeText"> | undefined => {
     const item = refreshOf(view);
     const own = badges[view];
@@ -1581,8 +1670,8 @@ export function Server({
     if (item.state === "queued" || item.state === "loading")
       return { badge: <span className="spinner source-refreshing" aria-hidden="true" />, badgeText: "refreshing" };
     if (item && staleNow(item)) {
-      const why = item.state === "failed" ? `not refreshed: ${item.error}` : "not refreshed";
-      const state = item.state === "failed" ? "failed" : "stopped";
+      const why = (item.state === "failed" || item.state === "skipped") && item.error ? `not refreshed: ${item.error}` : "not refreshed";
+      const state = item.state === "failed" ? "failed" : item.state === "skipped" ? "skipped" : "stopped";
       return {
         badge: (
           <>
@@ -1609,23 +1698,43 @@ export function Server({
   }));
   // Counting does not allocate request closures or inspect in-flight reads on
   // every render; build the actual tasks only when Refresh all starts.
-  const refreshableCount = ALL_SERVER_VIEWS.length - (villagesql ? 0 : 1) + EXTRA_REFRESH_SECTIONS.length +
+  // Service reads over SSH only on view open or its own Refresh, never in Refresh all.
+  const refreshableCount = ALL_SERVER_VIEWS.length - 3 - (villagesql ? 0 : 1) + EXTRA_REFRESH_SECTIONS.length +
+    (hostRefreshes(activeKey) ? 1 : 0) +
     (refreshDiagramDatabase(diagram, diagramDatabase, activeKey) ? 1 : 0);
   const refreshDone = refreshHere ? refreshHere.views.filter((v) => outcome(v) === "ok").length : 0;
   const refreshFailed = refreshHere ? refreshHere.views.filter((v) => v.state === "failed") : [];
-  // While it runs: how far it got and the views being read now (a slow view is
-  // named, not hidden behind a count); then what it refreshed and what failed.
+  // Keep progress compact in the toolbar; the popover lists each view.
   const refreshReading = refreshHere && running ? refreshHere.views.filter((v) => v.state === "loading").map((v) => v.label) : [];
+  const refreshProgress = refreshHere && running
+    ? Math.min(refreshDone + 1, refreshHere.views.length)
+    : 0;
+  const refreshProgressText = refreshHere && running
+    ? `Refreshing ${refreshProgress} of ${refreshHere.views.length}`
+    : "";
+  const refreshProgressCompact = refreshHere && running
+    ? `${refreshProgress}/${refreshHere.views.length}`
+    : "";
+  const refreshFinishedLong = refreshHere && !running
+    ? `${refreshDone} of ${refreshHere.views.length} refreshed`
+    : "";
+  const refreshSuffix = refreshHere && !running
+    ? (refreshFailed.length ? ` · ${refreshFailed.length} failed` : "") +
+      (refreshHere.state === "stopped" && refreshDone + refreshFailed.length < refreshHere.views.length ? " · stopped" : "")
+    : "";
+  const refreshFinishedCompact = refreshHere && !running
+    ? refreshFailed.length ? `${refreshFailed.length} failed` : refreshSuffix.includes("stopped") ? "Stopped" : `${refreshDone}/${refreshHere.views.length}`
+    : "";
   const refreshText = !refreshHere
     ? ""
     : running
-      ? `Refreshing ${Math.min(refreshDone + 1, refreshHere.views.length)} of ${refreshHere.views.length}` +
-        (refreshReading.length
-          ? ` · ${refreshReading.slice(0, 3).join(", ")}${refreshReading.length > 3 ? ` and ${refreshReading.length - 3} more` : ""}`
-          : "") + "…"
-      : `${refreshDone} of ${refreshHere.views.length} ${refreshHere.views.length === 1 ? "view" : "views"} refreshed` +
-        (refreshFailed.length ? `; ${refreshFailed.map((v) => v.label).join(", ")} failed` : "") +
-        (refreshHere.state === "stopped" && refreshDone + refreshFailed.length < refreshHere.views.length ? "; stopped" : "");
+      ? refreshProgressText
+      : `${refreshFinishedLong}${refreshSuffix}`;
+  const refreshTitle = running
+    ? `${refreshProgressText}${refreshReading.length ? ` · ${refreshReading.join(", ")}` : ""}`
+    : refreshHere
+      ? `${refreshText}${refreshFailed.length ? `: ${refreshFailed.map((v) => v.label).join(", ")}` : ""}`
+      : "";
   // Announced once at the start and once at the end, never per view.
   const refreshAnnounce = !refreshHere ? "" : running
     ? `Refreshing ${refreshHere.views.length} ${refreshHere.views.length === 1 ? "view" : "views"} on ${refreshHere.label}…`
@@ -1884,7 +1993,7 @@ export function Server({
     return {
       connection: null,
       reason: known
-        ? `Could not send ${action}: ${known.name || pid} is no longer in the active connection group.`
+        ? `Could not send ${action}: ${known.name || pid} is no longer in the active topology.`
         : `Could not send ${action}: this saved connection was deleted.`,
     };
   }
@@ -2003,26 +2112,26 @@ export function Server({
     if (items.length === 1) {
       const j = items[0];
       if (j.listFailed) {
-        return `A ${j.op} was running on ${j.name}, and the saved connections list could not be read to check its group. Open ${j.name} or retry loading saved connections to check or cancel it.`;
+        return `A ${j.op} was running on ${j.name}, and the saved connections list could not be read to check its topology. Open ${j.name} or retry loading saved connections to check or cancel it.`;
       }
       if (!j.group) {
         return j.hadGroup
-          ? `A ${j.op} was running on ${j.name}, which is no longer in a connection group. Open ${j.name} to check or cancel it.`
-          : `A ${j.op} was running on ${j.name}, which is not in a connection group. ${j.id ? `Open ${j.name}` : `Switch back to ${j.name}`} to check or cancel it.`;
+          ? `A ${j.op} was running on ${j.name}, which is no longer in a topology. Open ${j.name} to check or cancel it.`
+          : `A ${j.op} was running on ${j.name}, which is not in a topology. ${j.id ? `Open ${j.name}` : `Switch back to ${j.name}`} to check or cancel it.`;
       }
-      return `A ${j.op} was running on ${j.name} (group ${j.group}), which is outside the active connection's group. Switch to that connection or open its group to check or cancel it.`;
+      return `A ${j.op} was running on ${j.name} (topology ${j.group}), which is outside the active connection's topology. Switch to that connection or open its topology to check or cancel it.`;
     }
-    const labels = items.map((j) => `${j.op} on ${j.name}${j.group ? ` (group ${j.group})` : ""}`);
+    const labels = items.map((j) => `${j.op} on ${j.name}${j.group ? ` (topology ${j.group})` : ""}`);
     if (items.every((j) => j.listFailed)) {
-      return `Maintenance jobs were running (${labels.join(", ")}), and the saved connections list could not be read to check their group. Open those connections or retry loading saved connections to check or cancel them.`;
+      return `Maintenance jobs were running (${labels.join(", ")}), and the saved connections list could not be read to check their topology. Open those connections or retry loading saved connections to check or cancel them.`;
     }
     if (items.every((j) => !j.group && !j.listFailed && j.hadGroup)) {
-      return `Maintenance jobs were running (${labels.join(", ")}), which are no longer in a connection group. Open those connections to check or cancel them.`;
+      return `Maintenance jobs were running (${labels.join(", ")}), which are no longer in a topology. Open those connections to check or cancel them.`;
     }
     if (items.every((j) => !j.group && !j.listFailed && !j.hadGroup)) {
-      return `Maintenance jobs were running (${labels.join(", ")}), which are not in a connection group. Open those connections to check or cancel them.`;
+      return `Maintenance jobs were running (${labels.join(", ")}), which are not in a topology. Open those connections to check or cancel them.`;
     }
-    return `Maintenance jobs were running (${labels.join(", ")}), which are outside the active connection's group. Switch to those connections or open their group to check or cancel them.`;
+    return `Maintenance jobs were running (${labels.join(", ")}), which are outside the active connection's topology. Switch to those connections or open their topology to check or cancel them.`;
   }, [maintenance.jobs, jobsHere, activeKey, profiles, profilesLoaded, profilesFailed]);
   // Restored job members (S14) that could not be listed after reload: outside
   // the active connection's group gets the same wording as a member whose
@@ -2040,16 +2149,16 @@ export function Server({
       const openText = one ? `Open ${items[0].name}` : "Open those connections";
       const tail = `to check or cancel ${obj}.`;
       if (items.every((o) => o.listFailed)) {
-        parts.push(`${lead}${items.map((o) => o.name).join(", ")}, and the saved connections list could not be read to check ${poss} group. ${openText} or retry loading saved connections ${tail}`);
+        parts.push(`${lead}${items.map((o) => o.name).join(", ")}, and the saved connections list could not be read to check ${poss} topology. ${openText} or retry loading saved connections ${tail}`);
       } else if (items.every((o) => !o.group && !o.listFailed && o.hadGroup)) {
-        parts.push(`${lead}${items.map((o) => o.name).join(", ")}, which ${verb} no longer in a connection group. ${openText} ${tail}`);
+        parts.push(`${lead}${items.map((o) => o.name).join(", ")}, which ${verb} no longer in a topology. ${openText} ${tail}`);
       } else if (items.every((o) => !o.group && !o.listFailed && !o.hadGroup)) {
-        parts.push(`${lead}${items.map((o) => o.name).join(", ")}, which ${verb} not in a connection group. ${openText} ${tail}`);
+        parts.push(`${lead}${items.map((o) => o.name).join(", ")}, which ${verb} not in a topology. ${openText} ${tail}`);
       } else {
         const names = one
-          ? items[0].name + (items[0].group ? ` (group ${items[0].group})` : "")
-          : items.map((o) => `${o.name} (${o.listFailed ? "group unknown" : o.group ? `group ${o.group}` : "not in a group"})`).join(", ");
-        parts.push(`${lead}${names}, which ${verb} outside the active connection's group. Switch to ${one ? "that connection" : "those connections"} or open ${poss} group ${tail}`);
+          ? items[0].name + (items[0].group ? ` (topology ${items[0].group})` : "")
+          : items.map((o) => `${o.name} (${o.listFailed ? "topology unknown" : o.group ? `topology ${o.group}` : "not in a topology"})`).join(", ");
+        parts.push(`${lead}${names}, which ${verb} outside the active connection's topology. Switch to ${one ? "that connection" : "those connections"} or open ${poss} topology ${tail}`);
       }
     }
     if (failedItems.length) {
@@ -2133,12 +2242,14 @@ export function Server({
     return () => { controller.abort(); window.clearTimeout(timer); };
   }, [otherActiveJobs]);
   // A Group connection: every single-server view's header names the member it
-  // reads (name · address · role) beside the Server: control that chooses it.
+  // reads (address and role beside the segmented control; the pressed segment
+  // already carries the profile name).
   const groupServerMember = groupServer ? groupServer.group.members.find((m) => m.profile_id === groupServer.member) || null : null;
+  const groupServerDetail = groupServerMember ? groupMemberDetail(groupServerMember) : "";
   const viewServer = groupServer && groupServerMember ? (
     <span className="group-server" data-member={groupServer.member}>
       <GroupServerPicker group={groupServer.group} value={groupServer.member} narrow={compact} onChoose={groupServer.onChoose} />
-      {!compact && groupServer.group.members.length <= 4 && <span className="view-server-name">{groupMemberLabel(groupServerMember)}</span>}
+      {!compact && groupServer.group.members.length <= 4 && groupServerDetail && <span className="view-server-name">{groupServerDetail}</span>}
       {groupServer.note && <span className="group-server-note" role="status">{groupServer.note}</span>}
     </span>
   ) : null;
@@ -2284,6 +2395,19 @@ export function Server({
             onOpenTop={(name, from) => openView("top", name, from)}
           />
         );
+      case "host":
+        return (
+          <HostView
+            {...common}
+            selection={selection("host")}
+            interval={hostInterval}
+            onIntervalChange={setHostInterval}
+            report={host}
+            onReport={setHost}
+            onOpenRemoteSetup={onOpenRemoteSetup}
+            onOpenView={openView}
+          />
+        );
       case "locks":
         return (
           <LocksView
@@ -2322,7 +2446,9 @@ export function Server({
       // is its own place (choose() routes there).
       case "replication":
       case "cluster":
+      case "recordings":
       case "maintenance":
+      case "service":
       case "tables":
       case "instruments":
       case "accounts":
@@ -2455,9 +2581,20 @@ export function Server({
                   wide
                   className="refresh-all-anchor"
                   buttonClassName={`text-button refresh-all-status${refreshFailed.length ? " has-failures" : ""}`}
+                  buttonTitle={refreshTitle}
                   trigger={
                     <span>
-                      {refreshText}
+                      {running ? (
+                        <>
+                          <span className="refresh-all-progress-long" aria-hidden="true">{refreshProgressText}</span>
+                          <span className="refresh-all-progress-short" aria-hidden="true">{refreshProgressCompact}</span>
+                        </>
+                      ) : (
+                        <>
+                          <span className="refresh-all-finished-long" aria-hidden="true">{refreshFinishedLong}{refreshSuffix}</span>
+                          <span className="refresh-all-finished-short" aria-hidden="true">{refreshFinishedCompact}</span>
+                        </>
+                      )}
                       {running && refreshSeconds * 1000 >= ACTION_ELAPSED_AFTER_MS && (
                         <span className="action-elapsed" aria-hidden="true">{refreshSeconds} s so far</span>
                       )}
@@ -2482,7 +2619,9 @@ export function Server({
                                 ? `${state === "failed" ? `${v.error} ` : ""}Refreshed since by its own Refresh.`
                                 : state === "failed"
                                   ? `${v.error} ${retained}`
-                                  : state === "stopped"
+                                  : state === "skipped"
+                                    ? `${v.error ? `${v.error} ` : ""}${retained}`
+                                    : state === "stopped"
                                     ? retained
                                     : state === "replaced"
                                       ? `A newer read of this view was asked for, so this answer was not shown. ${retained}`
@@ -2518,9 +2657,11 @@ export function Server({
                   <Icon name="warning" size={14} />
                   {viewFailure.state === "failed"
                     ? `Refresh all could not refresh ${viewFailure.label}: ${viewFailure.error} ${viewFailure.report ? "This is the previous report." : "No report has been loaded yet."}`
-                    : viewFailure.state === "replaced"
-                      ? `Refresh all did not refresh ${viewFailure.label}: a newer read replaced it. ${viewFailure.report ? "This is the previous report." : "No report has been loaded yet."}`
-                      : `Refresh all stopped before ${viewFailure.label}. ${viewFailure.report ? "This is the previous report." : "No report has been loaded yet."}`}
+                    : viewFailure.state === "skipped"
+                      ? `${viewFailure.error || `Refresh all did not refresh ${viewFailure.label}.`} ${viewFailure.report ? "This is the previous report." : "No report has been loaded yet."}`
+                      : viewFailure.state === "replaced"
+                        ? `Refresh all did not refresh ${viewFailure.label}: a newer read replaced it. ${viewFailure.report ? "This is the previous report." : "No report has been loaded yet."}`
+                        : `Refresh all stopped before ${viewFailure.label}. ${viewFailure.report ? "This is the previous report." : "No report has been loaded yet."}`}
                 </p>
               )}
               {activeLoopBounds.map((bound) => (
@@ -2622,7 +2763,7 @@ export function Server({
                   <ViewSwitcherContext.Provider value={switcherFor("config")}>
                   <ViewOnScreenContext.Provider value={onScreen && kind === "config" && !(compact && showList)}>
                   <InspectorContext.Provider value={{...inspector, open: inspector.open && kind === "config"}}>
-                    <ConfigView {...common} selection={selection("config")} report={config} onReport={setConfig} onOpenSql={onOpenSql} />
+                    <ConfigView {...common} selection={selection("config")} report={config} onReport={acceptConfig} onOpenSql={onOpenSql} />
                   </InspectorContext.Provider>
                   </ViewOnScreenContext.Provider>
                   </ViewSwitcherContext.Provider>
@@ -2655,6 +2796,35 @@ export function Server({
                     profiles={profiles}
                     jobCancelErrors={jobCancelErrors}
                     onJobCancelled={clearJobCancelError}
+                  />
+                  </ViewOnScreenContext.Provider>
+                  </ViewSwitcherContext.Provider>
+                </div>
+              )}
+              {keptViews.includes("recordings") && (
+                <div className="server-keep" hidden={kind !== "recordings"}>
+                  <ViewSwitcherContext.Provider value={switcherFor("recordings")}>
+                  <ViewOnScreenContext.Provider value={onScreen && kind === "recordings" && !(compact && showList)}>
+                  <RecordingsView
+                    {...common}
+                    hostReadiness={host && host.key === activeKey ? host.report.readiness : null}
+                    onOpenRemoteSetup={onOpenRemoteSetup}
+                    onOpenView={openView}
+                  />
+                  </ViewOnScreenContext.Provider>
+                  </ViewSwitcherContext.Provider>
+                </div>
+              )}
+              {keptViews.includes("service") && (
+                <div className="server-keep" hidden={kind !== "service"}>
+                  <ViewSwitcherContext.Provider value={switcherFor("service")}>
+                  <ViewOnScreenContext.Provider value={onScreen && kind === "service" && !(compact && showList)}>
+                  <ServiceView
+                    {...common}
+                    report={service}
+                    onReport={setService}
+                    onOpenRemoteSetup={onOpenRemoteSetup}
+                    onOpenFiles={onOpenFiles}
                   />
                   </ViewOnScreenContext.Provider>
                   </ViewSwitcherContext.Provider>

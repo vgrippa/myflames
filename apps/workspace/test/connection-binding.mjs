@@ -1,4 +1,4 @@
-import { connectionAction } from "./connection-helpers.mjs";
+import { connectionAction, listView } from "./connection-helpers.mjs";
 import { chooseConnection, killReviewed } from "./chrome-helpers.mjs";
 // Reports, selections, requests and actions bound to the connection they
 // belong to (binding.ts). Two saved connections, Prod (p1) and Staging (p2):
@@ -21,8 +21,10 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import puppeteer from "puppeteer";
+import { build, transformWithEsbuild } from "vite";
 import { seedUiPreferences } from "./perf-harness.mjs";
 
+const workspace = fileURLToPath(new URL("../", import.meta.url));
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const fixtures = fileURLToPath(new URL("./fixtures/", import.meta.url));
 const load = async (name) => JSON.parse(await fs.readFile(path.join(fixtures, name), "utf8"));
@@ -38,6 +40,7 @@ mariadb.server_identity = { server_id: "1", hostname: "binding-mariadb", version
 const locks = await load("locks-mysql-8.4.json");
 const io = await load("io-mysql-8.4.json");
 const schemas = await load("schemas-mysql-8.4.json");
+const replication = await load("replication-mysql-8.4-healthy.json");
 
 const directory = await fs.mkdtemp(path.join(os.tmpdir(), "myflames-binding-"));
 seedUiPreferences(path.join(directory, "workspace.sqlite3"), { server_nav_collapsed: false }, { onlyMissing: true });
@@ -98,6 +101,8 @@ const responders = {
   "/api/live/locks": () => [200, locks],
   "/api/live/io": () => [200, io],
   "/api/live/schemas": () => [200, schemas],
+  "/api/live/replication": () => [200, replication],
+  "/api/live/replication/skip-loop/status": () => [200, { schema_version: "replication-skip-loop-1.0", loops: [] }],
   "/api/live/kill": () => [200, killed],
   "/api/live/top": () => [200, top],
   "/api/live/start": (body) => {
@@ -156,6 +161,7 @@ try {
   });
   browser = await puppeteer.launch({ headless: "shell" });
   const page = await browser.newPage();
+  await listView(page);
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e)));
   page.on("dialog", (d) => d.accept());
@@ -270,6 +276,16 @@ try {
   // 2. Switch to Staging: the report stays, greyed, and nothing acts on it.
   await use("p2");
   await page.waitForSelector(`${view("sessions")}[data-other-connection=true]`);
+  // The Prod report is not shown: the view says it was not read on Staging
+  // yet, and offers the read and the old report.
+  const visibleRows = () => page.$$eval(`${view("sessions")} tbody tr[data-session]`, (rows) => rows.filter((r) => r.offsetParent).length);
+  assert.equal(await visibleRows(), 0, "the report of the other connection is hidden");
+  assert.match(await text(`${view("sessions")} .other-connection-empty`), /Not read on Staging \(dev@db\.staging:3307\) yet/);
+  assert.equal(await text(`${view("sessions")} [data-action=other-connection-load]`), "Refresh", "the primary button loads this server");
+  await page.click(`${view("sessions")} [data-action=other-connection-show]`);
+  assert.equal(await page.$(`${view("sessions")} .other-connection-empty`), null, "the reveal replaces the empty state");
+  // Connection 93 was open in the detail page: the reveal brings that page back.
+  assert.ok(await page.$(`${view("sessions")} .view-inspector.is-detail`), "the reveal shows the old report (its detail page)");
   assert.match(await text(`${view("sessions")} .other-connection`),
     /From Prod \(analyst@db\.prod:3306\), refresh to load this server\./);
   assert.equal(await page.$(`${view("sessions")} .other-connection .gate-action button`), null,
@@ -281,6 +297,23 @@ try {
   assert.equal(await disabled('.view-inspector [aria-label="Show plan for connection 100"]'), true, "Show plan is off");
   assert.equal(await page.$("#server-nav-sessions .count-badge"), null, "no badge from another connection");
   assert.equal(calls("/api/live/sessions").length, 1, "nothing is read by switching");
+
+  // The reveal ends with the connection: back on Prod, then Staging again,
+  // the old report is hidden again. The primary button reads the connection in use.
+  await use("p1");
+  await page.waitForFunction((v) => document.querySelector(v)?.dataset.otherConnection !== "true", {}, view("sessions"));
+  await use("p2");
+  await page.waitForSelector(`${view("sessions")} .other-connection-empty`);
+  assert.equal(await visibleRows(), 0, "the reveal did not survive the switch");
+  const readsBeforeLoad = calls("/api/live/sessions").length;
+  await page.click(`${view("sessions")} [data-action=other-connection-load]`);
+  await until(() => calls("/api/live/sessions").length > readsBeforeLoad, "the empty state's button read nothing");
+  assert.equal(calls("/api/live/sessions").at(-1).body.connection.profile_id, "p2", "it read Staging");
+  await page.waitForFunction((v) => document.querySelector(v)?.dataset.otherConnection !== "true" && !document.querySelector(`${v} .other-connection-empty`), {}, view("sessions"));
+  await use("p1");
+  await page.waitForSelector(`${view("sessions")} .other-connection-empty`);
+  await page.click(`${view("sessions")} [data-action=other-connection-load]`);
+  await page.waitForFunction((v) => document.querySelector(v)?.dataset.otherConnection !== "true", {}, view("sessions"));
 
   // 3. A late answer for Prod after switching to Staging is dropped, and a
   // read still running on Prod does not block Refresh on Staging.
@@ -344,6 +377,8 @@ try {
   const readsBeforeSwitch = calls("/api/live/sessions").length;
   await use("p1");
   await page.waitForFunction((v) => document.querySelector(v)?.dataset.otherConnection === "true", {}, view("sessions"));
+  await page.waitForSelector(`${view("sessions")} .other-connection-empty`);
+  await page.click(`${view("sessions")} [data-action=other-connection-show]`);
   assert.match(await text(`${view("sessions")} .other-connection`), /refresh to load this server/);
   const staleKill = await page.$('.view-inspector [aria-label="Kill: connection 80"]');
   assert.ok(!staleKill || (await staleKill.evaluate((e) => e.disabled || e.getAttribute("aria-disabled") === "true")),
@@ -422,6 +457,7 @@ try {
   assert.equal(await (await linkButton("Index health")).evaluate((b) => b.disabled), false);
   await use("p2");
   await page.waitForSelector(`${view("io")}[data-other-connection=true]`);
+  await page.click(`${view("io")} [data-action=other-connection-show]`);
   assert.equal(await (await linkButton("Index health")).evaluate((b) => b.disabled), true, "Index health is off");
   assert.equal(await (await linkButton("Top statements")).evaluate((b) => b.disabled), true, "Top statements is off");
   // React ignores clicks on a disabled button, so call the button's own
@@ -463,6 +499,7 @@ try {
   await page.locator('[aria-label="Run analysis on statement 2"]').click();
   await page.waitForSelector(".run-confirm");
   await use("p2");
+  await page.click(`${view("top")} [data-action=other-connection-show]`);
   await page.waitForSelector(".top-voided");
   assert.equal(await page.$(".run-confirm"), null);
   assert.equal(await disabled('[aria-label="Run analysis on statement 2"]'), true);
@@ -832,6 +869,141 @@ try {
     await pause(100);
   }
   assert.equal(saved.state.plans.some((p) => p.id === "broken-plan"), false, "Remove it drops it from the saved workspace");
+
+  // 15. Hidden sheet inspector releases its focus trap and moves focus to the
+  // empty state's first control; an empty state without a load handler explains
+  // why beside its disabled button and keeps toolbar controls reachable.
+  await page.setViewport({ width: 720, height: 800 });
+  await nav("Replication");
+  await page.waitForSelector(`${view("replication")} [aria-label="Replication sub-tabs"] button`);
+  await page.evaluate(() => {
+    const tab = [...document.querySelectorAll('[aria-label="Replication sub-tabs"] button')].find((b) => b.offsetParent && /^(Channels|Connections)/.test(b.textContent || ""));
+    if (tab) tab.click();
+  });
+  await page.waitForSelector(`${view("replication")} [data-row-key="channel:"]`);
+  await page.click(`${view("replication")} [data-row-key="channel:"]`);
+  await page.waitForSelector(`${view("replication")} .view-inspector.is-sheet`, { visible: true });
+  await page.waitForFunction((v) => !!document.activeElement?.closest(`${v} .view-inspector.is-sheet`), {}, view("replication"));
+  // While visible, the sheet inspector traps Tab inside itself.
+  await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate((v) => !!document.activeElement?.closest(`${v} .view-inspector.is-sheet`), view("replication")), true, "visible sheet inspector traps Tab");
+  // Switch connections via the picker without closing the sheet first.
+  await page.$eval(".window-toolbar .connection-pill", (b) => b.click());
+  await page.waitForSelector('.window-toolbar .picker-choice[data-profile-id="p1"]', { visible: true });
+  await page.$eval('.window-toolbar .picker-choice[data-profile-id="p1"]', (b) => b.click());
+  await page.keyboard.press("Escape");
+  await page.waitForSelector(`${view("replication")}[data-other-hidden="true"] .other-connection-empty`, { visible: true });
+  assert.equal(await page.$eval(`${view("replication")} .view-inspector.is-sheet`, (e) => e.offsetParent !== null), false, "sheet inspector is hidden");
+  // Tab is no longer trapped in the hidden sheet and reaches the empty-state buttons.
+  let reachedLoad = false, reachedShow = false;
+  for (let i = 0; i < 40 && !(reachedLoad && reachedShow); i++) {
+    await page.keyboard.press("Tab");
+    const action = await page.evaluate(() => document.activeElement?.getAttribute("data-action") || "");
+    if (action === "other-connection-load") reachedLoad = true;
+    if (action === "other-connection-show") reachedShow = true;
+  }
+  assert.ok(reachedLoad && reachedShow, `Tab must reach empty-state buttons after sheet hides (load=${reachedLoad}, show=${reachedShow})`);
+  await page.setViewport({ width: 1440, height: 1000 });
+
+  // Direct ViewLayout checks: (a) hiding an active sheet inspector moves focus
+  // from the hidden inspector directly to the empty state's first control;
+  // (b) a view without a load handler explains why next to the disabled button
+  // via aria-describedby and keeps toolbar controls visible with detailOpen.
+  const kitEntry = "virtual:viewlayout-other-hidden.tsx";
+  const kitSrc = JSON.stringify(path.join(workspace, "src/kit.tsx"));
+  const stylesSrc = JSON.stringify(path.join(workspace, "src/styles.ts"));
+  const compiledKit = await build({
+    root: workspace, configFile: false, publicDir: false, logLevel: "error",
+    plugins: [{
+      name: "viewlayout-fixture",
+      resolveId(id) { if (id === kitEntry) return id; },
+      async load(id) {
+        if (id !== kitEntry) return null;
+        const code = `
+          import React, { useState } from ${JSON.stringify(path.join(workspace, "node_modules/react/index.js"))};
+          import { createRoot } from ${JSON.stringify(path.join(workspace, "node_modules/react-dom/client.js"))};
+          import { InspectorContext, ViewLayout } from ${kitSrc};
+          import ${stylesSrc};
+          function Harness() {
+            const [mode, setMode] = useState("sheet");
+            const [other, setOther] = useState(null);
+            const [ranToolbar, setRanToolbar] = useState(0);
+            window.__setHarness = (nextMode, nextOther) => { setMode(nextMode); setOther(nextOther); };
+            const sheet = mode === "sheet";
+            return (
+              <InspectorContext.Provider value={{ open: true, setOpen: () => {}, width: 320, setWidth: () => {}, sheet }}>
+                <ViewLayout
+                  id="harness"
+                  title="Harness"
+                  detailBackLabel={sheet ? "" : "Back to list"}
+                  onRefresh={sheet ? () => {} : undefined}
+                  otherConnection={other}
+                  otherAction={sheet ? undefined : { label: "Run custom" }}
+                  controls={<button type="button" data-action="toolbar-custom" onClick={() => setRanToolbar((n) => n + 1)}>Run custom ({ranToolbar})</button>}
+                  inspector={{ key: "row-1", title: "Row 1", body: <button type="button" data-action="inside-inspector">Inside inspector</button> }}
+                >
+                  <p>Body</p>
+                </ViewLayout>
+              </InspectorContext.Provider>
+            );
+          }
+          createRoot(document.getElementById("root")).render(<Harness />);
+        `;
+        return (await transformWithEsbuild(code, "harness.tsx", { loader: "tsx", jsx: "automatic" })).code;
+      },
+    }],
+    build: { write: false, target: "es2020", rollupOptions: { input: kitEntry, output: { format: "iife", inlineDynamicImports: true } } },
+  });
+  const harnessPage = await browser.newPage();
+  const harnessErrors = [];
+  harnessPage.on("pageerror", (e) => harnessErrors.push(String(e)));
+  const harnessCss = compiledKit.output.filter((o) => o.type === "asset" && o.fileName.endsWith(".css")).map((o) => o.source).join("\n");
+  const harnessJs = compiledKit.output.find((o) => o.type === "chunk").code;
+  await harnessPage.setContent(`<!doctype html><html><head><style>${harnessCss}</style></head><body><div id="root"></div></body></html>`);
+  await harnessPage.addScriptTag({ content: harnessJs });
+  await harnessPage.waitForSelector('.view-inspector.is-sheet [data-action="inside-inspector"]', { visible: true });
+  await harnessPage.focus('.view-inspector.is-sheet [data-action="inside-inspector"]');
+  await harnessPage.evaluate(() => window.__setHarness("sheet", "Prod"));
+  await harnessPage.waitForSelector('.other-connection-empty [data-action="other-connection-load"]', { visible: true });
+  assert.equal(
+    await harnessPage.evaluate(() => document.activeElement?.getAttribute("data-action")),
+    "other-connection-load",
+    "hiding a focused sheet inspector moves focus directly to the empty state's first control",
+  );
+  await harnessPage.keyboard.press("Tab");
+  assert.equal(
+    await harnessPage.evaluate(() => document.activeElement?.getAttribute("data-action")),
+    "other-connection-show",
+    "Tab moves from the load button to the reveal button instead of trapping in the hidden sheet",
+  );
+  // Now test a view without a load handler and with a retained detail page.
+  await harnessPage.evaluate(() => window.__setHarness("detail", null));
+  await harnessPage.waitForSelector('.view-inspector.is-detail .detail-back', { visible: true });
+  await harnessPage.evaluate(() => window.__setHarness("detail", "Prod"));
+  await harnessPage.waitForSelector('.other-connection-empty .other-connection-reason', { visible: true });
+  const noLoadInfo = await harnessPage.evaluate(() => {
+    const btn = document.querySelector('[data-action="other-connection-load"]');
+    const reasonId = btn?.getAttribute("aria-describedby") || "";
+    const reason = reasonId ? document.getElementById(reasonId)?.textContent?.trim() : "";
+    const toolbar = document.querySelector(".toolbar-controls");
+    const toolbarBtn = document.querySelector('[data-action="toolbar-custom"]');
+    return {
+      disabled: btn?.disabled,
+      reason,
+      toolbarHidden: toolbar?.hidden,
+      toolbarVisible: !!toolbarBtn && toolbarBtn.offsetParent !== null,
+      activeAction: document.activeElement?.getAttribute("data-action"),
+    };
+  });
+  assert.equal(noLoadInfo.disabled, true, "load button without handler is disabled");
+  assert.match(noLoadInfo.reason, /Use Run custom in the toolbar/, "disabled load button explains why via aria-describedby");
+  assert.equal(noLoadInfo.toolbarHidden, false, "toolbar controls stay unhidden when report is hidden with retained detailOpen");
+  assert.equal(noLoadInfo.toolbarVisible, true, "real toolbar load action remains reachable");
+  assert.equal(noLoadInfo.activeAction, "other-connection-show", "focus skips disabled load button to first enabled empty-state control");
+  await harnessPage.click('[data-action="toolbar-custom"]');
+  assert.equal(await harnessPage.$eval('[data-action="toolbar-custom"]', (e) => e.textContent.trim()), "Run custom (1)");
+  assert.deepEqual(harnessErrors, []);
+  await harnessPage.close();
 
   assert.deepEqual(errors, []);
   console.log("Connection binding checks passed. " + directory);

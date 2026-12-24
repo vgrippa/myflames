@@ -567,6 +567,11 @@ class _BatchServerState(object):
     def execute_statement(self, raw_sql, session):
         sql = raw_sql.strip().rstrip(';').strip()
         sql = re.sub(r'^/\*myflames:[^*]*\*/\s*', '', sql)
+        if sql.startswith('SET @myflames_target = '):
+            cs = getattr(self, 'client_charset', 'utf8mb4').lower()
+            if '@@SESSION.character_set_client' in sql and cs not in ('utf8', 'utf8mb3', 'utf8mb4'):
+                raise ConnectorError('ERROR 1242 (21000) at line 1: Subquery returns more than 1 row')
+            return ''
         if sql.startswith('SET SESSION print_identified_with_as_hex'):
             if self.engine != 'mysql' or privileges.version_tuple(self.version) < (8, 0, 17):
                 raise ConnectorError("ERROR 1193 (HY000) at line 1: Unknown system variable 'print_identified_with_as_hex'")
@@ -1427,7 +1432,7 @@ class BatchedCaptureParityTest(unittest.TestCase):
         entries = _healthy_mysql_entries(3)
         state = _BatchServerState('mysql', '8.4.11', 'MySQL Community Server - GPL', 'OFF', entries)
         # Packet 2 is chunk 0 batch.
-        consent = ProfileReadError('This saved connection is outside the current connection group.')
+        consent = ProfileReadError('This saved connection is outside the current topology.')
         transport = _EvidenceFakeConn(state, error_by_packet={2: consent})
         evidence = dbops.TargetEvidenceConnection(P.BoundedConnection(transport))
         with self.assertRaises(ProfileReadError) as ctx:

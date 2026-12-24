@@ -24,6 +24,35 @@ def column(name, data_type='int', nullable=False, primary_key=False):
     return {'name': name, 'data_type': data_type, 'nullable': nullable, 'primary_key': primary_key}
 
 
+# Names that used to break the Mermaid view or reach markup: each is used as a
+# table, column and relationship name, exported by the real backend.
+HOSTILE_NAMES = [
+    '100% done', 'dir\\name', 'a~b~c', 'my direction TB table', 'C4Container',
+    '$$x^2$$', 'say "hi" & \'bye\'', '%%{init: {"layout": "elk", "look": "neo"}}%%',
+    'line\u2028%% not a comment', 'non\u00a0breaking', 'caf\u00e9 \u8868 \U0001F600',
+    '<script>alert(1)</script>', '<img src=x onerror=alert(1)>', 'javascript:alert(1)',
+    'http://example.com/x.png',
+]
+
+
+def hostile_case(name):
+    model = {
+        'schema_version': d.SCHEMA_VERSION,
+        'tables': [dict(id='t', schema='', name=name, columns=[column(name)], indexes=[]),
+                   dict(id='u', schema='', name='other', columns=[column('id', primary_key=True)], indexes=[])],
+        'relationships': [{
+            'id': 'r', 'name': name, 'from_table': 't', 'from_columns': [], 'to_table': 'u', 'to_columns': [],
+            'cardinality': {'from': 'zero-or-many', 'to': 'one'}, 'identifying': False,
+        }],
+        'warnings': [],
+    }
+    case = handmade_case('hostile name %r' % name, model)
+    case['hostile'] = True
+    # The table label, the column comment and the relationship label.
+    case['expectedText'] = [name, 'name: ' + name]
+    return case
+
+
 def main():
     cases = [
         sql_case('types and nullability', '''
@@ -107,6 +136,7 @@ def main():
         tables.append('CREATE TABLE table_%02d (id int NOT NULL PRIMARY KEY, previous_id int NULL%s);' % (
             i, ', CONSTRAINT fk_%02d FOREIGN KEY (previous_id) REFERENCES table_%02d (id)' % (i, i - 1) if i else ''))
     cases.append(sql_case('sixty tables', '\n'.join(tables)))
+    cases.extend(hostile_case(name) for name in HOSTILE_NAMES)
     print(json.dumps(cases, ensure_ascii=False))
 
 

@@ -36,6 +36,7 @@ import {
   GroupedList,
   GroupedRow,
   InspectorSection,
+  Pill,
   Popover,
   SearchField,
   Segmented,
@@ -370,7 +371,7 @@ export function TuningView({
               busy={running}
               busyLabel="Running…"
               disabled={!running && (disabled || !!runBlocked)}
-              title={`Runs every Server view once, ${REPORT_ESTIMATE}. It only reads.`}
+              title="Reads every Server view once (~10–20 s)."
               onClick={run}
             >
               Run full analysis
@@ -381,7 +382,12 @@ export function TuningView({
       loading={running}
       otherConnection={tab === "scorecard" ? other : analysisOther}
       // Both tabs name the same read in the toolbar and the connection note.
-      otherAction={onRunReport ? { label: "Run full analysis" } : undefined}
+      otherAction={onRunReport ? {
+        label: "Run full analysis",
+        onClick: run,
+        disabled: disabled || !!runBlocked,
+        noteButton: false,
+      } : undefined}
       inspector={inspector}
       inspectorEmpty={
         <p>
@@ -413,7 +419,7 @@ export function TuningView({
           <p className="visually-hidden" role="status">
             {summaryText(tuning)}
           </p>
-          <ScoreHeader tuning={tuning} disabled={disabled || !!other} onMeasure={open} canRun={!!onRunReport} />
+          <ScoreHeader tuning={tuning} disabled={disabled || !!other} onMeasure={open} />
           <ul className="tuning-categories" aria-label="Categories">
             {tuning.categories.map((c) => {
               const active = category === c.key;
@@ -470,8 +476,8 @@ export function TuningView({
                 ? "No check matches the search."
                 : filter === "attention"
                   ? tuning.measured
-                    ? `No problem or watch among the ${tuning.measured} measured checks${category !== "all" ? " in this category" : ""}.`
-                    : "Nothing measured yet, so nothing to flag."
+                    ? `No problem or watch among ${tuning.measured} measured checks${category !== "all" ? " in this category" : ""}.`
+                    : "Nothing measured yet."
                   : filter === "unknown"
                     ? "Every check here was measured."
                     : "No check in this category."}
@@ -524,8 +530,8 @@ export function TuningView({
                 }
               >
                 {wasRun
-                  ? `A full analysis ran in your last session. Reports are not saved: run it again, ${REPORT_ESTIMATE}. It only reads.`
-                  : `Runs every Server view once and ranks what to look at first, ${REPORT_ESTIMATE}. It only reads.`}
+                  ? "Reports are not saved between sessions; run again (~10–20 s)."
+                  : "Reads every Server view once (~10–20 s)."}
               </EmptyState>
             )
           )}
@@ -551,16 +557,13 @@ function needsText(c: TuningCheck): string {
 function ScoreHeader({
   tuning,
   disabled,
-  canRun,
   onMeasure,
 }: {
   tuning: TuningReport;
   disabled: boolean;
-  canRun: boolean;
   onMeasure: (view: TuningMeasureWith) => void;
 }) {
   const unknown = tuning.checks.filter((c) => c.applies && c.status === "unknown");
-  const needsAnalysis = unknown.some((c) => c.measureWith.includes("report"));
   const onlyParameters = unknown.length > 0 && unknown.every((c) => c.measureWith.length === 1 && c.measureWith[0] === "config");
   const reason = gradeReason(tuning);
   // A problem lowered the grade below the score's own range.
@@ -577,7 +580,17 @@ function ScoreHeader({
           {tuning.score !== null && <span className="tuning-score-unit">%</span>}
         </span>
         <span className="tuning-grade-line">
-          <span className="tuning-grade" data-grade={tuning.grade || ""}>
+          <span
+            className="tuning-grade"
+            data-grade={tuning.grade || ""}
+            title={
+              tuning.score === null
+                ? "No check measured yet."
+                : tuning.provisional
+                  ? "Not graded until at least half the checks, and one in each category, are measured."
+                  : undefined
+            }
+          >
             {tuning.grade ? `Grade ${tuning.grade}` : tuning.score === null ? "No score" : "Provisional"}
           </span>
           <GradeLegend grade={tuning.grade} />
@@ -588,28 +601,27 @@ function ScoreHeader({
           <span className={`status-dot is-${tuning.status}`} aria-hidden="true" />
           {tuning.label}
         </h3>
-        {reason && (
-          <p className="tuning-grade-reason" data-capped={capped ? "true" : "false"}>
-            {reason}
-          </p>
-        )}
         <p className="tuning-score-coverage">
           {coverageText(tuning)}
           {tuning.counts.problem > 0 && ` · ${tuning.counts.problem} problem${tuning.counts.problem === 1 ? "" : "s"}`}
           {tuning.counts.watch > 0 && ` · ${tuning.counts.watch} to watch`}
           {tuning.counts.ok > 0 && ` · ${tuning.counts.ok} OK`}
         </p>
-        {unknown.length > 0 && (
-          <p className="tuning-score-hint">
-            {tuning.provisional
-              ? `Not graded until at least half the checks, and one in each category, are measured.${needsAnalysis && canRun ? " Run the full analysis to grade." : ""}`
-              : `${unknown.length} not measured; they are left out of the score.`}{" "}
+        {(capped || onlyParameters) && (
+          <div className="tuning-score-meta">
+            {capped && (
+              <span className="tuning-grade-cap" data-capped="true">
+                <Pill tone="danger" title={reason.replace(/^Capped at [A-F]:\s*/, "")}>
+                  Capped at {tuning.grade}
+                </Pill>
+              </span>
+            )}
             {onlyParameters && (
               <button type="button" className="text-button" disabled={disabled} onClick={() => onMeasure("config")}>
                 Open Parameters
               </button>
             )}
-          </p>
+          </div>
         )}
       </div>
     </section>

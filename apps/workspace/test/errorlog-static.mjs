@@ -61,7 +61,7 @@ try {
   const empty = render();
   // The view reads when it opens on screen: no Load button.
   assert.doesNotMatch(empty, /Load error log/);
-  assert.match(empty, /performance_schema.error_log.*MariaDB.*only when the server runs on this computer/s);
+  assert.match(empty, /Server error log entries/);
   assert.doesNotMatch(empty, /<table/);
   const mysql = reports["mysql-8.4"];
   const available = render(mysql);
@@ -93,7 +93,10 @@ try {
   assert.match(remote, /title="MariaDB 11\.4\.8-MariaDB"[^>]*>MariaDB 11\.4\.8<\/span>/);
   assert.doesNotMatch(remote, /<table/);
   assert.match(render(reports["mysql-8.4-denied"]), /SELECT privilege/);
-  assert.match(render(mysql, "", { connection: { ...connection, host: "another-server" } }), /From Test server, refresh to load this server/);
+  const otherConnection = render(mysql, "", { connection: { ...connection, host: "another-server" } });
+  assert.match(otherConnection, /is-other-hidden/);
+  assert.match(otherConnection, /Not read on [^<]+ yet/);
+  assert.match(otherConnection, /data-action="other-connection-load"/);
 
   // Time preset options and Export button in available state
   assert.match(available, /aria-label="Export error log"/);

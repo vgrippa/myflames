@@ -1,12 +1,25 @@
 {
   "version": 1,
   "entries": {
+    "duckdb-plan.mjs": {
+      "kind": "suite",
+      "script": null,
+      "timeout": 180,
+      "safety": "DuckDB preparation opens exact SQL without running it; every database and editor route is intercepted, and disabled reasons send no second prepare.",
+      "reason": "Focused PlanScreen and editor coverage: MariaDB metadata banner, prepare-only recovery for AliSQL, profile-cell import and DuckDB CPU/wall-time caption."
+    },
     "account-connection-races-unit.mjs": {
       "kind": "suite",
       "script": "test:account-connection-races",
       "timeout": 180,
       "safety": "A reconnect or incidental read never authenticates with a partially typed password; only the explicit commit sends credentials (test at line 72, asserts at lines 87-89).",
       "reason": "Socket-free node --test regressions of the account/connection components; header: no sockets, responses released explicitly."
+    },
+    "connection-opened-unit.mjs": {
+      "kind": "suite",
+      "script": "test:connection-opened",
+      "timeout": 180,
+      "reason": "Socket-free node --test unit of isUntouchedDefaultConnection and isOpenedConnection: only a Use, Test connection or Query editor session on the default form's own endpoint opens it; every other connection counts as opened as it stands."
     },
     "accounts-all-grants.mjs": {
       "kind": "suite",
@@ -72,6 +85,12 @@
       "script": null,
       "timeout": 300,
       "reason": "Live MySQL Shell progress and completed Shell output in ActionReview and ActionResult (retained-tail truncation, check_clusterset summary, server text rendered as text); real build and Python server on a throwaway HOME with /api/live/cluster*, /api/live/proxysql* and /api/live/action/progress intercepted."
+    },
+    "shell-output-note-unit.mjs": {
+      "kind": "suite",
+      "script": null,
+      "timeout": 120,
+      "reason": "no npm script; bundles ShellOutput.tsx with esbuild and checks isExpectedShellStderrLine boundaries plus the drift check against the canonical 'Expected MySQL Shell line prefix:' sentence in docs/DEVELOPER_REFERENCE.md; no browser or server."
     },
     "analysis-projection.mjs": {
       "kind": "suite",
@@ -144,6 +163,13 @@
       "script": null,
       "reason": "Regenerates the cluster-1.0 replay fixtures in test/fixtures from test/_cluster_fixtures.py recordings (OUT = apps/workspace/test/fixtures, line 36); run by hand after backend changes."
     },
+    "cluster-remote-actions-unit.mjs": {
+      "kind": "suite",
+      "script": "test:cluster-remote-actions-unit",
+      "timeout": 180,
+      "safety": "unsure: checks which Cluster place host actions are offered and disabled; the server plans and binds every action itself.",
+      "reason": "Cluster place host action lists and outcome marks executed from the AST; header: no browser, network or database."
+    },
     "cluster.mjs": {
       "kind": "suite",
       "script": "test:cluster",
@@ -209,17 +235,43 @@
       "safety": "A saved production connection is not checked on startup; readiness is read only after the user chooses or tests the connection (line 107).",
       "reason": "no npm script; browser suite on a seeded throwaway store with mocked database endpoints; header states no real database is contacted."
     },
+    "connections-remote-actions-unit.mjs": {
+      "kind": "suite",
+      "script": "test:connections-remote-actions-unit",
+      "timeout": 180,
+      "safety": "unsure: checks which Connections inspector service and cluster actions are offered and disabled; the server plans and binds every action itself.",
+      "reason": "Connections inspector remote action lists executed from the AST; header: no browser, network or database."
+    },
     "connections-ssh.mjs": {
       "kind": "suite",
       "script": null,
       "timeout": 180,
       "reason": "no npm script; SSH connection form against a temporary HOME with a written ~/.ssh/config; database requests mocked, only the local backend's /api/ssh/hosts is real."
     },
+    "connections-filter.mjs": {
+      "kind": "suite",
+      "script": null,
+      "timeout": 120,
+      "reason": "no npm script; node-only: scope and search of the Connections area (src/connectionsFilter.ts), pure functions, no browser, no build."
+    },
+    "connections-hub.mjs": {
+      "kind": "suite",
+      "script": null,
+      "timeout": 180,
+      "reason": "no npm script; Connections area wiring (Map and List views, inspector, SSH delete confirmation, server-connection read failure, topology editor ssh_ids) on a seeded throwaway store; SSH and Remote management reads mocked, no session opened."
+    },
     "connections.mjs": {
       "kind": "suite",
       "script": "test:connections",
       "timeout": 180,
       "reason": "Connection form and list on the packaged UI with an isolated server; database traffic mocked; honors MYFLAMES_BROWSER_ARGS."
+    },
+    "csp.mjs": {
+      "kind": "suite",
+      "script": "test:csp",
+      "timeout": 180,
+      "safety": "Workspace CSP enforces script-src 'self' (no inline script or eval) and connect-src 'self' while keeping sandboxed Learn previews isolated in an opaque origin with zero violations across Home, Server, Query editor, Plans and Learn.",
+      "reason": "Strict workspace Content-Security-Policy browser check across Home, Server, Query editor, Plans and Learn on the packaged UI and real server."
     },
     "datatable.mjs": {
       "kind": "suite",
@@ -564,6 +616,13 @@
       "kind": "generator",
       "script": "docs:howtos",
       "reason": "Records the how-to guide GIFs into docs/screenshots (default out path docs/screenshots, line 30); produces documentation media, not a pass/fail check."
+    },
+    "iframe-attributes-unit.mjs": {
+      "kind": "suite",
+      "script": null,
+      "timeout": 180,
+      "safety": "No workspace iframe carries allow= or allowfullscreen (JSX, createElement or HTML), keeping fullscreen permission requests owned by the workspace main frame.",
+      "reason": "no npm script; static TypeScript AST check over apps/workspace/src and index.html proving no iframe carries allow= or allowfullscreen."
     },
     "import-csv-live.mjs": {
       "kind": "live",
@@ -918,6 +977,12 @@
       "safety": "Readyset writes send the review token apart from the plan (lines 416-417).",
       "reason": "Readyset place on mocked endpoints answering backend-computed reports and plans (readyset-fixtures.py); no Readyset contacted."
     },
+    "redacted-sample-unit.mjs": {
+      "kind": "suite",
+      "script": "test:redacted-sample-unit",
+      "timeout": 180,
+      "reason": "Redacted statement placeholders and digest open plans executed from the AST; header: no browser, network or database."
+    },
     "release-notes-unit.mjs": {
       "kind": "suite",
       "script": "test:update-check",
@@ -935,6 +1000,24 @@
       "kind": "generator",
       "script": null,
       "reason": "Captures the release-verification screenshots (each release-notes view at 1440 and 720 px, light and dark) with a sha256 manifest; produces release evidence, not a pass/fail check."
+    },
+    "remote-fixtures.py": {
+      "kind": "generator",
+      "script": null,
+      "reason": "Regenerates the remote-service-1.0 replay fixtures in apps/workspace/test/fixtures from myflames/remote_service.py over the systemd 255 lab outputs in test/test_remote_service.py; run by hand after backend changes."
+    },
+    "remote-service-actions-unit.mjs": {
+      "kind": "suite",
+      "script": "test:remote-service-actions-unit",
+      "timeout": 180,
+      "safety": "unsure: checks the review sheet states, cancel retries and outcome marks of remote host actions; the server plans and binds every action itself.",
+      "reason": "Remote action review sheet and Service outcome logic executed from the AST; header: no browser, network or database."
+    },
+    "remote-service.mjs": {
+      "kind": "suite",
+      "script": "test:remote-service",
+      "timeout": 180,
+      "reason": "Remote management phase 1 (read-only): Server > Setup > Service view, saved connection Remote management section, all eleven backend-generated remote-service-1.0 fixture states, revision conflict reload, Topology server picker and 720 px layout."
     },
     "replication-source-version.mjs": {
       "kind": "suite",
@@ -954,6 +1037,20 @@
       "script": "test:report-table-exports",
       "timeout": 180,
       "reason": "Report table export checks bundled with esbuild in Node; no browser needed."
+    },
+    "report-teach-abuse.mjs": {
+      "kind": "suite",
+      "script": "test:report-teach-abuse",
+      "timeout": 180,
+      "safety": "Opens exported report files as file:// in headless Chrome and asserts injected markup gains no attribute on the report document (line 106) and adds no element to the lesson frame; the suite opens no sockets itself.",
+      "reason": "Abuse suite for SA2-1: a plan whose table name and alias hold \"</script><img src=x onerror=...>\" renders reports locally (spawns PYTHON), opens them as file:// and clicks every operator plus Learn This Operator on a fresh page each."
+    },
+    "safe-frames.mjs": {
+      "kind": "suite",
+      "script": "test:safe-frames",
+      "timeout": 180,
+      "safety": "Every external URL points at a reserved .invalid host and is aborted by request interception before any DNS or socket use; the suite opens no server and no listening socket.",
+      "reason": "Abuse suite for the SA2 print/preview frame hardening: a script and an onerror handler in printable report content never run in the sandboxed print frame while print() and afterprint still work, and safePreview keeps external image fetches and form submissions blocked when the previewed page has no <head> or only a <header> element."
     },
     "report.mjs": {
       "kind": "suite",
@@ -1241,6 +1338,13 @@
       "timeout": 300,
       "reason": "Every registry theme rendered in the real workspace across window widths via theme-browser-harness; long full-theme tour."
     },
+    "topology-membership-unit.mjs": {
+      "kind": "suite",
+      "script": null,
+      "timeout": 180,
+      "safety": "Membership decides which members whole-cluster commands may plan on; it sends no request, and the server plans, re-checks and binds every action itself.",
+      "reason": "no npm script; clusterMembership bundled with esbuild and run on saved identities and Map reads, no browser, network or database."
+    },
     "topology-place.mjs": {
       "kind": "suite",
       "script": null,
@@ -1291,11 +1395,43 @@
       "timeout": 180,
       "reason": "Check for updates flow; the suite sets MYFLAMES_TEST_UPDATE itself so no network is used; PERF_SHOTS optional."
     },
+    "host-fold.mjs": {
+      "kind": "suite",
+      "script": "test:host-fold",
+      "timeout": 120,
+      "reason": "Unit tests for hostFold.ts: stacks folded into chart-data for the flame graph, the frame cap, histogram bins; no build or browser."
+    },
+    "host-recordings.mjs": {
+      "kind": "suite",
+      "script": "test:host-recordings",
+      "timeout": 240,
+      "reason": "Workload Host and Recordings views against the ebpf-1218 contract JSON: the no-link gate, Read host numbers, catalog and confirm with the exact program, a flame graph and a histogram recording, Cancel, a refused plan and the Health Host card; every endpoint mocked, no SSH."
+    },
+    "host-refresh-all.mjs": {
+      "kind": "suite",
+      "script": "test:host-refresh-all",
+      "timeout": 180,
+      "reason": "Refresh all host-session ordering (Server.tsx hostRefreshes): newer Host read beats older Health no_session (sends open=false), newer Health no_session skips Host, and an unread Host is always skipped; every endpoint mocked, no SSH."
+    },
     "update-install.mjs": {
       "kind": "suite",
       "script": "test:update-install",
       "timeout": 180,
       "reason": "In-place update flow with a fake desktop bridge; every check/stage mocked or answered by the real server through MYFLAMES_TEST_UPDATE; no network."
+    },
+    "decline-review-token-unit.mjs": {
+      "kind": "suite",
+      "script": "test:decline-review-token",
+      "timeout": 120,
+      "safety": "A declined write sends the review token only as the request's top-level review_token, never inside the audited target.",
+      "reason": "Production recordDeclined compiled in Node with a stub api; no browser, sockets or server."
+    },
+    "review-revoke-unit.mjs": {
+      "kind": "suite",
+      "script": "test:review-revoke",
+      "timeout": 120,
+      "safety": "An abandoned review token is given back best effort (non-empty tokens only, errors swallowed); a server-reported variable name is quoted as a string literal so SHOW VARIABLES LIKE stays one statement.",
+      "reason": "Production revokeReview and sqlLiteral compiled in Node with a stub api; no browser, sockets or server."
     },
     "villagesql-identity-unit.mjs": {
       "kind": "suite",

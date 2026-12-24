@@ -3,12 +3,9 @@
 No database is contacted. Policy, guard construction, error mapping, progress
 and audit are production code; the client and two server identities are fake.
 """
-import ast
 import copy
-from pathlib import Path
 import re
 import subprocess
-import sys
 import unittest
 from unittest import mock
 
@@ -197,25 +194,6 @@ class PacketTests(unittest.TestCase):
     audit = guard_fixtures.GuardTests.audit
     records = guard_fixtures.GuardTests.records
     plan = guard_fixtures.GuardTests.plan
-
-    def test_changed_modules_keep_python37_syntax(self):
-        root = Path(__file__).resolve().parents[1]
-        paths = [root / 'myflames' / (name + '.py') for name in
-                 ('dbops', 'reviewed_writes', 'accounts', 'connector', 'editor_session', 'privileges', 'locks', 'variables', 'replication')]
-        paths += [root / 'test' / (name + '.py') for name in
-                  ('_reviewed_replay', '_accounts_replay', 'test_cluster_shell', 'test_ui_group_consent', 'test_cluster_group_actions', 'test_variables',
-                   'test_replication', 'test_locks', 'test_cluster_actions', 'test_editor_process',
-                   'test_editor_session', 'test_editor_session_identity', 'test_reviewed_writes_guard',
-                   'test_reviewed_writes_packets', 'test_reviewed_writes_evidence', 'test_reviewed_writes_e1',
-                   'test_editor_session_o3',
-                   'test_accounts', 'test_cluster_privileges',
-                   'test_cli_live_regressions', 'test_sql_cli', 'test_backend_kill_review')]
-        paths.append(root / 'test' / 'live' / 'live_writes.py')
-        paths.append(root / 'test' / 'live' / 'live_writes_ga.py')
-        for path in paths:
-            with self.subTest(file=path.name):
-                ast.parse(path.read_text(encoding='utf-8'),
-                          **({'feature_version': 7} if sys.version_info >= (3, 8) else {}))
 
     def test_shape_preserves_multiline_sql_comments_and_avoids_first_candidate(self):
         guard = dbops.target_session_guard('mysql', MYSQL)
@@ -714,7 +692,7 @@ class PacketTests(unittest.TestCase):
                            extra_flags=['--comments'])
             return evidence
         with mock.patch.object(privileges, 'read_privileges', side_effect=read_actor):
-            plan = accounts.plan_lock(conn, 'app')
+            plan = accounts.plan_change(conn, 'lock', 'app')
             self.assertEqual(plan['actor_server']['wsrep_gcomm_uuid'], UUID)
             other = dict(plan['actor_server'], wsrep_gcomm_uuid='aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee')
             writer = RoutingTransport([other])
@@ -858,7 +836,7 @@ class PacketTests(unittest.TestCase):
             conn, writer = FakeConn(), Writer(error, guard_passed=True)
             conn.run_stdin = writer.run_write
             with mock.patch.object(privileges, 'read_privileges', return_value=actor()):
-                plan = accounts.plan_lock(conn, 'app')
+                plan = accounts.plan_change(conn, 'lock', 'app')
                 out = accounts.apply(conn, plan, plan['expect'], confirmed=True, store=self.store)
             self.assertEqual(out['status'], 'refused_by_server')
             self.assertNotEqual(out.get('outcome'), 'identity_mismatch')

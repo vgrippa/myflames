@@ -72,7 +72,7 @@ try {
   const A=await saveProfile({name:'Completion A',host:'127.0.0.1',port:3306,user:'a',database:'app'});
   const B=await saveProfile({name:'Completion B',host:'127.0.0.1',port:3307,user:'b',database:'app'});
   await page.evaluate(()=>window.dispatchEvent(new Event('focus')));await openConnectionPicker(page);
-  await page.waitForFunction(B=>!!document.querySelector(`.window-toolbar option[value="${B}"]`),{},B);await page.keyboard.press('Escape');await chooseConnection(page,A);
+  await page.waitForFunction(B=>!!document.querySelector(`.window-toolbar .picker-choice[data-profile-id="${B}"]`),{},B);await page.keyboard.press('Escape');await chooseConnection(page,A);
   await setEditorText(page,'');
   // A mouse-accepted option must leave Ctrl+Space usable without refocusing.
   await set('SELECT * FROM u|');await has('users');

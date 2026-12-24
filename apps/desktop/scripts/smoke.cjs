@@ -4,14 +4,20 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { OutputCollector } = require('./smoke-output.cjs');
+const { BACKEND_READY_TIMEOUT_MS } = require('../backend.cjs');
+// The shell waits up to BACKEND_READY_TIMEOUT_MS for a backend that is still
+// starting (a first start after an install); the rest of the smoke gets 45 s.
+const SMOKE_LIMIT_MS = BACKEND_READY_TIMEOUT_MS + 45000;
 (async () => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), 'myflames-desktop-smoke-'));
-  // A packaged app is a macOS .app bundle or the Windows win-unpacked folder.
+  // Linux unpacked, installed deb/rpm and extracted AppImage folders share
+  // the executable/resources layout used by Windows; macOS uses a .app.
   const appPath = process.argv[2] ? path.resolve(process.argv[2]) : null;
   const windows = process.platform === 'win32';
-  const executable = appPath ? path.join(appPath, windows ? 'myflames.exe' : 'Contents/MacOS/myflames') : require('electron');
-  const bundledBackend = appPath && (windows ? path.join(appPath, 'resources', 'backend', 'myflames-backend.exe')
-    : path.join(appPath, 'Contents/Resources/backend/myflames-backend'));
+  const linux = process.platform === 'linux';
+  const resources = appPath && path.join(appPath, windows || linux ? 'resources' : 'Contents/Resources');
+  const executable = appPath ? path.join(appPath, windows ? 'myflames.exe' : linux ? 'myflames' : 'Contents/MacOS/myflames') : require('electron');
+  const bundledBackend = appPath && path.join(resources, 'backend', windows ? 'myflames-backend.exe' : 'myflames-backend');
   const env = { ...process.env, MYFLAMES_DESKTOP_DATA: home };
   if (appPath) {
     // Prove that the delivered bundle does not depend on terminal PATH/Python.
@@ -29,11 +35,12 @@ const { OutputCollector } = require('./smoke-output.cjs');
   // Chromium diagnostics can be noisy. Keep them private unless startup fails.
   child.stderr.on('data', chunk => { diagnostics.push(chunk); });
   let killedByTimer = false;
-  const timeout = setTimeout(() => { killedByTimer = true; child.kill('SIGTERM'); }, 45000);
+  const timeout = setTimeout(() => { killedByTimer = true; child.kill('SIGTERM'); }, SMOKE_LIMIT_MS);
   try {
     const code = await new Promise((resolve, reject) => { child.once('error', reject); child.once('exit', resolve); });
-    if (code !== 0) {
-      throw new Error(`Desktop smoke did not complete successfully${killedByTimer ? ' (stopped after 45 s)' : ''}.\nApp stdout: ${output.end()}\nDiagnostics: ${diagnostics.end()}`);
+    // A stopped app can still exit 0 (it handles SIGTERM as a quit).
+    if (code !== 0 || killedByTimer) {
+      throw new Error(`Desktop smoke did not complete successfully${killedByTimer ? ` (stopped after ${SMOKE_LIMIT_MS / 1000} s)` : ''}.\nApp stdout: ${output.end()}\nDiagnostics: ${diagnostics.end()}`);
     }
     const report = JSON.parse(await fs.readFile(path.join(home, 'smoke.json'), 'utf8'));
     if (!report.ready || !report.shellNavigation || !report.completion || !report.undoRedo || !report.authenticated || !report.reloadAuthenticated || !report.preload || !report.sandbox || report.nodeIntegration) throw new Error('Desktop isolation checks failed.');
@@ -44,7 +51,7 @@ const { OutputCollector } = require('./smoke-output.cjs');
     if (appPath) {
       // The bundled MySQL client starts with only the system folders on PATH,
       // and the backend found a usable mysql (the bundled one unless one is installed).
-      const bin = windows ? path.join(appPath, 'resources', 'mysql-client', 'bin') : path.join(appPath, 'Contents/Resources/mysql-client/bin');
+      const bin = path.join(resources, 'mysql-client', 'bin');
       const version = require('../mysql-client.lock.json').version;
       const run = spawnSync(path.join(bin, windows ? 'mysql.exe' : 'mysql'), ['--version'], { env: { PATH: env.PATH, ...(windows ? { SystemRoot: process.env.SystemRoot || 'C:\\Windows' } : {}) }, encoding: 'utf8', timeout: 20000 });
       if (run.status !== 0 || !run.stdout.includes('Ver ' + version + ' '))

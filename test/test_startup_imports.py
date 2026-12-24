@@ -22,10 +22,10 @@ HEAVY_FEATURE_MODULES = ('csv_import_api', 'compare_api', 'schema_diagram_api', 
                          'accounts_api', 'slowlog_api', 'baselines', 'editor_session', 'news',
                          'upgrade_targets')
 
-#: The renderers and plan helpers of cli.py load on first use, so importing
-#: myflames.cli alone must not load them.
-CLI_DEFERRED_MODULES = ('parser', 'flamegraph', 'output_bargraph', 'output_diagram', 'output_tree',
-                        'teach_hooks', 'server_info')
+#: Importing myflames.backend alone must not load the renderers and plan
+#: helpers: they load on the first request that needs them.
+BACKEND_DEFERRED_MODULES = ('parser', 'flamegraph', 'output_bargraph', 'output_diagram', 'output_tree',
+                            'teach_hooks', 'server_info')
 
 
 def _imported_myflames(code):
@@ -46,25 +46,63 @@ def _imported_myflames(code):
 
 class TestDeferredImports(unittest.TestCase):
     def test_ui_import_leaves_feature_modules_unloaded(self):
-        loaded = _imported_myflames("import myflames.cli, myflames.ui")
+        loaded = _imported_myflames("import myflames.backend, myflames.ui")
         heavy = [m for m in loaded if m.rsplit('.', 1)[-1] in HEAVY_FEATURE_MODULES]
         self.assertEqual(heavy, [])
 
-    def test_cli_import_leaves_renderers_unloaded(self):
-        loaded = _imported_myflames("import myflames.cli")
-        deferred = [m for m in loaded if m.rsplit('.', 1)[-1] in CLI_DEFERRED_MODULES]
+    def test_backend_import_leaves_renderers_unloaded(self):
+        loaded = _imported_myflames("import myflames.backend")
+        deferred = [m for m in loaded if m.rsplit('.', 1)[-1] in BACKEND_DEFERRED_MODULES]
         self.assertEqual(deferred, [])
 
-    def test_cli_lazy_names_still_resolve(self):
-        import myflames.cli as cli
-        self.assertTrue(callable(cli.parse_explain))
-        self.assertTrue(callable(cli.render_tree))
-        self.assertTrue(callable(cli.folded_to_svg))
-        # The wrappers are used by cli.py's own functions through module
-        # globals; a deferred name must actually call through.
-        self.assertEqual(cli.detect_flavor('10.11.0-MariaDB'), 'mariadb')
-        with self.assertRaises(AttributeError):
-            cli.not_a_real_name
+    def test_backend_main_is_the_only_import(self):
+        import myflames.backend as backend
+        self.assertTrue(callable(backend.main))
+        self.assertTrue(callable(backend._close_on_termination_signals))
+        self.assertTrue(callable(backend._utf8_standard_streams))
+        self.assertFalse(hasattr(backend, 'parse_explain'))
+
+
+class TestBackendEntry(unittest.TestCase):
+    """The backend entry contract: --version, and a one-line pointer with
+    exit 2 for anything that is not ``ui`` or an internal worker mode."""
+
+    def _run(self, *argv, **kwargs):
+        env = dict(os.environ)
+        temp = tempfile.mkdtemp()
+        env['HOME'] = temp
+        env['USERPROFILE'] = temp
+        env['MYFLAMES_SECRET_BACKEND'] = 'vault'
+        kwargs.setdefault('input', '')
+        return subprocess.run([sys.executable, '-m', 'myflames'] + list(argv),
+                              capture_output=True, text=True, cwd=str(ROOT), env=env, **kwargs)
+
+    def test_version_prints_the_package_version(self):
+        from myflames import __version__
+        out = self._run('--version')
+        self.assertEqual(out.returncode, 0)
+        self.assertEqual(out.stdout.strip(), 'myflames ' + __version__)
+
+    def test_removed_command_exits_2_with_the_pointer(self):
+        out = self._run('top')
+        self.assertEqual(out.returncode, 2)
+        self.assertEqual(out.stdout, '')
+        self.assertEqual(out.stderr.strip(),
+                         'myflames has no command line any more; use the myflames desktop app.')
+
+    def test_no_argument_exits_2_with_the_pointer(self):
+        out = self._run()
+        self.assertEqual(out.returncode, 2)
+        self.assertEqual(out.stdout, '')
+        self.assertEqual(out.stderr.strip(),
+                         'myflames has no command line any more; use the myflames desktop app.')
+
+    def test_regex_worker_mode_runs(self):
+        proc = self._run('__myflames_regex_worker')
+        # The worker reads patterns JSON on stdin; with no job it announces
+        # itself and exits 0.
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, 'ready\n')
 
 
 class TestRouteTables(unittest.TestCase):
@@ -78,16 +116,37 @@ class TestRouteTables(unittest.TestCase):
                 self.assertTrue(callable(getattr(module, 'response', None)), module_name)
                 self.assertEqual(getattr(module, attr), expected)
 
-    def test_write_paths_unchanged(self):
-        # The write-path list guards server writes; it must stay exactly as in
-        # the base release (content and order).
+    def test_write_paths_are_deliberately_classified(self):
+        # Pin every server write so a new route cannot silently bypass policy.
         from myflames import ui
         self.assertEqual(ui._WRITE_PATHS, (
             '/api/live/kill', '/api/live/kill/bulk', '/api/editor/run', '/api/editor/commit',
             '/api/lifecycle/start', '/api/live/replication/skip', '/api/live/replication/skip-loop/start',
             '/api/live/variable/apply', '/api/live/topology/variable/apply', '/api/accounts/apply',
             '/api/live/cluster/action', '/api/live/proxysql/action', '/api/live/readyset/action',
-            '/api/import/csv/apply'))
+            '/api/live/cluster/recovery/run',  # Host commands change server state: policy and audit apply.
+            '/api/import/csv/apply',
+            '/api/remote/trace/run',  # A reviewed bpftrace recording runs as root on the host: policy, token and audit apply.
+            '/api/remote/action/run'))  # A reviewed host command: policy, token and audit apply.
+
+    def test_recovery_routes_own_consent_without_active_login_precheck(self):
+        from myflames import ui
+        base = '/api/live/cluster/recovery/'
+        self.assertEqual(set(ui._CLUSTER_RECOVERY_PATHS), {
+            base + name for name in ('node', 'collect', 'evidence', 'commands', 'review', 'run', 'cancel')})
+        for path in ui._CLUSTER_RECOVERY_PATHS:
+            # Stopped-node evidence needs group consent, but no successful active SQL login.
+            self.assertNotIn(path, ui._CONNECTION_PATHS)
+        # Node saves only local access metadata, like SSH connection saves.
+        self.assertNotIn(base + 'node', ui._WRITE_PATHS)
+        self.assertNotIn('/api/ssh/connections/save', ui._WRITE_PATHS)
+        # Collection reads SQL/files; evidence, commands and review only change session state.
+        for name in ('collect', 'evidence', 'commands', 'review'):
+            self.assertNotIn(base + name, ui._WRITE_PATHS)
+            self.assertNotIn(base + name, ui._SQL_OUTCOME_PATHS)
+        # Cancellation can interrupt an in-flight command with an unknown outcome.
+        self.assertIn(base + 'cancel', ui._SQL_OUTCOME_PATHS)
+        self.assertNotIn(base + 'cancel', ui._WRITE_PATHS)
 
 
 class TestWarmupClose(unittest.TestCase):
@@ -162,7 +221,7 @@ class TestWarmupClose(unittest.TestCase):
                 server.server_close()
         # close() signals the probe to stop and joins it (bounded, 2 s), so the
         # probe never outlives the server (commit 6abb5f36: a leftover probe's
-        # temporary folder raced test cleanup on Python 3.7), and a probe that
+        # temporary folder raced test cleanup), and a probe that
         # honors the signal lets close return at once.
         self.assertFalse(alive_after_close)
         self.assertLess(elapsed, 0.5)

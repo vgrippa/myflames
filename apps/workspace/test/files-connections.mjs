@@ -129,6 +129,7 @@ try {
   const escape = async () => { await page.keyboard.press('Escape'); };
   const listReads = () => requestsTo('/api/ssh/connections/list').length;
   const remoteLists = () => requestsTo('/api/files/remote/list');
+  const remoteRequests = () => requests.filter((r) => r.path.startsWith('/api/files/remote/'));
   // Rows remount when a load resolves; wait for a fresh load to complete, so
   // a later click never lands on a node the reload is about to replace.
   const waitRows = () => page.waitForFunction(() => {
@@ -183,27 +184,50 @@ try {
   assert.deepEqual(await page.$$eval('.ssh-connection-target', (els) => els.map((el) => el.textContent)),
     ['lab@127.0.0.1:2222', 'ops@10.0.0.5'], 'rows show user@host:port, omitting empty parts');
   assert.deepEqual(await page.$$eval('.ssh-connection-name', (els) => els.map((el) => el.textContent)), ['lab-box', 'prod-db-1']);
-  // The remembered-or-first connection opens on its own and lists the server.
-  await page.waitForFunction(() => document.querySelector('.ssh-connection-main[aria-current="page"]'));
-  assert.equal(await page.$eval('.ssh-connection-main[aria-current="page"]', (el) => el.dataset.rowKey), 'aa11',
-    'the first connection opens on the first visit');
+  // First visit with no remembered selection: nothing connects by itself.
+  await sleep(300);
+  assert.equal(remoteRequests().length, 0, 'no /api/files/remote/* request is sent before a click on a first visit');
+  assert.equal(await page.$('.ssh-connection-main[aria-current="page"]'), null, 'no connection is selected on the first visit');
+  await page.waitForSelector('.files-place-main .view-empty');
+  assert.match(await page.$eval('.files-place-main .view-empty', (el) => el.textContent || ''),
+    /Choose an SSH connection/, 'the empty pane asks to choose an SSH connection');
 
-  // ---- Selection: arrows move focus without connecting ----------------------
-  const remoteBefore = remoteLists().length;
-  await page.focus(row(1));
+  // ---- Selection: Tab reaches row 1, arrows move focus without connecting; click/Enter open -----
+  assert.equal(await page.$eval(row(1), (el) => el.tabIndex), 0, 'first row gets tabIndex 0 when nothing is selected');
+  assert.equal(await page.$eval(row(2), (el) => el.tabIndex), -1, 'other rows keep tabIndex -1 when nothing is selected');
+  await page.focus('.ssh-connections-head .button');
+  await page.keyboard.press('Tab');
+  assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.dataset.rowKey), 'aa11',
+    'Tab reaches the first row on a first visit with nothing remembered');
   await page.keyboard.press('ArrowDown');
   assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.dataset.rowKey), 'bb22',
     'ArrowDown moves focus to the next row');
   await page.keyboard.press('ArrowUp');
   assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.dataset.rowKey), 'aa11');
   await sleep(300);
-  assert.equal(remoteLists().length, remoteBefore, 'arrow keys never open a connection');
+  assert.equal(remoteRequests().length, 0, 'no /api/files/remote/* request is sent before Enter');
+  assert.equal(await page.$('.ssh-connection-main[aria-current="page"]'), null, 'Tab and arrow keys never select a connection');
+
+  // Enter opens the focused row and lists the server.
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => document.querySelector('.ssh-connection-main[aria-current="page"]')?.dataset.rowKey === 'aa11');
+  await waitFor(() => remoteLists().some((r) => r.body.ssh === 'aa11'));
+  const remoteAfterEnter = remoteRequests().length;
+  assert.ok(remoteAfterEnter > 0, 'Enter opens the focused first row and lists its server');
+
+  // Arrows while a row is open move focus without moving the open connection.
+  await page.focus(row(1));
+  await page.keyboard.press('ArrowDown');
+  assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.dataset.rowKey), 'bb22');
+  await sleep(300);
+  assert.equal(remoteRequests().length, remoteAfterEnter, 'arrow keys never switch connections');
   assert.equal(await page.$eval('.ssh-connection-main[aria-current="page"]', (el) => el.dataset.rowKey), 'aa11',
     'focus movement does not move the open connection');
-  await page.focus(row(2));
-  await page.keyboard.press('Enter');
+  // Clicking a row opens it and lists the server.
+  await page.click(row(2));
   await page.waitForFunction(() => document.querySelector('.ssh-connection-main[aria-current="page"]')?.dataset.rowKey === 'bb22');
-  assert.ok(remoteLists().some((r) => r.body.ssh === 'bb22'), 'Enter opens the focused row and lists its server');
+  await waitFor(() => remoteRequests().length > remoteAfterEnter && remoteLists().at(-1)?.body.ssh === 'bb22');
+  assert.ok(remoteLists().some((r) => r.body.ssh === 'bb22'), 'clicking a row opens it and lists its server');
 
   // ---- Row menu: right-click, ⋯ button, keyboard ---------------------------
   const remoteBeforeMenu = remoteLists().length;
@@ -328,8 +352,8 @@ try {
   await page.click('#reload');
   await page.waitForSelector('.files-place-main .view-empty');
   assert.match(await page.$eval('.files-place-main .view-empty', (el) => el.textContent || ''),
-    /Save an SSH connection to move files between this computer and a server\./, 'the main area explains the place in one sentence');
-  assert.match(await page.$eval('.files-place-main .view-empty h3', (el) => el.textContent || ''), /No SSH connections/);
+    /Add an SSH connection/, 'the main area offers to add a connection');
+  assert.match(await page.$eval('.files-place-main .view-empty h3', (el) => el.textContent || ''), /Add an SSH connection/);
   assert.equal(await page.$('.ssh-connections-head .button'), null, 'no duplicate New in the list header while empty');
   assert.match(await page.$eval('.ssh-connections-empty', (el) => el.textContent || ''), /None saved yet\./);
   assert.equal(await page.$eval('.files-place-main', (el) => el.getAttribute('aria-label')), 'File transfer');
@@ -535,6 +559,9 @@ try {
   assert.equal(await page.$eval('.hostkey-kind', (el) => el.textContent), 'ED25519 (256 bits)');
   assert.equal(await page.$eval('code.hostkey-fingerprint', (el) => el.textContent), 'SHA256:abcdef123456');
   assert.ok(await page.$('.hostkey-copy[aria-label="Copy the ED25519 fingerprint"]'), 'each fingerprint has a Copy button');
+  assert.equal(await page.$('.hostkey-warning'), null, 'no warning notice when the scan carries no warning');
+  assert.equal(await page.$('.hostkey-warning-check'), null, 'no confirmation step when the scan carries no warning');
+  assert.equal(await page.$eval('.hostkey-trust-button', (el) => el.disabled), false, 'Trust is enabled without a warning');
   assert.ok(!requestsTo('/api/ssh/hostkey/scan')[0].body.secret, 'the host-key scan never carries a secret');
 
   // Back returns to the form with its typed values, focus on Test connection.
@@ -637,15 +664,82 @@ try {
   assert.equal(await page.evaluate(() => (document.activeElement && document.activeElement.id) || ''), 'open-hostkey',
     'Escape returns focus to the control that opened the host-key sheet');
 
-  // ---- Deleting the connection the fallback opened opens no other ----------
-  // No remembered selection: the first connection opens on its own; deleting
-  // it from its menu must not open the next one.
+  // ---- Scan warning: an explicit confirmation before Trust -------------------
+  // A non-default port whose bare host name is trusted with a different key
+  // gets a warning; Trust stays disabled until the box is checked.
+  route('/api/ssh/hostkey/scan', { body: {
+    host: '[127.0.0.1]:2222',
+    keys: [{ type: 'ED25519', bits: 256, fingerprint: 'SHA256:warn' }],
+    token: 'tok-warn',
+    warning: '127.0.0.1 is already trusted with a different host key (/x/ssh_known_hosts, line 1). ' +
+      'The server now offers another key: verify the change with the host administrator before trusting it.',
+  }, delay: 60 });
+  route('/api/ssh/hostkey/trust', { body: { trusted: true, host: '[127.0.0.1]:2222' }, delay: 60 });
+  await page.click('#open-hostkey');
+  await page.waitForSelector('dialog.hostkey-sheet code.hostkey-fingerprint');
+  assert.match(await page.$eval('.hostkey-warning', (el) => el.textContent || ''),
+    /already trusted with a different host key/, 'the scan warning shows in the trust step');
+  const warnFirst = await page.evaluate(() => {
+    const warn = document.querySelector('.hostkey-warning');
+    const list = document.querySelector('.hostkey-list');
+    return !!warn && !!list && !!(warn.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING);
+  });
+  assert.ok(warnFirst, 'the warning sits above the fingerprint');
+  assert.equal(await page.$eval('.hostkey-warning-check', (el) => el.textContent || ''),
+    'I checked that this key belongs to 127.0.0.1:2222', 'the confirmation names host and port');
+  assert.equal(await page.$eval('.hostkey-trust-button', (el) => el.disabled), true,
+    'Trust is disabled until the warning is confirmed');
+  const trustsBeforeWarn = requestsTo('/api/ssh/hostkey/trust').length;
+  await page.click('.hostkey-trust-button').catch(() => {});
+  await sleep(300);
+  assert.equal(requestsTo('/api/ssh/hostkey/trust').length, trustsBeforeWarn, 'a disabled Trust sends nothing');
+  await page.click('.hostkey-warning-check input');
+  assert.equal(await page.$eval('.hostkey-trust-button', (el) => el.disabled), false, 'the confirmation enables Trust');
+  await page.click('.hostkey-trust-button');
+  await waitFor(() => requestsTo('/api/ssh/hostkey/trust').length > trustsBeforeWarn);
+  assert.deepEqual(requestsTo('/api/ssh/hostkey/trust').pop().body, { token: 'tok-warn' },
+    'Trust sends the token after the confirmation');
+  await page.waitForSelector('dialog.hostkey-sheet', { hidden: true });
+  assert.ok((await events()).some((e) => e[0] === 'trusted'), 'Trust and connect runs onTrusted after the confirmation');
+
+  // ---- Missing or cleared remembered selection opens nothing; Open & remembered reopen ----
   await page.evaluate(() => localStorage.removeItem('myflames.files.selected'));
   route('/api/ssh/connections/list', okList);
+  const remoteBeforeClearedReload = remoteRequests().length;
   await reloadList();
+  await waitRows();
+  await sleep(300);
+  assert.equal(remoteRequests().length, remoteBeforeClearedReload, 'reload without a remembered selection sends no /api/files/remote/* request');
+  assert.equal(await page.$('.ssh-connection-main[aria-current="page"]'), null, 'nothing is selected without a remembered id');
+  assert.match(await page.$eval('.files-place-main .view-empty', (el) => el.textContent || ''), /Choose an SSH connection/);
+
+  // A remembered id that no longer exists never falls back to another server.
+  await page.evaluate(() => localStorage.setItem('myflames.files.selected', 'gone-id'));
+  const remoteBeforeMissingReload = remoteRequests().length;
+  await reloadList();
+  await waitRows();
+  await sleep(300);
+  assert.equal(remoteRequests().length, remoteBeforeMissingReload, 'missing remembered selection sends no /api/files/remote/* request');
+  assert.equal(await page.$('.ssh-connection-main[aria-current="page"]'), null, 'missing remembered selection selects nothing');
+  assert.match(await page.$eval('.files-place-main .view-empty', (el) => el.textContent || ''),
+    /The SSH connection that was open was deleted\./, 'missing remembered selection keeps the deleted-connection message');
+  assert.equal(await page.evaluate(() => localStorage.getItem('myflames.files.selected') || ''), '', 'missing remembered selection is cleared');
+
+  // Row menu Open opens the connection, and an existing remembered selection reopens on reload.
+  const remoteBeforeMenuOpen = remoteRequests().length;
+  await clickMore(1);
+  await clickMenuItem('Open');
   await page.waitForFunction(() => document.querySelector('.ssh-connection-main[aria-current="page"]')?.dataset.rowKey === 'aa11');
-  await waitFor(() => remoteLists().length > 0 && true);
-  const remoteBeforeFallbackDelete = remoteLists().length;
+  await waitFor(() => remoteRequests().length > remoteBeforeMenuOpen && remoteLists().at(-1)?.body.ssh === 'aa11');
+  const remoteBeforeRememberedReload = remoteRequests().length;
+  await reloadList();
+  await waitRows();
+  await page.waitForFunction(() => document.querySelector('.ssh-connection-main[aria-current="page"]')?.dataset.rowKey === 'aa11');
+  await waitFor(() => remoteRequests().length > remoteBeforeRememberedReload && remoteLists().at(-1)?.body.ssh === 'aa11');
+  assert.equal(remoteLists().at(-1).body.ssh, 'aa11', 'an existing remembered selection reopens on reload');
+
+  // Deleting the open connection clears selection and opens no other.
+  const remoteBeforeOpenDelete = remoteRequests().length;
   await clickMore(1);
   await clickMenuItem('Delete…');
   await page.waitForFunction(() => document.body.textContent.includes('Delete lab-box?'));
@@ -653,9 +747,10 @@ try {
   await page.click('.confirm-sheet .sheet-buttons .danger-solid');
   await page.waitForFunction(() => document.querySelectorAll('.ssh-connection-main').length === 1);
   await sleep(300);
-  assert.equal(remoteLists().length, remoteBeforeFallbackDelete, 'deleting the fallback-opened connection opens no other');
+  assert.equal(remoteRequests().length, remoteBeforeOpenDelete, 'deleting the open connection opens no other');
   await page.waitForSelector('.files-place-main .view-empty');
-  assert.match(await page.$eval('.files-place-main .view-empty', (el) => el.textContent || ''), /Choose an SSH connection/);
+  assert.match(await page.$eval('.files-place-main .view-empty', (el) => el.textContent || ''),
+    /Choose an SSH connection/);
   route('/api/ssh/connections/list', okList);
   await reloadList();
 

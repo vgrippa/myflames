@@ -1,8 +1,10 @@
 import { setUiPreference, useUiPreferences, type ExplainFormat } from "./uiPreferences";
 import { captureThreadKey, indexWasApplied, measurementMatches, type SqlOpenOptions, type SuggestedIndexOrigin } from "./statementThread";
+import { ALISQL_DUCKDB_PLAN_ERROR, ShowDuckdbPlan } from "./DuckdbPlan";
 import { DigestBefore, MeasuredStatement } from "./MeasureAgain";
 import { bytes, invalidateSchemaCatalog, useSchemaCatalog } from "./PerfShared";
 import { AlterPredictionWhy, notPredictedReason, type AlterPrediction } from "./AlterPrediction";
+import { DuckdbConversion } from "./DuckdbConversion";
 import { engineName } from "./OpsShared";
 import {
   forwardRef,
@@ -25,6 +27,7 @@ import {
   clientMissingCode,
   isClientAuthPlugin,
   type Capture,
+  type CaptureOrigin,
   type CatalogTable,
   type Connection,
   type EditorClose,
@@ -47,7 +50,9 @@ import { durationText } from "./duration";
 import { delimiterAt, describeTarget, insertDefaults, runTarget, selectColumnReferences, sqlRun, type RunTarget } from "./sqlSelection";
 import {
   digestName,
-  digestQuery,
+  planDigestOpen,
+  isRedactedSql,
+  REDACTED_SQL_NOTICE,
   fillNotice,
   shortDigest,
   skeleton,
@@ -145,7 +150,7 @@ const EDITOR_FLOOR = 72;
 const CATALOG_STALE_MS = 10_000;
 type Tab = QueryTab;
 /** Options for adding a captured plan: `open: false` keeps the current screen. */
-export type CaptureOptions = { open?: boolean };
+export type CaptureOptions = { open?: boolean; origin?: CaptureOrigin };
 /** The editor part of the restorable lab state (the connection and the
  * Server tabs are reported by their own owners). */
 export type EditorState = Pick<
@@ -223,13 +228,15 @@ type Job = {
   repeat: number;
   error: string;
   result: Capture | null;
+  /** Bound SQL retained for AliSQL DuckDB capture recovery. */
+  query?: string;
 };
 
 // ---- Running SQL in the tab's session (editor_session.py) --------------------
 
 /** What the editor knows about one tab's session and its last run. Kept in
  * page memory only: results and the connection are never saved. */
-type CapturedStatement = { capture: Capture; name: string };
+type CapturedStatement = { capture: Capture; name: string; origin?: CaptureOrigin };
 type Runtime = {
   /** Index-fix thread metadata stays in this page, never in saved tabs. */
   indexOrigin?: SuggestedIndexOrigin;
@@ -252,6 +259,7 @@ type Runtime = {
   runConnectionName: string;
   /** Retained with the result, even if the tab later opens another session. */
   runConnection: Connection | null;
+  runDatabase: string;
   runBackslash: boolean;
   /** Requests started for the tab; an answer to an older probe is dropped. */
   gen: number;
@@ -299,6 +307,7 @@ const blankRuntime = (): Runtime => ({
   runSessionId: null,
   runConnectionName: "",
   runConnection: null,
+  runDatabase: "",
   runBackslash: true,
   gen: 0,
   pollTrouble: false,
@@ -541,6 +550,7 @@ export const QueryLab = forwardRef<
       name: string,
       options?: CaptureOptions,
     ) => Promise<Plan | undefined>;
+    onImportPlan: (raw: string) => Promise<unknown>;
     /** The connection in use: settings, typed password, and saved connection id. */
     connection: Connection;
     /** The connection picker shown in the header. */
@@ -568,7 +578,9 @@ export const QueryLab = forwardRef<
     onTabsNow?: (tabs: Tab[]) => void;
     /** Reports whether a capture started here is running. */
     onBusyChange?: (busy: boolean) => void;
-    onConnected?: (connection: Connection) => void;
+    /** A session opened on this connection: by editor/open ("open", which
+     * includes Reconnect) or by the Run that opened it ("run"). */
+    onConnected?: (connection: Connection, how: "open" | "run") => void;
     /** Automatic DDL reads and the schema catalog read stop while the kept
      * editor is off screen. */
     onScreen?: boolean;
@@ -582,6 +594,7 @@ export const QueryLab = forwardRef<
 >(function QueryLab(
   {
     onCapture,
+    onImportPlan,
     connection,
     picker,
     group = null,
@@ -729,9 +742,12 @@ export const QueryLab = forwardRef<
   // connection it was opened on; its line stays under the toolbar.
   const importCsv = useImportCsv(tabConnection);
   const [job, setJob] = useState<Job | null>(null);
+  const [captureSequence, setCaptureSequence] = useState(0);
+  const [failedSessionQuery, setFailedSessionQuery] = useState<string | null>(null);
   // The connection the capture was started on: the server answers its status
   // and Cancel only for that connection.
   const jobConnection = useRef<Connection | null>(null);
+  const captureOrigin = useRef<CaptureOrigin | undefined>(undefined);
   const [starting, setStarting] = useState(false);
   const [captureOwner, setCaptureOwner] = useState<{ tabId: string; mode: string } | null>(null);
   // The capture being started (live/start not answered yet), and whether
@@ -1002,7 +1018,7 @@ export const QueryLab = forwardRef<
     },
     openSql: (sql: string, options?: SqlOpenOptions) =>
       options?.append && !options.indexOrigin && (!options.from || options.from === connectionKey(tabConnection))
-        ? appendStatement(sql) : openStatement(sql, options?.indexOrigin, options?.from),
+        ? appendStatement(sql) : openStatement(sql, options?.indexOrigin, options?.from, options?.notice, options?.exact, options?.database),
     openShowCreate: (kind: "procedure" | "function" | "trigger" | "event", schema: string, name: string) =>
       openStatement(showCreateSql(kind, schema, name)),
     closeTab: (id: string) => {
@@ -1109,9 +1125,10 @@ export const QueryLab = forwardRef<
       return;
     }
     // A statement capture refuses (not a SELECT) opens as recorded: there is
-    // nothing to fill in for a run that cannot happen.
-    const refused = action === "explain" ? "" : row.capture_problem || "";
-    const q = digestQuery(row);
+    // nothing to fill in for a run that cannot happen. SQL that holds
+    // [redacted] loads with the notice and never runs, Explain included.
+    const plan = planDigestOpen(row, action);
+    const { q, refused } = plan;
     const source = normalizeSource({
       kind: "digest",
       digest: row.digest,
@@ -1120,7 +1137,7 @@ export const QueryLab = forwardRef<
     const next: Tab = {
       id: crypto.randomUUID(),
       name: digestName(rank, row),
-      sql: refused ? q.text.trim() : q.sql,
+      sql: plan.sql,
       parameters: refused ? "{}" : skeleton(q.names),
       ...opened.binding,
     };
@@ -1130,12 +1147,12 @@ export const QueryLab = forwardRef<
       // a run deferred until its parameters are filled in, and after restore.
       next.target = { key: connectionKey(opened.connection), label: connectionLabel(opened.connection) };
     }
-    if (q.names.length && !refused) {
+    if (plan.mode !== "load_redacted" && q.names.length && !refused) {
       next.fill = q.names;
       next.fill_note = fillNotice(q);
       if (q.lists.length) next.fill_lists = q.lists;
     }
-    if (measureBefore) {
+    if (measureBefore && plan.mode !== "load_redacted") {
       patchRuntime(next.id, { measureBefore, measureSql: next.sql });
       next.target = { ...measureBefore.target };
     }
@@ -1143,6 +1160,14 @@ export const QueryLab = forwardRef<
     setTabId(next.id);
     setError("");
     setStatus("");
+    if (plan.mode === "load_redacted") {
+      setStatus(`Loaded the statement into a new tab${action === "open" ? "" : "; nothing ran"}. ${REDACTED_SQL_NOTICE} It is never run as is.`);
+      window.setTimeout(() => {
+        editor.current?.focus();
+        editor.current?.revealInPage();
+      });
+      return;
+    }
     if (refused) {
       setStatus(`Loaded the statement into a new tab. Run analysis cannot run it: ${refused}. Explain can ask the server for its plan.`);
       window.setTimeout(() => editor.current?.focus());
@@ -1267,13 +1292,13 @@ export const QueryLab = forwardRef<
             const origin = runtimeRef.current[info.tabId]?.measureBefore;
             const measured = origin && origin.target.key === connectionKey(jobConnection.current!) &&
               measurementMatches(runtimeRef.current[info.tabId]?.measureSql, info.sql, info.inSession) ? origin : undefined;
-            const analysis = { capture: next.result, name: captureName.current, previous, measured };
+            const analysis = { capture: next.result, name: captureName.current, origin: captureOrigin.current, previous, measured };
             patchRuntime(info.tabId, { analysis });
             if (!info.inSession) {
               const key = captureThreadKey(jobConnection.current!, next.result);
               capturedStatements.current.delete(key);
               if (capturedStatements.current.size >= 50) capturedStatements.current.delete(capturedStatements.current.keys().next().value!);
-              capturedStatements.current.set(key, { capture: next.result, name: captureName.current });
+              capturedStatements.current.set(key, { capture: next.result, name: captureName.current, origin: captureOrigin.current });
             }
             changeTab({ result_tab: "plan" }, info.tabId);
             setStatus("Analysis complete. The statement ran. Choose Explore to open the visual plan.");
@@ -1282,9 +1307,9 @@ export const QueryLab = forwardRef<
             if (!info?.inSession) {
               const key = captureThreadKey(jobConnection.current!, next.result);
               if (capturedStatements.current.size >= 50) capturedStatements.current.delete(capturedStatements.current.keys().next().value!);
-              capturedStatements.current.set(key, { capture: next.result, name: captureName.current });
+              capturedStatements.current.set(key, { capture: next.result, name: captureName.current, origin: captureOrigin.current });
             }
-            await onCapture(next.result, captureName.current);
+            await onCapture(next.result, captureName.current, { origin: captureOrigin.current });
           }
         }
         if (next.error) { offerSessionFallback(next.error); setError(next.error); denied(next.error, jobConnection.current); }
@@ -1530,7 +1555,7 @@ export const QueryLab = forwardRef<
     if (!t.member) return "";
     if (!group) return `This tab ran on ${t.member_name || t.member}, which is not open now.`;
     if (group.members.some((m) => m.profile_id === t.member)) return "";
-    return `${t.member_name || "This tab's server"} is not in this group any more. Pick a server for this tab to run it.`;
+    return `${t.member_name || "This tab's server"} is not in this topology any more. Pick a server for this tab to run it.`;
   }
   /** Move a tab whose member left the group onto another member (an explicit
    * choice, like Use this connection for a Top statements tab). */
@@ -1594,6 +1619,10 @@ export const QueryLab = forwardRef<
   ) {
     // Run analysis and the explicit Explore action share the capture guards.
     if (busy || pendingStart.current || runtimeRef.current[t.id]?.running || runtimeRef.current[t.id]?.operation) return;
+    setJob(null);
+    setFailedSessionQuery(null);
+    setCaptureSequence(n => n + 1);
+    setError("");
     const gate = mode === "explain" ? explainGate : analysisGate;
     const problem = groupMemberProblem(t) || bindingProblem(t) || sessionProblem(t.id) || gate.disabledReason;
     if (problem) {
@@ -1641,6 +1670,7 @@ export const QueryLab = forwardRef<
       const now = runtimeRef.current[t.id];
       const sessionOpen = !!now && !!now.session && !now.session.ended && now.sessionKey === connectionKey(connectionFor(t));
       const captureConnection = sessionOpen && now ? { ...via, database: runSchema(t, now).schema } : via;
+      captureOrigin.current = { key: connectionKey(via), schema: captureConnection.database };
       const result = await api<{ id: string }>("live/start", {
         connection: captureConnection,
         query: sql,
@@ -1677,6 +1707,8 @@ export const QueryLab = forwardRef<
         result: null,
       });
     } catch (e) {
+      if (inSession && e instanceof ApiError && e.message === ALISQL_DUCKDB_PLAN_ERROR && typeof e.data.query === "string")
+        setFailedSessionQuery(e.data.query);
       offerSessionFallback((e as Error).message);
       denied(e, jobConnection.current);
       setError((e as Error).message);
@@ -1926,6 +1958,12 @@ export const QueryLab = forwardRef<
   function handle(id: string, path: string, payload: Record<string, unknown>, meta: SendMeta, reply: EditorReply, gen: number) {
     const previousSession = runtimeRef.current[id]?.session;
     adoptSession(id, reply.session, payload);
+    // A session opened by this reply, by editor/open or by the Run that opened
+    // it, is the user opening that connection (Client tools, privileges). The
+    // caller learns which: only editor/open (Reconnect) reads the account again.
+    if (reply.session && !reply.session.ended && payload.connection
+        && (!previousSession || previousSession.ended || previousSession.connection_id !== reply.session.connection_id))
+      onConnected?.(payload.connection as Connection, path === "editor/open" ? "open" : "run");
     denied(reply, payload.connection as Connection);
     const done = { running: false, explaining: false, operation: "" as const, execConnection: null, sessionFeedback: IDLE_ACTION };
     if (reply.status === "needs_confirmation" && reply.confirmation) {
@@ -1969,8 +2007,6 @@ export const QueryLab = forwardRef<
     if (!run || path === "editor/open") {
       patchRuntime(id, done);
       if (path === "editor/open" && reply.session && !reply.session.ended) {
-        if (!previousSession || previousSession.ended || previousSession.connection_id !== reply.session.connection_id)
-          onConnected?.(payload.connection as Connection);
         note(id, `Session open (connection ${reply.session.connection_id ?? "?"}); safe updates ${reply.session.safe_updates ? "on" : "off"}.`);
       }
       return;
@@ -1994,6 +2030,7 @@ export const QueryLab = forwardRef<
       runSessionId: s?.connection_id ?? null,
       runConnectionName: s ? sessionName(s) : now.sessionConnection ? connectionShortName(now.sessionConnection) : "",
       runConnection: now.sessionConnection,
+      runDatabase: s?.database_name || "",
       runBackslash: s?.backslash_escapes !== false,
     };
   }
@@ -2347,7 +2384,7 @@ export const QueryLab = forwardRef<
         }
         if (connectionKey(fresh) !== p.key || connectionKey(currentTabConnection(p.tabId)) !== p.key) {
           setPending(null);
-          void send(p.tabId, p.path, { ...p.payload, decline: true }, p.meta);
+          void send(p.tabId, p.path, { ...p.payload, decline: true, confirm_token: p.confirmation.token }, p.meta);
           setError("This connection's type or read-only setting changed after you reviewed the statements, so nothing was sent. Run again to review them under the new setting.");
           return;
         }
@@ -2368,7 +2405,7 @@ export const QueryLab = forwardRef<
     if (!p) return;
     setPending(null);
     // The server records the decline (audit) and sends nothing.
-    void send(p.tabId, p.path, { ...p.payload, decline: true }, p.meta);
+    void send(p.tabId, p.path, { ...p.payload, decline: true, confirm_token: p.confirmation.token }, p.meta);
   }
   function removeTab(id: string) {
     polls.current.get(id)?.abort();
@@ -2485,14 +2522,15 @@ export const QueryLab = forwardRef<
     if (narrow) setSheet("");
   }
   /** Open *statement* in a new tab, selected, without running it. */
-  function openStatement(statement: string, indexOrigin?: SuggestedIndexOrigin, from?: string) {
+  function openStatement(statement: string, indexOrigin?: SuggestedIndexOrigin, from?: string, notice?: string, exact = false, database?: string) {
     const opened = openingTarget(indexOrigin?.target.key || from);
     if (!opened) {
       setError("The connection changed. Refresh the statements before opening the suggested index.");
       return;
     }
     const body = statement.trim().replace(/;$/, "");
-    const sql = body ? `${body};` : "";
+    const sql = exact ? statement : body ? `${body};` : "";
+    if (exact) setError("");
     const id = crypto.randomUUID();
     if (indexOrigin) patchRuntime(id, { indexOrigin, indexDdl: sql });
     setTabs((ts) => [
@@ -2505,9 +2543,12 @@ export const QueryLab = forwardRef<
         ...(indexOrigin ? { source: normalizeSource({ kind: "digest", digest: indexOrigin.statement.digest, schema: indexOrigin.statement.schema }) || undefined,
           target: { ...indexOrigin.target } } : {}),
         ...opened.binding,
+        ...(database !== undefined ? { database } : {}),
       },
     ]);
     setTabId(id);
+    // Text that holds [redacted] is not what the server ran: say so, run nothing.
+    if (notice || isRedactedSql(body)) setStatus(`Opened in a new tab. ${notice || REDACTED_SQL_NOTICE} Review it before running.`);
     window.requestAnimationFrame(() => {
       editor.current?.setSelection(0, normalizeEol(body).length, { focus: true });
     });
@@ -2714,11 +2755,16 @@ export const QueryLab = forwardRef<
     // of the run in its result tabs: the footer does not repeat them.
     lastRunAt: statusRun?.finished_at ? Date.parse(statusRun.finished_at) : undefined,
   });
+  const failedCaptureOrigin = captureOrigin.current;
+  const failedCaptureConnection = failedCaptureOrigin ? openingTarget(failedCaptureOrigin.key)?.connection : null;
+  const failedDuckdbQuery = failedSessionQuery || job?.query;
+  const failedDuckdbTarget = failedCaptureConnection && failedCaptureOrigin && failedDuckdbQuery
+    ? { connection: { ...failedCaptureConnection, database: failedCaptureOrigin.schema }, schema: failedCaptureOrigin.schema, query: failedDuckdbQuery } : null;
   async function openAnalysis() {
     if (!rt.analysis || openingPlanRef.current) return;
     openingPlanRef.current = true;
     setOpeningPlan(true);
-    try { await onCapture(rt.analysis.capture, rt.analysis.name); }
+    try { await onCapture(rt.analysis.capture, rt.analysis.name, { origin: rt.analysis.origin }); }
     catch (e) { setError((e as Error).message); }
     finally { openingPlanRef.current = false; setOpeningPlan(false); }
   }
@@ -2755,8 +2801,8 @@ export const QueryLab = forwardRef<
           onOpenInstruments={onOpenInstruments ? () => onOpenInstruments("consumer:events_statements_history") : undefined} />}
         {rt.analysis.measured && rt.analysis.previous && onCompareCaptures && <ActionButton small data-action="compare-measurement"
           busy={openingPlan} busyLabel="Opening…" onClick={() => void compareMeasurement()}>Compare plans</ActionButton>}
-        <p>Measured: the statement ran {rt.analysis.capture.measurements.count} time(s).
-          {rt.analysis.capture.measurements.median_ms != null && ` Median: ${resultDuration(rt.analysis.capture.measurements.median_ms)}.`}</p>
+        <p>Measured: {rt.analysis.capture.measurements.count} {rt.analysis.capture.measurements.count === 1 ? "run" : "runs"}
+          {rt.analysis.capture.measurements.median_ms != null && ` · median ${resultDuration(rt.analysis.capture.measurements.median_ms)}`}</p>
         <ActionButton small busy={openingPlan} busyLabel="Opening…" onClick={() => void openAnalysis()}>Explore</ActionButton>
         <details className="sent-sql"><summary>SQL analyzed</summary><pre>{rt.analysis.capture.query}</pre></details>
       </>}
@@ -3187,7 +3233,9 @@ export const QueryLab = forwardRef<
                 >
                   <div className="execution-options plan-options" aria-label="Run analysis settings" role="group">
                     <span className="plan-options-label">Run analysis</span>
-                    <p className="hint">Executes the SELECT {repeat} time(s) in a read-only transaction; each run is limited to {timeout} s.</p>
+                    <p className="hint" title={`Executes the SELECT ${repeat} time(s) in a read-only transaction; each run is limited to ${timeout} s.`}>
+                      Read-only · {repeat} {repeat === 1 ? "run" : "runs"} · {timeout} s limit
+                    </p>
                     <label className="field inline-field">
                       Time limit per run
                       <NumberField
@@ -3454,6 +3502,9 @@ export const QueryLab = forwardRef<
             ) : error && (
               <Notice variant="error" noticeKey={error}>
                 {error}
+                {error === ALISQL_DUCKDB_PLAN_ERROR && <ShowDuckdbPlan key={captureSequence}
+                  target={failedDuckdbTarget}
+                  onOpenSql={(sql, options) => openStatement(sql, undefined, options.from, options.notice, options.exact, options.database)} />}
                 {sessionFallback && sessionFallback.tabId === tab.id && (
                   <>
                     {" "}
@@ -3590,6 +3641,7 @@ export const QueryLab = forwardRef<
             <ResultsPane
               rowPanel={{ narrow: narrow && onScreen && !tableData, blocked: narrow && sheet !== "", onOpen: () => setSheet("") }}
               run={rt.run}
+              onImportPlan={onImportPlan}
               running={running}
               base={0}
               stale={stale}
@@ -3604,6 +3656,9 @@ export const QueryLab = forwardRef<
               backslash={rt.runBackslash}
               columnTypes={columnTypesFor}
               plan={planPane}
+              duckdbPlan={rt.explain ? (statement) => <ShowDuckdbPlan key={`${rt.run?.id}:${statement.index}`}
+                target={rt.runConnection ? { connection: rt.runConnection, schema: rt.runDatabase, query: (statement.sent || "").replace(/^EXPLAIN\s+FORMAT=(?:TRADITIONAL|TREE|JSON)\s+/i, "") } : null}
+                onOpenSql={(sql, options) => openStatement(sql, undefined, options.from, options.notice, options.exact, options.database)} /> : undefined}
               explain={rt.explain}
               explaining={rt.explaining}
               onExplore={exploreExplain}
@@ -3646,7 +3701,7 @@ export const QueryLab = forwardRef<
         description={/^\s*(?:\(|SELECT\b|WITH\b|TABLE\b)/i.test(analysisReview.sql.replace(/^(?:\s+|\/\*[\s\S]*?\*\/|(?:--\s|#)[^\n]*(?:\n|$))*/, ""))
           ? `Run analysis runs the statement ${runtimeRef.current[analysisReview.tab.id]?.measureBefore ? 1 : repeat} time(s) in a read-only transaction, with a ${timeout} s time limit per run.`
           : "This is not a SELECT, so Run analysis does not run it. It prepares a SELECT that reads the same rows, when the statement allows one, in a new tab for you to review first. Nothing runs now."}
-        confirmLabel="Run analysis" confirmTone="primary" busy={starting}
+        confirmLabel="Run analysis" cancelButton confirmTone="primary" busy={starting}
         onCancel={() => setAnalysisReview(null)} onConfirm={() => {
           if (analysisReview.binding !== analysisBinding) return;
           const review = analysisReview;
@@ -3717,7 +3772,7 @@ export const QueryLab = forwardRef<
           }
           description={pending.confirmation.text}
           busy={pendingBusy}
-          confirmTone={pending.confirmation.tone}
+          cancelButton confirmTone={pending.confirmation.tone}
           confirmDisabled={pending.confirmation.typed_target != null && pending.typedTarget !== pending.confirmation.typed_target}
           confirmLabel={
             pending.confirmation.typed_target != null
@@ -3801,6 +3856,7 @@ export const QueryLab = forwardRef<
                 </ul>
                 <p>{review.unattributed_transactions?.length || 0} other open transactions; table ownership not established. This snapshot cannot rule out new or uninstrumented locks. Check Server → Locks while ALTER runs.</p>
               </details>
+              {prediction && <DuckdbConversion prediction={prediction} />}
               {prediction && <AlterPredictionWhy prediction={prediction} />}
               {review.suggestion && <details><summary>Optional SQL with explicit algorithm and lock</summary>
                 <p>Copy this into the editor and review it again to use it. The server checks support; INPLACE can still rebuild the table.</p>
@@ -3848,7 +3904,7 @@ export const QueryLab = forwardRef<
           }
           busy={closingBusy}
           confirmTone="primary"
-          confirmLabel="Commit and close"
+          cancelButton confirmLabel="Commit and close"
           secondary={{ label: "Roll back and close", onClick: () => void closeDiscarding() }}
           onCancel={() => setClosing(null)}
           onConfirm={commitAndClose}
@@ -3861,7 +3917,7 @@ export const QueryLab = forwardRef<
           description={`${runtime[closingFile.tabId]?.file?.name || "The file"} changed since the last save.`}
           busy={!!runtime[closingFile.tabId]?.fileBusy}
           confirmTone="primary"
-          confirmLabel="Save"
+          cancelButton confirmLabel="Save"
           secondary={{
             label: "Don't save",
             onClick: () => {

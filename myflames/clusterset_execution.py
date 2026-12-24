@@ -194,7 +194,8 @@ def _supervise_peer(peer, groups):
 def read_candidate(conn, report, action, checks):
     """Read only the selected, consenting spare, during review and pre-send."""
     from . import cluster as c
-    from .cluster_shell import ShellWriter, target_session_guard
+    from .cluster_shell import ShellWriter
+    from .shell_guard import SHELL_CLUSTERSET_MIN_VERSION, _ADDRESS, target_session_guard
     groups = getattr(conn, "_tool_groups", None)
     if groups is not None and groups.closed:
         raise ConnectorError("The workspace is closing; the client was not started.")
@@ -204,7 +205,7 @@ def read_candidate(conn, report, action, checks):
     profile = next((p for p in profiles if p.get("id") == pid), None)
     opener = options.get("open_profile")
     if profile is None or opener is None:
-        raise ValueError("The standalone saved connection is not available in this group.")
+        raise ValueError("The standalone saved connection is not available in this topology.")
     binding = candidate_binding(profile)
     if binding["read_only"]:
         raise ValueError("The standalone saved connection is Read-only in myflames. Turn off Read-only for this "
@@ -214,7 +215,7 @@ def read_candidate(conn, report, action, checks):
     expected_uuid = (profile.get("topology_identity") or {}).get("server_uuid")
     known = c._clusterset_known_instances(report)
     if not expected_uuid or expected_uuid in known:
-        raise ValueError("Choose a known group member outside the ClusterSet's instance metadata.")
+        raise ValueError("Choose a known topology member outside the ClusterSet's instance metadata.")
     primary = c._clusterset_primary(report)
     route = c._clusterset_route(report, primary)
     if not route or not primary.get("primary") or route["server_uuid"] != primary["primary"]["server_uuid"]:
@@ -232,7 +233,7 @@ def read_candidate(conn, report, action, checks):
     else:
         primary_profile = next((p for p in profiles if p.get("id") == route.get("profile_id")), None)
         if primary_profile is None:
-            raise ValueError("The primary's saved route is no longer in this group.")
+            raise ValueError("The primary's saved route is no longer in this topology.")
         with opener(primary_profile) as source, _supervise_peer(source, groups):
             gtids = primary_gtids(source)
     with opener(profile) as target, _supervise_peer(target, groups):
@@ -254,14 +255,14 @@ def read_candidate(conn, report, action, checks):
         # (mysql-shell instance.cc:96-112; dba/create_cluster.cc:379-417).
         reported_address = c.join_address(variables.get("report_host") or variables.get("hostname"),
                                           c._number(variables.get("report_port") or variables.get("port")))
-        if not isinstance(address, str) or not c._ADDRESS.fullmatch(address):
+        if not isinstance(address, str) or not _ADDRESS.fullmatch(address):
             raise ValueError("The standalone saved connection has no valid direct host:port for MySQL Shell.")
         if address != reported_address:
             raise ValueError("The standalone server's reported address (%s) differs from its saved endpoint (%s). "
                              "Make report_host and report_port match the saved direct endpoint, then read and review "
                              "again; myflames will not send Shell to another reported address." %
                              (reported_address or "not reported", address))
-        if c._version_of({"server_version": variables.get("version")}) < c.SHELL_CLUSTERSET_MIN_VERSION or "mariadb" in str(
+        if c._version_of({"server_version": variables.get("version")}) < SHELL_CLUSTERSET_MIN_VERSION or "mariadb" in str(
                 variables.get("version")).lower():
             raise ValueError("The standalone server needs MySQL 8.0.27 or later.")
         members = reader.rows("SELECT MEMBER_ID, MEMBER_STATE FROM performance_schema.replication_group_members")

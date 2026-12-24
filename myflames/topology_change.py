@@ -192,12 +192,12 @@ def _snapshot(store, group, active_id):
     members = [p for p in profiles if isinstance(p, dict) and p.get('group') == group]
     active = next((p for p in members if p.get('id') == active_id), None)
     if not group or active is None:
-        raise reviewed_writes.Refusal('This saved connection is outside the current connection group.', 'changed_target')
+        raise reviewed_writes.Refusal('This saved connection is outside the current topology.', 'changed_target')
     generation = active.get('group_generation')
     if not generation or any(p.get('group_generation') != generation for p in members):
-        raise reviewed_writes.Refusal('The connection group changed. Review the change again.', 'changed_target')
+        raise reviewed_writes.Refusal('The topology changed. Review the change again.', 'changed_target')
     if len(members) > connection_groups.GROUP_MAX_MEMBERS:
-        raise ValueError('A rolling change supports at most 16 saved group members.')
+        raise ValueError('A rolling change supports at most 16 saved topology members.')
     # The shared helper keeps Read-only per member. This batch has a stricter
     # contract: any Read-only member, including an unselected one, blocks it.
     policies = [dbops.connection_safety(p, _route(p, group), store=store) for p in members]
@@ -218,12 +218,12 @@ def _guard(store, reviewed, member=None):
                                                      expect['active_member_profile_id'])
     blocked = dbops.gate(_decision(reviewed['name'], reviewed['mode'], safety, reviewed['group_name']), True)
     if blocked:
-        raise reviewed_writes.Refusal('A member of this group is Read-only. Nothing more was sent.', 'read_only')
+        raise reviewed_writes.Refusal('A member of this topology is Read-only. Nothing more was sent.', 'read_only')
     if (not reviewed_writes.same_reviewed_value(generation, expect['group_generation']) or
             not reviewed_writes.same_reviewed_value(_endpoint(active), expect['active_endpoint'])):
-        raise reviewed_writes.Refusal('The connection group or active connection changed. Review again.', 'changed_target')
+        raise reviewed_writes.Refusal('The topology or active connection changed. Review again.', 'changed_target')
     if not reviewed_writes.same_reviewed_value(safety, reviewed['effective_safety']):
-        raise reviewed_writes.Refusal('The group write policy changed. Review the change again.', 'policy_changed')
+        raise reviewed_writes.Refusal('The topology write policy changed. Review the change again.', 'policy_changed')
     if member is not None:
         current = next((p for p in members if reviewed_writes.same_reviewed_value(p['id'], member['profile_id'])), None)
         if current is None or not reviewed_writes.same_reviewed_value(_endpoint(current), member['endpoint']):
@@ -276,6 +276,10 @@ class _IdentityConnection(object):
         if not head.startswith('DELIMITER ') or not separator:
             raise reviewed_writes.Refusal('The member read has no identity packet.', 'identity_unavailable')
         return self.conn.run(head + separator + self.guard + ' ' + body, **kwargs)
+
+
+class _SensitiveVariableError(ValueError):
+    """Raised when a member reveals sensitivity during rolling-change planning."""
 
 
 def _facts(conn, profile, name=None, value=None, mode=None):
@@ -351,6 +355,8 @@ def _facts(conn, profile, name=None, value=None, mode=None):
             plan = variables.plan_change(evidence, name, value, 'global')
             plan['config_line'] = alternative.get('config_line') or plan.get('config_line')
         variable = plan.get('variable', {})
+        if variable.get('sensitive'):
+            raise _SensitiveVariableError('Sensitive variables cannot be included in a rolling change.')
         if not reviewed_writes.same_reviewed_value(variable.get('server_identity'), identity):
             raise reviewed_writes.Refusal('The member identity changed during the variable read.', 'identity_mismatch')
         values = [variable.get('global_value')]
@@ -479,13 +485,13 @@ def plan(store, group_name, active_member_profile_id, name, value, mode, member_
     members, active, generation, safety = _snapshot(store, group, active_member_profile_id)
     if ((active_endpoint is not None and not reviewed_writes.same_reviewed_value(_endpoint(active), active_endpoint)) or
             (group_generation is not None and not reviewed_writes.same_reviewed_value(generation, group_generation))):
-        raise reviewed_writes.Refusal('The validated group or active endpoint changed. Review again.', 'changed_target')
+        raise reviewed_writes.Refusal('The validated topology or active endpoint changed. Review again.', 'changed_target')
     if set(member_ids) - {p['id'] for p in members}:
-        raise ValueError('Every selected server must be a current member of this connection group.')
+        raise ValueError('Every selected server must be a current member of this topology.')
     decision = _decision(name, mode, safety, group)
     blocked = dbops.gate(decision, True)
     if blocked:
-        raise ValueError('A member of this group is Read-only. No connections were opened.')
+        raise ValueError('A member of this topology is Read-only. No connections were opened.')
     reviewed = {'schema_version': PLAN_SCHEMA, 'change_set_id': uuid.uuid4().hex, 'group_name': group,
                 'name': name, 'value': value, 'mode': mode, 'order_rule': None, 'effective_safety': safety,
                 'confirmation': {'required': decision['action'] == 'confirm',
@@ -536,6 +542,8 @@ def plan(store, group_name, active_member_profile_id, name, value, mode, member_
                                             (('global', 'persisted') if change['mode'] == 'persist' else
                                              ('persisted',) if change['mode'] == 'persist_only' else ('global',))},
                                      reason='The requested value is already set.' if unchanged else None)
+        except _SensitiveVariableError:
+            raise
         except reviewed_writes.Refusal as exc:
             entry['reason'] = str(exc)
             if exc.outcome == 'proxy':
@@ -560,7 +568,7 @@ def plan(store, group_name, active_member_profile_id, name, value, mode, member_
             for entry in ordered:
                 if entry['profile_id'] in member_ids:
                     entry.update(status='refused', statement=None,
-                                 reason='The replication order could not be verified on every group member.')
+                                 reason='The replication order could not be verified on every topology member.')
     seen = {}
     for entry in ordered:
         if entry['profile_id'] not in member_ids:
@@ -612,15 +620,15 @@ def _message(status, outcome=None, error=None):
             'invalid_plan': 'Untick the refused servers and review again.',
             'stale': 'The review changed or expired. Review the change again.',
             'needs_confirmation': 'Confirm the reviewed change before applying it.',
-            'needs_typed_name': 'Type the connection group name exactly to confirm.',
-            'read_only': 'A member of this group is Read-only. Nothing more was sent.',
+            'needs_typed_name': 'Type the topology name exactly to confirm.',
+            'read_only': 'A member of this topology is Read-only. Nothing more was sent.',
             'identity_mismatch': 'The server identity changed. Nothing was sent to this member.',
             'identity_unavailable': 'The server identity could not be verified. Nothing was sent to this member.',
             'role_changed': 'The live role or replication source changed. Review the rolling order again.',
             'dependency_changed': 'A server the rolling order depends on changed. Review again.',
-            'changed_target': 'The saved member, group or endpoint changed. Review again.',
+            'changed_target': 'The saved member, topology or endpoint changed. Review again.',
             'changed_variable': 'The variable changed after the review. Nothing was sent to this member.',
-            'policy_changed': 'The group write policy changed. Review again.',
+            'policy_changed': 'The topology write policy changed. Review again.',
             'recheck_failed': 'The member could not be rechecked. Nothing was sent to this member.',
             'connect_failed': 'Could not connect or log in to this member. Nothing was sent to this member.',
             'timeout': 'The statement may have run. Check this server before reviewing another change.',
@@ -702,7 +710,8 @@ class _SendingConnection(object):
             # This read failed before the write transport was invoked. Do not
             # let variables.apply_change treat its error as the SET's reply.
             raise reviewed_writes.Refusal(_message('refused', 'recheck_failed'), 'recheck_failed') from exc
-        guard = _session_guard(self.engine, self.identity)[0]
+        guard_list = _session_guard(self.engine, self.identity)
+        guard = dbops.with_charset_guard(guard_list)[0] if not sql.isascii() else guard_list[0]
         if sql.count(guard) != 1:
             raise reviewed_writes.Refusal('The reviewed identity packet changed.', 'identity_mismatch')
         self.states[self.index] = 'sent'
@@ -739,7 +748,7 @@ def _result(reviewed):
 def apply(store, audit, plan_id, expect, confirmed, typed_name, progress_id, connection=None):
     """Execute only retained reviewed plans, sequentially, stopping on failure.
 
-    The optional connection is the HTTP caller's Group connection. It adds an
+    The optional connection is the HTTP caller's topology. It adds an
     ownership check; direct callers already name the bound group in expect.
     """
     registry = _registry(store)
@@ -804,6 +813,8 @@ def apply(store, audit, plan_id, expect, confirmed, typed_name, progress_id, con
         try:
             _guard(store, reviewed)
             registry.tokens.check(plan_id, OPERATION, reviewed['expect'], details)
+        except _SensitiveVariableError:
+            raise
         except reviewed_writes.Refusal as exc:
             return refuse_all('refused', exc.outcome)
         except (ValueError, TypeError):

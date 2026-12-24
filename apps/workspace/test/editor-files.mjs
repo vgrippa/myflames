@@ -420,7 +420,7 @@ try {
   const B = await saveProfile({ name: "B", host: "127.0.0.1", port: 3307, user: "b", database: "shop" });
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await openConnectionPicker(page);
-  await page.waitForFunction((id) => !!document.querySelector(`.window-toolbar select[aria-label="Connection"] option[value="${id}"]`), {}, B);
+  await page.waitForFunction((id) => !!document.querySelector(`.window-toolbar .picker-choice[data-profile-id="${id}"]`), {}, B);
   await page.keyboard.press("Escape");
   await chooseConnection(page, B);
   await page.locator('[data-banner="mismatch"] button ::-p-text(Close session)').click();

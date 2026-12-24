@@ -78,6 +78,18 @@ export function parameterize(text: string): Parameterized {
   return { sql, names, lists };
 }
 
+const NAMED = new RegExp(`${SKIP}|:(p\\d+)\\b`, "g");
+
+/** The `:pN` names outside quotes, backticks and comments, in order. */
+function namedParameters(sql: string) {
+  const names: string[] = [];
+  sql.replace(NAMED, (whole, skip?: string, name?: string) => {
+    if (skip === undefined && name && !names.includes(name)) names.push(name);
+    return whole;
+  });
+  return names;
+}
+
 /** `{"p1": null, …}`: the parameters JSON a new tab starts with. */
 export function skeleton(names: string[]) {
   if (!names.length) return "{}";
@@ -92,15 +104,31 @@ export type DigestRow = {
   schema: string | null;
   sample_text: string | null;
   sample_truncated: boolean;
+  /** True when the server replaced a credential in the sample with [redacted]. */
+  sample_redacted?: boolean;
 };
+
+/** Said when text that holds [redacted] opens in the Query editor. */
+export const REDACTED_SQL_NOTICE = "Credentials in it were replaced by [redacted].";
+
+/**
+ * Whether SQL text holds a redaction. The server's flag wins when given; the
+ * browser never compares redacted text with raw text, it only looks for the
+ * marker the server wrote.
+ */
+export function isRedactedSql(text: string | null | undefined, flag?: boolean | null) {
+  if (typeof flag === "boolean") return flag;
+  return /\[redacted\]/.test(text || "");
+}
 
 /**
  * Why a statement needs values before it can run, or null when it runs as
  * recorded. `normalized`: the server keeps no sample statement (MariaDB);
  * `truncated`: the MySQL sample was cut off; `placeholders`: the sample has
- * `?` markers (a prepared statement); `missing`: no text at all.
+ * `?` markers (a prepared statement); `redacted`: the sample held a hidden
+ * value, so the normalized text is used; `missing`: no text at all.
  */
-export type FillReason = "normalized" | "truncated" | "placeholders" | "missing";
+export type FillReason = "normalized" | "truncated" | "placeholders" | "redacted" | "missing";
 
 export type DigestQuery = Parameterized & {
   /** The recorded text the SQL was built from. */
@@ -115,15 +143,56 @@ export type DigestQuery = Parameterized & {
  */
 export function digestQuery(row: DigestRow): DigestQuery {
   const recorded = row.sample_text || "";
-  const sample = recorded && !row.sample_truncated ? recorded : "";
+  const redacted = isRedactedSql(recorded, row.sample_redacted);
+  const sample = recorded && !row.sample_truncated && !redacted ? recorded : "";
   const text = sample || row.digest_text || "";
   const p = parameterize(row.analysis_sql || text);
+  // A projection the server built from normalized text already names its
+  // parameters (:p2): they still need values.
+  if (redacted && row.analysis_sql && !p.names.length) p.names.push(...namedParameters(row.analysis_sql));
   if (!sample) p.sql = joinFunctionCalls(p.sql);
   let reason: FillReason | null = null;
   if (!text.trim()) reason = "missing";
   else if (p.names.length)
-    reason = sample ? "placeholders" : recorded ? "truncated" : "normalized";
+    reason = sample ? "placeholders" : redacted && recorded ? "redacted" : recorded ? "truncated" : "normalized";
   return { ...p, sql: p.sql.trim(), text, fromSample: !!sample, reason };
+}
+
+/**
+ * What opening a statement row does for one action. `load_redacted`: the
+ * SQL holds [redacted] (a hidden value, or a statement the server omitted),
+ * so it loads with REDACTED_SQL_NOTICE and nothing runs, Explain included;
+ * `refused`: capture refuses it, so it loads as recorded; `warning`: Run
+ * analysis asks first; `fill`: it waits for parameter values; `open`,
+ * `explain` and `run` do what the action names.
+ */
+export type DigestOpenMode = "load_redacted" | "refused" | "warning" | "fill" | "open" | "explain" | "run";
+
+export type DigestOpenPlan = {
+  mode: DigestOpenMode;
+  q: DigestQuery;
+  /** The SQL the new tab holds. */
+  sql: string;
+  /** Why capture refuses the statement, for actions other than Explain. */
+  refused: string;
+  redactedSql: boolean;
+};
+
+export function planDigestOpen(
+  row: DigestRow & { capture_problem?: string | null; analysis_warning?: string | null },
+  action: string,
+): DigestOpenPlan {
+  const refused = action === "explain" ? "" : row.capture_problem || "";
+  const q = digestQuery(row);
+  const sql = refused ? q.text.trim() : q.sql;
+  // Only the marker the server wrote decides: SQL that holds it never runs.
+  const redactedSql = isRedactedSql(sql);
+  const mode: DigestOpenMode = redactedSql ? "load_redacted"
+    : refused ? "refused"
+    : row.analysis_warning && action !== "explain" ? "warning"
+    : q.names.length ? "fill"
+    : action === "open" ? "open" : action === "explain" ? "explain" : "run";
+  return { mode, q, sql, refused, redactedSql };
 }
 
 /** The first 12 hex characters of a digest. */
@@ -156,7 +225,9 @@ export function digestName(rank: number, row: DigestRow) {
 export function fillNotice(q: Pick<DigestQuery, "names" | "lists" | "reason">) {
   if (!q.names.length) return "";
   const why =
-    q.reason === "truncated"
+    q.reason === "redacted"
+      ? "The recorded statement held a hidden value ([redacted]), so myflames uses the normalized text."
+      : q.reason === "truncated"
       ? "The sample statement was cut off, so this is the normalized text."
       : q.reason === "placeholders"
         ? "The sample statement has ? markers."

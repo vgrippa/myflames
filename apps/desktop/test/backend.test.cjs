@@ -5,7 +5,8 @@ const { EventEmitter } = require('node:events');
 const { PassThrough } = require('node:stream');
 const path = require('node:path');
 const fs = require('node:fs');
-const { parseLaunchLine, sameOrigin, externalLink, backendEnvironment, startBackend } = require('../backend.cjs');
+const { parseLaunchLine, sameOrigin, externalLink, backendEnvironment, startBackend, BACKEND_READY_TIMEOUT_MS,
+  STARTING_NOTICE_DELAY_MS, startingNotice } = require('../backend.cjs');
 const url = 'http://127.0.0.1:54321/#launch=' + 'S'.repeat(43);
 function fixture() {
   const child = new EventEmitter(); child.pid = 12345;
@@ -110,6 +111,49 @@ test('ssh gets the real home and agent socket, kept apart from the isolated HOME
   const windows = backendEnvironment('C:\\desktop', { USERPROFILE: 'C:\\Users\\jane', SSH_AUTH_SOCK: 'C:\\x' }, 'win32', { readdirSync: () => { throw Object.assign(new Error('missing'), { code: 'ENOENT' }); } });
   assert.equal(windows.MYFLAMES_SSH_HOME, 'C:\\Users\\jane');
   assert.equal(windows.MYFLAMES_SSH_AUTH_SOCK, undefined);
+});
+test('Windows keeps ProgramData for OpenSSH and still drops keys outside the allowlist', () => {
+  const none = { readdirSync: () => { throw new Error('missing'); }, statSync: () => { throw new Error('missing'); } };
+  const env = backendEnvironment('C:\\desktop', { PATH: 'C:\\Windows\\System32', USERPROFILE: 'C:\\Users\\jane',
+    ProgramData: 'C:\\ProgramData', ALLUSERSPROFILE: 'C:\\ProgramData', APPDATA: 'C:\\Users\\jane\\AppData\\Roaming',
+    MYSQL_HOME: 'C:\\evil', PYTHONPATH: 'C:\\evil' }, 'win32', none);
+  // Without it Windows OpenSSH exits 255 before it logs anything.
+  assert.equal(env.ProgramData, 'C:\\ProgramData');
+  for (const key of ['ALLUSERSPROFILE', 'APPDATA', 'MYSQL_HOME', 'PYTHONPATH']) assert.equal(env[key], undefined, key);
+  assert.equal(env.USERPROFILE, path.join('C:\\desktop', 'backend-home'));
+  assert.equal(backendEnvironment('C:\\desktop', { PATH: 'C:\\x' }, 'win32', none).ProgramData, undefined);
+});
+test('Windows passes the processor architecture names Python falls back to', () => {
+  const none = { readdirSync: () => { throw new Error('missing'); }, statSync: () => { throw new Error('missing'); } };
+  const env = backendEnvironment('C:\\desktop', {
+    PATH: 'C:\\x', PROCESSOR_ARCHITECTURE: 'x86', PROCESSOR_ARCHITEW6432: 'AMD64', PROCESSOR_IDENTIFIER: 'Intel64 Family 6',
+  }, 'win32', none);
+  assert.equal(env.PROCESSOR_ARCHITECTURE, 'x86');
+  assert.equal(env.PROCESSOR_ARCHITEW6432, 'AMD64');
+  assert.equal(env.PROCESSOR_IDENTIFIER, undefined);
+  assert.equal(backendEnvironment('C:\\desktop', { PATH: 'C:\\x', PROCESSOR_ARCHITECTURE: 'ARM64' }, 'win32', none)
+    .PROCESSOR_ARCHITECTURE, 'ARM64');
+  for (const dropped of ['', 'AMD64;calc', 'AMD 64', 'AMD64\n', 'A'.repeat(17), 'C:\\x']) {
+    assert.equal(backendEnvironment('C:\\desktop', { PATH: 'C:\\x', PROCESSOR_ARCHITECTURE: dropped }, 'win32', none)
+      .PROCESSOR_ARCHITECTURE, undefined, JSON.stringify(dropped));
+  }
+  assert.equal(backendEnvironment('/desktop', { PATH: '/usr/bin', PROCESSOR_ARCHITECTURE: 'AMD64' }, 'darwin', none)
+    .PROCESSOR_ARCHITECTURE, undefined);
+});
+
+test('Windows passes ProgramData only as a local drive path', () => {
+  const none = { readdirSync: () => { throw new Error('missing'); }, statSync: () => { throw new Error('missing'); } };
+  const programData = value => backendEnvironment('C:\\desktop', { PATH: 'C:\\x', ProgramData: value }, 'win32', none).ProgramData;
+  for (const kept of ['C:\\ProgramData', 'd:/ProgramData', 'C:\\']) assert.equal(programData(kept), kept, kept);
+  // ssh reads its system config there: never a share, a device path, a
+  // drive-relative or relative value, or text with control characters.
+  for (const dropped of ['\\\\server\\share\\ProgramData', '//server/share/ProgramData', '\\\\?\\C:\\ProgramData',
+    '\\\\.\\C:\\ProgramData', '\\\\?\\UNC\\server\\share', 'C:ProgramData', 'ProgramData', '.\\ProgramData',
+    '\\ProgramData', '', 'C:\\Program\nData', 'C:\\ProgramData\u0000', 'C:\\ProgramData\u007f']) {
+    assert.equal(programData(dropped), undefined, JSON.stringify(dropped));
+  }
+  // Other platforms never use it; the value passes as before.
+  assert.equal(backendEnvironment('/desktop', { ProgramData: 'relative' }, 'linux').ProgramData, 'relative');
 });
 test('Finder client discovery appends fixed locations without shell execution or duplicate entries', () => {
   const env = backendEnvironment('/desktop', { PATH: '/usr/bin:/opt/homebrew/bin' }, 'darwin');
@@ -233,14 +277,42 @@ test('the bundled client is added only for a packaged app with an absolute resou
     assert.ok(!env.PATH.includes('Resources'));
     assert.equal(env.MYFLAMES_BUNDLED_CLIENT_DIR, undefined);
   }
-  // Linux is not a packaged target: its PATH stays exactly as inherited.
-  const linux = backendEnvironment('/desktop', { PATH: '/custom' }, 'linux', fs, '/opt/myflames/resources');
-  assert.equal(linux.PATH, '/custom');
-  assert.equal(linux.MYFLAMES_BUNDLED_CLIENT_DIR, undefined);
   // A folder name holding the PATH separator cannot go on PATH; the backend still gets it by name.
   const colon = backendEnvironment('/desktop', { PATH: '/usr/bin' }, 'darwin', fs, '/Users/jane/a:b/myflames.app/Contents/Resources');
   assert.ok(!colon.PATH.includes('a:b'));
   assert.equal(colon.MYFLAMES_BUNDLED_CLIENT_DIR, '/Users/jane/a:b/myflames.app/Contents/Resources/mysql-client/bin');
+});
+test('Linux: the bundled MySQL client is searched last, after PATH, with POSIX paths and no duplicate aliases', () => {
+  for (const resources of ['/opt/myflames/resources', '/tmp/.mount_myflames/usr/lib/myflames/resources', '/home/jane/My Apps/resources']) {
+    const bundled = resources + '/mysql-client/bin';
+    for (const alias of [bundled, bundled + '/', bundled + '//', resources + '/mysql-client/./bin']) {
+      const inherited = { PATH: '/custom/bin:' + alias + ':/usr/bin:/custom/bin:' };
+      const env = backendEnvironment('/desktop', inherited, 'linux', fs, resources);
+      assert.equal(env.PATH, '/custom/bin:/usr/bin:' + bundled);
+      assert.equal(env.MYFLAMES_BUNDLED_CLIENT_DIR, bundled);
+      assert.equal(inherited.PATH, '/custom/bin:' + alias + ':/usr/bin:/custom/bin:', 'inherited environment is not mutated');
+    }
+  }
+});
+test('Linux: a packaged client gets a system PATH fallback without inherited PATH', () => {
+  for (const inherited of [{}, { PATH: '' }]) {
+    const env = backendEnvironment('/desktop', inherited, 'linux', fs, '/opt/myflames/resources');
+    assert.equal(env.PATH, '/usr/bin:/bin:/usr/sbin:/sbin:/opt/myflames/resources/mysql-client/bin');
+  }
+});
+test('Linux: development and invalid resources keep PATH unchanged', () => {
+  for (const resources of [undefined, null, '', 'relative/resources', 'C:\\myflames\\resources', 42]) {
+    const env = backendEnvironment('/desktop', { PATH: '/custom' }, 'linux', fs, resources);
+    assert.equal(env.PATH, '/custom');
+    assert.equal(env.MYFLAMES_BUNDLED_CLIENT_DIR, undefined);
+  }
+  assert.equal(backendEnvironment('/desktop', {}, 'linux').PATH, undefined);
+});
+test('Linux: resources containing a colon are discoverable without injecting PATH entries', () => {
+  const resources = '/home/jane/My:Apps/resources';
+  const env = backendEnvironment('/desktop', { PATH: '/usr/bin:/bin' }, 'linux', fs, resources);
+  assert.equal(env.PATH, '/usr/bin:/bin');
+  assert.equal(env.MYFLAMES_BUNDLED_CLIENT_DIR, resources + '/mysql-client/bin');
 });
 test('Windows: the bundled MySQL client is searched last, after PATH, the installer folders and Workbench', () => {
   const files = new Set(['c:\\program files\\mysql\\mysql workbench 8.0 ce\\mysql.exe']);
@@ -289,6 +361,100 @@ test('startup timeout cleans up and never includes secret output in diagnostics'
   await assert.rejects(ready, error => /did not become ready/.test(error.message) && !error.message.includes('private'));
   assert.equal(f.signals[0][0], 12345);
 });
+test('the default readiness wait outlasts a slow first start and still ends', async t => {
+  // A first start after an install can take far longer than 20 s while the
+  // system checks the new files; only a backend still starting is waited for.
+  assert.equal(BACKEND_READY_TIMEOUT_MS, 120000);
+  const { timeout, ...defaults } = settings;
+  const settle = promise => { const state = { done: false }; promise.then(() => { state.done = true; }, () => { state.done = true; }); return state; };
+  // Bounded turns of the event loop: a regression fails here instead of hanging.
+  const turns = async (state, count) => { for (let i = 0; i < count && !state.done; i += 1) await new Promise(resolve => setImmediate(resolve)); };
+  let ready;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const slow = fixture(), slowState = settle(ready = startBackend(defaults, slow.dependencies));
+    t.mock.timers.tick(60000);
+    await turns(slowState, 5);
+    assert.equal(slowState.done, false); assert.deepEqual(slow.signals, []);
+    slow.child.stderr.write('myflames UI: ' + url + '\n');
+    await turns(slowState, 20);
+    assert.equal(slowState.done, true);
+    assert.equal((await ready).url, url);
+    const hung = fixture(), waiting = startBackend(defaults, hung.dependencies), hungState = settle(waiting);
+    t.mock.timers.tick(BACKEND_READY_TIMEOUT_MS - 1);
+    await turns(hungState, 5);
+    assert.equal(hungState.done, false); assert.deepEqual(hung.signals, []);
+    t.mock.timers.tick(1);
+    await turns(hungState, 20);
+    assert.equal(hungState.done, true, 'the readiness wait ends at BACKEND_READY_TIMEOUT_MS');
+    await assert.rejects(waiting, /did not become ready in time/);
+    assert.equal(hung.signals[0][0], 12345);
+  } finally {
+    t.mock.timers.reset();
+  }
+  await (await ready).stop();
+});
+test('the starting notice shows on Windows only, after the delay or on a second launch, and closes itself', async () => {
+  const fakeTimers = () => {
+    const pending = new Map(); let next = 1;
+    return { pending, timers: { setTimeout: (fn, ms) => { const id = next++; pending.set(id, { fn, ms }); return id; },
+      clearTimeout: id => { pending.delete(id); } },
+      fire() { const entries = [...pending.entries()]; pending.clear(); for (const [, entry] of entries) entry.fn(); } };
+  };
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  assert.equal(STARTING_NOTICE_DELAY_MS, 10000);
+  for (const platform of ['darwin', 'linux', 'smoke']) {
+    const clock = fakeTimers(), shown = [];
+    const notice = startingNotice({ platform, show: signal => { shown.push(signal); return new Promise(() => {}); } }, clock.timers);
+    notice.arm(); notice.secondInstance(); clock.fire(); await flush();
+    assert.equal(shown.length, 0, platform); assert.equal(clock.pending.size, 0, platform);
+  }
+  // Windows: the delay opens it once; the end of startup closes it.
+  let clock = fakeTimers(), shown = [];
+  let notice = startingNotice({ platform: 'win32', show: signal => { shown.push(signal); return new Promise(() => {}); } }, clock.timers);
+  notice.arm(); notice.arm();
+  assert.equal(clock.pending.size, 1); assert.equal([...clock.pending.values()][0].ms, STARTING_NOTICE_DELAY_MS);
+  clock.fire(); await flush();
+  assert.equal(shown.length, 1); assert.equal(shown[0].aborted, false);
+  notice.secondInstance(); await flush();
+  assert.equal(shown.length, 1, 'one notice at a time');
+  notice.close();
+  assert.equal(shown[0].aborted, true);
+  notice.arm(); notice.secondInstance(); clock.fire(); await flush();
+  assert.equal(shown.length, 1, 'never again after startup ended');
+  // A second launch opens it at once and cancels the delay; once dismissed it can open again.
+  clock = fakeTimers(); shown = []; const dismiss = [];
+  notice = startingNotice({ platform: 'win32', show: signal => { shown.push(signal); return new Promise(resolve => dismiss.push(resolve)); } }, clock.timers);
+  notice.arm(); notice.secondInstance(); await flush();
+  assert.equal(shown.length, 1); assert.equal(clock.pending.size, 0);
+  dismiss[0]({ response: 0 }); await flush(); await flush();
+  notice.secondInstance(); await flush();
+  assert.equal(shown.length, 2);
+  // Startup that ends before the delay cancels it, and a close in the same turn as an open wins.
+  clock = fakeTimers(); shown = [];
+  notice = startingNotice({ platform: 'win32', show: signal => { shown.push(signal); return new Promise(() => {}); } }, clock.timers);
+  notice.arm(); assert.equal(clock.pending.size, 1);
+  notice.close(); assert.equal(clock.pending.size, 0);
+  clock.fire(); await flush(); assert.equal(shown.length, 0);
+  notice = startingNotice({ platform: 'win32', show: signal => { shown.push(signal); return new Promise(() => {}); } }, clock.timers);
+  notice.secondInstance(); notice.close(); await flush();
+  assert.equal(shown.length, 0);
+  // A failing dialog never throws out of the notice.
+  const broken = startingNotice({ platform: 'win32', show: () => { throw new Error('no dialog'); } }, fakeTimers().timers);
+  broken.secondInstance(); await flush(); broken.close();
+});
+test('main.cjs opens the starting notice while launching and closes it when startup ends', () => {
+  // A Windows checkout can have CRLF line endings.
+  const source = fs.readFileSync(path.join(__dirname, '..', 'main.cjs'), 'utf8').replace(/\r\n/g, '\n');
+  assert.match(source, /startingNotice\(\{ platform: smoke \? 'smoke' : process\.platform,/);
+  assert.match(source, /app\.on\('second-instance', \(\) => \{ if \(window\) \{[^\n]*\} else starting\.secondInstance\(\); \}\);/);
+  const arm = source.indexOf('starting.arm();'), launch = source.indexOf('launching = startBackend({');
+  assert.ok(arm >= 0 && launch > arm);
+  assert.ok(source.indexOf('backend = await launching;\n  starting.close();') > 0);
+  assert.match(source, /function fail\(error\) \{\n  starting\.close\(\);/);
+  assert.match(source, /quitting = true;\n    starting\.close\(\);/);
+  assert.match(source, /signal \}\) \}\);/);
+});
 test('spawn failure and early exit produce useful bounded errors', async () => {
   const f = fixture(), ready = startBackend(settings, f.dependencies); f.child.pid = undefined;
   f.child.emit('error', new Error('secret executable path'));
@@ -313,6 +479,34 @@ test('Windows shutdown invokes only the owned process tree once', async () => {
   f.child.stderr.write('myflames UI: ' + url + '\n'); const backend = await ready;
   await Promise.all([backend.stop(), backend.stop()]);
   assert.deepEqual(killed, [12345]); assert.equal(f.calls[0][2].detached, false);
+});
+test('Windows tree kill runs taskkill from System32 by absolute path, never by bare name', async () => {
+  const { windowsTaskkillPath } = require('../backend.cjs');
+  // The launch environment supplies SystemRoot; its name compares without case.
+  assert.equal(windowsTaskkillPath({ SystemRoot: 'D:\\WinNT' }), 'D:\\WinNT\\System32\\taskkill.exe');
+  assert.equal(windowsTaskkillPath({ SYSTEMROOT: 'D:\\WinNT' }), 'D:\\WinNT\\System32\\taskkill.exe');
+  assert.equal(windowsTaskkillPath({ systemroot: 'D:\\WinNT' }), 'D:\\WinNT\\System32\\taskkill.exe');
+  if (!process.env.SystemRoot && !process.env.SYSTEMROOT) {
+    // Unset (or empty) falls back to the standard system folder.
+    assert.equal(windowsTaskkillPath({}), 'C:\\Windows\\System32\\taskkill.exe');
+    assert.equal(windowsTaskkillPath({ SystemRoot: '' }), 'C:\\Windows\\System32\\taskkill.exe');
+  }
+  // The default killTree (no injected one) spawns that absolute path.
+  const f = fixture();
+  const helper = new EventEmitter();
+  helper.kill = () => {};
+  const calls = [];
+  const spawn = (...args) => { calls.push(args); return calls.length === 1 ? f.child : helper; };
+  f.child.kill = () => { setImmediate(() => f.child.emit('exit', 0)); return true; };
+  const ready = startBackend({ ...settings, env: { SystemRoot: 'D:\\WinNT' } }, { platform: 'win32', spawn });
+  f.child.stderr.write('myflames UI: ' + url + '\n');
+  const backend = await ready;
+  const stopping = backend.stop();
+  setImmediate(() => helper.emit('exit', 0));
+  await stopping;
+  assert.equal(calls[1][0], 'D:\\WinNT\\System32\\taskkill.exe');
+  assert.deepEqual(calls[1][1], ['/PID', '12345', '/T', '/F']);
+  assert.equal(calls[1][2].windowsHide, true);
 });
 test('data paths reject symlinks into the protected CLI store', () => {
   const fs = require('node:fs'), os = require('node:os');
@@ -353,6 +547,62 @@ test('actual backend HOME and store cannot escape through nested symlinks', () =
     fs.symlinkSync(path.join(directory, '.myflames'), path.join(data, 'backend-home', '.myflames'), 'junction');
     assert.throws(() => isolatedBackendHome(canonical, directory), /separate|isolated/);
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+test('a data folder Windows creates elsewhere (a Microsoft Store copy) is used by its real path', () => {
+  // In an MSIX package a new folder under %APPDATA% is created in the
+  // package's LocalCache. The injected mkdir does the same through a link, so
+  // the path asked for and the folder's real path differ, as on Windows.
+  const fs = require('node:fs'), os = require('node:os');
+  const { dataPath, isolatedBackendHome, createDataFolder } = require('../backend.cjs');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-msix-'));
+  try {
+    fs.mkdirSync(path.join(directory, 'Roaming'));
+    const asked = path.join(directory, 'Roaming', 'myflames-desktop');
+    const cache = path.join(directory, 'Packages', 'Example_abc', 'LocalCache', 'Roaming', 'myflames-desktop');
+    const redirecting = { mkdirSync: (target, options) => {
+      fs.mkdirSync(cache, options);
+      if (!fs.existsSync(target)) fs.symlinkSync(cache, target, 'junction');
+    } };
+    // Before the fix: the path asked for, resolved before the folder existed.
+    const before = dataPath(asked, directory);
+    redirecting.mkdirSync(before, { recursive: true, mode: 0o700 });
+    assert.throws(() => isolatedBackendHome(before, directory), /isolated application directory/);
+    fs.unlinkSync(asked); fs.rmSync(path.join(directory, 'Packages'), { recursive: true, force: true });
+    // createDataFolder returns the real folder, and the isolation check passes from it.
+    const data = createDataFolder(asked, directory, redirecting);
+    assert.equal(data, fs.realpathSync.native(cache));
+    const home = isolatedBackendHome(data, directory);
+    assert.equal(path.dirname(home), data);
+    // Without redirection it is the folder asked for, created private.
+    const plain = createDataFolder(path.join(directory, 'plain'), directory);
+    assert.equal(plain, fs.realpathSync.native(path.join(directory, 'plain')));
+    if (process.platform !== 'win32') assert.equal(fs.statSync(plain).mode & 0o777, 0o700);
+    // The command-line workspace stays refused.
+    assert.throws(() => createDataFolder(path.join(directory, '.myflames'), directory), /separate from the command-line workspace/);
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+test('createDataFolder refuses a folder that turns out to be the command-line workspace', () => {
+  // The second check runs on the folder's real path: a link swapped in at
+  // creation that points into ~/.myflames is refused, directly or nested.
+  const fs = require('node:fs'), os = require('node:os');
+  const { createDataFolder } = require('../backend.cjs');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-swap-'));
+  try {
+    fs.mkdirSync(path.join(directory, '.myflames', 'inner'), { recursive: true });
+    fs.mkdirSync(path.join(directory, 'Roaming'));
+    for (const target of [path.join(directory, '.myflames'), path.join(directory, '.myflames', 'inner')]) {
+      const asked = path.join(directory, 'Roaming', 'myflames-desktop');
+      const swapping = { mkdirSync: () => { fs.symlinkSync(target, asked, 'junction'); } };
+      assert.throws(() => createDataFolder(asked, directory, swapping), /separate from the command-line workspace/);
+      fs.unlinkSync(asked);
+    }
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+test('main.cjs creates both data folders through createDataFolder', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'main.cjs'), 'utf8');
+  assert.match(source, /const dataDirectory = createDataFolder\(/);
+  assert.match(source, /const machineDirectory = createDataFolder\(/);
+  assert.doesNotMatch(source, /fs\.mkdirSync\((dataDirectory|machineDirectory),/);
 });
 function runtimeFile() {
   const fs = require('node:fs'), os = require('node:os');
@@ -643,6 +893,38 @@ test('main prepares private tools without blocking startup on an unusable folder
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test('main never chmods a shared existing tools or updates folder into apparent trust', { skip: process.platform === 'win32' }, () => {
+  const vm = require('node:vm'), os = require('node:os');
+  const main = fs.readFileSync(path.join(__dirname, '..', 'main.cjs'), 'utf8');
+  const tools = main.slice(main.indexOf('function prepareToolsDirectory('), main.indexOf('const toolsDirectory ='));
+  const updates = main.slice(main.indexOf('const updatesDirectory ='), main.indexOf('// Managed tools are optional'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'myflames-shared-'));
+  try {
+    const prepareTools = vm.runInNewContext(tools + '\nprepareToolsDirectory', { fs, path, process });
+    const prepareUpdates = (machineDirectory) => {
+      vm.runInNewContext(updates, { fs, path, process, machineDirectory });
+      return path.join(machineDirectory, 'updates');
+    };
+    for (const [mode, expected] of [[0o777, 0o777], [0o775, 0o775], [0o757, 0o757], [0o755, 0o700], [0o750, 0o700], [0o700, 0o700]]) {
+      for (const [name, prepare, leaf] of [['tools', prepareTools, 'tools'], ['updates', prepareUpdates, 'updates']]) {
+        const data = fs.mkdtempSync(path.join(root, name + '-'));
+        const folder = path.join(data, leaf);
+        fs.mkdirSync(folder, { mode: 0o700 });
+        fs.chmodSync(folder, mode);
+        assert.equal(prepare(data), folder);
+        assert.equal(fs.statSync(folder).mode & 0o777, expected, `${name} ${mode.toString(8)}`);
+      }
+    }
+    // The updater and the backend refuse what main left shared.
+    const shared = fs.mkdtempSync(path.join(root, 'shared-'));
+    const folder = prepareUpdates(shared);
+    assert.equal(fs.statSync(folder).mode & 0o777, 0o700, 'a new updates folder is created 0700');
+    fs.chmodSync(folder, 0o775);
+    prepareUpdates(shared);
+    assert.throws(() => require('../updater.cjs').checkFolder(folder), /not private to this user/);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test('optional tools storage errors and foreign ownership never throw at startup', () => {
   const vm = require('node:vm');
   const main = fs.readFileSync(path.join(__dirname, '..', 'main.cjs'), 'utf8');
@@ -665,4 +947,168 @@ test('optional tools storage errors and foreign ownership never throw at startup
     assert.equal(prepare('/data'), path.join('/data', 'tools'), cause);
     assert.deepEqual(calls, cause === 'mkdir' ? ['mkdir'] : cause === 'chmod' ? ['chmod'] : [], cause);
   }
+});
+// The backend's client option files (myflames connector.py) live under
+// tempfile.gettempdir(): every launch gets a private TEMP/TMP/TMPDIR folder,
+// removed when the backend exits (security audit PW1).
+test('the backend gets a private per-launch temp folder, removed when it exits', async () => {
+  const os = require('node:os');
+  const { launchTempDirectory } = require('../backend.cjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-temp-'));
+  try {
+    const tempDirectory = launchTempDirectory(root);
+    fs.writeFileSync(path.join(tempDirectory, 'myflames-left.cnf'), 'password="secret"');
+    const f = fixture();
+    const ready = startBackend({ ...settings, env: { TEMP: '/shared', TMP: '/shared', TMPDIR: '/shared' }, tempDirectory }, f.dependencies);
+    f.child.stderr.write('myflames UI: ' + url + '\n');
+    const backend = await ready;
+    assert.equal(f.calls[0][2].env.TEMP, tempDirectory);
+    assert.equal(f.calls[0][2].env.TMP, tempDirectory);
+    assert.equal(f.calls[0][2].env.TMPDIR, tempDirectory);
+    assert.ok(fs.existsSync(tempDirectory));
+    await backend.stop();
+    assert.equal(fs.existsSync(tempDirectory), false);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+test('Windows shutdown also passes and removes the per-launch temp folder', async () => {
+  const os = require('node:os');
+  const { launchTempDirectory } = require('../backend.cjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-temp-'));
+  try {
+    const tempDirectory = launchTempDirectory(root);
+    const f = fixture();
+    const ready = startBackend({ ...settings, env: {}, tempDirectory },
+      { ...f.dependencies, platform: 'win32', killTree: async () => { f.child.emit('exit', 0); } });
+    f.child.stderr.write('myflames UI: ' + url + '\n');
+    const backend = await ready;
+    assert.equal(f.calls[0][2].env.TEMP, tempDirectory);
+    assert.equal(f.calls[0][2].env.TMP, tempDirectory);
+    assert.equal(f.calls[0][2].env.TMPDIR, tempDirectory);
+    await backend.stop();
+    assert.equal(fs.existsSync(tempDirectory), false);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+test('password option files left in the system temp folder by 3.6.0 are removed at start', () => {
+  const os = require('node:os');
+  const { sweepLegacyOptionFiles } = require('../backend.cjs');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-legacy-'));
+  try {
+    const stale = path.join(directory, 'myflames-k3j_9x2a.cnf');
+    fs.writeFileSync(stale, 'password="secret"');
+    const other = path.join(directory, 'other-app.cnf');
+    fs.writeFileSync(other, 'keep');
+    const folder = path.join(directory, 'myflames-folder.cnf');
+    fs.mkdirSync(folder);
+    const target = path.join(directory, 'target.txt');
+    fs.writeFileSync(target, 'keep');
+    const link = path.join(directory, 'myflames-link.cnf');
+    let linked = true;
+    try { fs.symlinkSync(target, link); } catch { linked = false; }
+    sweepLegacyOptionFiles(directory);
+    assert.equal(fs.existsSync(stale), false);
+    assert.ok(fs.existsSync(other));
+    assert.ok(fs.existsSync(folder));
+    assert.ok(fs.existsSync(target));
+    if (linked) assert.ok(fs.lstatSync(link).isSymbolicLink());
+    sweepLegacyOptionFiles(path.join(directory, 'missing'));
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('a stale per-launch temp folder from an earlier launch is removed at start', () => {
+  const os = require('node:os');
+  const { launchTempDirectory } = require('../backend.cjs');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-temp-'));
+  try {
+    const stale = path.join(directory, 'runtime', 'temp-12345678-1234-1234-1234-123456789abc');
+    fs.mkdirSync(stale, { recursive: true });
+    fs.writeFileSync(path.join(stale, 'myflames-left.cnf'), 'password="secret"');
+    fs.writeFileSync(path.join(directory, 'runtime', 'keep.txt'), 'other');
+    const fresh = launchTempDirectory(directory);
+    assert.equal(fs.existsSync(stale), false);
+    assert.ok(fs.existsSync(path.join(directory, 'runtime', 'keep.txt')));
+    assert.match(path.basename(fresh), /^temp-/);
+    // Windows has no POSIX modes (the folder inherits its parent's ACL).
+    if (process.platform !== 'win32') assert.equal(fs.statSync(fresh).mode & 0o777, 0o700);
+    assert.notEqual(fresh, stale);
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('backendEnvironment passes validated desktop private roots on linux, darwin and win32', () => {
+  const none = { readdirSync() { throw new Error('none'); } };
+  // Linux: distinct config dataDirectory and XDG machineDirectory plus runtime and temp.
+  const linux = backendEnvironment(
+    '/home/jane/.config/myflames-desktop',
+    { PATH: '/usr/bin', MYFLAMES_PRIVATE_DIRS: '["/evil/injected"]' },
+    'linux',
+    none,
+    null,
+    {
+      machineDirectory: '/home/jane/.local/share/myflames-desktop',
+      tempDirectory: '/home/jane/.local/share/myflames-desktop/runtime/temp-1234',
+    },
+  );
+  assert.deepEqual(JSON.parse(linux.MYFLAMES_PRIVATE_DIRS), [
+    '/home/jane/.config/myflames-desktop',
+    '/home/jane/.local/share/myflames-desktop',
+    '/home/jane/.local/share/myflames-desktop/runtime',
+    '/home/jane/.local/share/myflames-desktop/runtime/temp-1234',
+  ]);
+  // macOS: single root for dataDirectory and machineDirectory (deduplicated), plus runtime/temp, including ':' in path.
+  const darwin = backendEnvironment(
+    '/Users/a:b/Library/Application Support/myflames-desktop',
+    { PATH: '/usr/bin', MYFLAMES_PRIVATE_DIRS: '/evil' },
+    'darwin',
+    none,
+    null,
+    {
+      machineDirectory: '/Users/a:b/Library/Application Support/myflames-desktop',
+      tempDirectory: '/Users/a:b/Library/Application Support/myflames-desktop/runtime/temp-5678',
+    },
+  );
+  assert.deepEqual(JSON.parse(darwin.MYFLAMES_PRIVATE_DIRS), [
+    '/Users/a:b/Library/Application Support/myflames-desktop',
+    '/Users/a:b/Library/Application Support/myflames-desktop/runtime',
+    '/Users/a:b/Library/Application Support/myflames-desktop/runtime/temp-5678',
+  ]);
+  // Windows: roaming dataDirectory and machine-local machineDirectory plus runtime and temp.
+  const win = backendEnvironment(
+    'C:\\Users\\jane\\AppData\\Roaming\\myflames-desktop',
+    { PATH: 'C:\\Windows\\System32', MYFLAMES_PRIVATE_DIRS: '["C:\\\\evil"]' },
+    'win32',
+    none,
+    null,
+    {
+      machineDirectory: 'C:\\Users\\jane\\AppData\\Local\\myflames-desktop',
+      tempDirectory: 'C:\\Users\\jane\\AppData\\Local\\myflames-desktop\\runtime\\temp-9abc',
+    },
+  );
+  assert.deepEqual(JSON.parse(win.MYFLAMES_PRIVATE_DIRS), [
+    'C:\\Users\\jane\\AppData\\Roaming\\myflames-desktop',
+    'C:\\Users\\jane\\AppData\\Local\\myflames-desktop',
+    'C:\\Users\\jane\\AppData\\Local\\myflames-desktop\\runtime',
+    'C:\\Users\\jane\\AppData\\Local\\myflames-desktop\\runtime\\temp-9abc',
+  ]);
+  // Relative, empty, root, traversal, drive-relative and control-char values are ignored.
+  const filteredPosix = backendEnvironment(
+    '/desktop',
+    { PATH: '/usr/bin' },
+    'linux',
+    none,
+    null,
+    { machineDirectory: 'relative/path', runtimeDirectory: '/', tempDirectory: '/bad/../path' },
+  );
+  assert.deepEqual(JSON.parse(filteredPosix.MYFLAMES_PRIVATE_DIRS), ['/desktop', '/desktop/runtime']);
+  const filteredWin = backendEnvironment(
+    'C:\\desktop',
+    { PATH: 'C:\\Windows\\System32' },
+    'win32',
+    none,
+    null,
+    { machineDirectory: '\\drive-relative', runtimeDirectory: 'C:\\', tempDirectory: 'C:relative' },
+  );
+  assert.deepEqual(JSON.parse(filteredWin.MYFLAMES_PRIVATE_DIRS), ['C:\\desktop', 'C:\\desktop\\runtime']);
+  // Wiring check: main.cjs passes machineDirectory and tempDirectory into backendEnvironment.
+  const main = fs.readFileSync(path.join(__dirname, '..', 'main.cjs'), 'utf8');
+  assert.match(main, /const tempDirectory = launchTempDirectory\(machineDirectory\);/);
+  assert.match(main, /backendEnvironment\([^;]*\{\s*machineDirectory,\s*tempDirectory\s*\}/);
 });

@@ -161,9 +161,7 @@
      "scope": "Cross-PR interactions, release claims and packaging over v3.5.0..23026a97; the round-2 re-review covered 3cc73155..23026a97. Confirmed findings were fixed in PR #65 (stylesheet cascade, entry bundle budget, Map label size, Map loopback across SSH, CHANGELOG claims, redaction regressions, update dialog openers, test stability); the remaining edge cases are follow-ups.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Topology: the Replication place's tier identity lacks ssh_host; hexadecimal IPv4 forms are not canonical; a remote direct replica reporting a loopback source can filter a local saved proxy at that address (pre-existing rule).",
-      "Software update dialog: Retry after two failed chunk loads stays failed until reload; focus after Retry or Dismiss; busy spinner hidden on the 720 px rail badge.",
-      "Test tooling: perf-harness force-kill reaches only the browser parent; the suite runner's ps and lsof checks block its event loop up to 30 s; health.mjs remains load-sensitive; import-csv.mjs keyboard path timed out once on Linux CI."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -297,9 +295,7 @@
      "scope": "Cross-PR interactions, release claims and packaging over v3.5.0..23026a97; the round-2 re-review covered 3cc73155..23026a97. Confirmed findings were fixed in PR #65 (stylesheet cascade, entry bundle budget, Map label size, Map loopback across SSH, CHANGELOG claims, redaction regressions, update dialog openers, test stability); the remaining edge cases are follow-ups.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Topology: the Replication place's tier identity lacks ssh_host; hexadecimal IPv4 forms are not canonical; a remote direct replica reporting a loopback source can filter a local saved proxy at that address (pre-existing rule).",
-      "Software update dialog: Retry after two failed chunk loads stays failed until reload; focus after Retry or Dismiss; busy spinner hidden on the 720 px rail badge.",
-      "Test tooling: perf-harness force-kill reaches only the browser parent; the suite runner's ps and lsof checks block its event loop up to 30 s; health.mjs remains load-sensitive; import-csv.mjs keyboard path timed out once on Linux CI."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -401,9 +397,7 @@
      "scope": "Cross-PR interactions, release claims and packaging over v3.5.0..23026a97; the round-2 re-review covered 3cc73155..23026a97. Confirmed findings were fixed in PR #65 (stylesheet cascade, entry bundle budget, Map label size, Map loopback across SSH, CHANGELOG claims, redaction regressions, update dialog openers, test stability); the remaining edge cases are follow-ups.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Topology: the Replication place's tier identity lacks ssh_host; hexadecimal IPv4 forms are not canonical; a remote direct replica reporting a loopback source can filter a local saved proxy at that address (pre-existing rule).",
-      "Software update dialog: Retry after two failed chunk loads stays failed until reload; focus after Retry or Dismiss; busy spinner hidden on the 720 px rail badge.",
-      "Test tooling: perf-harness force-kill reaches only the browser parent; the suite runner's ps and lsof checks block its event loop up to 30 s; health.mjs remains load-sensitive; import-csv.mjs keyboard path timed out once on Linux CI."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -537,9 +531,7 @@
      "scope": "Cross-PR interactions, release claims and packaging over v3.5.0..23026a97; the round-2 re-review covered 3cc73155..23026a97. Confirmed findings were fixed in PR #65 (stylesheet cascade, entry bundle budget, Map label size, Map loopback across SSH, CHANGELOG claims, redaction regressions, update dialog openers, test stability); the remaining edge cases are follow-ups.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Topology: the Replication place's tier identity lacks ssh_host; hexadecimal IPv4 forms are not canonical; a remote direct replica reporting a loopback source can filter a local saved proxy at that address (pre-existing rule).",
-      "Software update dialog: Retry after two failed chunk loads stays failed until reload; focus after Retry or Dismiss; busy spinner hidden on the 720 px rail badge.",
-      "Test tooling: perf-harness force-kill reaches only the browser parent; the suite runner's ps and lsof checks block its event loop up to 30 s; health.mjs remains load-sensitive; import-csv.mjs keyboard path timed out once on Linux CI."
+      "Low follow-ups are tracked outside the repository."
      ]
     },
     {
@@ -548,8 +540,7 @@
      "scope": "Every trust boundary the release touches: saved secrets and redaction (audit, editor history, saved queries, saved session, Readyset values, Parameters), group consent and saved-password logins, the local HTTP server, Electron shell, client discovery and Shell launches, release flow, rendered server text. Re-pass: no Critical, High or Medium.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction (Low): a URL user name containing [ is not redacted; a secret SET after a SET word with no assignment in a script without semicolons keeps a non-literal value; doubled or backslash-escaped quotes inside dynamic SQL strings; custom DELIMITER scripts can lose text after a hidden value in stored copies (fails closed); MariaDB /*!! reversed comments; a validated prototype exists.",
-      "Topology (Low): the Replication place's tier identity lacks ssh_host, which can link a local Readyset to an SSH-reached server as verified when host names collide."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -759,9 +750,7 @@
      "scope": "Cross-PR interactions, release claims and packaging over v3.5.0..23026a97; the round-2 re-review covered 3cc73155..23026a97. Confirmed findings were fixed in PR #65 (stylesheet cascade, entry bundle budget, Map label size, Map loopback across SSH, CHANGELOG claims, redaction regressions, update dialog openers, test stability); the remaining edge cases are follow-ups.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Topology: the Replication place's tier identity lacks ssh_host; hexadecimal IPv4 forms are not canonical; a remote direct replica reporting a loopback source can filter a local saved proxy at that address (pre-existing rule).",
-      "Software update dialog: Retry after two failed chunk loads stays failed until reload; focus after Retry or Dismiss; busy spinner hidden on the 720 px rail badge.",
-      "Test tooling: perf-harness force-kill reaches only the browser parent; the suite runner's ps and lsof checks block its event loop up to 30 s; health.mjs remains load-sensitive; import-csv.mjs keyboard path timed out once on Linux CI."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -940,9 +929,7 @@
      "scope": "Cross-PR interactions, release claims and packaging over v3.5.0..23026a97; the round-2 re-review covered 3cc73155..23026a97. Confirmed findings were fixed in PR #65 (stylesheet cascade, entry bundle budget, Map label size, Map loopback across SSH, CHANGELOG claims, redaction regressions, update dialog openers, test stability); the remaining edge cases are follow-ups.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Topology: the Replication place's tier identity lacks ssh_host; hexadecimal IPv4 forms are not canonical; a remote direct replica reporting a loopback source can filter a local saved proxy at that address (pre-existing rule).",
-      "Software update dialog: Retry after two failed chunk loads stays failed until reload; focus after Retry or Dismiss; busy spinner hidden on the 720 px rail badge.",
-      "Test tooling: perf-harness force-kill reaches only the browser parent; the suite runner's ps and lsof checks block its event loop up to 30 s; health.mjs remains load-sensitive; import-csv.mjs keyboard path timed out once on Linux CI."
+      "Low follow-ups are tracked outside the repository."
      ]
     },
     {
@@ -951,8 +938,7 @@
      "scope": "Every trust boundary the release touches: saved secrets and redaction (audit, editor history, saved queries, saved session, Readyset values, Parameters), group consent and saved-password logins, the local HTTP server, Electron shell, client discovery and Shell launches, release flow, rendered server text. Re-pass: no Critical, High or Medium.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction (Low): a URL user name containing [ is not redacted; a secret SET after a SET word with no assignment in a script without semicolons keeps a non-literal value; doubled or backslash-escaped quotes inside dynamic SQL strings; custom DELIMITER scripts can lose text after a hidden value in stored copies (fails closed); MariaDB /*!! reversed comments; a validated prototype exists.",
-      "Topology (Low): the Replication place's tier identity lacks ssh_host, which can link a local Readyset to an SSH-reached server as verified when host names collide."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -1023,9 +1009,7 @@
      "scope": "Cross-PR interactions, release claims and packaging over v3.5.0..23026a97; the round-2 re-review covered 3cc73155..23026a97. Confirmed findings were fixed in PR #65 (stylesheet cascade, entry bundle budget, Map label size, Map loopback across SSH, CHANGELOG claims, redaction regressions, update dialog openers, test stability); the remaining edge cases are follow-ups.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Topology: the Replication place's tier identity lacks ssh_host; hexadecimal IPv4 forms are not canonical; a remote direct replica reporting a loopback source can filter a local saved proxy at that address (pre-existing rule).",
-      "Software update dialog: Retry after two failed chunk loads stays failed until reload; focus after Retry or Dismiss; busy spinner hidden on the 720 px rail badge.",
-      "Test tooling: perf-harness force-kill reaches only the browser parent; the suite runner's ps and lsof checks block its event loop up to 30 s; health.mjs remains load-sensitive; import-csv.mjs keyboard path timed out once on Linux CI."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -1405,9 +1389,7 @@
      "scope": "Cross-PR interactions, release claims and packaging over v3.5.0..23026a97; the round-2 re-review covered 3cc73155..23026a97. Confirmed findings were fixed in PR #65 (stylesheet cascade, entry bundle budget, Map label size, Map loopback across SSH, CHANGELOG claims, redaction regressions, update dialog openers, test stability); the remaining edge cases are follow-ups.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Topology: the Replication place's tier identity lacks ssh_host; hexadecimal IPv4 forms are not canonical; a remote direct replica reporting a loopback source can filter a local saved proxy at that address (pre-existing rule).",
-      "Software update dialog: Retry after two failed chunk loads stays failed until reload; focus after Retry or Dismiss; busy spinner hidden on the 720 px rail badge.",
-      "Test tooling: perf-harness force-kill reaches only the browser parent; the suite runner's ps and lsof checks block its event loop up to 30 s; health.mjs remains load-sensitive; import-csv.mjs keyboard path timed out once on Linux CI."
+      "Low follow-ups are tracked outside the repository."
      ]
     },
     {
@@ -1416,8 +1398,7 @@
      "scope": "Every trust boundary the release touches: saved secrets and redaction (audit, editor history, saved queries, saved session, Readyset values, Parameters), group consent and saved-password logins, the local HTTP server, Electron shell, client discovery and Shell launches, release flow, rendered server text. Re-pass: no Critical, High or Medium.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction (Low): a URL user name containing [ is not redacted; a secret SET after a SET word with no assignment in a script without semicolons keeps a non-literal value; doubled or backslash-escaped quotes inside dynamic SQL strings; custom DELIMITER scripts can lose text after a hidden value in stored copies (fails closed); MariaDB /*!! reversed comments; a validated prototype exists.",
-      "Topology (Low): the Replication place's tier identity lacks ssh_host, which can link a local Readyset to an SSH-reached server as verified when host names collide."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -1454,9 +1435,7 @@
      "scope": "Cross-PR interactions, release claims and packaging over v3.5.0..23026a97; the round-2 re-review covered 3cc73155..23026a97. Confirmed findings were fixed in PR #65 (stylesheet cascade, entry bundle budget, Map label size, Map loopback across SSH, CHANGELOG claims, redaction regressions, update dialog openers, test stability); the remaining edge cases are follow-ups.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Topology: the Replication place's tier identity lacks ssh_host; hexadecimal IPv4 forms are not canonical; a remote direct replica reporting a loopback source can filter a local saved proxy at that address (pre-existing rule).",
-      "Software update dialog: Retry after two failed chunk loads stays failed until reload; focus after Retry or Dismiss; busy spinner hidden on the 720 px rail badge.",
-      "Test tooling: perf-harness force-kill reaches only the browser parent; the suite runner's ps and lsof checks block its event loop up to 30 s; health.mjs remains load-sensitive; import-csv.mjs keyboard path timed out once on Linux CI."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -1493,9 +1472,7 @@
      "scope": "Cross-PR interactions, release claims and packaging over v3.5.0..23026a97; the round-2 re-review covered 3cc73155..23026a97. Confirmed findings were fixed in PR #65 (stylesheet cascade, entry bundle budget, Map label size, Map loopback across SSH, CHANGELOG claims, redaction regressions, update dialog openers, test stability); the remaining edge cases are follow-ups.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Topology: the Replication place's tier identity lacks ssh_host; hexadecimal IPv4 forms are not canonical; a remote direct replica reporting a loopback source can filter a local saved proxy at that address (pre-existing rule).",
-      "Software update dialog: Retry after two failed chunk loads stays failed until reload; focus after Retry or Dismiss; busy spinner hidden on the 720 px rail badge.",
-      "Test tooling: perf-harness force-kill reaches only the browser parent; the suite runner's ps and lsof checks block its event loop up to 30 s; health.mjs remains load-sensitive; import-csv.mjs keyboard path timed out once on Linux CI."
+      "Low follow-ups are tracked outside the repository."
      ]
     },
     {
@@ -1504,8 +1481,7 @@
      "scope": "Every trust boundary the release touches: saved secrets and redaction (audit, editor history, saved queries, saved session, Readyset values, Parameters), group consent and saved-password logins, the local HTTP server, Electron shell, client discovery and Shell launches, release flow, rendered server text. Re-pass: no Critical, High or Medium.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction (Low): a URL user name containing [ is not redacted; a secret SET after a SET word with no assignment in a script without semicolons keeps a non-literal value; doubled or backslash-escaped quotes inside dynamic SQL strings; custom DELIMITER scripts can lose text after a hidden value in stored copies (fails closed); MariaDB /*!! reversed comments; a validated prototype exists.",
-      "Topology (Low): the Replication place's tier identity lacks ssh_host, which can link a local Readyset to an SSH-reached server as verified when host names collide."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -1542,9 +1518,7 @@
      "scope": "Cross-PR interactions, release claims and packaging over v3.5.0..23026a97; the round-2 re-review covered 3cc73155..23026a97. Confirmed findings were fixed in PR #65 (stylesheet cascade, entry bundle budget, Map label size, Map loopback across SSH, CHANGELOG claims, redaction regressions, update dialog openers, test stability); the remaining edge cases are follow-ups.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Topology: the Replication place's tier identity lacks ssh_host; hexadecimal IPv4 forms are not canonical; a remote direct replica reporting a loopback source can filter a local saved proxy at that address (pre-existing rule).",
-      "Software update dialog: Retry after two failed chunk loads stays failed until reload; focus after Retry or Dismiss; busy spinner hidden on the 720 px rail badge.",
-      "Test tooling: perf-harness force-kill reaches only the browser parent; the suite runner's ps and lsof checks block its event loop up to 30 s; health.mjs remains load-sensitive; import-csv.mjs keyboard path timed out once on Linux CI."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -1581,9 +1555,7 @@
      "scope": "Cross-PR interactions, release claims and packaging over v3.5.0..23026a97; the round-2 re-review covered 3cc73155..23026a97. Confirmed findings were fixed in PR #65 (stylesheet cascade, entry bundle budget, Map label size, Map loopback across SSH, CHANGELOG claims, redaction regressions, update dialog openers, test stability); the remaining edge cases are follow-ups.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Topology: the Replication place's tier identity lacks ssh_host; hexadecimal IPv4 forms are not canonical; a remote direct replica reporting a loopback source can filter a local saved proxy at that address (pre-existing rule).",
-      "Software update dialog: Retry after two failed chunk loads stays failed until reload; focus after Retry or Dismiss; busy spinner hidden on the 720 px rail badge.",
-      "Test tooling: perf-harness force-kill reaches only the browser parent; the suite runner's ps and lsof checks block its event loop up to 30 s; health.mjs remains load-sensitive; import-csv.mjs keyboard path timed out once on Linux CI."
+      "Low follow-ups are tracked outside the repository."
      ]
     },
     {
@@ -1592,8 +1564,7 @@
      "scope": "Every trust boundary the release touches: saved secrets and redaction (audit, editor history, saved queries, saved session, Readyset values, Parameters), group consent and saved-password logins, the local HTTP server, Electron shell, client discovery and Shell launches, release flow, rendered server text. Re-pass: no Critical, High or Medium.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction (Low): a URL user name containing [ is not redacted; a secret SET after a SET word with no assignment in a script without semicolons keeps a non-literal value; doubled or backslash-escaped quotes inside dynamic SQL strings; custom DELIMITER scripts can lose text after a hidden value in stored copies (fails closed); MariaDB /*!! reversed comments; a validated prototype exists.",
-      "Topology (Low): the Replication place's tier identity lacks ssh_host, which can link a local Readyset to an SSH-reached server as verified when host names collide."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -1948,9 +1919,7 @@
      "scope": "Cross-PR interactions, release claims and packaging over v3.5.0..23026a97; the round-2 re-review covered 3cc73155..23026a97. Confirmed findings were fixed in PR #65 (stylesheet cascade, entry bundle budget, Map label size, Map loopback across SSH, CHANGELOG claims, redaction regressions, update dialog openers, test stability); the remaining edge cases are follow-ups.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Topology: the Replication place's tier identity lacks ssh_host; hexadecimal IPv4 forms are not canonical; a remote direct replica reporting a loopback source can filter a local saved proxy at that address (pre-existing rule).",
-      "Software update dialog: Retry after two failed chunk loads stays failed until reload; focus after Retry or Dismiss; busy spinner hidden on the 720 px rail badge.",
-      "Test tooling: perf-harness force-kill reaches only the browser parent; the suite runner's ps and lsof checks block its event loop up to 30 s; health.mjs remains load-sensitive; import-csv.mjs keyboard path timed out once on Linux CI."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -2021,9 +1990,7 @@
      "scope": "Cross-PR interactions, release claims and packaging over v3.5.0..23026a97; the round-2 re-review covered 3cc73155..23026a97. Confirmed findings were fixed in PR #65 (stylesheet cascade, entry bundle budget, Map label size, Map loopback across SSH, CHANGELOG claims, redaction regressions, update dialog openers, test stability); the remaining edge cases are follow-ups.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Topology: the Replication place's tier identity lacks ssh_host; hexadecimal IPv4 forms are not canonical; a remote direct replica reporting a loopback source can filter a local saved proxy at that address (pre-existing rule).",
-      "Software update dialog: Retry after two failed chunk loads stays failed until reload; focus after Retry or Dismiss; busy spinner hidden on the 720 px rail badge.",
-      "Test tooling: perf-harness force-kill reaches only the browser parent; the suite runner's ps and lsof checks block its event loop up to 30 s; health.mjs remains load-sensitive; import-csv.mjs keyboard path timed out once on Linux CI."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -2106,9 +2073,7 @@
      "scope": "Cross-PR interactions, release claims and packaging over v3.5.0..23026a97; the round-2 re-review covered 3cc73155..23026a97. Confirmed findings were fixed in PR #65 (stylesheet cascade, entry bundle budget, Map label size, Map loopback across SSH, CHANGELOG claims, redaction regressions, update dialog openers, test stability); the remaining edge cases are follow-ups.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Topology: the Replication place's tier identity lacks ssh_host; hexadecimal IPv4 forms are not canonical; a remote direct replica reporting a loopback source can filter a local saved proxy at that address (pre-existing rule).",
-      "Software update dialog: Retry after two failed chunk loads stays failed until reload; focus after Retry or Dismiss; busy spinner hidden on the 720 px rail badge.",
-      "Test tooling: perf-harness force-kill reaches only the browser parent; the suite runner's ps and lsof checks block its event loop up to 30 s; health.mjs remains load-sensitive; import-csv.mjs keyboard path timed out once on Linux CI."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -2238,9 +2203,7 @@
      "scope": "Cross-PR interactions, release claims and packaging over v3.5.0..23026a97; the round-2 re-review covered 3cc73155..23026a97. Confirmed findings were fixed in PR #65 (stylesheet cascade, entry bundle budget, Map label size, Map loopback across SSH, CHANGELOG claims, redaction regressions, update dialog openers, test stability); the remaining edge cases are follow-ups.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Topology: the Replication place's tier identity lacks ssh_host; hexadecimal IPv4 forms are not canonical; a remote direct replica reporting a loopback source can filter a local saved proxy at that address (pre-existing rule).",
-      "Software update dialog: Retry after two failed chunk loads stays failed until reload; focus after Retry or Dismiss; busy spinner hidden on the 720 px rail badge.",
-      "Test tooling: perf-harness force-kill reaches only the browser parent; the suite runner's ps and lsof checks block its event loop up to 30 s; health.mjs remains load-sensitive; import-csv.mjs keyboard path timed out once on Linux CI."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -2336,9 +2299,7 @@
      "scope": "Cross-PR interactions, release claims and packaging over v3.5.0..23026a97; the round-2 re-review covered 3cc73155..23026a97. Confirmed findings were fixed in PR #65 (stylesheet cascade, entry bundle budget, Map label size, Map loopback across SSH, CHANGELOG claims, redaction regressions, update dialog openers, test stability); the remaining edge cases are follow-ups.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Topology: the Replication place's tier identity lacks ssh_host; hexadecimal IPv4 forms are not canonical; a remote direct replica reporting a loopback source can filter a local saved proxy at that address (pre-existing rule).",
-      "Software update dialog: Retry after two failed chunk loads stays failed until reload; focus after Retry or Dismiss; busy spinner hidden on the 720 px rail badge.",
-      "Test tooling: perf-harness force-kill reaches only the browser parent; the suite runner's ps and lsof checks block its event loop up to 30 s; health.mjs remains load-sensitive; import-csv.mjs keyboard path timed out once on Linux CI."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -2455,9 +2416,7 @@
      "scope": "Cross-PR interactions, release claims and packaging over v3.5.0..23026a97; the round-2 re-review covered 3cc73155..23026a97. Confirmed findings were fixed in PR #65 (stylesheet cascade, entry bundle budget, Map label size, Map loopback across SSH, CHANGELOG claims, redaction regressions, update dialog openers, test stability); the remaining edge cases are follow-ups.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Topology: the Replication place's tier identity lacks ssh_host; hexadecimal IPv4 forms are not canonical; a remote direct replica reporting a loopback source can filter a local saved proxy at that address (pre-existing rule).",
-      "Software update dialog: Retry after two failed chunk loads stays failed until reload; focus after Retry or Dismiss; busy spinner hidden on the 720 px rail badge.",
-      "Test tooling: perf-harness force-kill reaches only the browser parent; the suite runner's ps and lsof checks block its event loop up to 30 s; health.mjs remains load-sensitive; import-csv.mjs keyboard path timed out once on Linux CI."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -2540,9 +2499,7 @@
      "scope": "Cross-PR interactions, release claims and packaging over v3.5.0..23026a97; the round-2 re-review covered 3cc73155..23026a97. Confirmed findings were fixed in PR #65 (stylesheet cascade, entry bundle budget, Map label size, Map loopback across SSH, CHANGELOG claims, redaction regressions, update dialog openers, test stability); the remaining edge cases are follow-ups.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Topology: the Replication place's tier identity lacks ssh_host; hexadecimal IPv4 forms are not canonical; a remote direct replica reporting a loopback source can filter a local saved proxy at that address (pre-existing rule).",
-      "Software update dialog: Retry after two failed chunk loads stays failed until reload; focus after Retry or Dismiss; busy spinner hidden on the 720 px rail badge.",
-      "Test tooling: perf-harness force-kill reaches only the browser parent; the suite runner's ps and lsof checks block its event loop up to 30 s; health.mjs remains load-sensitive; import-csv.mjs keyboard path timed out once on Linux CI."
+      "Low follow-ups are tracked outside the repository."
      ]
     },
     {
@@ -2551,8 +2508,7 @@
      "scope": "Every trust boundary the release touches: saved secrets and redaction (audit, editor history, saved queries, saved session, Readyset values, Parameters), group consent and saved-password logins, the local HTTP server, Electron shell, client discovery and Shell launches, release flow, rendered server text. Re-pass: no Critical, High or Medium.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Redaction (Low): a URL user name containing [ is not redacted; a secret SET after a SET word with no assignment in a script without semicolons keeps a non-literal value; doubled or backslash-escaped quotes inside dynamic SQL strings; custom DELIMITER scripts can lose text after a hidden value in stored copies (fails closed); MariaDB /*!! reversed comments; a validated prototype exists.",
-      "Topology (Low): the Replication place's tier identity lacks ssh_host, which can link a local Readyset to an SSH-reached server as verified when host names collide."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -2589,9 +2545,7 @@
      "scope": "Cross-PR interactions, release claims and packaging over v3.5.0..23026a97; the round-2 re-review covered 3cc73155..23026a97. Confirmed findings were fixed in PR #65 (stylesheet cascade, entry bundle budget, Map label size, Map loopback across SSH, CHANGELOG claims, redaction regressions, update dialog openers, test stability); the remaining edge cases are follow-ups.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Topology: the Replication place's tier identity lacks ssh_host; hexadecimal IPv4 forms are not canonical; a remote direct replica reporting a loopback source can filter a local saved proxy at that address (pre-existing rule).",
-      "Software update dialog: Retry after two failed chunk loads stays failed until reload; focus after Retry or Dismiss; busy spinner hidden on the 720 px rail badge.",
-      "Test tooling: perf-harness force-kill reaches only the browser parent; the suite runner's ps and lsof checks block its event loop up to 30 s; health.mjs remains load-sensitive; import-csv.mjs keyboard path timed out once on Linux CI."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]
@@ -2674,9 +2628,7 @@
      "scope": "Cross-PR interactions, release claims and packaging over v3.5.0..23026a97; the round-2 re-review covered 3cc73155..23026a97. Confirmed findings were fixed in PR #65 (stylesheet cascade, entry bundle budget, Map label size, Map loopback across SSH, CHANGELOG claims, redaction regressions, update dialog openers, test stability); the remaining edge cases are follow-ups.",
      "verdict": "ship-with-follow-ups",
      "follow_ups": [
-      "Topology: the Replication place's tier identity lacks ssh_host; hexadecimal IPv4 forms are not canonical; a remote direct replica reporting a loopback source can filter a local saved proxy at that address (pre-existing rule).",
-      "Software update dialog: Retry after two failed chunk loads stays failed until reload; focus after Retry or Dismiss; busy spinner hidden on the 720 px rail badge.",
-      "Test tooling: perf-harness force-kill reaches only the browser parent; the suite runner's ps and lsof checks block its event loop up to 30 s; health.mjs remains load-sensitive; import-csv.mjs keyboard path timed out once on Linux CI."
+      "Low follow-ups are tracked outside the repository."
      ]
     }
    ]

@@ -42,12 +42,25 @@ class NamedRowsTests(unittest.TestCase):
         self.assertEqual(len(set(values)), len(names))
 
     def test_valid_whitespace_unicode_escapes_and_empty_values_survive(self):
-        for raw, expected in (('a\tb\nc\rd', 'a\tb\nc\nd'), ('', ''),
+        for raw, expected in (('a\tb\nc\rd', 'a\tb\nc\rd'), ('', ''),
                               ('\u0085\ud7ff\ue000\ufffd\U00010000\U0010ffff',
                                '\u0085\ud7ff\ue000\ufffd\U00010000\U0010ffff'),
                               ('a&amp;&lt;&gt;&quot;b', 'a&<>"b')):
             with self.subTest(raw=raw):
                 self.assertEqual(named_rows(self.fixture(raw))[1]['TABLE_NAME'], expected)
+
+    def test_carriage_return_variants_stay_distinct_in_values_and_names(self):
+        variants = ['a\r\nb', 'a\rb', 'a\nb']
+        values = [named_rows(self.fixture(value))[1]['TABLE_NAME'] for value in variants]
+        self.assertEqual(values, variants)
+        self.assertEqual(len(set(values)), 3)
+        doc = ('<?xml version="1.0"?>\n<resultset statement="SELECT 1">\n<row>'
+               + ''.join('<field name="%s">%d</field>' % (name, i) for i, name in enumerate(variants, 1))
+               + '</row>\n</resultset>\n')
+        rows = named_rows(doc)
+        self.assertEqual(rows, [{'a\r\nb': '1', 'a\rb': '2', 'a\nb': '3'}])
+        self.assertEqual(list(rows[0].keys()), variants)
+        self.assertEqual(len(set(rows[0].keys())), 3)
 
     def test_invalid_column_name_round_trips(self):
         self.assertEqual(named_rows('<resultset><row><field name="a\x01b">ok</field></row></resultset>'),

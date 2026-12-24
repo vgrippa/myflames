@@ -374,6 +374,10 @@
         "digest_text": {
           "type": "string"
         },
+        "digest_text_redacted": {
+          "type": "boolean",
+          "description": "True when the shown digest_text was projected through redaction (a secret value replaced by [redacted], or the whole text omitted past the redaction time limit)."
+        },
         "count_star": {
           "type": [
             "integer",

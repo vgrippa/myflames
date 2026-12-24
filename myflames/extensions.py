@@ -98,11 +98,11 @@ def _pairs(rows):
             if len(row) >= 2 and isinstance(row[0], str)}
 
 
-def _variable_value(name, value, password):
+def _variable_value(name, value, password, is_sensitive=False):
     """Redact before bounding, so a truncated credential cannot leak a prefix."""
     if value is None:
         return None, False
-    if sensitive(name):
+    if sensitive(name) or is_sensitive:
         return REDACTED, True
     safe = redact(value, password)
     return _text(safe), safe != value
@@ -198,7 +198,7 @@ def _empty_report(server, notes):
     return report
 
 
-def extensions_report(conn):
+def extensions_report(conn, sensitive_names=None):
     """Return extensions-1.0 on one connection; never install or change anything."""
     reader = Reader(conn, EXTENSIONS_TAG)
     notes = []
@@ -322,6 +322,7 @@ def extensions_report(conn):
         report["other_variables"], report["other_variables_truncated"] = [], False
         used = 0
         redacted_variables = False
+        reported_sensitive = {n.lower() for n in (sensitive_names or ()) if isinstance(n, str)}
         for rows, kind in ((raw_variables, "system"), (raw_status, "status")):
             for row in rows:
                 if len(row) < 2 or not isinstance(row[0], str) or "." not in row[0]:
@@ -334,7 +335,9 @@ def extensions_report(conn):
                         owner["variables_truncated"] = True
                     continue
                 used += 1
-                value, was_redacted = _variable_value(row[0], row[1], getattr(conn, "password", None))
+                is_sensitive = row[0].lower() in reported_sensitive
+                value, was_redacted = _variable_value(
+                    row[0], row[1], getattr(conn, "password", None), is_sensitive=is_sensitive)
                 redacted_variables = redacted_variables or was_redacted
                 variable = {"name": _text(row[0], MAX_NAME), "value": value, "kind": kind}
                 (report["other_variables"] if owner is None else owner["variables"]).append(variable)

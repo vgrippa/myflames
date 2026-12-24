@@ -110,7 +110,7 @@ test("late reconnect refreshes status without committing the password being type
 
 test("explicit Use connection commits new credentials even for the same identity", async () => {
   const requests = [];
-  let connection = { host: "A", password: "old" }, passwordRevision = 0;
+  let connection = { host: "A", password: "old" }, passwordRevision = 0, openedKey = "";
   const renderComponent = await component("privileges.ts", {
     window: { addEventListener() {}, removeEventListener() {} },
     sharedRead: (_key, _params, read, options) => read(options.signal),
@@ -130,6 +130,8 @@ test("explicit Use connection commits new credentials even for the same identity
     recordConnectionUse() {}, patchLab: ({ connection: fields }) => { connection = { ...connection, ...fields }; },
     setActivePassword: password => { connection = { ...connection, password }; },
     setGroupConnection() {}, setMemberByPlace() {}, setMemberNote() {},
+    // Use opens that endpoint (the privileges and Client tools gate).
+    openedEndpoint: c => `${c.profile_id}@${c.host}`, setOpenedKey: value => { openedKey = value; },
     connectionChoice: { current: 0 },
     setPasswordRevision: update => { passwordRevision = update(passwordRevision); }, setConnectionNote() {},
   };
@@ -137,6 +139,7 @@ test("explicit Use connection commits new credentials even for the same identity
   context.module.exports("profile-A", { host: "A" }, "explicit-new-password");
   render(); await flush();
   assert.deepEqual(requests.map(r => r.password), ["old", "explicit-new-password"]);
+  assert.equal(openedKey, "profile-A@A", "Use records the endpoint it opened (the privileges and Client tools gate)");
 });
 
 async function accountHarness() {

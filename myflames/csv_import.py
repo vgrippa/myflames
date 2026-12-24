@@ -59,8 +59,6 @@ sql/sql_yacc.yy ``text_string``, mariadb-server sql/sql_yacc.yy
 import codecs
 import csv
 import datetime
-import decimal
-import hashlib
 import io
 import json
 import math
@@ -1167,7 +1165,7 @@ class Batches(object):
 
 #: CHARACTER SET names LOAD DATA may name here.
 LOAD_CHARSETS = ("utf8mb4", "utf8mb3", "utf8", "latin1", "ascii", "binary")
-_VARIABLE = re.compile(r"^@[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_VARIABLE = re.compile(r"\A@[A-Za-z_][A-Za-z0-9_]{0,63}\Z")
 SET_KINDS = {"nullif_empty": "NULLIF(%s, '')", "cast_unsigned": "CAST(%s AS UNSIGNED)"}
 
 
@@ -1471,23 +1469,6 @@ def preview_value(value):
     return value if len(value) <= VALUE_PREVIEW else value[:VALUE_PREVIEW - 1] + "…"
 
 
-def sha256_file(path, chunk=1 << 20):
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        while True:
-            data = handle.read(chunk)
-            if not data:
-                break
-            digest.update(data)
-    return digest.hexdigest()
-
-
 def number_text(value):
     return "{:,}".format(value)
 
-
-def decimal_ok(text):
-    try:
-        return decimal.Decimal(text).is_finite()
-    except decimal.InvalidOperation:
-        return False

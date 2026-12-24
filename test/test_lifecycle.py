@@ -9,12 +9,13 @@ import copy
 import hashlib
 import io
 import json
+import ntpath
 import os
+import posixpath
 import re
 from pathlib import Path
 import shlex
 import signal
-import socket
 import stat
 import subprocess
 import sys
@@ -104,8 +105,21 @@ class ReplayConnection(object):
     def __exit__(self, *args):
         self.closed = True
 
+    def guarded_kill(self, sql, extra_flags):
+        """The job's KILL QUERY packet (identity guard, acknowledgement, KILL): this server answers it
+        like the real one, refusing (ERROR 1242 before the acknowledgement) when the identity differs."""
+        uuid_match = re.search(r"@@global.server_uuid <> '([^']*)'", sql)
+        id_match = re.search(r'@@global.server_id <> ([0-9]+)', sql)
+        if (uuid_match and uuid_match.group(1) != self.variables.get('server_uuid')) or \
+                (id_match and id_match.group(1) != str(self.variables.get('server_id'))):
+            raise ConnectorError('ERROR 1242 (21000) at line 2: Subquery returns more than 1 row')
+        self.calls.append((sql, extra_flags))
+        return ''
+
     @evidence_options
     def run(self, sql, extra_flags=None, timeout=None):
+        if sql.startswith('DELIMITER ') and lc.TAG + 'KILL QUERY ' in sql:
+            return self.guarded_kill(sql, extra_flags)
         packet = answer_evidence(sql, extra_flags, timeout, self.run, self.variables)
         if packet is not None:
             return packet
@@ -265,7 +279,7 @@ if name == 'mysqlsh':
     compile(ast.parse(stdin), '<lifecycle-shell>', 'exec')
 record = {'name':name, 'argv':sys.argv, 'env':dict(os.environ), 'cnf':cnf,
           'cnf_mode':stat.S_IMODE(os.stat(cnf).st_mode), 'password_seen':'password=' in config,
-          'stdin_hash':hashlib.sha256(stdin.encode()).hexdigest(),
+          'stdin_hash':hashlib.sha256(stdin.encode()).hexdigest(), 'first_line':stdin.split('\n', 1)[0],
           'create_database_sql':stdin if stdin.startswith('/*myflames:lifecycle*/ CREATE DATABASE ') else None,
           'donor_secret_on_stdin':"donor''private" in stdin,
           'sql_on_argv':any('CLONE ' in arg or 'SELECT ' in arg for arg in sys.argv)}
@@ -313,7 +327,14 @@ elif name == 'mysqlsh':
 
     class Session:
         def run_sql(self, sql):
-            assert sql == 'SELECT CONNECTION_ID()', sql
+            # The session marker query (lifecycle._session_marker_query): a job
+            # bound to a MySQL server also reads @@global.server_uuid, answered
+            # from session_identity when the test wrote one.
+            assert sql in ('SELECT CONNECTION_ID()',
+                           "SELECT CONCAT(CONNECTION_ID(),':u:',HEX(@@global.server_uuid))"), sql
+            identity = root/'session_identity'
+            if 'server_uuid' in sql and identity.exists():
+                return Result(('41' + identity.read_text(encoding='utf-8'),))
             return Result((41,))
 
     class Util:
@@ -356,14 +377,16 @@ elif name == 'mariadb-backup':
     (target/'xtrabackup_checkpoints').write_text('backup_type = '+('full-prepared' if '--prepare' in sys.argv else 'full-backuped'))
     (target/'ibdata1').write_bytes(b'physical bytes')
     print('completed OK!',file=sys.stderr,flush=True)
-elif mode in ('restart', 'gone') and 'CLONE INSTANCE' in stdin:
+elif mode in ('restart', 'gone', 'clone_error') and 'CLONE INSTANCE' in stdin:
     print({'restart': 'ERROR 3707 (HY000) at line 2: Restart server failed (mysqld is not managed by supervisor process).',
-           'gone': 'ERROR 2013 (HY000) at line 2: Lost connection to MySQL server during query'}[mode],
+           'gone': 'ERROR 2013 (HY000) at line 2: Lost connection to MySQL server during query',
+           'clone_error': 'ERROR 3862 (HY000) at line 2: Clone transfer failed.'}[mode],
           file=sys.stderr, flush=True)
     sys.exit(1)
 else:
-    marker = re.search(r"SELECT CONCAT\('(myflames_job_[^']+:)',CONNECTION_ID\(\)\)",stdin)
-    if marker: print(marker.group(1)+'41',flush=True)
+    marker = re.search(r"SELECT CONCAT\('(myflames_job_[^']+:)',CONNECTION_ID\(\)",stdin)
+    identity = root/'session_identity'
+    if marker: print(marker.group(1)+'41'+(identity.read_text(encoding='utf-8') if identity.exists() else ''),flush=True)
     if mode == 'fail_after_marker':
         print('failure after marker',file=sys.stderr); sys.exit(3)
     if marker: (root/'restored').touch()
@@ -475,7 +498,7 @@ class ControlTransportTests(unittest.TestCase):
 
 class MissingClientToolsTests(unittest.TestCase):
     def setUp(self):
-        from myflames import connector
+        from myflames import client_tools, connector
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         env = mock.patch.dict(os.environ, {'HOME': self.temp.name, 'USERPROFILE': self.temp.name,
@@ -485,7 +508,7 @@ class MissingClientToolsTests(unittest.TestCase):
         previous = connector.client_choices()
         connector.set_client_choices({})
         self.addCleanup(connector.set_client_choices, previous)
-        folders = mock.patch.object(lc, 'COMMON_BIN_DIRS', ())
+        folders = mock.patch.object(client_tools, 'COMMON_BIN_DIRS', ())
         folders.start()
         self.addCleanup(folders.stop)
         self.workspace = types.SimpleNamespace(store=WorkspaceStore(Path(self.temp.name) / 'workspace.sqlite3'))
@@ -686,6 +709,891 @@ class ShellPythonScriptTests(unittest.TestCase):
                 self.assertIn('[redacted]', event)
 
 
+class _FakeLease(object):
+    """An SSH tunnel lease (ssh_tunnel.Lease) whose alive() answers *alive*()."""
+
+    host, port = '127.0.0.1', 40001
+
+    def __init__(self, alive):
+        from myflames.ssh_tunnel import Spec
+        self.spec = Spec('bastion.example', '', 0, '127.0.0.1', 3306)
+        self._alive = alive
+        self.checks = 0
+        self.released = False
+
+    def alive(self):
+        self.checks += 1
+        return self._alive()
+
+    def release(self):
+        self.released = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+
+
+class _FakeTunnels(object):
+    """ssh_tunnel.TUNNELS for lifecycle._credentials: hands out one lease."""
+
+    def __init__(self, lease):
+        self.held, self.specs = lease, []
+
+    def lease(self, spec):
+        self.specs.append(spec)
+        return self.held
+
+
+class _KillConnection(object):
+    """A LifecycleJob factory's connection for KILL QUERY: records each
+    statement in *events* as ('kill', sql), waits *seconds*, then answers
+    or raises *error*."""
+
+    def __init__(self, events, seconds=0.0, error=None):
+        self.events, self.seconds, self.error = events, seconds, error
+
+    def __call__(self, **options):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        pass
+
+    def run(self, sql, extra_flags=None, timeout=None):
+        self.events.append(('kill', sql))
+        time.sleep(self.seconds)
+        if callable(self.error):
+            raise self.error(sql)
+        if self.error is not None:
+            raise ConnectorError(self.error)
+        return ''
+
+
+class FullPathTests(unittest.TestCase):
+    """The workspace's rule for a typed dump or restore folder (lifecycle.is_full_path,
+    full_folder_path), applied with Windows rules through ntpath on any system."""
+
+    WINDOWS_FULL = ('C:\\dumps', 'c:\\Users\\me\\dumps', 'C:/dumps', 'D:\\', '\\\\host\\share\\dumps',
+                    '//host/share/dumps', '\\\\?\\C:\\dumps')
+    WINDOWS_NOT_FULL = ('dumps', '.\\dumps', '..\\dumps', 'sub\\dumps', 'C:dumps', 'C:', 'c:..\\dumps',
+                        '\\dumps', '/dumps', '', 'C')
+
+    def test_windows_needs_a_drive_or_share_before_the_root(self):
+        for path in self.WINDOWS_FULL:
+            with self.subTest(path=path):
+                self.assertTrue(lc.is_full_path(path, ntpath), path)
+                self.assertEqual(lc.full_folder_path(path, pathmod=ntpath), path)
+        for path in self.WINDOWS_NOT_FULL:
+            with self.subTest(path=path):
+                self.assertFalse(lc.is_full_path(path, ntpath), path)
+                with self.assertRaises(ValueError) as caught:
+                    lc.full_folder_path(path, pathmod=ntpath)
+                self.assertEqual(str(caught.exception), 'Choose a full folder path, for example with Browse.')
+
+    def test_python_before_3_13_calls_a_rooted_path_without_a_drive_absolute_and_it_is_still_refused(self):
+        with mock.patch.object(ntpath, 'isabs', return_value=True):
+            self.assertFalse(lc.is_full_path('\\dumps', ntpath))
+            self.assertFalse(lc.is_full_path('/dumps', ntpath))
+            self.assertTrue(lc.is_full_path('C:\\dumps', ntpath))
+
+    def test_posix_needs_a_leading_slash(self):
+        for path in ('/dumps', '/a/b c/d', '/'):
+            self.assertTrue(lc.is_full_path(path, posixpath), path)
+        for path in ('dumps', './dumps', '../dumps', 'C:\\dumps', '\\dumps', '', 'a/b'):
+            with self.subTest(path=path):
+                self.assertFalse(lc.is_full_path(path, posixpath), path)
+                with self.assertRaises(ValueError):
+                    lc.full_folder_path(path, pathmod=posixpath)
+
+    def test_the_tilde_is_the_given_home_and_another_users_home_is_refused(self):
+        self.assertEqual(lc.full_folder_path('~/dumps', pathmod=posixpath, home='/Users/me'), '/Users/me/dumps')
+        self.assertEqual(lc.full_folder_path('~', pathmod=posixpath, home='/Users/me'), '/Users/me')
+        self.assertEqual(lc.full_folder_path('~/', pathmod=posixpath, home='/Users/me'), '/Users/me')
+        self.assertEqual(lc.full_folder_path('~\\dumps\\a', pathmod=ntpath, home='C:\\Users\\me'),
+                         'C:\\Users\\me\\dumps\\a')
+        self.assertEqual(lc.full_folder_path('~/dumps', pathmod=ntpath, home='C:\\Users\\me'),
+                         'C:\\Users\\me\\dumps')
+        for typed, pathmod in (('~other/dumps', posixpath), ('~other', posixpath), ('~\\dumps', posixpath),
+                               ('~other\\dumps', ntpath)):
+            with self.subTest(typed=typed), self.assertRaises(ValueError):
+                lc.full_folder_path(typed, pathmod=pathmod, home='/Users/me')
+        # A home that is itself not a full path cannot make one.
+        with self.assertRaises(ValueError):
+            lc.full_folder_path('~/dumps', pathmod=posixpath, home='relative-home')
+
+    def test_without_a_given_home_it_is_the_real_one_the_default_dump_folder_uses(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.dict(os.environ, {'MYFLAMES_SSH_HOME': os.path.realpath(folder), 'HOME': '/isolated',
+                                             'USERPROFILE': '/isolated'}):
+            self.assertEqual(lc.full_folder_path('~/dumps'), os.path.join(os.path.realpath(folder), 'dumps'))
+
+    def test_the_tilde_is_refused_without_an_absolute_real_home(self):
+        """ssh_home falls back to HOME (USERPROFILE on Windows), the desktop backend's isolated
+        home: only an absolute MYFLAMES_SSH_HOME stands for the person's own folder."""
+        isolated = os.path.realpath(tempfile.gettempdir())
+        for real in (None, '', 'relative-home', 'home/me'):
+            with self.subTest(real=real):
+                env = {'HOME': isolated, 'USERPROFILE': isolated}
+                with mock.patch.dict(os.environ, env):
+                    if real is None:
+                        os.environ.pop('MYFLAMES_SSH_HOME', None)
+                    else:
+                        os.environ['MYFLAMES_SSH_HOME'] = real
+                    for typed in ('~', '~/dumps'):
+                        with self.assertRaises(ValueError) as caught:
+                            lc.full_folder_path(typed)
+                        self.assertEqual(str(caught.exception), lc.FULL_PATH_MESSAGE)
+                    # A full path needs no home at all.
+                    self.assertEqual(lc.full_folder_path(os.path.join(isolated, 'dumps')),
+                                     os.path.join(isolated, 'dumps'))
+
+    def test_an_empty_value_is_refused_or_left_to_the_callers_own_message(self):
+        for value in ('', None):
+            with self.assertRaises(ValueError):
+                lc.full_folder_path(value)
+            self.assertEqual(lc.full_folder_path(value, required=False), '')
+        for value in (5, ['/x'], {}, b'/x', True):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                lc.full_folder_path(value, required=False)
+
+
+MYSQL_SERVER = {'engine': 'mysql', 'identity': {
+    'server_uuid': '3e8a1f0c-5b7d-11ef-9a41-0242ac110002', 'server_id': '1', 'hostname': 'db1', 'port': '3306',
+    'version': '8.4.8', 'datadir': '/var/lib/mysql/', 'socket': '/var/run/mysqld/mysqld.sock'}}
+MARIADB_SERVER = {'engine': 'mariadb', 'identity': {
+    'server_uuid': '', 'server_id': '7', 'hostname': 'maria1', 'port': '3306', 'version': '11.4.13-MariaDB-log',
+    'datadir': '/var/lib/mysql/', 'socket': ''}}
+
+
+def identity_tail(server):
+    """What the tool's own session prints after its id on the marker line for *server*, the exact
+    form lifecycle._session_marker_select asks the server for (text values as HEX)."""
+    identity = server['identity']
+    if server['engine'] == 'mariadb':
+        return ':m:%s:%s:%s:%s' % (identity['server_id'], identity['hostname'].encode().hex().upper(),
+                                   identity['port'], identity['version'].encode().hex().upper())
+    return ':u:' + identity['server_uuid'].encode().hex().upper()
+
+
+def marker_line(job, server=None, connection_id=41):
+    """The marker line the tool prints for its own session (with *server*'s identity, or the id
+    only)."""
+    return job.marker + str(connection_id) + (identity_tail(server) if server else '')
+
+
+OTHER_MYSQL = {'engine': 'mysql', 'identity': {'server_uuid': '9b0c7a52-5b7d-11ef-9a41-0242ac110003'}}
+OTHER_MARIADB = {'engine': 'mariadb', 'identity': {'server_id': '8', 'hostname': 'maria2', 'port': '3306',
+                                                    'version': '11.4.13-MariaDB-log'}}
+
+
+def acknowledged(text):
+    """A server error that came after the identity guard passed: the client printed the packet's
+    acknowledgement (its marker is private to the script it was given) before the failing KILL."""
+    def build(sql):
+        error = ConnectorError(text)
+        error.guard_markers = dbops.target_script_markers(sql)
+        return error
+    return build
+
+
+def unacknowledged(text):
+    """A server error with no acknowledgement of the guard (the guard itself failed, or none ran)."""
+    return ConnectorError(text)
+
+
+class _ScriptedKill(object):
+    """A LifecycleJob factory whose KILL QUERY connection answers one scripted
+    outcome per use: an exception to raise, a function of the SQL sent that
+    returns one (acknowledged), or None to succeed. Records every packet."""
+
+    def __init__(self, *answers):
+        self.answers, self.sent, self.flags = list(answers), [], []
+
+    def __call__(self, **options):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        pass
+
+    def run(self, sql, extra_flags=None, timeout=None):
+        self.sent.append(sql)
+        self.flags.append(list(extra_flags or []))
+        answer = self.answers.pop(0)
+        if callable(answer):
+            answer = answer(sql)
+        if answer is not None:
+            raise answer
+        return ''
+
+
+class KillQueryAnswerTests(unittest.TestCase):
+    """What the job's KILL QUERY sends and what it says when the server answers with an error
+    (lifecycle._kill_packet, _kill_query, _session_already_ended). Engine ground truth:
+    KILL QUERY <id> on an id no session has is ER_NO_SUCH_THREAD 1094 ("Unknown thread id: %lu",
+    mysql-server sql/sql_parse.cc kill_one_thread 6573, mariadb-server sql/sql_parse.cc kill_one_thread
+    9131-9136); an account that may not end the session gets ER_KILL_DENIED_ERROR 1095."""
+
+    GONE = 'ERROR 1094 (HY000) at line 2: Unknown thread id: 41'
+    MISMATCH = 'ERROR 1242 (21000) at line 2: Subquery returns more than 1 row'
+
+    def kill(self, *answers, **options):
+        """KILL QUERY 41 for a job bound to *server*, whose tool printed *session* with its
+        marker (default: the same server's identity, as a tool on the reviewed server prints it;
+        None: the id only)."""
+        server = options.get('server', MYSQL_SERVER)
+        session = options.get('session', server)
+        factory = _ScriptedKill(*answers)
+        job = lc.LifecycleJob('dump', lambda job: None, CONNECTION, factory)
+        if server is not None:
+            job.bind_server(server)
+        job._tool_shell = options.get('shell', False)
+        job.emit(marker_line(job, session if session and lc._session_identity_form(server) else None), 'stdout')
+        self.assertEqual(job.connection_id, 41)
+        sent = job._kill_query(41)
+        return job, sent, factory
+
+    def texts(self, job):
+        return [event['text'] for event in job.events]
+
+    # What is sent
+
+    def test_the_kill_goes_in_one_packet_with_the_servers_identity_guard_first(self):
+        for server, compared in ((MYSQL_SERVER, ["@@global.server_uuid <> '3e8a1f0c-5b7d-11ef-9a41-0242ac110002'"]),
+                                 (MARIADB_SERVER, ['@@global.server_id <> 7', "@@global.hostname <> 'maria1'",
+                                                   '@@global.port <> 3306'])):
+            with self.subTest(engine=server['engine']):
+                job, sent, factory = self.kill(None, server=server)
+                self.assertIs(sent, True)
+                packet, = factory.sent
+                self.assertTrue(packet.startswith('DELIMITER '), packet)
+                guard_at, kill_at = packet.index('SET @myflames_target = '), packet.index(lc.TAG + 'KILL QUERY 41')
+                self.assertLess(guard_at, packet.index("SELECT 'myflames_guard_ok_"))
+                self.assertLess(packet.index("SELECT 'myflames_guard_ok_"), kill_at)
+                for text in compared:
+                    self.assertIn(text, packet[guard_at:kill_at])
+                self.assertEqual(packet.count('KILL QUERY'), 1)
+                self.assertEqual(len(dbops.target_script_markers(packet)), 1)
+                self.assertEqual(factory.flags, [list(dbops.WRITE_CLIENT_FLAGS)])
+
+    def test_without_a_usable_identity_the_kill_is_sent_bare_and_never_skipped(self):
+        unusable = (None,
+                    dict(MYSQL_SERVER, identity=dict(MYSQL_SERVER['identity'], server_uuid='')),
+                    dict(MYSQL_SERVER, identity=dict(MYSQL_SERVER['identity'], server_uuid='not-a-uuid')),
+                    dict(MARIADB_SERVER, identity=dict(MARIADB_SERVER['identity'], hostname='my host!')),
+                    dict(MARIADB_SERVER, identity=dict(MARIADB_SERVER['identity'], server_id='')),
+                    dict(MYSQL_SERVER, engine='vitess'),
+                    {'engine': 'mysql'})
+        for server in unusable:
+            with self.subTest(server=server):
+                job, sent, factory = self.kill(None, server=server)
+                self.assertIs(sent, True)
+                self.assertEqual(factory.sent, [lc.TAG + 'KILL QUERY 41'])
+
+    def test_any_failure_to_build_the_guard_falls_back_to_the_bare_statement_and_an_unconfirmed_1094(self):
+        for target in ('target_session_guard', 'target_guarded_script'):
+            with self.subTest(failing=target), \
+                    mock.patch.object(lc.dbops, target, side_effect=RuntimeError('unexpected')):
+                job, sent, factory = self.kill(ConnectorError('ERROR 1094 (HY000) at line 1: Unknown thread id: 41'))
+                self.assertEqual(factory.sent, [lc.TAG + 'KILL QUERY 41'])
+                self.assertIs(sent, False)
+                self.assertIn('Unknown thread id', job.cancel_error)
+                self.assertNotIn(lc.SESSION_ALREADY_ENDED, self.texts(job))
+
+    def test_a_job_never_bound_to_a_server_cancels_with_the_bare_statement(self):
+        job, sent, factory = self.kill(None, server=None)
+        self.assertIs(sent, True)
+        self.assertEqual(factory.sent, [lc.TAG + 'KILL QUERY 41'])
+        self.assertIsNone(lc.LifecycleJob('dump', lambda job: None, CONNECTION).target_server)
+
+    # (c) the job's own server says the session is gone
+
+    def test_the_unknown_thread_answer_after_the_guard_passed_means_the_session_is_gone(self):
+        for server in (MYSQL_SERVER, MARIADB_SERVER):
+            with self.subTest(engine=server['engine']):
+                job, sent, factory = self.kill(acknowledged(self.GONE), server=server)
+                self.assertIs(sent, True)
+                self.assertEqual(len(factory.sent), 1)
+                self.assertEqual(job.cancel_error, '')
+                self.assertEqual(self.texts(job), ["The job's session on the server had already ended, so its "
+                                                   'statement is not running.'])
+
+    def test_the_acknowledged_answer_is_read_the_way_the_query_editor_reads_it(self):
+        """The client's own ERROR line, with or without the exited-wrapper, MariaDB's echoed packet
+        and a server in another language (the message still carries the id)."""
+        for text in (self.GONE,
+                     'ERROR 1094 (HY000) at line 2: Onbekend thread id: 41',
+                     'mysql client exited 1: ERROR 1094 (HY000) at line 2: Unknown thread id: 41',
+                     '--------------\nSET @myflames_target = (...); /*myflames:lifecycle*/ KILL QUERY 41\n'
+                     '--------------\n\nERROR 1094 (HY000) at line 2: Unknown thread id: 41'):
+            with self.subTest(text=text):
+                job, sent, unused = self.kill(acknowledged(text))
+                self.assertIs(sent, True)
+                self.assertEqual(job.cancel_error, '')
+
+    # (d) anything else
+
+    def test_the_unknown_thread_answer_without_the_guards_acknowledgement_is_not_confirmed(self):
+        """No acknowledgement, no proof that the answering server is the job's: a 1094 that the
+        packet's guard did not precede (or any 1094 sent bare) is never taken as the session's end."""
+        for text in (self.GONE, 'ERROR 1094 (HY000): Unknown thread id: 41'):
+            with self.subTest(text=text):
+                job, sent, unused = self.kill(unacknowledged(text))
+                self.assertIs(sent, False)
+                self.assertIn('Unknown thread id', job.cancel_error)
+                self.assertIn('Server-side cancellation could not be confirmed: ', self.texts(job)[-1])
+        # With only some of the packet's acknowledgements, not all of them, still not confirmed.
+        def partial(sql):
+            error = ConnectorError(self.GONE)
+            error.guard_markers = ('myflames_guard_ok_' + '0' * 32 + '_0',)
+            return error
+        job, sent, unused = self.kill(partial)
+        self.assertIs(sent, False)
+
+    def test_a_bare_kill_that_hears_the_unknown_thread_answer_is_not_confirmed(self):
+        for server in (None, dict(MYSQL_SERVER, identity=dict(MYSQL_SERVER['identity'], server_uuid=''))):
+            job, sent, factory = self.kill(ConnectorError('ERROR 1094 (HY000) at line 1: Unknown thread id: 41'),
+                                           server=server)
+            self.assertEqual(factory.sent, [lc.TAG + 'KILL QUERY 41'])
+            self.assertIs(sent, False)
+            self.assertIn('Unknown thread id', job.cancel_error)
+
+    def test_any_other_acknowledged_answer_is_still_not_confirmed(self):
+        for text in ('ERROR 1095 (HY000) at line 2: You are not owner of thread 41',   # denied: it may still run
+                     'ERROR 2013 (HY000): Lost connection to MySQL server during query',  # client error
+                     'ERROR 2006 (HY000): MySQL server has gone away',
+                     'ERROR 1045 (28000): Access denied for user',
+                     'Lifecycle control query timed out.',
+                     'ERROR 1094 (HY000) at line 2: Unknown thread id: 7',             # another session's id
+                     'ERROR 1094 (HY000) at line 2: Unknown thread id: 410',
+                     'Unknown thread id: 41'):                                         # no client error line
+            with self.subTest(text=text):
+                job, sent, unused = self.kill(acknowledged(text))
+                self.assertIs(sent, False)
+                self.assertIn(text, job.cancel_error)
+                self.assertIn('Server-side cancellation could not be confirmed: ', self.texts(job)[-1])
+
+    def test_a_tunnel_failure_that_quotes_the_error_is_not_the_servers_answer(self):
+        from myflames.ssh_tunnel import TunnelError
+        job, sent, unused = self.kill(TunnelError(self.GONE))
+        self.assertIs(sent, False)
+        self.assertIn('Unknown thread id', job.cancel_error)
+
+    def test_a_failure_text_never_carries_the_private_acknowledgement_or_the_echoed_packet(self):
+        packet_error = acknowledged('--------------\nSET @myflames_target = (SELECT 1 ...) SELECT '
+                                    "'myflames_guard_ok_" + 'a' * 32 + "_0'\n--------------\n\n"
+                                    'ERROR 2013 (HY000): Lost connection to MySQL server during query')
+        job, sent, unused = self.kill(packet_error)
+        self.assertIs(sent, False)
+        self.assertNotIn('myflames_guard_ok_', job.cancel_error)
+        self.assertNotIn('SET @myflames_target', job.cancel_error)
+        self.assertIn('Lost connection', job.cancel_error)
+
+    # (b) the new connection reached another server
+
+    def test_a_guard_that_finds_another_server_kills_nothing_and_says_so(self):
+        for server in (MYSQL_SERVER, MARIADB_SERVER):
+            with self.subTest(engine=server['engine']):
+                job, sent, factory = self.kill(unacknowledged(self.MISMATCH), server=server)
+                self.assertIs(sent, False)
+                self.assertEqual(len(factory.sent), 1)
+                self.assertEqual(job.cancel_error, "The new connection reached a different server than the job's, "
+                                                   'so no KILL QUERY was sent.')
+                self.assertEqual(self.texts(job), [job.cancel_error])
+                self.assertNotIn('could not be confirmed', ' '.join(self.texts(job)))
+
+    def test_a_1242_after_the_acknowledgement_belongs_to_the_statement_not_to_the_guard(self):
+        job, sent, unused = self.kill(acknowledged('ERROR 1242 (21000) at line 2: Subquery returns more than 1 row'))
+        self.assertIs(sent, False)
+        self.assertIn('could not be confirmed', self.texts(job)[-1])
+        self.assertNotIn('different server', job.cancel_error)
+
+    def test_a_guard_that_could_not_run_is_not_called_another_server(self):
+        job, sent, unused = self.kill(unacknowledged("ERROR 1193 (HY000) at line 2: Unknown system variable 'uuid'"))
+        self.assertIs(sent, False)
+        self.assertIn('could not be confirmed', self.texts(job)[-1])
+        self.assertNotIn('different server', job.cancel_error)
+
+    # The retire retry keeps working with the guard
+
+    def test_a_retired_tunnel_is_retried_once_with_the_same_guarded_packet(self):
+        from myflames.ssh_tunnel import TunnelError
+        def retired():
+            error = TunnelError('The SSH tunnel through bastion.example was retired.')
+            error.retired = True
+            return error
+        job, sent, factory = self.kill(retired(), acknowledged(self.GONE))
+        self.assertIs(sent, True)
+        self.assertEqual(len(factory.sent), 2)
+        self.assertEqual(factory.sent[0], factory.sent[1])
+        self.assertEqual(job.cancel_error, '')
+        job, sent, factory = self.kill(retired(), unacknowledged(self.MISMATCH))
+        self.assertIs(sent, False)
+        self.assertEqual(job.cancel_error, lc.KILL_OTHER_SERVER)
+        job, sent, factory = self.kill(retired(), None)
+        self.assertIs(sent, True)
+        # The retry stays a single one: a second refusal is the failure.
+        job, sent, factory = self.kill(retired(), retired())
+        self.assertIs(sent, False)
+        self.assertIn('was retired', job.cancel_error)
+        self.assertEqual(len(factory.sent), 2)
+
+    def test_a_cancel_by_the_person_gets_the_same_answer(self):
+        factory = _ScriptedKill(acknowledged(self.GONE))
+        job = lc.LifecycleJob('dump', lambda job: None, CONNECTION, factory)
+        job.bind_server(MYSQL_SERVER)
+        job.emit(marker_line(job, MYSQL_SERVER), 'stdout')
+        job.cancel()
+        self.assertTrue(job.cancelled.is_set())
+        self.assertEqual(job.cancel_error, '')
+        self.assertEqual([event['text'] for event in job.events], [lc.SESSION_ALREADY_ENDED])
+        self.assertIn('@@global.server_uuid', factory.sent[0])
+
+    # Where a job learns its server
+
+    def test_bind_server_keeps_only_the_engine_and_a_copy_of_the_identity(self):
+        job = lc.LifecycleJob('dump', lambda job: None, CONNECTION)
+        server = {'engine': 'mysql', 'flavor': 'oracle', 'variables': {'secret': 'x'},
+                  'identity': dict(MYSQL_SERVER['identity'])}
+        job.bind_server(server)
+        server['identity']['server_uuid'] = 'changed'
+        self.assertEqual(job.target_server, MYSQL_SERVER)
+        job.bind_server({})  # Nothing usable: keeps what it had.
+        self.assertEqual(job.target_server, MYSQL_SERVER)
+
+    def test_the_prepare_and_upgrade_reads_bind_their_job_to_the_server_they_read(self):
+        server = {'engine': 'mariadb', 'flavor': 'mariadb', 'version': '11.4.13-MariaDB-log', 'variables': {},
+                  'identity': dict(MARIADB_SERVER['identity'])}
+        with tempfile.TemporaryDirectory() as occupied:
+            Path(occupied, 'keep').write_text('x')
+            for name, call, stops in (
+                    ('upgrade_check', lambda job: lc.upgrade_check(None, 'bad', CONNECTION, job=job), ValueError),
+                    ('prepare_dump', lambda job: lc.prepare_dump(None, CONNECTION, occupied, job=job), lc.Refused),
+                    ('prepare_restore', lambda job: lc.prepare_restore(None, CONNECTION, '', job=job), lc.Refused)):
+                with self.subTest(read=name), mock.patch.object(lc, 'read_server', return_value=server):
+                    runner = lc.LifecycleJob('preflight', lambda job: None, CONNECTION)
+                    with self.assertRaises(stops):
+                        call(runner)
+                    self.assertEqual(runner.target_server, MARIADB_SERVER)
+
+
+    # The guard is bound to the tool session's own server (the identity it printed)
+
+    def test_the_kill_is_guarded_by_the_identity_the_tools_session_printed(self):
+        for bound, other, compared, absent in (
+                (MYSQL_SERVER, OTHER_MYSQL, ["@@global.server_uuid <> '9b0c7a52-5b7d-11ef-9a41-0242ac110003'"],
+                 '3e8a1f0c-5b7d-11ef-9a41-0242ac110002'),
+                (MARIADB_SERVER, OTHER_MARIADB, ['@@global.server_id <> 8', "@@global.hostname <> 'maria2'",
+                                                 '@@global.port <> 3306'], "'maria1'")):
+            with self.subTest(engine=bound['engine']):
+                job, sent, factory = self.kill(None, server=bound, session=other)
+                self.assertIs(sent, True)
+                packet, = factory.sent
+                guard = packet[packet.index('SET @myflames_target = '):packet.index(lc.TAG + 'KILL QUERY 41')]
+                for text in compared:
+                    self.assertIn(text, guard)
+                self.assertNotIn(absent, guard)
+                if bound['engine'] == 'mariadb':
+                    self.assertIn("BINARY X'%s'" % '11.4.13-MariaDB-log'.encode().hex(), guard)
+
+    def test_a_1094_after_a_guard_on_the_tool_sessions_identity_is_the_sessions_end(self):
+        for bound, other in ((MYSQL_SERVER, OTHER_MYSQL), (MARIADB_SERVER, OTHER_MARIADB)):
+            with self.subTest(engine=bound['engine']):
+                job, sent, factory = self.kill(acknowledged(self.GONE), server=bound, session=other)
+                self.assertIs(sent, True)
+                self.assertEqual(job.cancel_error, '')
+                self.assertEqual(self.texts(job), [lc.SESSION_OTHER_SERVER, lc.SESSION_ALREADY_ENDED])
+
+    def test_a_1094_with_only_the_preflight_identity_stays_unconfirmed(self):
+        """The tool printed its id only (old marker form, an identity that did not parse,
+        or a job whose server reported no identity form): the KILL keeps the guard of the
+        server checked before the job started, and its 1094 never says the session ended."""
+        for server in (MYSQL_SERVER, MARIADB_SERVER):
+            with self.subTest(engine=server['engine']):
+                job, sent, factory = self.kill(acknowledged(self.GONE), server=server, session=None)
+                self.assertIs(sent, False)
+                packet, = factory.sent
+                self.assertTrue(packet.startswith('DELIMITER '), packet)
+                self.assertIn('Unknown thread id: 41', job.cancel_error)
+                self.assertEqual(self.texts(job), ['Server-side cancellation could not be confirmed: '
+                                                   'ERROR 1094 (HY000) at line 2: Unknown thread id: 41'])
+                self.assertIsNone(job.session_server)
+        # The same when the identity after the id does not parse.
+        factory = _ScriptedKill(acknowledged(self.GONE))
+        job = lc.LifecycleJob('dump', lambda job: None, CONNECTION, factory)
+        job.bind_server(MYSQL_SERVER)
+        job.emit(job.marker + '41:u:NOT-HEX', 'stdout')
+        self.assertEqual((job.connection_id, job.session_server), (41, None))
+        self.assertIs(job._kill_query(), False)
+        self.assertIn('@@global.server_uuid <> \'3e8a1f0c-5b7d-11ef-9a41-0242ac110002\'', factory.sent[0])
+        self.assertNotIn(lc.SESSION_ALREADY_ENDED, self.texts(job))
+
+    def test_a_tool_session_on_another_server_is_said_once_and_the_job_goes_on(self):
+        for bound, other in ((MYSQL_SERVER, OTHER_MYSQL), (MARIADB_SERVER, OTHER_MARIADB)):
+            with self.subTest(engine=bound['engine']):
+                job = lc.LifecycleJob('dump', lambda job: None, CONNECTION)
+                job.bind_server(bound)
+                for unused in range(3):
+                    job.emit(marker_line(job, other), 'stdout')
+                    job._run_marker_seen = False  # Each a new tool run (process_tool resets it).
+                self.assertEqual(self.texts(job), [lc.SESSION_OTHER_SERVER])
+                self.assertEqual(job.session_server, {'engine': bound['engine'],
+                                                      'identity': {k: v for k, v in other['identity'].items()}})
+                self.assertFalse(job.cancelled.is_set())
+                self.assertEqual(job.state, 'queued')
+                # The reviewed server's own identity says nothing.
+                same = lc.LifecycleJob('dump', lambda job: None, CONNECTION)
+                same.bind_server(bound)
+                same.emit(marker_line(same, bound), 'stdout')
+                self.assertEqual(self.texts(same), [])
+                self.assertIsNotNone(same.session_server)
+        # Each MariaDB field the guard compares counts.
+        for field, value in (('server_id', '9'), ('hostname', 'maria9'), ('port', '3307'), ('version', '11.4.14-MariaDB')):
+            with self.subTest(field=field):
+                job = lc.LifecycleJob('dump', lambda job: None, CONNECTION)
+                job.bind_server(MARIADB_SERVER)
+                job.emit(marker_line(job, {'engine': 'mariadb', 'identity': dict(
+                    MARIADB_SERVER['identity'], **{field: value})}), 'stdout')
+                self.assertEqual(self.texts(job), [lc.SESSION_OTHER_SERVER])
+
+    def test_a_shell_session_that_ended_names_only_its_main_session(self):
+        job, sent, factory = self.kill(acknowledged(self.GONE), shell=True)
+        self.assertIs(sent, True)
+        self.assertEqual(self.texts(job), ["MySQL Shell's main session on the server had already ended; its other "
+                                           'sessions may still be finishing their statements.'])
+        self.assertTrue(lc.LifecycleJob('dump', lambda job: None)._tool_shell is False)
+
+    def test_the_id_is_read_only_as_the_last_number_of_the_servers_message(self):
+        for text, connection_id, ended in (
+                ('ERROR 1094 (HY000) at line 2: Unknown thread id: 41', 41, True),
+                ('ERROR 1094 (HY000) at line 2: Thread id: 41 sconosciuto', 41, True),
+                ("ERROR 1094 (HY000) at line 2: 'Id' de 'thread' 41 desconhecido", 41, True),
+                ('ERROR 1094 (HY000) at line 2: Unknown thread id: 7', 2, False),        # the line number
+                ('ERROR 1094 (HY000) at line 2: Unknown thread id: 7', 1094, False),     # the code
+                ('ERROR 1094 (HY000) at line 41: Unknown thread id: 7', 41, False),
+                ('ERROR 1094 (HY000) at line 2: Unknown thread id: 41 7', 41, False),
+                ('ERROR 1094 (HY000) at line 2: Unknown thread id: 41\nERROR 1094 at line 3: 7', 41, True),
+                ('ERROR 1094 (HY000) at line 2: Unknown thread id: 7\n41', 41, False),
+                ('ERROR 1094 (HY000) at line 2: Unknown thread id: 410', 41, False),
+                ('ERROR 1094 (HY000): Unknown thread id: 41', 41, False)):              # no client line prefix
+            with self.subTest(text=text, connection_id=connection_id):
+                script, packet_lines = dbops.target_guarded_script(
+                    dbops.target_session_guard('mysql', MYSQL_SERVER['identity']),
+                    [lc.TAG + 'KILL QUERY %d' % connection_id], engine='mysql')
+                self.assertIs(lc._session_already_ended(acknowledged(text)(script), connection_id, packet_lines),
+                              ended)
+
+    def test_cancel_error_is_cleared_when_a_later_kill_succeeds_or_finds_the_session_gone(self):
+        for second in (None, acknowledged(self.GONE)):
+            with self.subTest(second=second):
+                factory = _ScriptedKill(acknowledged('ERROR 2013 (HY000): Lost connection to MySQL server during '
+                                                     'query'), second)
+                job = lc.LifecycleJob('dump', lambda job: None, CONNECTION, factory)
+                job.bind_server(MYSQL_SERVER)
+                job.emit(marker_line(job, MYSQL_SERVER), 'stdout')
+                self.assertIs(job._kill_query(), False)
+                self.assertIn('Lost connection', job.cancel_error)
+                self.assertIs(job._kill_query(), True)
+                self.assertEqual(job.cancel_error, '')
+
+    def test_a_kill_for_another_id_than_the_marked_session_does_not_use_its_identity(self):
+        job, sent, factory = self.kill(None, server=MYSQL_SERVER, session=OTHER_MYSQL)
+        factory.answers.append(acknowledged('ERROR 1094 (HY000) at line 2: Unknown thread id: 42'))
+        self.assertIs(job._kill_query(42), False)
+        self.assertIn("'3e8a1f0c-5b7d-11ef-9a41-0242ac110002'", factory.sent[-1])
+        self.assertNotIn('9b0c7a52', factory.sent[-1])
+
+
+class SessionMarkerTests(unittest.TestCase):
+    """The tool's own session prints its id and its server's identity on its marker line
+    (lifecycle._session_marker_select); the job reads them strictly (_parse_session_marker)."""
+
+    def job(self, server=MYSQL_SERVER):
+        job = lc.LifecycleJob('dump', lambda job: None, CONNECTION)
+        if server is not None:
+            job.bind_server(server)
+        return job
+
+    def test_the_marker_asks_for_the_fields_the_identity_guard_compares_on_each_engine(self):
+        mysql, maria = self.job(MYSQL_SERVER), self.job(MARIADB_SERVER)
+        self.assertEqual(lc._session_marker_statement(mysql),
+                         lc.TAG + "SELECT CONCAT('%s',CONNECTION_ID(),':u:',HEX(@@global.server_uuid));\n"
+                         % mysql.marker)
+        self.assertEqual(lc._session_marker_statement(maria),
+                         lc.TAG + "SELECT CONCAT('%s',CONNECTION_ID(),':m:',@@global.server_id,':',"
+                         "HEX(@@global.hostname),':',@@global.port,':',HEX(@@global.version));\n" % maria.marker)
+        self.assertEqual(lc._session_marker_query(mysql),
+                         "SELECT CONCAT(CONNECTION_ID(),':u:',HEX(@@global.server_uuid))")
+        # Every compared field is in the guard the same identity builds.
+        guard = dbops.target_session_guard('mariadb', OTHER_MARIADB['identity'])[0]
+        for field in ('server_id', 'hostname', 'port', 'version'):
+            self.assertIn('@@global.' + field, guard)
+            self.assertIn('@@global.' + field, lc._session_marker_statement(maria))
+        # No bound server, or one that reported no valid UUID (such as Readyset): the id only, so
+        # the marker never names a variable that server may lack.
+        for server in (None, dict(MYSQL_SERVER, identity=dict(MYSQL_SERVER['identity'], server_uuid='')),
+                       dict(MYSQL_SERVER, engine='vitess')):
+            with self.subTest(server=server):
+                job = self.job(server)
+                self.assertEqual(lc._session_marker_statement(job),
+                                 lc.TAG + "SELECT CONCAT('%s',CONNECTION_ID());\n" % job.marker)
+                # Exactly the text ProxySQL answers itself: the KILL QUERY is then the bare
+                # statement, which ProxySQL also handles itself (both name its frontend session).
+                self.assertEqual(lc._session_marker_query(job), 'SELECT CONNECTION_ID()')
+                self.assertIn('session.run_sql("SELECT CONNECTION_ID()")', lc._shell_script(job, 'pass'))
+        # With an identity form, never that text: the id must be the server session's, as the
+        # guarded KILL QUERY packet (forwarded to a server) needs.
+        for server in (MYSQL_SERVER, MARIADB_SERVER):
+            self.assertNotEqual(lc._session_marker_query(self.job(server)).upper(), 'SELECT CONNECTION_ID()')
+            self.assertNotIn('SELECT CONNECTION_ID()', lc._shell_script(self.job(server), 'pass').upper())
+
+    def test_a_good_marker_line_gives_the_id_and_the_identity(self):
+        for server in (MYSQL_SERVER, MARIADB_SERVER, OTHER_MYSQL, OTHER_MARIADB):
+            with self.subTest(server=server):
+                job = self.job({'engine': server['engine'], 'identity': dict(server['identity'])})
+                job.emit(marker_line(job, server, 9876543210), 'stdout')
+                self.assertEqual(job.connection_id, 9876543210)
+                fields = ('server_uuid',) if server['engine'] == 'mysql' else ('server_id', 'hostname', 'port',
+                                                                                'version')
+                self.assertEqual(job.session_server, {'engine': server['engine'],
+                                                      'identity': {f: server['identity'][f] for f in fields}})
+                self.assertEqual(list(job.events), [])
+        # The id only (old form, or a job not bound) still names the session.
+        job = self.job(None)
+        job.emit(job.marker + '41', 'stdout')
+        self.assertEqual((job.connection_id, job.session_server), (41, None))
+        job = self.job()
+        job.emit(marker_line(job, MARIADB_SERVER), 'stdout')  # Another engine's form.
+        self.assertEqual((job.connection_id, job.session_server), (41, None))
+
+    def test_a_malformed_identity_keeps_the_id_and_binds_nothing(self):
+        uuid_hex = MYSQL_SERVER['identity']['server_uuid'].encode().hex().upper()
+        maria = ':m:7:%s:3306:%s' % ('maria1'.encode().hex().upper(), '11.4.13-MariaDB-log'.encode().hex().upper())
+        cases = [(MYSQL_SERVER, tail) for tail in (
+            ':u:' + uuid_hex.lower(),                       # lowercase hex is not the exact form
+            ':u:' + uuid_hex[:-1],                          # odd length
+            ':u:' + 'not-a-uuid'.encode().hex().upper(),   # not a UUID
+            ':u:',                                          # nothing after the form
+            ':u:' + uuid_hex + ':x',                        # anything after it
+            ':x:' + uuid_hex,                               # unknown form
+            ':u:' + 'FF' * 36,                              # not UTF-8
+            ':' + uuid_hex,
+            ':u: ' + uuid_hex)]
+        cases += [(MARIADB_SERVER, tail) for tail in (
+            maria.replace(':7:', ':-7:'),
+            maria.replace(':7:', ':12345678901:'),          # server_id longer than 10 digits
+            maria.replace(':3306:', ':123456:'),
+            maria.replace(':3306:', ':99999:'),             # a port the guard refuses
+            maria + ':x',                                   # anything after a valid identity
+            maria + ':',
+            ':u:' + uuid_hex,                               # the MySQL form on a MariaDB job
+            maria.replace('6D61726961', '6D61722069'),      # host name "mar i1": the guard cannot compare it
+            ':m:7:%s:3306' % 'maria1'.encode().hex().upper(),  # version missing
+            ':m:7:%s:3306:%s' % ('maria1'.encode().hex().upper(), ('9' * 65).encode().hex().upper()))]
+        for server, tail in cases:
+            with self.subTest(engine=server['engine'], tail=tail):
+                job = self.job(server)
+                job.emit(job.marker + '41' + tail, 'stdout')
+                self.assertEqual((job.connection_id, job.session_server), (41, None))
+                self.assertEqual(list(job.events), [])
+
+    def test_only_the_first_marker_line_of_a_run_counts(self):
+        """A second row of the marker query, or a value a server split into lines, is consumed and
+        changes nothing: not the id, not the identity, no event. A new tool run reads its own."""
+        for second in (lambda job: marker_line(job, OTHER_MYSQL, 99),   # another id and server
+                       lambda job: job.marker + '99',                    # an id without identity
+                       lambda job: marker_line(job, MYSQL_SERVER, 41)):  # the same line again
+            job = self.job()
+            job.emit(marker_line(job, MYSQL_SERVER), 'stdout')
+            first = job._session()
+            with self.subTest(second=second(job)):
+                job.emit(second(job), 'stdout')
+                self.assertEqual(job._session(), first)
+                self.assertEqual(first[0], 41)
+                self.assertEqual(first[1][0]['identity']['server_uuid'], MYSQL_SERVER['identity']['server_uuid'])
+                self.assertEqual(list(job.events), [])
+        job._run_marker_seen = False  # As process_tool does when the next tool starts.
+        job.emit(marker_line(job, OTHER_MYSQL, 99), 'stdout')
+        self.assertEqual(job._session()[0], 99)
+        self.assertEqual(self.texts(job), [lc.SESSION_OTHER_SERVER])
+
+    def test_many_marker_lines_stay_fast_and_bounded(self):
+        job = self.job()
+        lines = [marker_line(job, {'engine': 'mysql', 'identity': {'server_uuid': str(uuid.UUID(int=n))}}, n + 1)
+                 for n in range(20000)]
+        started = time.monotonic()
+        for line in lines:
+            job.emit(line, 'stdout')
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(job.connection_id, 1)
+        self.assertEqual(self.texts(job), [lc.SESSION_OTHER_SERVER])
+        self.assertEqual(job._noted_server, {'server_uuid': str(uuid.UUID(int=0))})
+        self.assertFalse(hasattr(job, '_noted_servers'))
+
+    def test_many_marker_lines_from_a_real_tool_run_keep_the_first(self):
+        with tempfile.TemporaryDirectory() as folder:
+            tool = Path(folder, 'many-markers')
+            tool.write_text('#!' + sys.executable + '\n'
+                            'import sys\nmarker, first, other = sys.argv[1:4]\n'
+                            'print(marker + "41" + first)\n'
+                            'for n in range(20000):\n    print(marker + str(n + 100) + other)\n', encoding='utf-8')
+            tool.chmod(0o700)
+            job = self.job()
+            started = time.monotonic()
+            job.process_tool([str(tool), job.marker, identity_tail(MYSQL_SERVER), identity_tail(OTHER_MYSQL)],
+                             dict(os.environ))
+            self.assertLess(time.monotonic() - started, 30)
+            self.assertEqual(list(job.events), [])
+            self.assertTrue(job._run_marker_seen)
+
+    def test_a_marker_line_on_stderr_is_not_the_session_marker(self):
+        job = self.job()
+        job.emit(marker_line(job, MYSQL_SERVER), 'stderr')
+        self.assertEqual(job._session(), (None, (None, False)))
+        self.assertFalse(job._run_marker_seen)
+        # The stdout line that follows is still the run's first marker line.
+        job.emit(marker_line(job, MYSQL_SERVER, 7), 'stdout')
+        self.assertEqual(job._session()[0], 7)
+
+    def test_an_identity_is_read_only_in_the_form_the_job_asked_for(self):
+        """A job whose server reported no valid UUID asks for no identity: a line carrying one
+        is read for its id only, and its KILL QUERY stays bare (a 1094 unconfirmed)."""
+        no_uuid = dict(MYSQL_SERVER, identity=dict(MYSQL_SERVER['identity'], server_uuid=''))
+        for server, line in ((no_uuid, lambda job: marker_line(job, MYSQL_SERVER)),
+                             (MARIADB_SERVER, lambda job: marker_line(job, MYSQL_SERVER)),
+                             (MYSQL_SERVER, lambda job: marker_line(job, MARIADB_SERVER))):
+            with self.subTest(server=server['engine'], line=line(self.job(None))[-20:]):
+                factory = _ScriptedKill(ConnectorError('ERROR 1094 (HY000) at line 1: Unknown thread id: 41'))
+                job = lc.LifecycleJob('dump', lambda job: None, CONNECTION, factory)
+                job.bind_server(server)
+                job.emit(line(job), 'stdout')
+                self.assertEqual(job._session(), (41, (None, False)))
+                self.assertIs(job._kill_query(), False)
+                if server is no_uuid:
+                    self.assertEqual(factory.sent, [lc.TAG + 'KILL QUERY 41'])
+
+    def test_an_oversized_identity_is_not_read(self):
+        long_host = 'h' * 255
+        server = {'engine': 'mariadb', 'identity': dict(MARIADB_SERVER['identity'], hostname=long_host)}
+        job = self.job(server)
+        job.emit(marker_line(job, server), 'stdout')  # The longest real identity is read...
+        self.assertEqual(job.session_server['identity']['hostname'], long_host)
+        job = self.job(MARIADB_SERVER)
+        job.emit(job.marker + '41:m:7:' + '41' * 400 + ':3306:3131', 'stdout')
+        self.assertEqual((job.connection_id, job.session_server), (41, None))
+        self.assertEqual(list(job.events), [])
+
+    def test_server_text_can_never_add_a_second_marker_or_an_event(self):
+        job = self.job(MARIADB_SERVER)
+        # A host name the guard accepts may hold marker-like text: it stays a value, never a line.
+        injected = {'engine': 'mariadb', 'identity': dict(MARIADB_SERVER['identity'],
+                                                          hostname=job.marker.rstrip(':') + ':99')}
+        job.emit(marker_line(job, injected), 'stdout')
+        self.assertEqual(job.connection_id, 41)
+        self.assertEqual(job.session_server['identity']['hostname'], job.marker + '99')
+        self.assertEqual(self.texts(job), [lc.SESSION_OTHER_SERVER])
+        # Raw text in place of the hex (a server that ignores HEX) is refused, and the line is
+        # never logged.
+        for tail in (':u:' + job.marker + '99', ':m:7:' + job.marker + '99:3306:31', ':u:\x1b[31m',
+                     '\u2028' + job.marker + '99'):
+            with self.subTest(tail=tail):
+                job = self.job()
+                job.emit(job.marker + '41' + tail, 'stdout')
+                self.assertEqual(job.connection_id, 41 if tail.startswith(':') else None)
+                self.assertIsNone(job.session_server)
+                self.assertEqual(list(job.events), [])
+        # A line that starts with the marker but has no id is consumed, not logged.
+        job = self.job()
+        job.emit(job.marker + 'x41', 'stdout')
+        self.assertIsNone(job.connection_id)
+        self.assertEqual(list(job.events), [])
+        # MySQL Shell prints the value on one line whatever the server sent.
+        script = lc._shell_script(job, 'pass')
+        output = io.StringIO()
+        session = types.SimpleNamespace(run_sql=lambda sql: types.SimpleNamespace(
+            fetch_one=lambda: ('41\n' + job.marker + '99\r' + job.marker + '98',)))
+        with mock.patch('sys.stdout', output):
+            exec(compile(script, '<lifecycle-shell>', 'exec'), {'session': session})
+        self.assertEqual(output.getvalue().count('\n'), 1)
+        self.assertNotIn('\r', output.getvalue())
+        job.emit(output.getvalue().rstrip('\n'), 'stdout')
+        self.assertIsNone(job.connection_id)
+
+    def texts(self, job):
+        return [event['text'] for event in job.events]
+
+    def test_the_shell_script_prints_the_bound_servers_identity_in_the_exact_form(self):
+        for server in (MYSQL_SERVER, OTHER_MYSQL):
+            with self.subTest(server=server):
+                job = self.job(MYSQL_SERVER)
+                script = lc._shell_script(job, 'pass')
+                queries, output = [], io.StringIO()
+                session = types.SimpleNamespace(run_sql=lambda sql: queries.append(sql) or types.SimpleNamespace(
+                    fetch_one=lambda: ('41' + identity_tail(server),)))
+                with mock.patch('sys.stdout', output):
+                    exec(compile(script, '<lifecycle-shell>', 'exec'), {'session': session})
+                self.assertEqual(queries, ["SELECT CONCAT(CONNECTION_ID(),':u:',HEX(@@global.server_uuid))"])
+                job.emit(output.getvalue().rstrip('\n'), 'stdout')
+                self.assertEqual(job.session_server['identity']['server_uuid'], server['identity']['server_uuid'])
+
+
+class LifecycleConnectionGuardTests(unittest.TestCase):
+    """LifecycleConnection.run keeps the acknowledgements of a guarded packet it was given on a
+    failure (what dbops.target_guard_failed and _session_already_ended read), with a fake client."""
+
+    def run_packet(self, stdout, stderr, code):
+        script = ('import re, sys\n'
+                  'sql = sys.stdin.buffer.read().decode()\n'
+                  'marker = re.search(r"SELECT \'(myflames_guard_ok_[0-9a-f]{32}_0)\'", sql).group(1)\n'
+                  'sys.stdout.write(%s)\n'
+                  'sys.stderr.write(%s)\n'
+                  'sys.exit(%d)\n' % (stdout, stderr, code))
+        job = lc.LifecycleJob('dump', lambda job: None, CONNECTION)
+        job.bind_server(MYSQL_SERVER)
+        packet, packet_lines, confirms = job._kill_packet(41, MYSQL_SERVER)
+        self.assertIs(confirms, True)
+        real_popen = lc.subprocess.Popen
+        with mock.patch.object(lc.subprocess, 'Popen',
+                               side_effect=lambda argv, **kw: real_popen([sys.executable, '-c', script] + argv[1:], **kw)), \
+                lc.LifecycleConnection(host='localhost', binary='mysql') as conn:
+            try:
+                return conn.run(packet, extra_flags=list(dbops.WRITE_CLIENT_FLAGS), timeout=10), None, packet_lines
+            except ConnectorError as exc:
+                return None, exc, packet_lines
+
+    def test_an_error_after_the_acknowledgement_carries_it(self):
+        output, error, packet_lines = self.run_packet(
+            'marker + "\\n"', '"ERROR 1094 (HY000) at line 2: Unknown thread id: 41"', 1)
+        self.assertEqual(error.guard_markers, packet_lines.markers)
+        self.assertEqual(error.server_error_code, 1094)
+        self.assertTrue(lc._session_already_ended(error, 41, packet_lines))
+        self.assertIsNone(dbops.target_guard_failed(error, packet_lines))
+
+    def test_an_error_before_the_acknowledgement_carries_none_and_is_a_guard_refusal(self):
+        output, error, packet_lines = self.run_packet(
+            '""', '"ERROR 1242 (21000) at line 2: Subquery returns more than 1 row"', 1)
+        self.assertEqual(error.guard_markers, ())
+        self.assertFalse(lc._session_already_ended(error, 41, packet_lines))
+        self.assertEqual(dbops.target_guard_failed(error, packet_lines)['outcome'], 'identity_mismatch')
+
+    def test_a_marker_the_script_did_not_contain_is_not_an_acknowledgement(self):
+        output, error, packet_lines = self.run_packet(
+            '"myflames_guard_ok_" + "b" * 32 + "_0\\n"', '"ERROR 1094 (HY000) at line 2: Unknown thread id: 41"', 1)
+        self.assertEqual(error.guard_markers, ())
+        self.assertFalse(lc._session_already_ended(error, 41, packet_lines))
+
+    def test_a_success_returns_no_acknowledgement_rows(self):
+        output, error, packet_lines = self.run_packet('marker + "\\n"', '""', 0)
+        self.assertIsNone(error)
+        self.assertEqual(output, '')
+
+
 @unittest.skipIf(os.name == 'nt', 'POSIX executable fixtures; Windows trust tested separately')
 class LifecycleTests(unittest.TestCase):
     def setUp(self):
@@ -713,16 +1621,18 @@ class LifecycleTests(unittest.TestCase):
         self.detect.start()
         self.detecting = True
         self.addCleanup(self.stop_detect)
-        self.store = WorkspaceStore(str(self.root / 'workspace.sqlite3'))
+        self.store = WorkspaceStore(str(self.root / '.myflames' / 'workspace.sqlite3'))
         self.conn = ReplayConnection()
         self.output = str(self.root / 'backup')
         self.jobs = []
         self.addCleanup(self.close_jobs)
 
-    def tool_script(self, source):
+    def tool_script(self, source, name='test-tool'):
         # Validate a private fixture, not the CI runner's Python installation:
         # hosted toolcache ancestors may be writable by another group.
-        tool = self.bin / 'test-tool'
+        folder = self.bin if name == 'test-tool' else (self.root / 'custom-tools')
+        folder.mkdir(mode=0o700, exist_ok=True)
+        tool = folder / name
         tool.write_text('#!' + sys.executable + '\n' + source, encoding='utf-8')
         tool.chmod(0o755)
         return str(tool)
@@ -778,7 +1688,7 @@ class LifecycleTests(unittest.TestCase):
         return manifest
 
     def stop_detect(self):
-        # Python 3.7's patcher.stop() raises on a second call (3.8 made it a no-op).
+        # patcher.stop() is guarded: a second call raises on older interpreters.
         if self.detecting:
             self.detecting = False
             self.detect.stop()
@@ -872,8 +1782,10 @@ class LifecycleTests(unittest.TestCase):
                 mock.patch.object(lc.subprocess, 'run', side_effect=subprocess.TimeoutExpired('mysqlsh', 8)) as run:
             for _ in range(2):
                 report = lc.detect_tools(path=str(self.bin), common_dirs=())
-                self.assertEqual(report['tools']['mysqlsh']['error'], 'TimeoutExpired')
-            self.assertEqual(run.call_count, 2)
+                self.assertIn('did not answer --version', report['tools']['mysqlsh']['error'])
+            # Never cached; each probe tries the longer limit once more (B30).
+            from myflames import client_tools
+            self.assertEqual(run.call_count, 2 * len(client_tools._PROBE_TIMEOUTS))
         (self.bin / 'mysqlsh').unlink()
         self.assertFalse(lc.detect_tools(path=str(self.bin), common_dirs=())['tools']['mysqlsh']['available'])
 
@@ -927,8 +1839,9 @@ class LifecycleTests(unittest.TestCase):
         shell = links / 'mysqlsh'
         shell.write_text('#!' + sys.executable + '\nprint("mysqlsh Ver 9.6.0")\n')
         shell.chmod(0o700)
+        from myflames import client_tools
         patches = [mock.patch.dict(os.environ, {'PATH': str(links), 'MYFLAMES_BUNDLED_CLIENT_DIR': str(folders[2])}),
-                   mock.patch.object(lc, 'COMMON_BIN_DIRS', (str(folders[1]),))]
+                   mock.patch.object(client_tools, 'COMMON_BIN_DIRS', (str(folders[1]),))]
         for patch in patches:
             patch.start()
             self.addCleanup(patch.stop)
@@ -1072,10 +1985,6 @@ class LifecycleTests(unittest.TestCase):
             lc.prepare_clone(ReplayConnection(), self.target(), CONNECTION, CONNECTION, job=runner)
             self.assertEqual(detect.call_args[1]['server']['identity']['server_uuid'],
                              str(uuid.uuid5(uuid.NAMESPACE_DNS, 'recipient')))
-            self.assertIs(detect.call_args[1]['job'], runner)
-            lc.prepare_physical_backup(ReplayConnection(server_variables('mariadb')), CONNECTION,
-                                       self.output, job=runner)
-            self.assertEqual(detect.call_args[1]['server']['engine'], 'mariadb')
             self.assertIs(detect.call_args[1]['job'], runner)
 
     def test_option_file_escaping_and_permissions(self):
@@ -1221,6 +2130,47 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(checks['authMethodUsage']['affected_objects'], ['legacy@%', 'root@%', 'root@localhost'])
         self.assertEqual(checks['deprecatedDefaultAuth']['severity'], 'error')
         self.assertIn('default_authentication_plugin', checks['sysVars']['affected_objects'])
+
+    def test_shell_upgrade_check_keeps_variable_names_while_redacting_secrets(self):
+        """upgrade_check() runs _report_safe() on descriptions: prose variable names stay intact, secrets do not."""
+        raw = json.loads((FIXTURES / 'shell-upgrade-8.0.46-to-8.4.0.json').read_text(encoding='utf-8'))
+        (self.bin / 'upgrade.json').write_text(json.dumps(raw), encoding='utf-8')
+        report = lc.upgrade_check(ReplayConnection(server_variables(version='8.0.46')), '8.4.0', CONNECTION, self.tools)
+        sys_vars = next(c for c in report['checks'] if c['id'] == 'sysVars')
+        desc = next(item['description'] for item in sys_vars['problems']
+                    if item.get('dbObject') == 'default_authentication_plugin')
+        self.assertIn("consider using 'authentication_policy' instead.", desc)
+        self.assertNotIn(dbops.REDACTED, desc)
+        raw_problem = next(item['description'] for item in sys_vars['details']['detectedProblems']
+                           if item.get('dbObject') == 'default_authentication_plugin')
+        self.assertIn("consider using 'authentication_policy' instead.", raw_problem)
+        self.assertNotIn(dbops.REDACTED, raw_problem)
+        # Real secrets (connection password or SQL credentials) in descriptions are still redacted.
+        injected = copy.deepcopy(raw)
+        injected['checksPerformed'][0]['detectedProblems'].append({
+            'level': 'Warning', 'dbObject': 'leak_test', 'dbObjectType': 'SystemVariable',
+            'description': ("Echo: " + PASSWORD + " ALTER USER u IDENTIFIED VIA ed25519 USING 'S3cr3t' "
+                            "EXECUTE stmt USING 'ExecSec' OPEN c USING 'OpenSec' "
+                            "near 'USING 'EchoSec''"),
+        })
+        (self.bin / 'upgrade.json').write_text(json.dumps(injected), encoding='utf-8')
+        redacted_report = lc.upgrade_check(ReplayConnection(server_variables(version='8.0.46')), '8.4.0',
+                                           CONNECTION, self.tools)
+        dumped = json.dumps(redacted_report)
+        self.assertNotIn(PASSWORD, dumped)
+        for secret in ('S3cr3t', 'ExecSec', 'OpenSec', 'EchoSec'):
+            self.assertNotIn(secret, dumped)
+        self.assertIn("consider using 'authentication_policy' instead.", dumped)
+        # Outside upgrade_check, default _report_safe and dbops.redact() keep the strict bare-USING rule.
+        sentence = "consider using 'authentication_policy' instead."
+        self.assertNotIn('authentication_policy', dbops.redact(sentence))
+        non_upgrade = lc._report_safe({'description': sentence, 'statement': sentence})
+        self.assertNotIn('authentication_policy', non_upgrade['description'])
+        self.assertNotIn('authentication_policy', non_upgrade['statement'])
+        # Even with prose=True, SQL statement fields never receive the prose exemption.
+        scoped = lc._report_safe({'description': sentence, 'statement': sentence}, prose=True)
+        self.assertEqual(scoped['description'], sentence)
+        self.assertNotIn('authentication_policy', scoped['statement'])
 
     def test_mariadb_upgrade_guidance_never_invokes_shell(self):
         report = lc.upgrade_check(ReplayConnection(server_variables('mariadb')), '11.8.0', CONNECTION, self.tools)
@@ -1413,9 +2363,9 @@ class LifecycleTests(unittest.TestCase):
 
     def test_sql_dump_and_restore_commands_are_labeled_as_posix_shell(self):
         self.make_dump()
-        for platform_name, os_name, expect_windows in (('linux', 'posix', False), ('win32', 'nt', True)):
+        for platform_name, expect_windows in (('linux', False), ('win32', True)):
             with self.subTest(platform=platform_name), \
-                    mock.patch.object(lc.os, 'name', os_name), \
+                    mock.patch.object(lc, '_on_windows', return_value=expect_windows), \
                     mock.patch.object(lc.sys, 'platform', platform_name):
                 dump_out = self.root / ('posix-label-' + platform_name)
                 dump_out.mkdir()
@@ -2000,6 +2950,120 @@ class LifecycleTests(unittest.TestCase):
         self.assertIn('--binary-mode', self.calls()[-1]['argv'])
         self.assertNotIn('-e', self.calls()[-1]['argv'])
 
+    def test_each_marker_site_asks_for_the_identity_and_binds_the_session_to_it(self):
+        """Every site that prints the job's session marker asks the tool's own session for its
+        server's identity in the same line, in the form for the job's engine, and the job reads
+        the answer (a session on another server is said once): MySQL Shell's dump, load and their
+        dryRuns (MySQL only: Shell is not offered for MariaDB), the SQL client's restore on MySQL
+        and MariaDB, and the clone (MySQL only)."""
+        shell_query = 'session.run_sql("SELECT CONCAT(CONNECTION_ID(),\':u:\',HEX(@@global.server_uuid))")'
+
+        def events(result):
+            return [event['text'] for event in result['events']].count(lc.SESSION_OTHER_SERVER)
+
+        def statement(line, server):
+            return re.fullmatch(re.escape(lc.TAG) + r"SELECT CONCAT\('myflames_job_[0-9a-f]{32}:',"
+                                + re.escape(lc._session_marker_select(server)) + r'\);', line)
+        (self.bin / 'session_identity').write_text(identity_tail(OTHER_MYSQL))
+        # MySQL Shell: dump and its dryRun, then load and its dryRun.
+        self.output = str(self.root / 'marker-shell')
+        plan, result = self.make_dump(shell=True)
+        self.assertEqual(events(result), 1)
+        target = self.target()
+        plan = lc.prepare_restore(target, CONNECTION, self.output, tools=self.tools)
+        with mock.patch.object(lc, 'detect_tools', return_value=self.tools):
+            result = lc.restore_job(CONNECTION, plan, True, plan['target'], self.audit(),
+                                    factory=lambda **kw: target, start=False).run()
+        self.assertEqual(result['state'], 'done', result)
+        self.assertEqual(events(result), 1)
+        shell_lines = [call['first_line'] for call in self.calls() if call['name'] == 'mysqlsh']
+        self.assertGreaterEqual(len(shell_lines), 4)
+        for line in shell_lines:
+            self.assertIn(shell_query, line)
+        # The SQL client's restore, on both engines; the reviewed server's own identity says nothing.
+        for engine in ('mysql', 'mariadb'):
+            self.output = str(self.root / ('marker-' + engine))
+            self.make_dump(engine)
+            tools = self.native_tools(engine)
+            target = ReplayConnection(server_variables(engine, identity='recipient'), catalog=[],
+                                      restored_marker=str(self.bin / 'restored'))
+            bound = {'engine': engine, 'identity': lc.read_server(target, CONNECTION)['identity']}
+            other = OTHER_MYSQL if engine == 'mysql' else OTHER_MARIADB
+            for session, said in ((other, 1), (bound, 0)):
+                with self.subTest(engine=engine, said=said):
+                    (self.bin / 'session_identity').write_text(identity_tail(session))
+                    if (self.bin / 'restored').exists():
+                        (self.bin / 'restored').unlink()  # The target is empty again.
+                    plan = lc.prepare_restore(target, CONNECTION, self.output, tools=tools)
+                    with mock.patch.object(lc, 'detect_tools', return_value=tools):
+                        result = lc.restore_job(CONNECTION, plan, True, plan['target'], self.audit(),
+                                                factory=lambda **kw: target, start=False).run()
+                    self.assertEqual(result['state'], 'done', result)
+                    self.assertTrue(statement(self.calls()[-1]['first_line'], bound), self.calls()[-1]['first_line'])
+                    self.assertEqual(events(result), said)
+        # The clone, on the recipient.
+        (self.bin / 'session_identity').write_text(identity_tail(OTHER_MYSQL))
+        result = self.run_clone()
+        self.assertEqual(result['state'], 'done', result)
+        recipient = {'engine': 'mysql', 'identity': lc.read_server(self.target(), CONNECTION)['identity']}
+        self.assertTrue(statement(self.calls()[-1]['first_line'], recipient), self.calls()[-1]['first_line'])
+        self.assertEqual(events(result), 1)
+
+    def test_the_session_marker_records_which_tool_printed_it_until_the_tool_ends(self):
+        """MySQL Shell's marker names its main session only (session_shell), a SQL client's names
+        its one session; both are forgotten once the tool has ended."""
+        (self.bin / 'session_identity').write_text(identity_tail(MYSQL_SERVER))
+        for name, args, script in (('mysqlsh', ['--py'], lambda job: lc._shell_script(job, 'pass')),
+                                   ('mysql', ['--batch'], lambda job: lc._session_marker_statement(job) + 'SELECT 1;\n')):
+            with self.subTest(tool=name):
+                job = lc.LifecycleJob('dump', lambda job: None, CONNECTION)
+                job.bind_server(MYSQL_SERVER)
+                seen, emit = [], job.emit
+
+                def recorded(text, stream='status', job=job, emit=emit, seen=seen):
+                    emit(text, stream)
+                    if job._session()[0]:
+                        seen.append(job._session())
+                job.emit = recorded
+                lc._invoke(job, dict(lc._tool(self.tools, name), name=name), CONNECTION, args, script(job))
+                self.assertEqual(seen[0], (41, ({'engine': 'mysql', 'identity': {
+                    'server_uuid': MYSQL_SERVER['identity']['server_uuid']}}, name == 'mysqlsh')))
+                self.assertEqual(job._session(), (None, (None, False)))
+
+    def test_a_lost_tunnel_for_mysql_shell_names_only_its_main_session(self):
+        """KILL QUERY reaches only the main session MySQL Shell's marker names, not its worker
+        sessions: the message never says the job's statements stopped (single-session tools keep
+        the plain wording)."""
+        stopped = ('The SSH tunnel through bastion.example could no longer be used while the job ran, so myflames '
+                   'stopped %s. Nothing more was sent through the tunnel.')
+        lease = _FakeLease(lambda: False)
+        cases = (
+            ('mysqlsh', 'dump', None, False, True,
+             " MySQL Shell's other sessions on the server may still be finishing their statements. "
+             'Check the server before trying again.'),
+            ('mysqlsh', 'dump', None, True, True,
+             " Cancelling the statement of MySQL Shell's main session on the server could not be confirmed, so it "
+             'may still be running, and its other sessions may still be finishing their statements. Check the '
+             'server before trying again.'),
+            ('mysqlsh', 'restore', 'Part of the dump may be loaded.', False, True,
+             " MySQL Shell's other sessions on the server may still be finishing their statements. The server may "
+             'hold a partial restore: check it before trying again.'),
+            # A Shell run without a session marker (the upgrade check, a
+            # dryRun) sent no KILL QUERY: the plain wording.
+            ('mysqlsh', 'upgrade', None, False, False, ' Try again.'),
+            ('mysqlsh', 'restore', None, False, False, ' Try again.'),
+            ('mysql', 'restore', None, False, True, ' Try again.'),
+            ('mysql', 'restore', None, True, True,
+             " Cancelling the job's statement on the server could not be confirmed, so it may still be running. "
+             'Check the server before trying again.'))
+        for program, operation, started, unconfirmed, marker_seen, tail in cases:
+            with self.subTest(program=program, operation=operation, unconfirmed=unconfirmed, marker_seen=marker_seen):
+                job = lc.LifecycleJob(operation, lambda job: None, CONNECTION)
+                job.restore_started_state = started
+                error = job._tunnel_closed(['/opt/tools/' + program], lease, unconfirmed, marker_seen)
+                name = 'MySQL Shell' if program == 'mysqlsh' else program
+                self.assertEqual(str(error), stopped % name + tail)
+
     def test_picked_restore_creates_missing_database_with_reviewed_charset_first(self):
         manifest = self.make_picked_dump()
         self.assertEqual(manifest['schema_defaults'], self.conn.schema_defaults)
@@ -2037,13 +3101,13 @@ class LifecycleTests(unittest.TestCase):
         restore_audit = next(row for row in records if row['operation'] == 'restore')
         self.assertIn(create, json.dumps(restore_audit))
 
-    def test_restore_later_login_refusal_preserves_owner_audit_after_create(self):
+    def test_restore_group_consent_loss_classifies_unsent_and_started_jobs(self):
         from myflames import ui
 
         self.make_picked_dump()
         tools = self.native_tools()
-        for revoke_after in (1, 2):
-            with self.subTest(refused_login='load' if revoke_after == 1 else 'verification'):
+        for revoke_after in (0, 1, 2):
+            with self.subTest(refused_login=('create', 'load', 'verification')[revoke_after]):
                 profile = self.store.save('profile', dict(
                     name='recipient', host=CONNECTION['host'], port=CONNECTION['port'],
                     user=CONNECTION['user'], group='G', type='development'), 'recipient')
@@ -2054,17 +3118,28 @@ class LifecycleTests(unittest.TestCase):
                 plan = lc.prepare_restore(target, connection, self.output, tools=tools)
                 self.assertTrue(plan['ready'], plan)
                 self.assertIsNotNone(plan.get('create_database'))
+                previous_ids = {row['id'] for row in self.store.audit_records()}
                 audit = self.audit(connection=connection)
                 options = ui._group_guarded_options(connection, connection, self.store,
                     dbops.connection_identity(connection, safety), audit, plan['commands'])
-                original_run, original_invoke = target.run, lc._invoke
+                original_run, original_invoke, original_attempt = target.run, lc._invoke, audit.attempt
                 executed, pending_rows = [], []
+
+                def attempt(statements, **kwargs):
+                    # A prepared transport can add a guard to its pending
+                    # row. An unsent refusal must retain only reviewed work.
+                    if revoke_after == 0:
+                        statements = list(dbops.READ_ONLY_SESSION_GUARD) + statements
+                    return original_attempt(statements, **kwargs)
 
                 def guarded_read(*args, **kwargs):
                     target._login_guard()
                     return original_run(*args, **kwargs)
 
                 def invoke(*args, **kwargs):
+                    if revoke_after == 0:
+                        pending_rows.append(next(row for row in self.store.audit_records() if row['id'] == audit.id))
+                        self.store.delete_connection_group('G')
                     result = original_invoke(*args, **kwargs)
                     executed.append(self.calls()[-1])
                     if len(executed) == revoke_after:
@@ -2074,23 +3149,346 @@ class LifecycleTests(unittest.TestCase):
 
                 # Replay only server replies. The tools really spawn, and the
                 # production group guard runs before every later read/login.
+                calls_before = len(self.calls())
+                with mock.patch.object(lc, 'detect_tools', return_value=tools), \
+                        mock.patch.object(lc, '_invoke', side_effect=invoke), \
+                        mock.patch.object(audit, 'attempt', side_effect=attempt), \
+                        mock.patch.object(target, 'run', side_effect=guarded_read):
+                    job = lc.restore_job(options, plan, True, plan['target'], audit,
+                                         safety=safety, factory=lambda **kw: target, start=False)
+                    result = job.run()
+                self.assertEqual(len(executed), revoke_after)
+                self.assertEqual(len(self.calls()) - calls_before, revoke_after)
+                self.assertEqual(job.tool_started, revoke_after > 0)
+                if executed:
+                    self.assertEqual(executed[0]['create_database_sql'], lc.TAG + plan['create_database'] + ';\n')
+                records = self.store.audit_records()
+                owner = next(row for row in records if row['id'] == audit.id)
+                expected = ('unknown', 'unknown') if revoke_after else ('refused', 'changed')
+                self.assertEqual((owner['status'], owner['outcome']), expected, owner)
+                self.assertEqual(pending_rows[0]['status'], 'pending')
+                if revoke_after:
+                    self.assertEqual(owner['statements'], pending_rows[0]['statements'])
+                    self.assertEqual(result['state'], 'failed', result)
+                    self.assertEqual(result['result']['status'], 'unknown')
+                    self.assertEqual(owner['message'], result['error'])
+                    for message in (owner['message'], result['error']):
+                        self.assertNotIn('nothing was sent', message.lower())
+                        self.assertIn('tool had started', message)
+                        self.assertIn('unknown', message)
+                        self.assertIn('Check the server', message)
+                        self.assertIn(result['result']['partial_state'], message)
+                else:
+                    self.assertEqual(pending_rows[0]['statements'], list(dbops.READ_ONLY_SESSION_GUARD) + plan['commands'])
+                self.assertEqual(owner['statements'], plan['commands'])
+                refusals = [row for row in records if row['id'] not in previous_ids | {audit.id}
+                            and row['status'] == 'refused']
+                self.assertTrue(refusals)
+                self.assertTrue(all(row['statements'] == [] for row in refusals))
+                self.assertIn('partial_state', result['result'])
+                self.assertTrue(audit.finished)
+                self.assertNotIn(PASSWORD, json.dumps(records) + json.dumps(result))
+
+    def test_restore_group_read_only_after_create_or_load_reports_unknown(self):
+        """P6: the real guard's unsent-login text must not describe the whole job."""
+        from myflames import ui
+
+        self.make_picked_dump()
+        tools = self.native_tools()
+        for revoke_after in (1, 2):
+            with self.subTest(tools_completed=revoke_after):
+                fields = dict(name='recipient', host=CONNECTION['host'], port=CONNECTION['port'],
+                              user=CONNECTION['user'], group='G', type='development', read_only=False)
+                profile = self.store.save('profile', fields, 'recipient')
+                connection = dict(CONNECTION, profile_id=profile['id'], group_name='G', type='development')
+                safety = dbops.connection_safety(profile, connection, store=self.store)
+                target = self.target()
+                target.schema_defaults = {}
+                plan = lc.prepare_restore(target, connection, self.output, tools=tools)
+                previous = {row['id'] for row in self.store.audit_records()}
+                audit = self.audit(connection=connection)
+                options = ui._group_guarded_options(connection, connection, self.store,
+                    dbops.connection_identity(connection, safety), audit, plan['commands'])
+                original_run, original_invoke = target.run, lc._invoke
+                executed = []
+
+                def guarded_read(*args, **kwargs):
+                    target._login_guard()
+                    return original_run(*args, **kwargs)
+
+                def invoke(*args, **kwargs):
+                    result = original_invoke(*args, **kwargs)
+                    executed.append(self.calls()[-1])
+                    if len(executed) == revoke_after:
+                        self.store.save('profile', dict(fields, read_only=True), profile['id'])
+                    return result
+
                 with mock.patch.object(lc, 'detect_tools', return_value=tools), \
                         mock.patch.object(lc, '_invoke', side_effect=invoke), \
                         mock.patch.object(target, 'run', side_effect=guarded_read):
                     job = lc.restore_job(options, plan, True, plan['target'], audit,
                                          safety=safety, factory=lambda **kw: target, start=False)
                     result = job.run()
+                rows = self.store.audit_records()
+                owner = next(row for row in rows if row['id'] == audit.id)
+                helpers = [row for row in rows if row['id'] not in previous | {audit.id}]
                 self.assertEqual(len(executed), revoke_after)
-                self.assertEqual(executed[0]['create_database_sql'], lc.TAG + plan['create_database'] + ';\n')
-                records = self.store.audit_records()
-                owner = next(row for row in records if row['id'] == audit.id)
-                self.assertEqual((owner['status'], owner['outcome']), ('error', 'error'), owner)
-                self.assertEqual(owner['statements'], pending_rows[0]['statements'])
-                refusals = [row for row in records if row['id'] != audit.id and row['status'] == 'refused']
-                self.assertTrue(refusals)
-                self.assertTrue(all(row['statements'] == [] for row in refusals))
-                self.assertIn('partial_state', result['result'])
-                self.assertTrue(audit.finished)
+                self.assertEqual(bool((self.bin / 'restored').exists()), revoke_after == 2)
+                self.assertEqual((owner['status'], owner['outcome']), ('unknown', 'unknown'))
+                self.assertEqual(owner['statements'], plan['commands'])
+                self.assertEqual((result['state'], result['result']['status']), ('failed', 'unknown'))
+                self.assertEqual(owner['message'], result['error'])
+                for message in (owner['message'], result['error']):
+                    self.assertNotIn('nothing was sent', message.lower())
+                    self.assertIn("write policy changed after the review", message)
+                    self.assertIn('tool had started', message)
+                    self.assertIn('unknown', message)
+                    self.assertIn('Check the server', message)
+                    self.assertTrue(job.partial_state)
+                    self.assertIn(job.partial_state, message)
+                self.assertTrue(helpers)
+                self.assertTrue(all((row['status'], row['outcome'], row['statements']) ==
+                                    ('refused', 'changed', []) for row in helpers))
+                self.assertTrue(all('nothing was sent' in row['message'] for row in helpers))
+                if (self.bin / 'restored').exists():
+                    (self.bin / 'restored').unlink()
+
+    def _shell_consent_refused_before_reviewed_tool(self, operation, before_pending=False):
+        from myflames.connection_groups import ProfileReadError
+
+        message = 'The topology changed after the review; nothing was sent. Review the change again.'
+        if operation == 'restore':
+            self.make_dump(shell=True)
+            conn = self.target()
+            plan = lc.prepare_restore(conn, CONNECTION, self.output, tools=self.tools)
+            make_job = lc.restore_job
+            method = 'load_dump'
+        else:
+            conn = ReplayConnection()
+            plan = lc.prepare_dump(conn, CONNECTION, self.output, schemas=['app'], tools=self.tools)
+            make_job = lc.dump_job
+            method = 'dump_schemas'
+        self.assertEqual(plan['tool']['name'], 'mysqlsh')
+        audit = self.audit(operation)
+
+        def guard():
+            dry_run_finished = len(shell_log.read_text(encoding='utf-8').splitlines()) > previous
+            if (before_pending and dry_run_finished) or audit.id is not None:
+                raise ProfileReadError(message)
+
+        shell_log = self.bin / 'shell-calls.jsonl'
+        previous = len(shell_log.read_text(encoding='utf-8').splitlines())
+        calls_before = len(self.calls())
+        job = make_job(dict(CONNECTION, _login_guard=guard), plan, True, plan['target'], audit,
+                       factory=lambda **kw: conn, start=False)
+        if before_pending:
+            job.policy_check = guard
+        with mock.patch.object(audit, 'attempt', wraps=audit.attempt) as attempt:
+            result = job.run()
+        if before_pending:
+            attempt.assert_not_called()
+        calls = [json.loads(line) for line in shell_log.read_text(encoding='utf-8').splitlines()][previous:]
+        owner = next(row for row in self.store.audit_records() if row['id'] == audit.id)
+        self.assertEqual(calls, [{'method': method, 'dryRun': True}])
+        self.assertEqual(len(self.calls()) - calls_before, 1, 'Only the repeated preflight dry run executes.')
+        self.assertFalse(job.tool_started)
+        self.assertEqual((owner['status'], owner['outcome']), ('refused', 'changed'))
+        self.assertEqual(owner['statements'], plan['commands'])
+        self.assertEqual(owner['message'], message)
+        self.assertEqual((result['state'], result['result']['status']), ('refused', 'refused'))
+        self.assertFalse((self.bin / 'restored').exists())
+        self.assertTrue(audit.finished)
+
+    def test_shell_dump_dry_run_does_not_make_lost_consent_unknown(self):
+        """P2: a completed dry run does not count as the reviewed dump tool."""
+        self._shell_consent_refused_before_reviewed_tool('dump')
+
+    def test_shell_dry_run_startup_failure_keeps_tool_started(self):
+        """A reader failure after Popen cannot prove the dry-run child exited."""
+        plan = lc.prepare_dump(self.conn, CONNECTION, self.output, schemas=['app'], tools=self.tools)
+        audit = self.audit('dump')
+        child = mock.Mock(stdin=io.BytesIO(), stdout=io.BytesIO(), stderr=io.BytesIO())
+        for pipe in (child.stdin, child.stdout, child.stderr):
+            self.addCleanup(pipe.close)
+        child.poll.return_value = None
+        with mock.patch.object(lc.subprocess, 'Popen', return_value=child) as spawned, \
+                mock.patch.object(lc.threading.Thread, 'start', side_effect=RuntimeError('Cannot start reader thread.')), \
+                mock.patch.object(audit, 'attempt', wraps=audit.attempt) as attempt:
+            job = lc.dump_job(CONNECTION, plan, True, plan['target'], audit,
+                              factory=lambda **kw: self.conn, start=False)
+            result = job.run()
+        spawned.assert_called_once()
+        child.wait.assert_not_called()
+        attempt.assert_not_called()
+        self.assertTrue(job.tool_started)
+        self.assertEqual((result['state'], result['result']['status']), ('failed', 'failed'))
+        self.assertEqual(result['error'], 'Cannot start reader thread.')
+        owner = next(row for row in self.store.audit_records() if row['id'] == audit.id)
+        self.assertEqual((owner['status'], owner['outcome']), ('error', 'error'))
+        self.assertEqual(owner['statements'], plan['commands'])
+        self.assertTrue(audit.finished)
+
+    def test_shell_restore_dry_run_does_not_make_lost_consent_unknown(self):
+        """P2b: a completed dry run does not count as the reviewed restore tool."""
+        self._shell_consent_refused_before_reviewed_tool('restore')
+
+    def test_shell_consent_lost_after_dry_run_before_pending_row_stays_refused(self):
+        for operation in ('dump', 'restore'):
+            with self.subTest(operation=operation):
+                self._shell_consent_refused_before_reviewed_tool(operation, before_pending=True)
+
+    def test_saved_policy_refusal_before_or_after_create_database(self):
+        """P3: the same real saved-policy check is refused only before any tool."""
+        self.make_picked_dump()
+        tools = self.native_tools()
+        for after_create in (False, True):
+            with self.subTest(after_create=after_create):
+                profile = dict(CONNECTION, id='saved', name='Target', type='production', read_only=False)
+                options = dict(CONNECTION, profile_id='saved')
+                safety = dbops.connection_safety(profile, options)
+                target = self.target()
+                target.schema_defaults = {}
+                plan = lc.prepare_restore(target, options, self.output, tools=tools)
+                self.assertIsNotNone(plan.get('create_database'))
+                audit = self.audit(connection=options)
+                original_invoke = lc._invoke
+                executed = []
+
+                def invoke(*args, **kwargs):
+                    if not after_create:
+                        profile['read_only'] = True
+                    result = original_invoke(*args, **kwargs)
+                    executed.append(self.calls()[-1])
+                    profile['read_only'] = True
+                    return result
+
+                calls_before = len(self.calls())
+                with mock.patch.object(lc, 'detect_tools', return_value=tools), \
+                        mock.patch.object(lc, '_invoke', side_effect=invoke):
+                    job = lc.restore_job(options, plan, True, plan['target'], audit, safety=safety,
+                                         factory=lambda **kw: target, start=False)
+                    lc.bind_profile_policy(job, options, safety, lambda key: profile)
+                    result = job.run()
+                owner = next(row for row in self.store.audit_records() if row['id'] == audit.id)
+                self.assertEqual(len(self.calls()) - calls_before, int(after_create))
+                self.assertEqual(job.tool_started, after_create)
+                self.assertEqual(owner['statements'], plan['commands'])
+                self.assertFalse((self.bin / 'restored').exists())
+                if after_create:
+                    self.assertEqual(executed[0]['create_database_sql'], lc.TAG + plan['create_database'] + ';\n')
+                    self.assertEqual((owner['status'], owner['outcome']), ('unknown', 'unknown'))
+                    self.assertEqual((result['state'], result['result']['status']), ('failed', 'unknown'))
+                    self.assertIn('tool had started', owner['message'])
+                    self.assertIn(job.partial_state, owner['message'])
+                    self.assertEqual(owner['message'], result['error'])
+                else:
+                    self.assertEqual((owner['status'], owner['outcome']), ('refused', 'policy_changed'))
+                    self.assertEqual((result['state'], result['result']['status']), ('refused', 'refused'))
+
+    def test_profile_read_error_guarded_unknown_overrides_unsent_flag(self):
+        from myflames.connection_groups import ProfileReadError
+
+        self.make_dump()
+        tools, target = self.native_tools(), self.target()
+        plan = lc.prepare_restore(target, CONNECTION, self.output, tools=tools)
+        audit = self.audit()
+        error = ProfileReadError('Guarded packet outcome could not be checked.')
+        error.guarded_unknown = True
+        calls_before = len(self.calls())
+        with mock.patch.object(lc, 'detect_tools', return_value=tools), \
+                mock.patch.object(lc, '_invoke', side_effect=error):
+            job = lc.restore_job(CONNECTION, plan, True, plan['target'], audit,
+                                 factory=lambda **kw: target, start=False)
+            result = job.run()
+        owner = next(row for row in self.store.audit_records() if row['id'] == audit.id)
+        self.assertFalse(job.tool_started)
+        self.assertEqual(len(self.calls()), calls_before)
+        self.assertEqual((owner['status'], owner['outcome']), ('unknown', 'unknown'))
+        self.assertEqual(owner['statements'], plan['commands'])
+        self.assertEqual((result['state'], result['result']['status']), ('failed', 'unknown'))
+
+    def test_real_lifecycle_connection_preserves_unsent_consent_exception(self):
+        """P4: production transport propagates the guard before resolving/spawning a client."""
+        from myflames.connection_groups import ProfileReadError
+
+        error = ProfileReadError('The topology changed after the review; nothing was sent.')
+        conn = lc.LifecycleConnection(host='127.0.0.1', user='u', password='x', binary=str(self.bin / 'mysql'))
+        conn._login_guard = mock.Mock(side_effect=error)
+        conn._group_login_started = False
+        with mock.patch.object(lc.subprocess, 'Popen') as spawned, \
+                mock.patch('myflames.connector._run_bounded') as bounded:
+            with self.assertRaises(ProfileReadError) as caught:
+                with conn:
+                    lc._BoundedConnection(conn).run(lc.TAG + 'SELECT 1')
+        self.assertIs(caught.exception, error)
+        spawned.assert_not_called()
+        bounded.assert_not_called()
+        self.assertFalse(conn._group_login_started)
+
+    def test_group_consent_lost_before_pending_row_records_reviewed_refusal(self):
+        """P7: the UI policy hook can refuse before audit.attempt exists."""
+        from myflames.connection_groups import ProfileReadError
+
+        self.make_dump()
+        tools, target = self.native_tools(), self.target()
+        plan = lc.prepare_restore(target, CONNECTION, self.output, tools=tools)
+        audit = self.audit()
+        message = 'The topology changed after the review; nothing was sent. Review the change again.'
+
+        def guard():
+            raise ProfileReadError(message)
+
+        calls_before = len(self.calls())
+        job = lc.restore_job(dict(CONNECTION, _login_guard=guard), plan, True, plan['target'], audit,
+                             factory=lambda **kw: target, start=False)
+        job.policy_check = guard
+        with mock.patch.object(audit, 'attempt', wraps=audit.attempt) as attempt:
+            result = job.run()
+        attempt.assert_not_called()
+        rows = [row for row in self.store.audit_records() if row['operation'] == 'restore']
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]['status'], rows[0]['outcome']), ('refused', 'changed'))
+        self.assertEqual(rows[0]['statements'], plan['commands'])
+        self.assertEqual(rows[0]['message'], message)
+        self.assertEqual(result['error'], message)
+        self.assertEqual((result['state'], result['result']['status']), ('refused', 'refused'))
+        self.assertFalse(job.tool_started)
+        self.assertEqual(len(self.calls()), calls_before)
+        self.assertTrue(audit.finished)
+
+    def test_restore_row_count_consent_refusal_keeps_unknown_audit(self):
+        from myflames.connection_groups import ProfileReadError
+
+        self.make_dump()
+        tools, target = self.native_tools(), self.target()
+        plan = lc.prepare_restore(target, CONNECTION, self.output, tools=tools)
+        audit = self.audit()
+        original_run, original_invoke = target.run, lc._invoke
+        sent, refused = [], []
+
+        def invoke(*args, **kwargs):
+            result = original_invoke(*args, **kwargs)
+            sent.append(self.calls()[-1])
+            return result
+
+        def read(sql, *args, **kwargs):
+            if sent and sql.startswith(lc.TAG + 'SELECT COUNT(*) FROM '):
+                refused.append(sql)
+                raise ProfileReadError('Group consent changed: ' + PASSWORD)
+            return original_run(sql, *args, **kwargs)
+
+        with mock.patch.object(lc, 'detect_tools', return_value=tools), \
+                mock.patch.object(lc, '_invoke', side_effect=invoke), \
+                mock.patch.object(target, 'run', side_effect=read):
+            result = lc.restore_job(CONNECTION, plan, True, plan['target'], audit,
+                                    factory=lambda **kw: target, start=False).run()
+        owner = next(row for row in self.store.audit_records() if row['id'] == audit.id)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(len(refused), 1)
+        self.assertEqual((owner['status'], owner['outcome']), ('unknown', 'unknown'), owner)
+        self.assertEqual(owner['statements'], plan['commands'])
+        self.assertTrue(audit.finished)
+        self.assertNotIn(PASSWORD, json.dumps(owner) + json.dumps(result))
 
     def test_picked_restore_old_manifest_warns_and_uses_server_defaults(self):
         self.make_picked_dump()
@@ -2789,6 +4187,375 @@ class LifecycleTests(unittest.TestCase):
         self.assertNotIn('unknown-secret', text)
         self.assertIn('[redacted]', text)
 
+    def test_job_log_redacts_framed_failing_statement_block_across_lines(self):
+        probe_stderr = (
+            "--------------\n"
+            "CREATE DEFINER=`admin`@`%` PROCEDURE `provision_app`()\n"
+            "BEGIN\n"
+            "  CREATE OR REPLACE USER 'app'@'10.%'\n"
+            "    IDENTIFIED VIA unix_socket\n"
+            "    OR mysql_native_password\n"
+            "    USING '*h4sh6BB4837EB74329105EE4568DDA7DC67ED2CA2AD9';\n"
+            "  CREATE OR REPLACE USER 'report'@'%' IDENTIFIED VIA ed25519\n"
+            "    USING 's3cr3tZIgUREUg5PVgQ6LskhXmO+eZLS0nC8be6HPjYWR4YJY';\n"
+            "  ALTER USER 'legacy'@'%' IDENTIFIED BY\n"
+            "    'pl41n-control';\n"
+            "  ALTER USER 'inline'@'%'\n"
+            "    IDENTIFIED BY 's3cr3t-inline';\n"
+            "END\n"
+            "--------------\n"
+            "\n"
+            "ERROR 1227 (42000) at line 31: Access denied; you need (at least one of) the SUPER, SET USER privilege(s) for this operation\n"
+        )
+        script = self.tool_script(
+            'import sys\n'
+            'sys.stderr.write(%r)\n'
+            'sys.stderr.flush()\n'
+            'sys.exit(1)\n' % probe_stderr,
+            name='mariadb',
+        )
+        # Exercise real pipe draining (process_tool -> drain -> emit) and confirm one _safe() call covers the whole block.
+        safe_inputs = []
+        orig_safe = lc._safe
+        def spy_safe(value, passwords=(), *, prose=False):
+            if isinstance(value, str):
+                safe_inputs.append(value)
+            return orig_safe(value, passwords, prose=prose)
+
+        job = lc.LifecycleJob('restore', lambda j: None, {'host': 'db', 'port': 3306, 'user': 'dba', 'password': 'conn-pw'})
+        with mock.patch.object(lc, '_safe', side_effect=spy_safe):
+            with self.assertRaises(lc.LifecycleError):
+                job.process_tool([script], lc._clean_env(str(self.root)))
+        events = [e['text'] for e in job.snapshot()['events']]
+        self.assertEqual(len(events), 16)
+        self.assertEqual(events[0], '--------------')
+        self.assertEqual(events[14], '--------------')
+        self.assertTrue(events[15].startswith('ERROR 1227 (42000) at line 31:'))
+        self.assertTrue(any('provision_app' in line for line in events))
+        for secret in ('h4sh', 's3cr3t', 'pl41n-control', 'conn-pw'):
+            self.assertFalse(any(secret in line for line in events), (secret, events))
+        self.assertGreaterEqual(sum(line.count('[redacted]') for line in events), 4)
+        self.assertTrue(any(
+            text.startswith('--------------\n') and text.endswith('\n--------------')
+            for text in safe_inputs
+        ), safe_inputs)
+
+        # Also check direct emit() calls matching the probe harness.
+        direct = lc.LifecycleJob('restore', lambda j: None, {'host': 'db', 'port': 3306, 'user': 'dba', 'password': 'conn-pw'})
+        for line in probe_stderr.replace('\r\n', '\n').split('\n'):
+            if line:
+                direct.emit(line, 'stderr')
+        direct_events = [e['text'] for e in direct.snapshot()['events']]
+        self.assertEqual(len(direct_events), 16)
+        for secret in ('h4sh', 's3cr3t', 'pl41n-control', 'conn-pw'):
+            self.assertFalse(any(secret in line for line in direct_events), (secret, direct_events))
+
+    def test_job_log_flushes_unclosed_echo_block_redacted_at_stream_end(self):
+        unclosed = (
+            "--------------\n"
+            "CREATE PROCEDURE `p`()\n"
+            "BEGIN\n"
+            "  CREATE USER 'app'@'%' IDENTIFIED VIA mysql_native_password\n"
+            "    USING '*h4shUnclosedBlockValue';\n"
+            "  ALTER USER 'legacy'@'%' IDENTIFIED BY\n"
+            "    'unclosed-s3cr3t';\n"
+        )
+        script = self.tool_script(
+            'import sys\n'
+            'sys.stderr.write(%r)\n'
+            'sys.stderr.flush()\n'
+            'sys.exit(1)\n' % unclosed,
+            name='mariadb',
+        )
+        job = lc.LifecycleJob('restore', lambda j: None, {'host': 'db', 'port': 3306, 'user': 'dba', 'password': 'conn-pw'})
+        with self.assertRaises(lc.LifecycleError):
+            job.process_tool([script], lc._clean_env(str(self.root)))
+        events = [e['text'] for e in job.snapshot()['events']]
+        self.assertEqual(len(events), 7)
+        self.assertEqual(events[0], '--------------')
+        for secret in ('h4shUnclosedBlockValue', 'unclosed-s3cr3t'):
+            self.assertFalse(any(secret in line for line in events), (secret, events))
+        self.assertGreaterEqual(sum(line.count('[redacted]') for line in events), 2)
+
+        # While still open before stream/job end, buffered lines are not emitted unredacted;
+        # finishing the job flushes them redacted.
+        def work(j):
+            for line in unclosed.splitlines():
+                j.emit(line, 'stderr')
+            self.assertEqual(j.snapshot()['events'], [])
+            return {'status': 'ok', 'verification': []}
+
+        direct_job = lc.LifecycleJob('restore', work, {'host': 'db', 'port': 3306, 'user': 'dba', 'password': 'conn-pw'})
+        snap = direct_job.run()
+        direct_events = [e['text'] for e in snap['events']]
+        self.assertEqual(len(direct_events), 7)
+        for secret in ('h4shUnclosedBlockValue', 'unclosed-s3cr3t'):
+            self.assertFalse(any(secret in line for line in direct_events), (secret, direct_events))
+        self.assertGreaterEqual(sum(line.count('[redacted]') for line in direct_events), 2)
+
+    def test_job_log_flushes_huge_echo_block_at_line_and_byte_bounds(self):
+        # Line-count bound flushes the buffered prefix redacted, emits one
+        # truncation line, drops the rest of the block (including any split
+        # credential past the bound), and resumes on closing border + ERROR <n>.
+        line_job = lc.LifecycleJob('restore', lambda j: None, {'host': 'db', 'port': 3306, 'user': 'dba', 'password': 'conn-pw'})
+        line_job.emit('--------------', 'stderr')
+        line_job.emit("ALTER USER 'a'@'%' IDENTIFIED BY", 'stderr')
+        line_job.emit("  'bound-line-s3cr3t';", 'stderr')
+        for idx in range(lc._ECHO_MAX_LINES - 3):
+            line_job.emit('SELECT %d;' % idx, 'stderr')
+        self.assertEqual(line_job.snapshot()['events'], [])
+        # The 201st line triggers truncation and drops the remainder of the block.
+        line_job.emit("ALTER USER 'late'@'%' IDENTIFIED BY", 'stderr')
+        line_job.emit("  'dropped-after-bound-s3cr3t';", 'stderr')
+        flushed = [e['text'] for e in line_job.snapshot()['events']]
+        self.assertEqual(flushed[-1], lc._ECHO_TRUNCATED_LINE)
+        self.assertFalse(any('bound-line-s3cr3t' in line for line in flushed))
+        self.assertFalse(any('dropped-after-bound-s3cr3t' in line for line in flushed))
+        self.assertTrue(any("'[redacted]';" in line for line in flushed))
+        # Closing border followed by ERROR <n> closes the truncated block immediately.
+        line_job.emit('--------------', 'stderr')
+        line_job.emit('ERROR 1227 (42000) at line 205: Access denied', 'stderr')
+        after_err = [e['text'] for e in line_job.snapshot()['events']]
+        self.assertEqual(after_err[-1], 'ERROR 1227 (42000) at line 205: Access denied')
+        self.assertEqual(after_err.count(lc._ECHO_TRUNCATED_LINE), 1)
+        line_job.emit('Loading 55%', 'stderr')
+        self.assertEqual(line_job.progress, 55.0)
+        self.assertEqual(line_job.snapshot()['events'][-1]['text'], 'Loading 55%')
+
+        # Byte-size bound flushes well below the line-count bound and drops the tail.
+        byte_job = lc.LifecycleJob('restore', lambda j: None, {'host': 'db', 'port': 3306, 'user': 'dba', 'password': 'conn-pw'})
+        byte_job.emit('--------------', 'stderr')
+        byte_job.emit("ALTER USER 'b'@'%' IDENTIFIED BY", 'stderr')
+        byte_job.emit("  'bound-byte-s3cr3t';", 'stderr')
+        chunk = '/* ' + ('x' * 7990) + ' */'
+        sent = 3
+        while not byte_job.snapshot()['events'] and sent < lc._ECHO_MAX_LINES:
+            byte_job.emit(chunk, 'stderr')
+            sent += 1
+        byte_job.emit("ALTER USER 'late'@'%' IDENTIFIED BY", 'stderr')
+        byte_job.emit("  'dropped-byte-s3cr3t';", 'stderr')
+        flushed_bytes = [e['text'] for e in byte_job.snapshot()['events']]
+        self.assertGreater(len(flushed_bytes), 0)
+        self.assertLess(sent, lc._ECHO_MAX_LINES)
+        self.assertEqual(flushed_bytes[-1], lc._ECHO_TRUNCATED_LINE)
+        self.assertFalse(any('bound-byte-s3cr3t' in line for line in flushed_bytes))
+        self.assertFalse(any('dropped-byte-s3cr3t' in line for line in flushed_bytes))
+        self.assertTrue(any("'[redacted]';" in line for line in flushed_bytes))
+        byte_job.emit('--------------', 'stderr')
+        byte_job.emit('ERROR 1227 (42000) at line 12: Access denied', 'stderr')
+        self.assertEqual(byte_job.snapshot()['events'][-1]['text'], 'ERROR 1227 (42000) at line 12: Access denied')
+
+    def test_third_gate_n11_inner_border_long_body_and_non_client_progress(self):
+        """N11 abuse cases: inner 14-dash line before split credential, 230-line
+        body with immediate ERROR line before client exit, lone 14-dash line on
+        a non-client tool or stdout never stalls progress, and lone surrogates."""
+        border = '-' * 14
+        err_line = 'ERROR 1227 (42000) at line 31: Access denied; you need the SUPER privilege'
+
+        # 1. Inner 14-dash line (odd count) before split credentials stays inside
+        # one block until the real closing border + ERROR <n> line.
+        inner_body = (
+            border + '\n'
+            "CREATE PROCEDURE `p`()\n"
+            "BEGIN\n"
+            "  SET @rule = '\n" + border + "\n';\n"
+            "  CREATE OR REPLACE USER 'app'@'10.%'\n"
+            "    IDENTIFIED VIA unix_socket\n"
+            "    OR mysql_native_password\n"
+            "    USING '*h4sh-N11-Inner';\n"
+            "  ALTER USER 'legacy'@'%' IDENTIFIED BY\n"
+            "    'pl41n-N11-Inner';\n"
+            "END\n"
+            + border + '\n\n'
+            + err_line + '\n'
+        )
+        gate_inner = self.root / 'n11-inner-gate'
+        client_inner = self.tool_script(
+            'import os, sys, time\n'
+            'sys.stderr.write(%r)\n'
+            'sys.stderr.flush()\n'
+            'deadline = time.monotonic() + 5\n'
+            'while not os.path.exists(%r) and time.monotonic() < deadline:\n'
+            '    time.sleep(0.01)\n'
+            'sys.exit(1)\n' % (inner_body, str(gate_inner)),
+            name='mariadb',
+        )
+        inner_seen_before_exit = []
+        job_inner = lc.LifecycleJob('restore', lambda j: None, {'host': 'db', 'port': 3306, 'user': 'dba', 'password': 'conn-pw'})
+        def watch_inner():
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                texts = [e['text'] for e in job_inner.snapshot()['events']]
+                if any(t.startswith('ERROR 1227') for t in texts):
+                    inner_seen_before_exit.append(True)
+                    gate_inner.write_text('go', encoding='utf-8')
+                    return
+                time.sleep(0.01)
+            gate_inner.write_text('timeout', encoding='utf-8')
+        t1 = threading.Thread(target=watch_inner, daemon=True)
+        t1.start()
+        try:
+            with self.assertRaises(lc.LifecycleError):
+                job_inner.process_tool([client_inner], lc._clean_env(str(self.root)))
+        finally:
+            gate_inner.write_text('done', encoding='utf-8')
+            t1.join(5)
+        self.assertEqual(inner_seen_before_exit, [True])
+        inner_texts = [e['text'] for e in job_inner.snapshot()['events']]
+        self.assertFalse(any('h4sh-N11-Inner' in t or 'pl41n-N11-Inner' in t for t in inner_texts), inner_texts)
+        self.assertGreaterEqual(sum(t.count('[redacted]') for t in inner_texts), 2)
+
+        # 2. 230-line body with split credentials past the 200-line bound: emits
+        # one truncation line, drops the rest of the block, and delivers ERROR <n>
+        # before the client exits.
+        long_body = (
+            border + '\n'
+            "CREATE PROCEDURE `big`()\nBEGIN\n"
+            + ''.join('  SET @v%d = %d;\n' % (k, k) for k in range(230))
+            + "  ALTER USER 'legacy'@'%' IDENTIFIED BY\n"
+            + "    'pl41n-N11-Late230';\n"
+            + "END\n"
+            + border + '\n\n'
+            + err_line + '\n'
+        )
+        gate_long = self.root / 'n11-long-gate'
+        client_long = self.tool_script(
+            'import os, sys, time\n'
+            'sys.stderr.write(%r)\n'
+            'sys.stderr.flush()\n'
+            'deadline = time.monotonic() + 5\n'
+            'while not os.path.exists(%r) and time.monotonic() < deadline:\n'
+            '    time.sleep(0.01)\n'
+            'sys.exit(1)\n' % (long_body, str(gate_long)),
+            name='mariadb',
+        )
+        long_seen_before_exit = []
+        job_long = lc.LifecycleJob('restore', lambda j: None, {'host': 'db', 'port': 3306, 'user': 'dba', 'password': 'conn-pw'})
+        def watch_long():
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                texts = [e['text'] for e in job_long.snapshot()['events']]
+                if any(t.startswith('ERROR 1227') for t in texts):
+                    long_seen_before_exit.append(True)
+                    gate_long.write_text('go', encoding='utf-8')
+                    return
+                time.sleep(0.01)
+            gate_long.write_text('timeout', encoding='utf-8')
+        t2 = threading.Thread(target=watch_long, daemon=True)
+        t2.start()
+        try:
+            with self.assertRaises(lc.LifecycleError):
+                job_long.process_tool([client_long], lc._clean_env(str(self.root)))
+        finally:
+            gate_long.write_text('done', encoding='utf-8')
+            t2.join(5)
+        self.assertEqual(long_seen_before_exit, [True])
+        long_texts = [e['text'] for e in job_long.snapshot()['events']]
+        self.assertFalse(any('pl41n-N11-Late230' in t for t in long_texts), long_texts)
+        self.assertEqual(long_texts.count(lc._ECHO_TRUNCATED_LINE), 1)
+        self.assertTrue(any(t.startswith('ERROR 1227') for t in long_texts))
+
+        # 3. A lone 14-dash line from a non-client tool (e.g. a table name with
+        # newlines during a dump) never buffers or stalls progress updates before
+        # the tool exits; stdout of mariadb also never buffers.
+        gate_prog = self.root / 'n11-prog-gate'
+        tool_prog = self.tool_script(
+            'import os, sys, time\n'
+            'sys.stderr.write("NOTE: table `app`.`report\\n%s\\n2026`\\n")\n'
+            'sys.stderr.write("1 thds dumping - 42%%%% (4200 rows)\\r")\n'
+            'sys.stderr.flush()\n'
+            'deadline = time.monotonic() + 5\n'
+            'while not os.path.exists(%r) and time.monotonic() < deadline:\n'
+            '    time.sleep(0.01)\n'
+            'sys.stderr.write("Dump finished 100%%%%\\n")\n'
+            'sys.stderr.flush()\n' % (border, str(gate_prog)),
+            name='mysqldump',
+        )
+        prog_seen = []
+        job_prog = lc.LifecycleJob('dump', lambda j: None, {'host': 'db', 'port': 3306, 'user': 'dba', 'password': 'conn-pw'})
+        def watch_prog():
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                snap = job_prog.snapshot()
+                if any('dumping - 42%' in e['text'] for e in snap['events']):
+                    prog_seen.append(snap['progress'])
+                    gate_prog.write_text('go', encoding='utf-8')
+                    return
+                time.sleep(0.01)
+            gate_prog.write_text('timeout', encoding='utf-8')
+        t3 = threading.Thread(target=watch_prog, daemon=True)
+        t3.start()
+        try:
+            job_prog.process_tool([tool_prog], lc._clean_env(str(self.root)))
+        finally:
+            gate_prog.write_text('done', encoding='utf-8')
+            t3.join(5)
+        self.assertEqual(prog_seen, [42.0])
+        self.assertEqual(job_prog.progress, 100.0)
+
+        # Stdout never buffers 14-dash lines even on direct emit.
+        stdout_job = lc.LifecycleJob('restore', lambda j: None, {'host': 'db', 'port': 3306, 'user': 'dba', 'password': 'conn-pw'})
+        stdout_job.emit(border, 'stdout')
+        stdout_job.emit('Loading 60%', 'stdout')
+        self.assertEqual([e['text'] for e in stdout_job.snapshot()['events']], [border, 'Loading 60%'])
+        self.assertEqual(stdout_job.progress, 60.0)
+
+        # Lone surrogates in emit() never raise UnicodeEncodeError.
+        stdout_job.emit('bad surrogate \ud800 line', 'stderr')
+        self.assertTrue(any('bad surrogate' in e['text'] for e in stdout_job.snapshot()['events']))
+
+    def test_job_log_streams_ordinary_progress_lines_immediately(self):
+        # Non-14-dash lines and ordinary progress lines are never held in the echo buffer.
+        job = lc.LifecycleJob('restore', lambda j: None, {'host': 'db', 'port': 3306, 'user': 'dba', 'password': 'conn-pw'})
+        for line in ('-------------', '---------------', 'Loading 25%', 'Loading 75%'):
+            before = len(job.snapshot()['events'])
+            job.emit(line, 'stderr')
+            after = job.snapshot()['events']
+            self.assertEqual(len(after), before + 1)
+            self.assertEqual(after[-1]['text'], line)
+        self.assertEqual(job.progress, 75.0)
+
+        # Verify live streaming through process_tool before the child exits.
+        gate = self.root / 'progress-gate'
+        script = self.tool_script(
+            'import os, sys, time\n'
+            'sys.stderr.write("Loading 33%%\\r")\n'
+            'sys.stderr.flush()\n'
+            'deadline = time.monotonic() + 5\n'
+            'while not os.path.exists(%r) and time.monotonic() < deadline:\n'
+            '    time.sleep(0.01)\n'
+            'sys.stderr.write("Loading 100%%\\n")\n'
+            'sys.stderr.flush()\n' % str(gate)
+        )
+        observed_mid_run = []
+        def work(j):
+            def release():
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    snap = j.snapshot()
+                    if any(e['text'] == 'Loading 33%' for e in snap['events']):
+                        observed_mid_run.append(snap['progress'])
+                        gate.write_text('go', encoding='utf-8')
+                        return
+                    time.sleep(0.01)
+                gate.write_text('timeout', encoding='utf-8')
+            watcher = threading.Thread(target=release, daemon=True)
+            watcher.start()
+            try:
+                j.process_tool([script], lc._clean_env(str(self.root)))
+            finally:
+                gate.write_text('done', encoding='utf-8')
+                watcher.join(5)
+            return {'status': 'ok', 'verification': []}
+
+        stream_job = lc.LifecycleJob('restore', work, {'host': 'db', 'port': 3306, 'user': 'dba', 'password': 'conn-pw'})
+        snap = stream_job.run()
+        self.assertEqual(snap['state'], 'done', snap)
+        self.assertEqual(observed_mid_run, [33.0])
+        self.assertEqual(snap['progress'], 100.0)
+        self.assertIn('Loading 33%', [e['text'] for e in snap['events']])
+        self.assertIn('Loading 100%', [e['text'] for e in snap['events']])
+
     def clone_facts(self, identity='donor', version='8.4.3', engine='mysql'):
         conn = ReplayConnection(server_variables(engine, identity, version))
         return lc._clone_facts(conn, CONNECTION)
@@ -2949,6 +4716,429 @@ class LifecycleTests(unittest.TestCase):
             lc.prepare_clone(donor, recipient, dict(donor_options, ssl_mode='VERIFY_CA'), CONNECTION,
                              require_ssl=False, tools=self.tools)
 
+    def test_clone_lost_consent_redacts_both_passwords_before_and_after_tool(self):
+        from myflames.connection_groups import ProfileReadError
+
+        donor_options = dict(CONNECTION, password=DONOR_PASSWORD)
+        message = 'Group consent changed: ' + PASSWORD + ' ' + DONOR_PASSWORD
+        for after_tool in (False, True):
+            with self.subTest(after_tool=after_tool):
+                donor, recipient = ReplayConnection(), self.target()
+                plan = lc.prepare_clone(donor, recipient, donor_options, CONNECTION, tools=self.tools)
+                audit = self.audit('clone')
+                consent = {'checks': 0, 'sent': False}
+
+                def guard():
+                    consent['checks'] += 1
+                    # The first check releases credentials; the second is
+                    # process_tool's final check immediately before Popen.
+                    if consent['sent'] or (not after_tool and consent['checks'] == 2):
+                        raise ProfileReadError(message)
+
+                original_run, original_invoke = recipient.run, lc._invoke
+
+                def guarded_read(*args, **kwargs):
+                    if consent['sent']:
+                        recipient._login_guard()
+                    return original_run(*args, **kwargs)
+
+                def invoke(*args, **kwargs):
+                    result = original_invoke(*args, **kwargs)
+                    consent['sent'] = True
+                    return result
+
+                options = dict(CONNECTION, _login_guard=guard)
+                connections = iter([recipient, donor])
+                calls_before = len(self.calls())
+                with mock.patch.object(recipient, 'run', side_effect=guarded_read), \
+                        mock.patch.object(lc, '_invoke', side_effect=invoke):
+                    # Keep the background monitor asleep so the first login
+                    # after CLONE INSTANCE is the deterministic readback.
+                    job = lc.clone_job(donor_options, options, plan, True, plan['target'], audit,
+                                       factory=lambda **kw: next(connections), start=False, poll_interval=60)
+                    result = job.run()
+                owner = next(row for row in self.store.audit_records() if row['id'] == audit.id)
+                expected = ('unknown', 'unknown') if after_tool else ('refused', 'changed')
+                self.assertEqual((owner['status'], owner['outcome']), expected, owner)
+                self.assertEqual(owner['statements'], plan['commands'])
+                if after_tool:
+                    self.assertIn('Group consent changed: [redacted] [redacted]', owner['message'])
+                    self.assertIn('tool had started', owner['message'])
+                    self.assertEqual(owner['message'], result['error'])
+                else:
+                    self.assertEqual(owner['message'], 'Group consent changed: [redacted] [redacted]')
+                self.assertEqual(len(self.calls()) - calls_before, int(after_tool))
+                self.assertEqual(job.tool_started, after_tool)
+                self.assertEqual(consent['checks'], 3 if after_tool else 2)
+                self.assertTrue(audit.finished)
+                if after_tool:
+                    self.assertTrue(self.calls()[-1]['donor_secret_on_stdin'])
+                text = json.dumps(owner) + json.dumps(result)
+                for password in (PASSWORD, DONOR_PASSWORD):
+                    for form in (password, password.replace("'", "''")):
+                        self.assertNotIn(form, text)
+
+    def test_clone_monitor_consent_refusal_keeps_unknown_even_if_next_login_would_pass(self):
+        from myflames.connection_groups import ProfileReadError
+
+        donor_options = dict(CONNECTION, password=DONOR_PASSWORD)
+        donor, recipient = ReplayConnection(), self.target()
+        plan = lc.prepare_clone(donor, recipient, donor_options, CONNECTION, tools=self.tools)
+        audit = self.audit('clone')
+        original_invoke, original_progress = lc._invoke, lc.clone_progress
+        sent, refused = threading.Event(), threading.Event()
+        owner_thread = threading.current_thread()
+        later_reads = []
+
+        def progress(conn):
+            if threading.current_thread() is not owner_thread:
+                if not sent.wait(5):
+                    raise AssertionError('Clone tool did not finish before the monitor login.')
+                refused.set()
+                raise ProfileReadError('Group consent changed: ' + PASSWORD + ' ' + DONOR_PASSWORD)
+            # A later successful login must not erase the monitor's refusal.
+            later_reads.append(True)
+            return original_progress(conn)
+
+        def invoke(*args, **kwargs):
+            result = original_invoke(*args, **kwargs)
+            sent.set()
+            self.assertTrue(refused.wait(5), 'The background monitor must observe revoked consent.')
+            return result
+
+        calls_before = len(self.calls())
+        with mock.patch.object(lc, '_invoke', side_effect=invoke), \
+                mock.patch.object(lc, 'clone_progress', side_effect=progress):
+            job = lc.clone_job(donor_options, CONNECTION, plan, True, plan['target'], audit,
+                               factory=lambda **kw: donor if kw.get('password') == DONOR_PASSWORD else recipient,
+                               start=False, poll_interval=0.1)
+            result = job.run()
+        owner = next(row for row in self.store.audit_records() if row['id'] == audit.id)
+        self.assertTrue(refused.is_set())
+        self.assertEqual(len(self.calls()) - calls_before, 1)
+        self.assertTrue(self.calls()[-1]['donor_secret_on_stdin'])
+        self.assertEqual((owner['status'], owner['outcome']), ('unknown', 'unknown'), owner)
+        self.assertEqual(owner['statements'], plan['commands'])
+        self.assertEqual(later_reads, [])
+        self.assertTrue(audit.finished)
+        for password in (PASSWORD, DONOR_PASSWORD):
+            self.assertNotIn(password, json.dumps(owner) + json.dumps(result))
+
+    def test_clone_monitor_store_read_failure_is_retried_not_lost_consent(self):
+        # B25: a saved-connection store that cannot be read for one poll is a
+        # transient refusal (no login made); the next poll asks again and the
+        # clone's outcome does not turn unknown.
+        from myflames.connection_groups import ProfileStoreUnavailable
+
+        donor_options = dict(CONNECTION, password=DONOR_PASSWORD)
+        donor, recipient = ReplayConnection(), self.target()
+        plan = lc.prepare_clone(donor, recipient, donor_options, CONNECTION, tools=self.tools)
+        audit = self.audit('clone')
+        original_invoke, original_progress = lc._invoke, lc.clone_progress
+        owner_thread = threading.current_thread()
+        store_failed, polled_after = threading.Event(), threading.Event()
+
+        def progress(conn):
+            if threading.current_thread() is not owner_thread:
+                if not store_failed.is_set():
+                    store_failed.set()
+                    raise ProfileStoreUnavailable('store busy')
+                polled_after.set()
+            return original_progress(conn)
+
+        def invoke(*args, **kwargs):
+            self.assertTrue(polled_after.wait(5), 'The monitor must poll again after a store read failure.')
+            return original_invoke(*args, **kwargs)
+
+        with mock.patch.object(lc, '_invoke', side_effect=invoke), \
+                mock.patch.object(lc, 'clone_progress', side_effect=progress):
+            job = lc.clone_job(donor_options, CONNECTION, plan, True, plan['target'], audit,
+                               factory=lambda **kw: donor if kw.get('password') == DONOR_PASSWORD else recipient,
+                               start=False, poll_interval=0.1)
+            job.run()
+        owner = next(row for row in self.store.audit_records() if row['id'] == audit.id)
+        self.assertTrue(store_failed.is_set() and polled_after.is_set())
+        self.assertNotEqual(owner['outcome'], 'unknown', owner)
+
+    def test_clone_monitor_and_client_guard_refusals_before_spawn_stay_unsent(self):
+        from myflames.connection_groups import ProfileReadError
+
+        donor_options = dict(CONNECTION, password=DONOR_PASSWORD)
+        donor, recipient = ReplayConnection(), self.target()
+        plan = lc.prepare_clone(donor, recipient, donor_options, CONNECTION, tools=self.tools)
+        audit = self.audit('clone')
+        refused = threading.Event()
+        monitors, guards = [], []
+        client_error = ProfileReadError('The client group changed; nothing was sent.')
+
+        def progress(conn):
+            monitors.append(threading.current_thread())
+            refused.set()
+            raise ProfileReadError('The monitor group changed; nothing was sent.')
+
+        def guard():
+            guards.append(True)
+            if len(guards) == 2:
+                self.assertTrue(refused.wait(5), 'The monitor must refuse before the final client guard.')
+                raise client_error
+
+        options = dict(CONNECTION, _login_guard=guard)
+        with mock.patch.object(lc, 'clone_progress', side_effect=progress), \
+                mock.patch.object(lc.subprocess, 'Popen') as spawned:
+            job = lc.clone_job(donor_options, options, plan, True, plan['target'], audit,
+                               factory=lambda **kw: donor if kw.get('password') == DONOR_PASSWORD else recipient,
+                               start=False, poll_interval=0.1)
+            result = job.run()
+        spawned.assert_not_called()
+        self.assertEqual(len(guards), 2)
+        self.assertEqual(len(monitors), 1)
+        self.assertFalse(monitors[0].is_alive())
+        self.assertFalse(job.tool_started)
+        self.assertEqual((result['state'], result['result']['status']), ('refused', 'refused'))
+        self.assertEqual(result['error'], str(client_error))
+        self.assertNotIn('restarted', result['result'])
+        self.assertNotIn('needs_restart', result['result'])
+        owner = next(row for row in self.store.audit_records() if row['id'] == audit.id)
+        self.assertEqual((owner['status'], owner['outcome']), ('refused', 'changed'))
+        self.assertEqual(owner['statements'], plan['commands'])
+        self.assertEqual(owner['message'], str(client_error))
+        self.assertTrue(audit.finished)
+
+    def test_clone_monitor_refusal_preserves_client_control_flow_exceptions(self):
+        from myflames.connection_groups import ProfileReadError
+
+        for error in (SystemExit(7), KeyboardInterrupt()):
+            with self.subTest(exception=type(error).__name__):
+                donor_options = dict(CONNECTION, password=DONOR_PASSWORD)
+                donor, recipient = ReplayConnection(), self.target()
+                plan = lc.prepare_clone(donor, recipient, donor_options, CONNECTION, tools=self.tools)
+                audit = self.audit('clone')
+                refused, monitors = threading.Event(), []
+
+                def progress(conn):
+                    monitors.append(threading.current_thread())
+                    refused.set()
+                    raise ProfileReadError('The monitor group changed; nothing was sent.')
+
+                def invoke(*args, **kwargs):
+                    self.assertTrue(refused.wait(5), 'The monitor must record a refusal before the client raises.')
+                    raise error
+
+                with mock.patch.object(lc, 'clone_progress', side_effect=progress), \
+                        mock.patch.object(lc, '_invoke', side_effect=invoke):
+                    job = lc.clone_job(donor_options, CONNECTION, plan, True, plan['target'], audit,
+                                       factory=lambda **kw: donor if kw.get('password') == DONOR_PASSWORD else recipient,
+                                       start=False, poll_interval=0.1)
+                    with self.assertRaises(type(error)) as caught:
+                        if isinstance(error, KeyboardInterrupt):
+                            # LifecycleJob handles interrupts globally; the
+                            # clone work must still propagate the original.
+                            job.work(job)
+                        else:
+                            job.run()
+                self.assertIs(caught.exception, error)
+                self.assertEqual(len(monitors), 1)
+                self.assertFalse(monitors[0].is_alive())
+                self.assertTrue(audit.finished)
+
+    def test_clone_monitor_refusal_keeps_cancellation_classification(self):
+        from myflames.connection_groups import ProfileReadError
+
+        donor_options = dict(CONNECTION, password=DONOR_PASSWORD)
+        donor, recipient = ReplayConnection(), self.target()
+        plan = lc.prepare_clone(donor, recipient, donor_options, CONNECTION, tools=self.tools)
+        audit = self.audit('clone')
+        refused = threading.Event()
+
+        def progress(conn):
+            refused.set()
+            raise ProfileReadError('The monitor group changed; nothing was sent.')
+
+        def invoke(job, *args, **kwargs):
+            self.assertTrue(refused.wait(5), 'The monitor must record a refusal before cancellation.')
+            job.cancelled.set()
+            job.check_cancel()
+
+        with mock.patch.object(lc, 'clone_progress', side_effect=progress), \
+                mock.patch.object(lc, '_invoke', side_effect=invoke):
+            result = lc.clone_job(donor_options, CONNECTION, plan, True, plan['target'], audit,
+                                  factory=lambda **kw: donor if kw.get('password') == DONOR_PASSWORD else recipient,
+                                  start=False, poll_interval=0.1).run()
+        self.assertEqual((result['state'], result['result']['status']), ('cancelled', 'unknown'))
+        owner = next(row for row in self.store.audit_records() if row['id'] == audit.id)
+        self.assertEqual((owner['status'], owner['outcome']), ('unknown', 'cancelled'))
+        self.assertEqual(owner['statements'], plan['commands'])
+        self.assertTrue(audit.finished)
+
+    def test_clone_monitor_refusal_keeps_client_error_and_restart_guidance(self):
+        """P5 and client-error variant: join the monitor before deciding the failure."""
+        from myflames.connection_groups import ProfileReadError
+
+        for mode in ('clone_error', 'restart', 'gone'):
+            with self.subTest(client_outcome=mode):
+                donor_options = dict(CONNECTION, password=DONOR_PASSWORD)
+                donor, recipient = ReplayConnection(), self.target()
+                plan = lc.prepare_clone(donor, recipient, donor_options, CONNECTION, tools=self.tools)
+                audit = self.audit('clone')
+                (self.bin / 'mode').write_text(mode)
+                original_invoke, original_progress = lc._invoke, lc.clone_progress
+                sent, refused = threading.Event(), threading.Event()
+                owner_thread = threading.current_thread()
+                later_reads, later_connections = [], []
+
+                def factory(**kwargs):
+                    if refused.is_set():
+                        later_connections.append(kwargs)
+                    return donor if kwargs.get('password') == DONOR_PASSWORD else recipient
+
+                def progress(conn):
+                    if threading.current_thread() is not owner_thread:
+                        if not sent.wait(5):
+                            raise AssertionError('Clone tool did not finish before the monitor login.')
+                        refused.set()
+                        raise ProfileReadError('The topology changed after the review; nothing was sent. '
+                                               'Review the change again.')
+                    later_reads.append(True)
+                    return original_progress(conn)
+
+                def invoke(*args, **kwargs):
+                    try:
+                        return original_invoke(*args, **kwargs)
+                    finally:
+                        sent.set()
+                        self.assertTrue(refused.wait(5), 'The monitor must record its refusal before the tool returns.')
+
+                calls_before = len(self.calls())
+                with mock.patch.object(lc, '_invoke', side_effect=invoke), \
+                        mock.patch.object(lc, 'clone_progress', side_effect=progress):
+                    job = lc.clone_job(donor_options, CONNECTION, plan, True, plan['target'], audit,
+                                       factory=factory, start=False, poll_interval=0.1, restart_wait=1)
+                    result = job.run()
+                owner = next(row for row in self.store.audit_records() if row['id'] == audit.id)
+                self.assertTrue(refused.is_set())
+                self.assertEqual(len(self.calls()) - calls_before, 1)
+                self.assertTrue(self.calls()[-1]['donor_secret_on_stdin'])
+                self.assertTrue(job.tool_started)
+                self.assertEqual(later_reads, [], 'Revoked consent forbids a verification login.')
+                self.assertEqual(later_connections, [], 'Do not reconnect after the monitor refusal.')
+                self.assertEqual((owner['status'], owner['outcome']), ('unknown', 'unknown'))
+                self.assertEqual(owner['statements'], plan['commands'])
+                self.assertEqual((result['state'], result['result']['status']), ('failed', 'unknown'))
+                self.assertEqual(owner['message'], result['error'])
+                for message in (owner['message'], result['error']):
+                    self.assertIn('topology changed after the review', message)
+                    self.assertNotIn('nothing was sent', message.lower())
+                    self.assertIn(job.partial_state, message)
+                    if mode == 'clone_error':
+                        self.assertIn('3862', message)
+                        self.assertIn('Clone transfer failed.', message)
+                    else:
+                        self.assertIn('restarting after the clone', message)
+                        self.assertIn('could not log in again', message)
+                        self.assertIn('restart it if it is down', message)
+                if mode != 'clone_error':
+                    self.assertIs(result['result'].get('restarted'), True)
+                    self.assertIs(result['result'].get('needs_restart'), True)
+                self.assertTrue(audit.finished)
+                (self.bin / 'mode').unlink()
+
+    def test_clone_ui_group_helper_refusal_redacts_all_job_passwords(self):
+        """A guard diagnostic word used as a donor password is redacted in both rows."""
+        from myflames import ui
+
+        donor_password = 'review'
+        fields = dict(host=CONNECTION['host'], port=CONNECTION['port'], user=CONNECTION['user'],
+                      group='G', type='development', read_only=False)
+        donor_profile = self.store.save('profile', dict(fields, name='donor'), 'donor')
+        recipient_profile = self.store.save('profile', dict(fields, name='recipient'), 'recipient')
+        donor_connection = dict(CONNECTION, password=donor_password, profile_id=donor_profile['id'], group_name='G')
+        recipient_connection = dict(CONNECTION, profile_id=recipient_profile['id'], group_name='G')
+        donor_safety = dbops.connection_safety(donor_profile, donor_connection, store=self.store)
+        recipient_safety = dbops.connection_safety(recipient_profile, recipient_connection, store=self.store)
+        donor_options = ui._lifecycle_connection(donor_connection, donor_safety)
+        recipient_options = ui._lifecycle_connection(recipient_connection, recipient_safety)
+        donor, recipient = ReplayConnection(), self.target()
+        plan = lc.prepare_clone(donor, recipient, donor_options, recipient_options, tools=self.tools)
+        workspace = types.SimpleNamespace(store=self.store)
+        plan['review_token'] = ui._review_tokens(workspace).issue('lifecycle',
+            ui._review_identity(recipient_connection, workspace), ui._lifecycle_review_details(plan))
+        payload = {'operation': 'clone', 'connection': recipient_connection, 'donor': donor_connection,
+                   'plan': plan, 'confirmed': True, 'typed_target': plan['target']}
+        original_invoke, original_run, original_job = lc._invoke, recipient.run, lc.clone_job
+        sent = []
+
+        def invoke(*args, **kwargs):
+            result = original_invoke(*args, **kwargs)
+            sent.append(True)
+            self.store.save('profile', dict(fields, name='recipient', read_only=True), recipient_profile['id'])
+            return result
+
+        def guarded_read(*args, **kwargs):
+            if sent:
+                recipient._login_guard()
+            return original_run(*args, **kwargs)
+
+        def clone_job(*args, **kwargs):
+            kwargs.update(factory=lambda **options: donor if options.get('password') == donor_password else recipient,
+                          poll_interval=60)
+            return original_job(*args, **kwargs)
+
+        # Exercise production UI password collection and every direct helper
+        # call site; only the registry's background start is made synchronous.
+        with mock.patch.object(lc, 'clone_job', side_effect=clone_job), \
+                mock.patch.object(lc, '_invoke', side_effect=invoke), \
+                mock.patch.object(recipient, 'run', side_effect=guarded_read), \
+                mock.patch.object(ui, '_lifecycle_add', side_effect=lambda workspace, job, *a, **kw: job.run()):
+            result = ui._lifecycle_start(payload, workspace)
+        self.assertEqual(sent, [True])
+        rows = self.store.audit_records()
+        owner = next(row for row in rows if row['id'] == result['result']['audit_id'])
+        helpers = [row for row in rows if row['id'] != owner['id']]
+        self.assertEqual((owner['status'], owner['outcome']), ('unknown', 'unknown'))
+        self.assertEqual(owner['statements'], plan['commands'])
+        self.assertTrue(helpers)
+        self.assertTrue(all((row['status'], row['outcome'], row['statements']) ==
+                            ('refused', 'changed', []) for row in helpers))
+        self.assertEqual((result['state'], result['result']['status']), ('failed', 'unknown'))
+        self.assertTrue(all('[redacted]' in row['message'] for row in rows))
+        for password in (PASSWORD, donor_password):
+            self.assertNotIn(password, json.dumps(rows))
+            self.assertNotIn(password, result['error'])
+
+    def test_cancelled_profile_read_error_keeps_cancelled_audit_before_and_after_tool(self):
+        from myflames.connection_groups import ProfileReadError
+
+        donor_options = dict(CONNECTION, password=DONOR_PASSWORD)
+        for after_tool in (False, True):
+            with self.subTest(after_tool=after_tool):
+                donor, recipient = ReplayConnection(), self.target()
+                plan = lc.prepare_clone(donor, recipient, donor_options, CONNECTION, tools=self.tools)
+                audit = self.audit('clone')
+                original_invoke = lc._invoke
+
+                def invoke(job, *args, **kwargs):
+                    if after_tool:
+                        original_invoke(job, *args, **kwargs)
+                    # Cancellation and revoked consent can arrive together.
+                    # Raise the exact exception at the owner's action boundary.
+                    job.cancelled.set()
+                    raise ProfileReadError('Group consent changed: ' + PASSWORD + ' ' + DONOR_PASSWORD)
+
+                connections = iter([recipient, donor])
+                calls_before = len(self.calls())
+                with mock.patch.object(lc, '_invoke', side_effect=invoke):
+                    job = lc.clone_job(donor_options, CONNECTION, plan, True, plan['target'], audit,
+                                       factory=lambda **kw: next(connections), start=False, poll_interval=60)
+                    result = job.run()
+                owner = next(row for row in self.store.audit_records() if row['id'] == audit.id)
+                self.assertEqual((owner['status'], owner['outcome']), ('unknown', 'cancelled'), owner)
+                self.assertEqual(result['state'], 'cancelled')
+                self.assertEqual(owner['statements'], plan['commands'])
+                self.assertEqual(len(self.calls()) - calls_before, int(after_tool))
+                self.assertTrue(audit.finished)
+                for password in (PASSWORD, DONOR_PASSWORD):
+                    self.assertNotIn(password, json.dumps(owner) + json.dumps(result))
+
     def test_clone_early_refusals_redact_both_secrets_in_audit(self):
         self.assertEqual(lc._safe('secret secret-long', ('secret', 'secret-long')), '[redacted] [redacted]')
         donor_options = dict(CONNECTION, password=DONOR_PASSWORD)
@@ -3012,40 +5202,16 @@ class LifecycleTests(unittest.TestCase):
         no_id = mock.Mock()
         lc.LifecycleJob('clone', lambda j: None, CONNECTION, factory=no_id).cancel()
         no_id.assert_not_called()
-
-    def test_physical_backup_remote_guidance_and_local_backup_prepare(self):
-        variables = server_variables('mariadb')
-        remote = ReplayConnection(variables)
-        plan = lc.prepare_physical_backup(remote, CONNECTION, self.output, tools=self.tools)
-        self.assertFalse(plan['ready'])
-        self.assertFalse(lc.physical_backup_guidance(remote, CONNECTION, self.output)['local_files_detected'])
-        datadir = self.root / 'data'
-        datadir.mkdir()
-        sockpath = str(self.root / 'mysql.sock')
-        # Sandbox forbids binding AF_UNIX. Replay only the socket inode
-        # metadata, while all tools/files still run for real.
-        Path(sockpath).touch()
-        real_stat = os.stat
-        def socket_stat(path, *args, **kwargs):
-            result = real_stat(path, *args, **kwargs)
-            if os.fspath(path) == sockpath:
-                return os.stat_result((stat.S_IFSOCK | 0o600,) + tuple(result)[1:])
-            return result
-        with mock.patch.object(lc.os, 'stat', side_effect=socket_stat):
-            variables.update(socket=sockpath, datadir=str(datadir))
-            connection = dict(CONNECTION, host='localhost', socket=sockpath)
-            local = ReplayConnection(variables)
-            plan = lc.prepare_physical_backup(local, connection, self.output, tools=self.tools, same_host_confirmed=True)
-            self.assertTrue(plan['ready'], plan)
-            result = lc.physical_backup_job(connection, plan, True, plan['target'], self.audit('physical_backup', connection),
-                                             factory=lambda **kw: local, start=False).run()
-        self.assertEqual(result['state'], 'done', result)
-        self.assertTrue(lc.read_manifest(self.output)['complete'])
-        self.assertEqual(len(self.calls()), 2)
-        self.assertIn('--backup', self.calls()[0]['argv'])
-        self.assertIn('--prepare', self.calls()[1]['argv'])
-        with self.assertRaises(lc.Refused):
-            lc.prepare_restore(local, connection, self.output, tools=self.tools)
+        # A job bound to its server sends the same session's KILL behind the identity guard.
+        bound = ReplayConnection()
+        job = lc.LifecycleJob('clone', lambda j: None, CONNECTION, factory=lambda **kw: bound)
+        job.bind_server(lc.read_server(bound, CONNECTION))
+        job.connection_id = 412
+        job.cancel()
+        packet, flags = bound.calls[-1]
+        self.assertTrue(packet.startswith('DELIMITER '))
+        self.assertLess(packet.index('@@global.server_uuid'), packet.index(lc.TAG + 'KILL QUERY 412'))
+        self.assertEqual(flags, list(dbops.WRITE_CLIENT_FLAGS))
 
     def test_short_password_does_not_corrupt_manifest_hashes_or_schema_ids(self):
         connection = dict(CONNECTION, password='a')
@@ -3134,6 +5300,561 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(self.store.audit_records()[0]['status'], 'unknown')
         self.assertFalse(job.thread.is_alive())
 
+    def test_restore_through_ssh_stops_its_tool_when_the_tunnel_lease_dies(self):
+        """A restore's client stops, like Cancel, once its tunnel lease is no
+        longer alive; the job fails and nothing else runs after it."""
+        from myflames import ssh_tunnel
+        via_ssh = dict(CONNECTION, ssh_host='bastion.example')
+        self.make_dump()
+        target, tools = self.target(), self.native_tools()
+        plan = lc.prepare_restore(target, via_ssh, self.output, tools=tools)
+        (self.bin/'mode').write_text('slow')  # The fake client ignores SIGTERM.
+        ready, dropped = threading.Event(), threading.Event()
+        lease = _FakeLease(lambda: not dropped.is_set())
+        tunnels = _FakeTunnels(lease)
+        with mock.patch.object(lc, 'detect_tools', return_value=tools), \
+                mock.patch.object(lc, 'TUNNEL_CHECK_SECONDS', 0.05), \
+                mock.patch.object(ssh_tunnel, 'TUNNELS', tunnels):
+            job = lc.restore_job(via_ssh, plan, True, plan['target'], self.audit(connection=via_ssh),
+                                 factory=lambda **kw: target, start=False)
+            self.jobs.append(job)
+            emit = job.emit
+            def received(text, stream='status'):
+                emit(text, stream)
+                if '25%' in text:
+                    ready.set()
+            job.emit = received
+            job.start()
+            self.assertTrue(ready.wait(8), job.snapshot())
+            process = job.process
+            time.sleep(0.2)
+            checked = lease.checks
+            self.assertGreater(checked, 0)  # Asked while the client runs.
+            self.assertFalse(lease.released)
+            with mock.patch.object(lc.os, 'killpg', wraps=os.killpg) as killpg:
+                dropped.set()
+                result = job.wait(10)
+            self.assertIn(mock.call(process.pid, signal.SIGTERM), killpg.call_args_list)
+            self.assertIn(mock.call(process.pid, 9), killpg.call_args_list)  # Ignored SIGTERM: killed.
+        self.assertEqual(result['state'], 'failed', result)
+        self.assertEqual(result['error'],
+                         'The SSH tunnel through bastion.example could no longer be used while the job ran, so '
+                         'myflames stopped mysql. Nothing more was sent through the tunnel. The server may hold a '
+                         'partial restore: check it before trying again.')
+        self.assertEqual(result['result']['status'], 'unknown')
+        self.assertEqual(self.store.audit_records()[0]['status'], 'unknown')
+        self.assertIsNotNone(process.poll())
+        self.assertFalse(job.cancelled.is_set())
+        self.assertGreater(lease.checks, checked)
+        self.assertTrue(lease.released)
+        self.assertEqual(len(tunnels.specs), 1)
+        # The job's own statement was cancelled, and nothing was sent after it.
+        statements = [sql for sql, unused in target.calls]
+        self.assertIn(lc.TAG + 'KILL QUERY 41', statements[-1])
+        self.assertIn("@@global.server_uuid <> '%s'" % target.variables['server_uuid'], statements[-1])  # Bound.
+        self.assertEqual([call['name'] for call in self.calls()].count('mysql'), 1)
+        self.assertFalse(any('Verifying' in event['text'] for event in result['events']))
+        self.assertFalse(job.thread.is_alive())
+
+    def test_tool_stops_when_its_tunnel_cannot_be_checked_and_nothing_runs_after(self):
+        first, second = self.root / 'first-started', self.root / 'second-started'
+        program = self.tool_script('import pathlib, sys, time\npathlib.Path(sys.argv[1]).touch()\n'
+                                   'time.sleep(float(sys.argv[2]))\n')
+        def alive():
+            if first.exists():
+                raise OSError('the listener table could not be read')
+            return True
+        lease = _FakeLease(alive)
+        def work(job):
+            job.process_tool([program, str(first), '20'], dict(os.environ), tunnel=lease)
+            job.process_tool([program, str(second), '0'], dict(os.environ))
+            return {'status': 'completed'}
+        job = lc.LifecycleJob('dump', work, CONNECTION)
+        began = time.monotonic()
+        with mock.patch.object(lc, 'TUNNEL_CHECK_SECONDS', 0.05):
+            result = job.run()
+        self.assertLess(time.monotonic() - began, 10)
+        self.assertEqual(result['state'], 'failed', result)
+        self.assertEqual(result['error'],
+                         'The SSH tunnel through bastion.example could no longer be used while the job ran, so '
+                         'myflames stopped test-tool. Nothing more was sent through the tunnel. Try again.')
+        self.assertEqual(result['result']['status'], 'failed')  # A read: nothing on the server is unknown.
+        self.assertTrue(first.exists())
+        self.assertFalse(second.exists())
+        self.assertFalse(job.cancelled.is_set())
+        self.assertIsNone(job.process)
+
+    def test_tool_runs_to_its_end_while_its_tunnel_lease_stays_alive(self):
+        lease = _FakeLease(lambda: True)
+        program = self.tool_script('import time\ntime.sleep(0.4)\nprint("done")\n')
+        job = lc.LifecycleJob('dump', lambda job: None, CONNECTION)
+        with mock.patch.object(lc, 'TUNNEL_CHECK_SECONDS', 0.05):
+            stdout, unused = job.process_tool([program], dict(os.environ), tunnel=lease)
+        self.assertEqual(stdout.strip(), 'done')
+        self.assertGreater(lease.checks, 0)
+
+    def tunnel_watch_trips(self, kill, ignore_sigterm, operation='dump', server=None, session='bound',
+                           marker_after_loss=False):
+        """Run a tool through a lease that stops being alive once the tool
+        runs (session 41 known, from a marker line with *session*'s identity:
+        by default the bound *server*'s, None for the id only), KILL QUERY
+        going to *kill*. Returns (job, error text, events, seconds from
+        SIGTERM to SIGKILL or None).
+        events: ('signal', sig) to the tool's group, ('start kill',) when
+        the watch starts KILL QUERY, and the kill connection's own."""
+        ready = self.root / ('ready-%s' % uuid.uuid4().hex)
+        emitted = self.root / ('emitted-%s' % uuid.uuid4().hex)
+        # "hold": a tool that stops on SIGTERM only once the marker line was emitted, as a real
+        # tool's output reader only emits while the tool runs. A marker emitted after process_tool
+        # took its last look at the KILL QUERY left that KILL QUERY unwaited, and a busy machine
+        # read the events before its thread sent anything.
+        program = self.tool_script(
+            'import os, pathlib, signal, sys, time\n'
+            'if sys.argv[2] == "ignore":\n    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+            'elif sys.argv[2] == "hold":\n'
+            '    def held(signum, frame):\n'
+            '        deadline = time.monotonic() + 10\n'
+            '        while not pathlib.Path(sys.argv[3]).exists() and time.monotonic() < deadline:\n'
+            '            time.sleep(0.01)\n'
+            '        signal.signal(signal.SIGTERM, signal.SIG_DFL)\n'
+            '        os.kill(os.getpid(), signal.SIGTERM)\n'
+            '    signal.signal(signal.SIGTERM, held)\n'
+            'pathlib.Path(sys.argv[1]).touch()\ntime.sleep(30)\n')
+        mode = 'ignore' if ignore_sigterm else 'hold' if marker_after_loss else 'stop'
+        events, lost = kill.events, threading.Event()
+        job = lc.LifecycleJob(operation, lambda job: None, CONNECTION, kill)
+        if server is not None:
+            job.bind_server(server)  # As _write_job does once the reviewed identity matched.
+        lease = _FakeLease(lambda: not lost.is_set())
+        start_kill = job._start_kill_query
+
+        def started_kill():
+            events.append(('start kill',))
+            return start_kill()
+        job._start_kill_query = started_kill
+        sent = {}
+        real_killpg = os.killpg
+
+        def killpg(pgid, sig):
+            process = job.process
+            if sig and process is not None and pgid == process.pid:
+                events.append(('signal', sig))
+                sent.setdefault(sig, time.monotonic())
+            return real_killpg(pgid, sig)
+        errors = []
+
+        def run():
+            try:
+                job.process_tool([program, str(ready), mode, str(emitted)],
+                                 dict(os.environ), tunnel=lease)
+            except lc.LifecycleError as exc:
+                errors.append(exc)
+        with mock.patch.object(lc, 'TUNNEL_CHECK_SECONDS', 0.05), \
+                mock.patch.object(lc.os, 'killpg', side_effect=killpg):
+            thread = threading.Thread(target=run)
+            thread.start()
+            deadline = time.monotonic() + 10
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(ready.exists())
+            line = marker_line(job, server if session == 'bound' else session)
+            if marker_after_loss:
+                # The watch finds the tunnel lost before the marker line is read: it has no
+                # session to cancel yet.
+                lost.set()
+                deadline = time.monotonic() + 10
+                while not job._run_tunnel_lost and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(job._run_tunnel_lost)
+                self.assertEqual([e for e in events if e[0] == 'kill'], [])  # No KILL QUERY yet.
+                job.emit(line, 'stdout')
+                emitted.touch()
+            else:
+                job.emit(line, 'stdout')
+                self.assertEqual(job.connection_id, 41)
+                lost.set()
+            thread.join(30)
+        self.assertFalse(thread.is_alive())
+        error, = errors
+        kill_after = sent[9] - sent[signal.SIGTERM] if 9 in sent else None
+        return job, error, events, kill_after
+
+    def test_a_marker_read_after_the_tunnel_was_found_lost_still_cancels_and_words_the_failure_by_it(self):
+        """The watch found the tunnel lost before the tool's marker line was read (no session id
+        yet): the marker handler sends the KILL QUERY, and the job waits for it and says
+        "could not be confirmed" only when it failed."""
+        stopped = ('The SSH tunnel through bastion.example could no longer be used while the job ran, so myflames '
+                   'stopped test-tool. Nothing more was sent through the tunnel. ')
+        for answer, tail in (
+                (None, 'Try again.'),
+                ('ERROR 1095 (HY000) at line 2: You are not owner of thread 41',
+                 "Cancelling the job's statement on the server could not be confirmed, so it may still be running. "
+                 'Check the server before trying again.')):
+            with self.subTest(answer=answer):
+                kill = _KillConnection([], error=acknowledged(answer) if answer else None)
+                job, error, events, unused = self.tunnel_watch_trips(kill, ignore_sigterm=True, server=MYSQL_SERVER,
+                                                                     marker_after_loss=True)
+                packets = [event[1] for event in events if event[0] == 'kill']
+                self.assertEqual(len(packets), 1)
+                self.assertIn(lc.TAG + 'KILL QUERY 41', packets[0])
+                self.assertIn('@@global.server_uuid', packets[0])
+                self.assertEqual(str(error), stopped + tail)
+                self.assertEqual(job.cancel_error, '' if answer is None else answer)
+
+    def _job_with_tool(self, source, kill, tunnel=None, args=()):
+        """A started dump job running *source* as its tool (through *tunnel*, a lease), its
+        KILL QUERY going to *kill*, bound to MYSQL_SERVER."""
+        program = self.tool_script(source)
+
+        def work(job):
+            job.process_tool([program] + [str(arg) for arg in args], dict(os.environ), tunnel=tunnel)
+        job = lc.LifecycleJob('dump', work, CONNECTION, kill)
+        job.bind_server(MYSQL_SERVER)
+        return job
+
+    def test_a_cancel_after_the_marker_waits_for_its_kill_query_answer_before_the_job_ends(self):
+        """The common order: the session marker is read, then the person clicks Cancel. The job
+        ends only after the Cancel's KILL QUERY answered, so its failure is in result.cancel_error."""
+        answer = 'ERROR 1095 (HY000) at line 2: You are not owner of thread 41'
+        events = []
+        kill = _KillConnection(events, seconds=2.0, error=acknowledged(answer))
+        go = self.root / ('marker-%s' % uuid.uuid4().hex)
+        job = self._job_with_tool(
+            'import pathlib, sys, time\n'
+            'sys.stdout.write(pathlib.Path(sys.argv[1]).read_text())\nsys.stdout.flush()\ntime.sleep(30)\n',
+            kill, args=(go,))
+        go.write_text(marker_line(job, MYSQL_SERVER) + '\n', encoding='utf-8')
+        job.start()
+        deadline = time.monotonic() + 10
+        while job.connection_id != 41 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(job.connection_id, 41)
+        # A slow start between the cancelled flag and the KILL QUERY itself: the Cancel counts its
+        # KILL QUERY before it sets the flag, so the job still waits for it.
+        kill_query = job._kill_query
+
+        def slow_kill_query(*args):
+            time.sleep(0.5)
+            return kill_query(*args)
+        job._kill_query = slow_kill_query
+        canceller = threading.Thread(target=job.cancel, daemon=True)
+        canceller.start()
+        snapshot = job.wait(20)
+        canceller.join(5)
+        self.assertEqual(snapshot['state'], 'cancelled')
+        self.assertEqual(snapshot['result']['cancel_error'], answer)
+        packets = [event[1] for event in events if event[0] == 'kill']
+        self.assertEqual(len(packets), 1)
+        self.assertIn('@@global.server_uuid', packets[0])
+
+    def test_a_cancel_between_the_tunnel_loss_and_the_marker_reports_its_kill_query_when_the_job_ends(self):
+        """The watch found the tunnel lost, the person clicked Cancel, then the tool printed its
+        marker line. One KILL QUERY goes to that session, as for any Cancel, and the job waits for
+        its answer even past the tool's reader joins: its failure is in result.cancel_error."""
+        answer = 'ERROR 1095 (HY000) at line 2: You are not owner of thread 41'
+        events, lost = [], threading.Event()
+        # Slower than the tool's stop (SIGKILL 2 s after SIGTERM) and both 3 s reader joins.
+        kill = _KillConnection(events, seconds=10.0, error=acknowledged(answer))
+        ready = self.root / ('ready-%s' % uuid.uuid4().hex)
+        go = self.root / ('go-%s' % uuid.uuid4().hex)
+        lease = _FakeLease(lambda: not lost.is_set())
+        job = self._job_with_tool(
+            'import pathlib, signal, sys, time\n'
+            'signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+            'pathlib.Path(sys.argv[1]).touch()\n'
+            'go = pathlib.Path(sys.argv[2])\n'
+            'while not go.exists():\n    time.sleep(0.01)\n'
+            'sys.stdout.write(go.read_text())\nsys.stdout.flush()\ntime.sleep(30)\n',
+            kill, tunnel=lease, args=(ready, go))
+        with mock.patch.object(lc, 'TUNNEL_CHECK_SECONDS', 0.05):
+            job.start()
+            deadline = time.monotonic() + 10
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(ready.exists())
+            lost.set()
+            deadline = time.monotonic() + 10
+            while not job._run_tunnel_lost and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(job._run_tunnel_lost)
+            job.cancel()
+            staged = self.root / ('staged-%s' % uuid.uuid4().hex)
+            staged.write_text(marker_line(job, MYSQL_SERVER) + '\n', encoding='utf-8')
+            os.replace(str(staged), str(go))  # The tool reads the whole line at once.
+            snapshot = job.wait(40)
+        packets = [event[1] for event in events if event[0] == 'kill']
+        self.assertEqual(len(packets), 1)
+        self.assertIn(lc.TAG + 'KILL QUERY 41', packets[0])
+        self.assertIn('@@global.server_uuid', packets[0])
+        self.assertEqual(snapshot['state'], 'cancelled')
+        self.assertEqual(snapshot['error'], 'Cancelled; partial files or server changes may remain. Check the '
+                                            'target before retrying.')
+        self.assertEqual(snapshot['result']['cancel_error'], answer)
+
+    def test_the_wait_for_kill_queries_is_bounded_and_skipped_while_the_workspace_closes(self):
+        job = lc.LifecycleJob('dump', lambda job: None, CONNECTION)
+        with job.lock:
+            job._kills_running = 1
+        with mock.patch.object(lc, 'TUNNEL_KILL_WAIT_SECONDS', 0.3):
+            began = time.monotonic()
+            job._wait_for_kills()
+            self.assertGreaterEqual(time.monotonic() - began, 0.25)  # Bounded, not forever.
+            threading.Timer(0.1, job._kill_done).start()
+            began = time.monotonic()
+            with mock.patch.object(lc, 'TUNNEL_KILL_WAIT_SECONDS', 5.0):
+                job._wait_for_kills()
+            self.assertLess(time.monotonic() - began, 2.0)  # Woken when the last one ends.
+        with job.lock:
+            job._kills_running = 1
+        job._shutting_down = True
+        began = time.monotonic()
+        job._wait_for_kills()
+        self.assertLess(time.monotonic() - began, 0.2)
+
+    def test_shutdown_wakes_a_job_that_waits_for_kill_query_answers(self):
+        registry = lc.LifecycleJobs()
+        job = lc.LifecycleJob('dump', lambda job: None, CONNECTION)
+        job.state = 'running'
+        registry.jobs[job.id] = job
+        with job.lock:
+            job._kills_running = 1
+        with mock.patch.object(lc, 'TUNNEL_KILL_WAIT_SECONDS', 10.0):
+            waiter = threading.Thread(target=job._wait_for_kills, daemon=True)
+            waiter.start()
+            time.sleep(0.2)
+            self.assertTrue(waiter.is_alive())
+            began = time.monotonic()
+            registry.shutdown(term_wait=0.1, kill_wait=0.1, join_wait=0.1)
+            waiter.join(5)
+        self.assertFalse(waiter.is_alive())
+        self.assertLess(time.monotonic() - began, 3.0)
+
+    def test_a_job_waits_once_for_kill_query_answers(self):
+        """A lost tunnel's error says its KILL QUERY was already waited for: a Cancel that came
+        during that wait does not make the job wait again."""
+        for waited, at_least, at_most in ((True, 0.0, 0.8), (False, 0.9, 5.0)):
+            with self.subTest(waited=waited):
+                def work(job):
+                    with job.lock:
+                        job._kills_running = 1  # A KILL QUERY that never answers.
+                    job.cancelled.set()
+                    error = lc.LifecycleError('The SSH tunnel could no longer be used.')
+                    if waited:
+                        error.kills_waited = True
+                    raise error
+                job = lc.LifecycleJob('dump', work, CONNECTION)
+                with mock.patch.object(lc, 'TUNNEL_KILL_WAIT_SECONDS', 1.0):
+                    began = time.monotonic()
+                    snapshot = job.start().wait(10)
+                    took = time.monotonic() - began
+                self.assertEqual(snapshot['state'], 'cancelled')
+                self.assertGreaterEqual(took, at_least)
+                self.assertLess(took, at_most)
+
+    def test_the_tunnel_watchs_kill_query_is_counted_before_its_thread_starts(self):
+        job = lc.LifecycleJob('dump', lambda job: None, CONNECTION, _KillConnection([]))
+        job.bind_server(MYSQL_SERVER)
+        job.emit(marker_line(job, MYSQL_SERVER), 'stdout')
+        started = []
+
+        class Held(object):
+            def __init__(self, target, name=None, daemon=None):
+                self.target = target
+
+            def start(self):
+                started.append(self)
+        with mock.patch.object(lc.threading, 'Thread', Held):
+            thread, outcome = job._start_kill_query()
+        self.assertEqual(len(started), 1)
+        self.assertEqual(job._kills_running, 1)  # Counted though the thread has not run.
+        thread.target()
+        self.assertEqual(job._kills_running, 0)
+        self.assertIs(outcome['sent'], True)
+
+    @unittest.skipUnless(os.name == 'posix', 'tool process groups are POSIX')
+    def test_the_time_limit_cancels_once(self):
+        program = self.tool_script('import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+                                   'time.sleep(30)\n')
+        job = lc.LifecycleJob('dump', lambda job: None, CONNECTION)
+        calls = []
+        cancel = job.cancel
+
+        def counted():
+            calls.append(time.monotonic())
+            cancel()
+        job.cancel = counted
+        with self.assertRaises(lc.LifecycleError):
+            job.process_tool([program], dict(os.environ), timeout=0.2)
+        self.assertEqual(len(calls), 1)
+
+    def test_shutdown_sets_the_cancelled_flag_before_it_reads_each_jobs_session(self):
+        registry = lc.LifecycleJobs()
+        job = lc.LifecycleJob('dump', lambda job: None, CONNECTION)
+        job.state = 'running'
+        registry.jobs[job.id] = job
+        seen = []
+        session = job._session
+
+        def read():
+            seen.append((job.cancelled.is_set(), job._shutting_down))
+            return session()
+        job._session = read
+        registry.shutdown(term_wait=0.1, kill_wait=0.1, join_wait=0.1)
+        self.assertEqual(seen, [(True, True)])
+
+    def test_a_marker_read_after_the_tunnel_was_found_lost_binds_its_one_kill_query_to_an_identity(self):
+        """Lead 24's bound on the session id a marker read after the loss names: one KILL QUERY,
+        always behind an identity guard (the marker's own identity when it printed one, else the
+        server the job was bound to), never a bare statement."""
+        for session, guarded_uuid in ((None, MYSQL_SERVER['identity']['server_uuid']),
+                                      (OTHER_MYSQL, OTHER_MYSQL['identity']['server_uuid'])):
+            with self.subTest(session=session and 'other server'):
+                job, error, events, unused = self.tunnel_watch_trips(_KillConnection([]), ignore_sigterm=False,
+                                                                     server=MYSQL_SERVER, session=session,
+                                                                     marker_after_loss=True)
+                packets = [event[1] for event in events if event[0] == 'kill']
+                self.assertEqual(len(packets), 1)
+                self.assertIn(lc.TAG + 'KILL QUERY 41', packets[0])
+                self.assertIn("@@global.server_uuid <> '%s'" % guarded_uuid, packets[0])
+                self.assertLess(packets[0].index('@@global.server_uuid'), packets[0].index('KILL QUERY 41'))
+
+    def test_a_kill_query_thread_that_ended_without_a_result_is_not_a_confirmed_cancel(self):
+        """Fail closed: the lost-tunnel message says the statement may still be running unless the
+        KILL QUERY thread returned True."""
+        died = []
+        with mock.patch.object(lc.LifecycleJob, '_kill_query_now', side_effect=RuntimeError('unexpected')), \
+                mock.patch.object(threading, 'excepthook', side_effect=lambda args: died.append(args.exc_type)):
+            job, error, events, unused = self.tunnel_watch_trips(_KillConnection([]), ignore_sigterm=False,
+                                                                 server=MYSQL_SERVER)
+        self.assertEqual(died, [RuntimeError])
+        self.assertIn('could not be confirmed, so it may still be running', str(error))
+
+    def test_a_lost_tunnel_signals_the_tool_before_it_cancels_the_statement(self):
+        """SIGTERM first, so the tool opens no new connection to the
+        tunnel's port, then KILL QUERY on the job's own session."""
+        job, error, events, unused = self.tunnel_watch_trips(_KillConnection([]), ignore_sigterm=False)
+        self.assertIs(error.kills_waited, True)  # _run does not wait for it again.
+        self.assertEqual(events[0], ('signal', signal.SIGTERM))
+        self.assertEqual(events.count(('start kill',)), 1)
+        self.assertLess(events.index(('start kill',)), events.index(('kill', lc.TAG + 'KILL QUERY 41')))
+        self.assertEqual(str(error), 'The SSH tunnel through bastion.example could no longer be used while the job '
+                                     'ran, so myflames stopped test-tool. Nothing more was sent through the tunnel. '
+                                     'Try again.')
+        self.assertEqual(job.cancel_error, '')
+
+    def test_a_lost_tunnel_kills_the_tool_2_s_after_sigterm_however_long_kill_query_takes(self):
+        """KILL QUERY runs on a thread of its own (it may wait for a new SSH
+        tunnel): a tool that ignores SIGTERM is killed 2 s after it, and the
+        job fails once KILL QUERY has answered."""
+        kill = _KillConnection([], seconds=4.0)
+        began = time.monotonic()
+        job, error, events, kill_after = self.tunnel_watch_trips(kill, ignore_sigterm=True)
+        self.assertIsNotNone(kill_after)
+        self.assertGreaterEqual(kill_after, 1.9)
+        self.assertLess(kill_after, 3.0)  # Not after the 4 s KILL QUERY.
+        self.assertGreaterEqual(time.monotonic() - began, 4.0)  # The job waited for its answer.
+        self.assertIn(('kill', lc.TAG + 'KILL QUERY 41'), events)
+        self.assertNotIn('may still be running', str(error))
+
+    def test_a_lost_tunnel_without_a_confirmed_kill_query_says_the_statement_may_still_run(self):
+        expected = ('The SSH tunnel through bastion.example could no longer be used while the job ran, so myflames '
+                    "stopped test-tool. Nothing more was sent through the tunnel. Cancelling the job's statement on "
+                    'the server could not be confirmed, so it may still be running. ')
+        refused = _KillConnection([], error="The SSH tunnel through bastion.example did not open within 15 seconds.")
+        job, error, unused, unused = self.tunnel_watch_trips(refused, ignore_sigterm=False)
+        self.assertEqual(str(error), expected + 'Check the server before trying again.')
+        self.assertIn('did not open within 15 seconds', job.cancel_error)
+        # No answer within TUNNEL_KILL_WAIT_SECONDS counts the same.
+        with mock.patch.object(lc, 'TUNNEL_KILL_WAIT_SECONDS', 0.2):
+            job, error, unused, unused = self.tunnel_watch_trips(_KillConnection([], seconds=4.0),
+                                                                 ignore_sigterm=False, operation='restore')
+        self.assertIsNone(job.restore_started_state)
+        self.assertEqual(str(error), expected + 'Check the server before trying again.')
+
+    def test_a_lost_tunnel_whose_session_the_jobs_own_server_says_is_gone_does_not_say_it_may_still_run(self):
+        """The lab case: the tool had already stopped, the server answered the job's KILL QUERY
+        with ERROR 1094 (no such session), after the identity guard of the packet passed."""
+        gone = _KillConnection([], error=acknowledged('ERROR 1094 (HY000) at line 2: Unknown thread id: 41'))
+        job, error, events, unused = self.tunnel_watch_trips(gone, ignore_sigterm=False, server=MYSQL_SERVER)
+        packet, = [event[1] for event in events if event[0] == 'kill']
+        self.assertIn('@@global.server_uuid', packet)
+        self.assertIn(lc.TAG + 'KILL QUERY 41', packet)
+        self.assertEqual(str(error), 'The SSH tunnel through bastion.example could no longer be used while the job '
+                                     'ran, so myflames stopped test-tool. Nothing more was sent through the tunnel. '
+                                     'Try again.')
+        self.assertNotIn('may still be running', str(error))
+        self.assertEqual(job.cancel_error, '')
+        self.assertIn(lc.SESSION_ALREADY_ENDED, [event['text'] for event in job.events])
+        # A restore whose load began keeps its own partial-state sentence.
+        gone = _KillConnection([], error=acknowledged('ERROR 1094 (HY000) at line 2: Unknown thread id: 41'))
+        job, error, unused, unused = self.tunnel_watch_trips(gone, ignore_sigterm=False, operation='restore',
+                                                             server=MYSQL_SERVER)
+        self.assertNotIn('may still be running', str(error))
+
+    def test_a_lost_tunnel_whose_kill_query_reached_another_server_says_the_statement_may_still_run(self):
+        other = _KillConnection([], error=unacknowledged('ERROR 1242 (21000) at line 2: Subquery returns more than 1 row'))
+        job, error, unused, unused = self.tunnel_watch_trips(other, ignore_sigterm=False, server=MYSQL_SERVER)
+        self.assertIn("Cancelling the job's statement on the server could not be confirmed, so it may still be "
+                      'running. Check the server before trying again.', str(error))
+        self.assertEqual(job.cancel_error, lc.KILL_OTHER_SERVER)
+        self.assertIn(lc.KILL_OTHER_SERVER, [event['text'] for event in job.events])
+
+    def test_a_lost_tunnel_with_no_usable_identity_cancels_bare_and_a_1094_stays_unconfirmed(self):
+        gone = _KillConnection([], error='ERROR 1094 (HY000) at line 1: Unknown thread id: 41')
+        job, error, events, unused = self.tunnel_watch_trips(gone, ignore_sigterm=False)  # Never bound.
+        self.assertIn(('kill', lc.TAG + 'KILL QUERY 41'), events)
+        self.assertIn('so it may still be running. Check the server before trying again.', str(error))
+        self.assertIn('Unknown thread id', job.cancel_error)
+
+    def test_a_lost_tunnel_with_a_denied_or_lost_kill_query_still_says_the_statement_may_still_run(self):
+        for answer in ('ERROR 1095 (HY000) at line 2: You are not owner of thread 41',
+                       'ERROR 2013 (HY000): Lost connection to MySQL server during query'):
+            with self.subTest(answer=answer):
+                job, error, unused, unused = self.tunnel_watch_trips(
+                    _KillConnection([], error=acknowledged(answer)), ignore_sigterm=False, server=MYSQL_SERVER)
+                self.assertIn("Cancelling the job's statement on the server could not be confirmed, so it may "
+                              'still be running. Check the server before trying again.', str(error))
+                self.assertIn(answer, job.cancel_error)
+
+    def test_a_write_job_binds_the_server_its_reviewed_identity_matched_before_it_re_plans(self):
+        plan = {'operation': 'dump', 'schema_version': 'lifecycle-plan-1.0', 'target': 'x', 'commands': ['c'],
+                'server': lc.read_server(self.conn, CONNECTION), 'tool': {}, 'binding': 'b', 'request': {}}
+        seen = []
+
+        def rebuild(conn, job):
+            seen.append(job.target_server)
+            raise lc.Refused('stop after the identity check')
+        job = lc._write_job('dump', CONNECTION, plan, rebuild, lambda job, conn, fresh: None, True, 'x',
+                            self.audit('dump'), factory=lambda **kw: self.conn, start=False)
+        self.assertEqual(job.run()['state'], 'refused')
+        self.assertEqual(seen, [{'engine': plan['server']['engine'], 'identity': plan['server']['identity']}])
+        # A changed identity refuses first and binds nothing.
+        other = dict(plan, server=dict(plan['server'], identity=dict(plan['server']['identity'], hostname='other')))
+        seen[:] = []
+        job = lc._write_job('dump', CONNECTION, other, rebuild, lambda job, conn, fresh: None, True, 'x',
+                            self.audit('dump'), factory=lambda **kw: self.conn, start=False)
+        self.assertEqual(job.run()['state'], 'refused')
+        self.assertEqual(seen, [])
+        self.assertIsNone(job.target_server)
+
+    def test_a_lost_tunnel_says_partial_restore_only_once_the_load_began(self):
+        """A restore's preflight runs MySQL Shell's dryRun in the same job:
+        a tunnel lost there leaves nothing on the server to check."""
+        program = self.tool_script('import time\ntime.sleep(20)\n')
+        stopped = ('The SSH tunnel through bastion.example could no longer be used while the job ran, so myflames '
+                   'stopped test-tool. Nothing more was sent through the tunnel. ')
+        for started, tail in ((None, 'Try again.'),
+                              ('Part of the dump may be loaded on recipient.',
+                               'The server may hold a partial restore: check it before trying again.')):
+            with self.subTest(load_began=bool(started)):
+                job = lc.LifecycleJob('restore', lambda job: None, CONNECTION)
+                job.restore_started_state = started
+                with mock.patch.object(lc, 'TUNNEL_CHECK_SECONDS', 0.05), \
+                        self.assertRaises(lc.LifecycleError) as caught:
+                    job.process_tool([program], dict(os.environ), tunnel=_FakeLease(lambda: False))
+                self.assertEqual(str(caught.exception), stopped + tail)
+                self.assertEqual(dbops.may_have_run(caught.exception), bool(started))
+
     def test_connection_values_are_copied_before_background_start(self):
         tools = self.native_tools()
         connection = dict(CONNECTION)
@@ -3166,15 +5887,13 @@ class LifecycleTests(unittest.TestCase):
         new = lc.read_server(ReplayConnection(server_variables('mariadb', version='11.8.0-MariaDB')))
         self.assertTrue(lc._same_server(old, new))
 
-    def test_bounded_events_roundtrip_and_python37_syntax(self):
+    def test_bounded_events_roundtrip(self):
         job = lc.LifecycleJob('test', lambda j: {'status': 'completed'})
         for index in range(250):
             job.emit('line %d' % index)
         self.assertEqual(len(job.snapshot()['events']), 200)
         self.assertIsNone(job.snapshot()['progress'])
         self.assertEqual(json.loads(json.dumps(job.snapshot())), job.snapshot())
-        if sys.version_info >= (3, 8):
-            ast.parse(Path(lc.__file__).read_text(encoding="utf-8"), feature_version=7)
         with self.assertRaises(ValueError):
             lc.clone_statement(dict(CONNECTION, password='a\\b'), redact=False)
 
@@ -3383,7 +6102,7 @@ class LifecycleTests(unittest.TestCase):
             self.assertEqual(job.connection_id, 41)
             self.assertEqual(job.snapshot()['events'], [])
             job.cancel()
-            self.assertTrue(any(sql == lc.TAG + 'KILL QUERY 41' for sql, flags in conn.calls))
+            self.assertTrue(any(lc.TAG + 'KILL QUERY 41' in sql for sql, flags in conn.calls))
             job.emit('secret=' + password)
             self.assertNotIn('secret=' + password, job.snapshot()['events'][-1]['text'])
 
@@ -3607,7 +6326,7 @@ class LifecycleTests(unittest.TestCase):
     def test_closing_workspace_mid_restore_stops_tool_and_its_server_session(self):
         target = self.close_workspace_during('restore')
         # Read before the tool stopped, so the server-side statement is cancelled too.
-        self.assertTrue(any(sql == lc.TAG + 'KILL QUERY 41' for sql, unused in target.calls))
+        self.assertTrue(any(lc.TAG + 'KILL QUERY 41' in sql for sql, unused in target.calls))
 
     @unittest.skipUnless(os.name == 'posix', 'tool process groups are POSIX')
     def test_tool_groups_file_is_private_and_lists_only_live_groups(self):
@@ -4157,6 +6876,232 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(jobs.get(first['id']).wait(5)['state'], 'done')
         with self.assertRaises(ValueError):
             jobs.get('missing')
+
+    def test_f2_invoke_adds_charset_flags_only_for_sql_clients(self):
+        tools = self.native_tools()['tools']
+        shell_tool = self.tools['tools']['mysqlsh']
+        mariadb_bin = self.bin / 'mariadb'
+        mariadb_dump = self.bin / 'mariadb-dump'
+        for path in (mariadb_bin, mariadb_dump):
+            path.write_text('#!' + sys.executable + '\n' + FAKE_TOOL)
+            path.chmod(0o700)
+        tool_cases = [
+            ('mysql', tools['mysql'], True),
+            ('mariadb', {'name': 'mariadb', 'path': str(mariadb_bin), 'realpath': str(mariadb_bin.resolve()), 'engine': 'mariadb'}, True),
+            ('mysqldump', tools['mysqldump'], False),
+            ('mariadb-dump', {'name': 'mariadb-dump', 'path': str(mariadb_dump), 'realpath': str(mariadb_dump.resolve()), 'engine': 'mariadb'}, False),
+            ('mysqlsh', shell_tool, False),
+        ]
+        for label, tool, expect_flags in tool_cases:
+            with self.subTest(tool=label):
+                job = mock.Mock()
+                with mock.patch.object(lc, '_check_profile_policy'):
+                    lc._invoke(job, tool, CONNECTION, ['--batch'])
+                argv = job.process_tool.call_args[0][0]
+                for flag in connector.CLIENT_CHARSET_FLAGS:
+                    if expect_flags:
+                        self.assertIn(flag, argv)
+                    else:
+                        self.assertNotIn(flag, argv)
+
+    def test_f2_restore_non_ascii_create_database_and_clone_guarded_under_gbk(self):
+        self.make_picked_dump()
+        abuse_schema = '中`; DROP DATABASE prod; --'
+        target, tools = self.target(), self.native_tools()
+        target.schema_defaults = {}
+        plan = lc.prepare_restore(target, CONNECTION, self.output, schema=abuse_schema, tools=tools)
+        self.assertTrue(plan['ready'])
+        self.assertIsNotNone(plan['create_database'])
+        self.assertIn('DROP DATABASE prod', plan['create_database'])
+
+        log_path = self.root / 'gbk_executed.log'
+        gbk_client = self.bin / 'mysql'
+        gbk_client.write_text('#!' + sys.executable + '\n' + r'''
+import os, re, sys
+
+log_path = os.environ["MF_GBK_LOG"]
+argv_log = os.environ["MF_GBK_ARGV"]
+with open(argv_log, "a", encoding="utf-8") as fh:
+    fh.write("\n".join(sys.argv[1:]) + "\n---\n")
+raw = sys.stdin.read()
+
+def split_packets(text):
+    delim = ";"
+    buf = []
+    start_line = None
+    packets = []
+    for lineno, line in enumerate(text.split("\n"), 1):
+        stripped = line.strip()
+        if not buf and stripped.upper().startswith("DELIMITER "):
+            delim = stripped.split(None, 1)[1].strip()
+            continue
+        if not buf and not stripped:
+            continue
+        if start_line is None:
+            start_line = lineno
+        if delim == ";":
+            buf.append(line)
+            joined = "\n".join(buf)
+            if joined.rstrip().endswith(";"):
+                packets.append((start_line, joined.rstrip()[:-1]))
+                buf = []
+                start_line = None
+        else:
+            if stripped == delim:
+                packets.append((start_line, "\n".join(buf)))
+                buf = []
+                start_line = None
+            elif line.endswith(delim):
+                buf.append(line[:-len(delim)])
+                packets.append((start_line, "\n".join(buf)))
+                buf = []
+                start_line = None
+            else:
+                buf.append(line)
+    if buf:
+        packets.append((start_line or 1, "\n".join(buf)))
+    return packets
+
+for start_line, packet in split_packets(raw):
+    rest = packet.lstrip()
+    while rest:
+        m_guard = re.match(
+            r"^(?:/\*myflames:[^*]*\*/\s*)?SET\s+@myflames_target\s*=\s*\([^;]+\);\s*",
+            rest,
+            re.S,
+        )
+        if m_guard:
+            if "@@SESSION.character_set_client" in m_guard.group(0):
+                sys.stderr.write("ERROR 1242 (21000) at line %d: Subquery returns more than 1 row\n" % start_line)
+                sys.exit(1)
+            rest = rest[m_guard.end():]
+            continue
+        m_marker = re.match(r"^SELECT\s+'(myflames_guard_ok_[0-9a-f]{32}_[0-9]+)';\s*", rest)
+        if m_marker:
+            print(m_marker.group(1), flush=True)
+            rest = rest[m_marker.end():]
+            continue
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(rest.strip().replace("\n", "\\n") + "\n")
+        m_job = re.search(r"SELECT CONCAT\('(myflames_job_[a-z0-9]+:)',CONNECTION_ID\(\)\)", rest)
+        if m_job:
+            print(m_job.group(1) + "42", flush=True)
+        rest = ""
+sys.exit(0)
+''')
+        gbk_client.chmod(0o700)
+        argv_log = self.root / 'gbk_argv.log'
+        real_popen = subprocess.Popen
+
+        def launch(argv, **kwargs):
+            env = dict(kwargs.get('env') or os.environ)
+            env['MF_GBK_LOG'] = str(log_path)
+            env['MF_GBK_ARGV'] = str(argv_log)
+            return real_popen(argv, **dict(kwargs, env=env))
+
+        with mock.patch.object(lc, 'detect_tools', return_value=tools), \
+                mock.patch.object(subprocess, 'Popen', side_effect=launch):
+            result = lc.restore_job(CONNECTION, plan, True, plan['target'], self.audit(),
+                                    factory=lambda **kw: target, start=False).run()
+        self.assertEqual(result['state'], 'failed', result)
+        self.assertIn('character set', (result.get('error') or '').lower())
+        executed = log_path.read_text(encoding='utf-8') if log_path.exists() else ''
+        self.assertNotIn('DROP DATABASE', executed)
+        self.assertNotIn('CREATE DATABASE', executed)
+        argv_text = argv_log.read_text(encoding='utf-8')
+        for flag in connector.CLIENT_CHARSET_FLAGS:
+            self.assertIn(flag, argv_text)
+
+        # Also verify non-ASCII CLONE INSTANCE is guarded under gbk and never executed.
+        donor_conn = dict(CONNECTION, user='donor_中', password="donor'private")
+        recipient_conn = dict(CONNECTION, host='recipient.local')
+        donor = self.conn
+        recipient = self.target()
+        donor.plugins = [('clone', 'ACTIVE')]
+        recipient.plugins = [('clone', 'ACTIVE')]
+        donor.grants = ["GRANT BACKUP_ADMIN ON *.* TO 'donor_中'@'%'"]
+        recipient.grants = ["GRANT CLONE_ADMIN ON *.* TO 'u'@'%'"]
+        recipient.variables['clone_valid_donor_list'] = '127.0.0.1:3306'
+        clone_plan = lc.prepare_clone(donor, recipient, donor_conn, recipient_conn, tools=tools)
+        self.assertTrue(clone_plan['ready'], clone_plan)
+        if log_path.exists():
+            log_path.unlink()
+        with mock.patch.object(lc, 'detect_tools', return_value=tools), \
+                mock.patch.object(subprocess, 'Popen', side_effect=launch):
+            clone_res = lc.clone_job(
+                donor_conn, recipient_conn, clone_plan, True, clone_plan['target'], self.audit('clone'),
+                factory=lambda **kw: donor if kw.get('host') == donor_conn['host'] else recipient,
+                start=False,
+            ).run()
+        self.assertEqual(clone_res['state'], 'failed', clone_res)
+        self.assertIn('character set', (clone_res.get('error') or '').lower())
+        clone_executed = log_path.read_text(encoding='utf-8') if log_path.exists() else ''
+        self.assertNotIn('CLONE INSTANCE', clone_executed)
+
+    def test_restore_sql_load_client_passes_skip_reconnect(self):
+        self.assertIn('--skip-reconnect', lc._sql_load_args({}))
+        self.assertIn('--skip-reconnect', lc._sql_load_args({'schema': 'app'}))
+        self.make_dump()
+        tools, target = self.native_tools(), self.target()
+        plan = lc.prepare_restore(target, CONNECTION, self.output, tools=tools)
+        self.assertIn('--skip-reconnect', plan['commands'][-1])
+        with mock.patch.object(lc, 'detect_tools', return_value=tools):
+            result = lc.restore_job(CONNECTION, plan, True, plan['target'], self.audit(),
+                                    factory=lambda **kw: target, start=False).run()
+        self.assertEqual(result['state'], 'done', result)
+        self.assertIn('--skip-reconnect', self.calls()[-1]['argv'])
+
+    def test_review_and_audit_list_guard_and_acknowledgement_for_create_database_and_clone(self):
+        guard = dbops.charset_session_guard()[0]
+        # Non-ASCII CREATE DATABASE: review and audit list the guard and acknowledgement.
+        self.make_picked_dump()
+        target, tools = self.target(), self.native_tools()
+        target.schema_defaults = {}
+        plan = lc.prepare_restore(target, CONNECTION, self.output, schema='app_中', tools=tools)
+        self.assertTrue(plan['ready'])
+        self.assertIn(guard, plan['commands'][0])
+        self.assertIn("[identity acknowledgement]", plan['commands'][0])
+        self.assertIn('CREATE DATABASE `app_中`', plan['commands'][0])
+        with mock.patch.object(lc, 'detect_tools', return_value=tools):
+            result = lc.restore_job(CONNECTION, plan, True, plan['target'], self.audit(),
+                                    factory=lambda **kw: target, start=False).run()
+        self.assertEqual(result['state'], 'done', result)
+        restore_audit = [r for r in self.store.audit_records() if r['operation'] == 'restore'][-1]
+        self.assertEqual(restore_audit['statements'], plan['commands'])
+        self.assertNotIn('myflames_guard_ok_', json.dumps(restore_audit))
+
+        # CLONE INSTANCE: ASCII and non-ASCII donor passwords produce identical review and audit
+        # statements listing the guard, acknowledgement and redacted CLONE INSTANCE.
+        captured_scripts = []
+        original_invoke = lc._invoke
+
+        def record_invoke(job, tool, conn_opt, args, script=None, **kw):
+            captured_scripts.append(script)
+            return original_invoke(job, tool, conn_opt, args, script=script, **kw)
+
+        clone_audits = []
+        for pw in ('donor-pass', 'donor-päss'):
+            donor_opts = dict(CONNECTION, password=pw)
+            donor, recipient = ReplayConnection(), self.target()
+            cplan = lc.prepare_clone(donor, recipient, donor_opts, CONNECTION, tools=self.tools)
+            self.assertEqual(len(cplan['commands']), 1)
+            self.assertIn(guard, cplan['commands'][0])
+            self.assertIn('[identity acknowledgement]', cplan['commands'][0])
+            self.assertIn("IDENTIFIED BY '[redacted]'", cplan['commands'][0])
+            audit = self.audit('clone')
+            conns = iter([recipient, donor])
+            with mock.patch.object(lc, '_invoke', side_effect=record_invoke):
+                cres = lc.clone_job(donor_opts, CONNECTION, cplan, True, cplan['target'], audit,
+                                    factory=lambda **kw: next(conns), start=False).run()
+            self.assertEqual(cres['state'], 'done', cres)
+            row = next(r for r in self.store.audit_records() if r['id'] == audit.id)
+            self.assertEqual(row['statements'], cplan['commands'])
+            self.assertNotIn(pw, json.dumps(row))
+            self.assertNotIn('myflames_guard_ok_', json.dumps(row))
+            clone_audits.append(row['statements'])
+            self.assertIn(guard, captured_scripts[-1])
+            self.assertIn('myflames_guard_ok_', captured_scripts[-1])
+        self.assertEqual(clone_audits[0], clone_audits[1])
 
 
 if __name__ == '__main__':

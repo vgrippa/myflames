@@ -146,7 +146,7 @@ export type MapPeerNode = {
   port: number | null;
   server_uuid: string | null;
   seen_by: string[];
-  reason: "Not in this group";
+  reason: "Not in this topology";
 };
 
 export type MapNode = MapMemberNode | MapPeerNode;

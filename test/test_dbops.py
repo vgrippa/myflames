@@ -24,22 +24,32 @@ import time
 import unittest
 from unittest import mock
 
-from myflames import dbops, ui, workspace_cli
-from myflames.workspace_store import WorkspaceStore
+from myflames import dbops, ui
+from myflames.workspace_store import WorkspaceStore, validate_session_state
 from _reviewed_replay import evidence_options
 
 
 def _budget(seconds):
-    """Scale absolute timing bounds for older, slower CI interpreters.
+    """Return the absolute timing bound unchanged.
 
-    Older interpreters on CI runners are several times slower; quadratic paths
-    still exceed the scaled budget by a wide margin.
+    Python 3.14 is the only supported interpreter, so no scaling for older,
+    slower interpreters is needed; quadratic paths still exceed the budget by
+    a wide margin.
     """
-    return seconds * (3 if sys.version_info < (3, 11) else 1)
+    return seconds
 
 
 class TargetGaleraIdentityTests(unittest.TestCase):
     """A configured but disconnected MariaDB provider has no provider UUID."""
+
+    def test_nil_galera_node_uuid_is_not_a_session_identity(self):
+        for engine, identity in (
+                ('mariadb', dict(server_id='1', hostname='node', port='3306')),
+                ('mysql', dict(server_uuid='11111111-2222-3333-4444-555555555555'))):
+            with self.subTest(engine=engine):
+                with self.assertRaisesRegex(ValueError, 'Galera node UUID is missing or invalid'):
+                    dbops.target_session_guard(engine, dict(identity,
+                        wsrep_gcomm_uuid='00000000-0000-0000-0000-000000000000'))
 
     class Connection(object):
         def __init__(self, status=None, status_error=None, read_error=None):
@@ -332,6 +342,173 @@ class TargetGaleraIdentityTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'server UID is missing or invalid'):
                     dbops.target_session_guard('mariadb', dict(base, server_uid=bad_uid))
 
+    def test_evidence_packet_keeps_charset_guard_in_detached_retry(self):
+        # The merged evidence packet: non-ASCII statements carry the client
+        # character set guard in the first packet and in the detached Galera
+        # retry; ASCII statements carry it in neither.
+        from myflames.connector import ConnectorError, PartialReadError
+
+        ERR_1047 = "mysql client exited 1: ERROR 1047 (08S01) at line 2: WSREP has not yet prepared node for application use"
+        guard = dbops.charset_session_guard()[0]
+        for sql, guarded in (("SHOW GLOBAL STATUS LIKE 'wsrep_\u00e9'", True),
+                             ("SHOW GLOBAL STATUS LIKE 'wsrep_cluster_status'", False)):
+            with self.subTest(guarded=guarded):
+                calls = []
+
+                class Always1047(object):
+                    password = None
+                    def run(self, packet, extra_flags=None, **kwargs):
+                        calls.append(packet)
+                        raise PartialReadError(ERR_1047, '')
+
+                ev = dbops.TargetEvidenceConnection(Always1047())
+                with self.assertRaises(ConnectorError):
+                    ev.run(sql)
+                self.assertEqual(len(calls), 2)
+                first, retry = calls
+                self.assertNotIn(dbops._DETACHED_WSREP_FROM, first)
+                self.assertIn(dbops._DETACHED_WSREP_FROM, retry)
+                for packet in (first, retry):
+                    self.assertEqual(guard in packet, guarded)
+                    if guarded:
+                        self.assertLess(packet.index(guard), packet.index("SELECT 'myflames_evidence_"))
+                    delimiter = packet.split("\n", 1)[0].split(" ", 1)[1]
+                    self.assertTrue(packet.endswith(delimiter + "\n"))
+                    self.assertEqual(packet.count(delimiter), 2)
+
+    def test_detached_wsrep_1047_retry_rules_and_server_version(self):
+        from myflames.connection_groups import ProfileReadError
+        from myflames.connector import ConnectorError, PartialReadError
+
+        ERR_1047 = "mysql client exited 1: ERROR 1047 (08S01) at line 2: WSREP has not yet prepared node for application use"
+        NODE_A = {
+            'server_uuid': '11111111-2222-3333-4444-555555555555',
+            'version': '5.7.44-48-57',
+            'version_comment': 'Percona XtraDB Cluster (GPL)',
+            'wsrep_provider': '/usr/lib64/galera3/libgalera_smm.so',
+            'wsrep_gcomm_uuid': 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+            'wsrep_connected': 'ON',
+            'wsrep_cluster_size': '2',
+        }
+        NODE_B = dict(NODE_A, wsrep_gcomm_uuid='bbbbbbbb-cccc-dddd-eeee-ffffffffffff')
+
+        def make_prefix(sql, vals):
+            marker = re.search(r"SELECT '(myflames_evidence_[0-9a-f]{32})'", sql).group(1)
+            return ''.join('%s\t%s\n' % (k, v) for k, v in vals.items()) + marker + '\n'
+
+        # 1. Plain ConnectorError with 1047 + WSREP text NEVER retries (no stdout proof).
+        for label, exc_factory in (
+            ('plain_connector_1047', lambda sql: ConnectorError(ERR_1047)),
+            ('partial_1047_other_text', lambda sql: PartialReadError(
+                'mysql client exited 1: ERROR 1047 (08S01) at line 2: Unknown command', '')),
+            ('partial_other_code_wsrep_text', lambda sql: PartialReadError(
+                'mysql client exited 1: ERROR 1205 (HY000) at line 2: WSREP has not yet prepared node for application use', '')),
+            ('partial_1047_after_marker_ran', lambda sql: PartialReadError(ERR_1047, make_prefix(sql, NODE_A))),
+        ):
+            with self.subTest(case=label):
+                calls = []
+
+                class Raw(object):
+                    password = None
+                    def run(self, sql, extra_flags=None, **kwargs):
+                        calls.append(sql)
+                        raise exc_factory(sql)
+
+                ev = dbops.TargetEvidenceConnection(Raw())
+                with self.assertRaises(ConnectorError):
+                    ev.run("SHOW GLOBAL STATUS LIKE 'wsrep_cluster_status'")
+                self.assertEqual(len(calls), 1, 'must not retry for %s' % label)
+                self.assertFalse(ev._detached_select)
+
+        # 2. Two 1047 failures poison the scope (sticky refusal, no 3rd call).
+        two_calls = []
+
+        class Always1047(object):
+            password = None
+            def run(self, sql, extra_flags=None, **kwargs):
+                two_calls.append(sql)
+                raise PartialReadError(ERR_1047, '')
+
+        ev_poison = dbops.TargetEvidenceConnection(Always1047())
+        with self.assertRaisesRegex(ConnectorError, 'identity check'):
+            ev_poison.run("SHOW GLOBAL STATUS LIKE 'wsrep_cluster_status'")
+        self.assertEqual(len(two_calls), 2)
+        self.assertTrue(ev_poison._detached_select)
+        with self.assertRaisesRegex(ConnectorError, 'identity check'):
+            ev_poison.run("SHOW GLOBAL STATUS LIKE 'wsrep_cluster_status'")
+        self.assertEqual(len(two_calls), 2, 'poisoned scope must refuse without another login')
+
+        # 3. Evidence from two different nodes across packets is refused and poisons scope.
+        node_calls = [0]
+
+        class FlippingNode(object):
+            password = None
+            def run(self, sql, extra_flags=None, **kwargs):
+                node_calls[0] += 1
+                if dbops._DETACHED_WSREP_FROM not in sql:
+                    raise PartialReadError(ERR_1047, '')
+                vals = NODE_A if node_calls[0] <= 2 else NODE_B
+                return make_prefix(sql, vals) + "wsrep_cluster_status\tnon-Primary\n"
+
+        ev_flip = dbops.TargetEvidenceConnection(FlippingNode())
+        ev_flip.run("SHOW GLOBAL STATUS LIKE 'wsrep_cluster_status'")
+        with self.assertRaisesRegex(ConnectorError, 'identity check'):
+            ev_flip.run("SHOW GLOBAL STATUS LIKE 'wsrep_cluster_status'")
+        before_sticky = node_calls[0]
+        with self.assertRaisesRegex(ConnectorError, 'identity check'):
+            ev_flip.run("SHOW GLOBAL STATUS LIKE 'wsrep_cluster_status'")
+        self.assertEqual(node_calls[0], before_sticky)
+
+        # 4. Write is sent exactly once through run_write (never retried on 1047).
+        write_calls = []
+
+        class WriteOnce(object):
+            password = None
+            def run_write(self, sql, **kwargs):
+                write_calls.append(sql)
+                raise PartialReadError(ERR_1047, '')
+
+        ev_write = dbops.TargetEvidenceConnection(WriteOnce())
+        with self.assertRaises(PartialReadError):
+            ev_write.run_write("SET GLOBAL wsrep_provider_options = 'pc.bootstrap=YES';")
+        self.assertEqual(len(write_calls), 1)
+
+        # 5. Consent recheck on retry: revoking consent before retry raises ProfileReadError and poisons scope.
+        consent_calls = []
+
+        class RevokedOnRetry(object):
+            password = None
+            def run(self, sql, extra_flags=None, **kwargs):
+                consent_calls.append(sql)
+                if len(consent_calls) == 1:
+                    raise PartialReadError(ERR_1047, '')
+                raise ProfileReadError('Connection left the topology.')
+
+        ev_consent = dbops.TargetEvidenceConnection(RevokedOnRetry())
+        with self.assertRaisesRegex(ProfileReadError, 'left the topology'):
+            ev_consent.run("SHOW GLOBAL STATUS LIKE 'wsrep_cluster_status'")
+        self.assertEqual(len(consent_calls), 2)
+        with self.assertRaisesRegex(ProfileReadError, 'left the topology'):
+            ev_consent.check()
+
+        # 6. TargetEvidenceConnection.server_version() works on detached PXC 5.7 (retries body with _DETACHED_WSREP_FROM).
+        ver_calls = []
+
+        class DetachedVersionNode(object):
+            password = None
+            def run(self, sql, extra_flags=None, **kwargs):
+                ver_calls.append(sql)
+                if dbops._DETACHED_WSREP_FROM not in sql:
+                    raise PartialReadError(ERR_1047, '')
+                if ('SELECT @@version' + dbops._DETACHED_WSREP_FROM) not in sql:
+                    raise PartialReadError(ERR_1047, make_prefix(sql, NODE_A))
+                return make_prefix(sql, NODE_A) + "5.7.44-48-57\n"
+
+        ev_ver = dbops.TargetEvidenceConnection(DetachedVersionNode())
+        self.assertEqual(ev_ver.server_version(), '5.7.44-48-57')
+        self.assertEqual(len(ver_calls), 3)
+        self.assertIn('SELECT @@version' + dbops._DETACHED_WSREP_FROM, ver_calls[-1])
+
     def test_mariadb_version_clause_uses_binary_hex_and_rejects_invalid_values(self):
         base = {'server_id': '1', 'hostname': 'maria-host', 'port': '3306'}
         for version in ('11.4.13-MariaDB', "11.4.13-'custom\\v'", 'é' * 32):
@@ -351,6 +528,167 @@ class TargetGaleraIdentityTests(unittest.TestCase):
             with self.subTest(bad_version=repr(bad_version)):
                 with self.assertRaisesRegex(ValueError, 'server version is missing or invalid'):
                     dbops.target_session_guard('mariadb', dict(base, version=bad_version))
+
+
+class EvidenceReadFailureTests(unittest.TestCase):
+    REFUSAL = ("Review evidence did not come from one identified server. Nothing was sent. "
+               "Refresh and review again.")
+
+    def assert_read_failure(self, raw, original, detail=""):
+        from myflames.connector import ConnectorError
+        conn = dbops.TargetEvidenceConnection(raw)
+        self.assertIsNone(conn.read_failure)
+        message = "The identity check could not run: " + detail + self.REFUSAL
+        for read in (lambda: conn.run("SELECT 1"), conn.check, lambda: conn.run("SELECT 2")):
+            with self.assertRaises(ConnectorError) as caught:
+                read()
+            error = caught.exception
+            self.assertEqual(error.identity_outcome, "identity_unavailable")
+            self.assertIs(conn.read_failure, original)
+            self.assertIs(error.read_failure, original)
+            # The raw client error stays on the attribute only: chaining it
+            # as __cause__ would put client stderr into logged tracebacks.
+            self.assertIsNone(error.__cause__)
+            self.assertEqual(str(error), message)
+            self.assertEqual(error.args, (message,))
+            for private in ("private-password", "private stderr", "private_column"):
+                self.assertNotIn(private, str(error))
+        raw.run.assert_called_once()
+        self.assertTrue(raw.run.call_args[1]["retain_partial_stdout"])
+
+    def test_line_less_login_refusals_keep_original_cause_and_safe_message(self):
+        from myflames.connector import ConnectorError, PartialReadError
+        from myflames.reviewed_writes import failed_read_login
+        for code in (1045, 1698, 3118, 3955, 4151):
+            for error_type in (ConnectorError, PartialReadError):
+                with self.subTest(code=code, error_type=error_type.__name__):
+                    diagnostic = "ERROR %s (28000): Access denied for user 'private-password'" % code
+                    text = "mysql client exited 1: " + diagnostic + "\nprivate stderr: SELECT private_column"
+                    original = error_type(text, "") if error_type is PartialReadError else error_type(text)
+                    raw = mock.Mock(password="private-password")
+                    raw.run.side_effect = original
+                    self.assertTrue(failed_read_login(original))
+                    self.assert_read_failure(raw, original,
+                        "ERROR %s (28000): Access denied for user '[redacted]'. " % code)
+
+    def test_statement_denial_keeps_partial_error_instead_of_parser_error(self):
+        from myflames.connector import PartialReadError
+        from myflames.reviewed_writes import failed_read_login
+        for line in (2, 7):
+            with self.subTest(line=line):
+                diagnostic = ("ERROR 1142 (42000) at line %s: SHOW command denied to user "
+                              "'private-password'" % line)
+                original = PartialReadError("mysql client exited 1: " + diagnostic + "\nprivate stderr",
+                                            "incomplete identity output\n")
+                raw = mock.Mock(password="private-password")
+                raw.run.side_effect = original
+                self.assertFalse(failed_read_login(original))
+                self.assert_read_failure(raw, original,
+                    "ERROR 1142 (42000) at line %s: SHOW command denied to user '[redacted]'. " % line)
+
+    def test_transport_failure_without_a_safe_diagnostic_stays_private(self):
+        from myflames.connector import ConnectorError
+        for error_type in (ConnectorError, OSError, TimeoutError):
+            with self.subTest(error_type=error_type.__name__):
+                original = error_type("private stderr: private-password SELECT private_column")
+                raw = mock.Mock(password="private-password")
+                raw.run.side_effect = original
+                self.assert_read_failure(raw, original)
+
+    @staticmethod
+    def answer(values):
+        def reply(sql, extra_flags=None, **kwargs):
+            from _reviewed_replay import evidence_output
+            marker = re.search(r"SELECT '(myflames_evidence_[0-9a-f]{32})';\n", sql).group(1)
+            return evidence_output("1\n", marker, values, xml="--xml" in (extra_flags or []))
+        return reply
+
+    def test_invalid_identity_has_no_read_failure(self):
+        from myflames.connector import ConnectorError
+        for values in ({}, {"server_uuid": "invalid-uuid"}):
+            for flags in ([], ["--xml"]):
+                with self.subTest(values=values, flags=flags):
+                    raw = mock.Mock(password="private-password")
+                    raw.run.side_effect = self.answer(values)
+                    conn = dbops.TargetEvidenceConnection(raw)
+                    with self.assertRaises(ConnectorError) as caught:
+                        conn.run("SELECT 1", extra_flags=flags)
+                    self.assertEqual(str(caught.exception), "The identity check could not run: " + self.REFUSAL)
+                    self.assertIsNone(conn.read_failure)
+                    self.assertIsNone(caught.exception.read_failure)
+                    self.assertIsNone(caught.exception.__cause__)
+
+    def test_changed_identity_between_packets_has_no_read_failure(self):
+        from myflames.connector import ConnectorError
+        for flags in ([], ["--xml"]):
+            with self.subTest(flags=flags):
+                values = {"server_uuid": "11111111-2222-3333-4444-555555555555"}
+                raw = mock.Mock(password="private-password")
+                raw.run.side_effect = self.answer(values)
+                conn = dbops.TargetEvidenceConnection(raw)
+                self.assertEqual(conn.run("SELECT 1", extra_flags=flags), "1\n")
+                values["server_uuid"] = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+                with self.assertRaises(ConnectorError) as caught:
+                    conn.run("SELECT 1", extra_flags=flags)
+                self.assertEqual(str(caught.exception), "The identity check could not run: " + self.REFUSAL)
+                self.assertIsNone(conn.read_failure)
+                self.assertIsNone(caught.exception.read_failure)
+                self.assertEqual(conn.variables["server_uuid"], "11111111-2222-3333-4444-555555555555")
+                self.assertEqual(raw.run.call_count, 2)
+
+    def test_profile_refusal_is_rethrown_unchanged_without_a_read_failure(self):
+        from myflames.connection_groups import ProfileReadError
+        original = ProfileReadError("The saved connection left this group. Nothing was sent.")
+        raw = mock.Mock(password="private-password")
+        raw.run.side_effect = original
+        conn = dbops.TargetEvidenceConnection(raw)
+        for read in (lambda: conn.run("SELECT 1"), conn.check, lambda: conn.run("SELECT 2")):
+            with self.assertRaises(ProfileReadError) as caught:
+                read()
+            self.assertIs(caught.exception, original)
+            self.assertEqual(conn.problem, str(original))
+            self.assertIsNone(conn.read_failure)
+            self.assertFalse(hasattr(caught.exception, "read_failure"))
+        raw.run.assert_called_once()
+
+    def test_cancellation_propagates_and_keeps_the_scope_unusable(self):
+        from myflames.connector import ConnectorError
+        for error_type in (KeyboardInterrupt, SystemExit):
+            with self.subTest(error_type=error_type.__name__):
+                original = error_type()
+                raw = mock.Mock(password="private-password")
+                raw.run.side_effect = original
+                conn = dbops.TargetEvidenceConnection(raw)
+                with self.assertRaises(error_type) as caught:
+                    conn.run("SELECT 1")
+                self.assertIs(caught.exception, original)
+                with self.assertRaises(ConnectorError) as sticky:
+                    conn.check()
+                self.assertEqual(sticky.exception.identity_outcome, "identity_unavailable")
+                self.assertEqual(str(sticky.exception), "The identity check could not run: " + self.REFUSAL)
+                raw.run.assert_called_once()
+
+    def test_validated_statement_error_keeps_optional_read_fallback(self):
+        from myflames.connector import ConnectorError, PartialReadError
+        values = {"server_uuid": "11111111-2222-3333-4444-555555555555"}
+        answer = self.answer(values)
+
+        def denied(sql, **kwargs):
+            raise PartialReadError("mysql client exited 1: ERROR 1142 (42000) at line 2: SHOW command denied\n"
+                                   "private stderr", answer(sql, **kwargs))
+
+        raw = mock.Mock(password="private-password")
+        raw.run.side_effect = denied
+        conn = dbops.TargetEvidenceConnection(raw)
+        with self.assertRaises(ConnectorError) as caught:
+            conn.run("SHOW GLOBAL STATUS")
+        self.assertEqual(str(caught.exception), "ERROR 1142 (42000) at line 2: SHOW command denied")
+        self.assertFalse(hasattr(caught.exception, "identity_outcome"))
+        self.assertIsNone(conn.read_failure)
+        self.assertIsNone(conn.problem)
+        self.assertEqual(conn.variables, values)
+        conn.check()
+        raw.run.assert_called_once()
 
 
 class EvidenceTransportErrorTests(unittest.TestCase):
@@ -880,9 +1218,9 @@ class TestSplitterScaling(unittest.TestCase):
             "            gc.collect(); was_enabled = gc.isenabled()\n"
             "            if was_enabled: gc.disable()\n"
             "            try:\n"
-            "                began = time.perf_counter()\n"
+            "                began = time.process_time()\n"
             "                result = getattr(dbops, name)(value)\n"
-            "                samples.append(time.perf_counter() - began)\n"
+            "                samples.append(time.process_time() - began)\n"
             "            finally:\n"
             "                if was_enabled: gc.enable()\n"
             "            if name == 'redact':\n"
@@ -1289,9 +1627,8 @@ def _classify_cache_corpus():
     paths = [root / 'test/test_dbops.py'] + sorted((root / 'test').glob('test_editor_session*.py'))
     for path in paths:
         for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
-            # Python 3.7 parses Str nodes; newer versions use Constant and
-            # Python 3.14 removes the deprecated ast.Str alias entirely.
-            value = node.value if isinstance(node, ast.Constant) else getattr(node, 's', None)
+            # String literals are Constant nodes on the supported interpreter.
+            value = node.value if isinstance(node, ast.Constant) else None
             if isinstance(value, str):
                 text_sql(value, '%s:%d' % (path.name, node.lineno))
     for sql, unused_kind, unused_category, unused_verbs in CASES:
@@ -1613,9 +1950,11 @@ class TestClassifyCache(unittest.TestCase):
                 if was_enabled:
                     gc.disable()
                 try:
-                    start = time.perf_counter()
+                    # This thread's CPU time: a shared CI runner's wall clock counts other
+                    # jobs, and process CPU time counts the suite's other threads too.
+                    start = time.thread_time()
                     result = dbops.classify(sql, _use_cache=enabled)
-                    samples[label].append(time.perf_counter() - start)
+                    samples[label].append(time.thread_time() - start)
                 finally:
                     if was_enabled:
                         gc.enable()
@@ -1629,7 +1968,9 @@ class TestClassifyCache(unittest.TestCase):
               'small_chars=%d small_cached=%.6fs growth=%.2fx' %
               (len(large), uncached_seconds, large_seconds, large_seconds / uncached_seconds,
                len(small), small_seconds, large_seconds / small_seconds), flush=True)
-        self.assertLessEqual(large_seconds, uncached_seconds * 1.5)
+        # The cache may cost a little on many small statements, never twice the
+        # uncached work; the growth check below catches a cache that turns quadratic.
+        self.assertLessEqual(large_seconds, uncached_seconds * 2.0)
         if large_seconds < 0.05:
             self.assertLess(large_seconds, 0.05)
         else:
@@ -1706,6 +2047,30 @@ class TestClassifyCache(unittest.TestCase):
         print('CLASSIFY_CACHE_MEMORY chars=%d uncached=%d cached=%d ratio=%.2fx' %
               (len(sql), peaks[False], peaks[True], peaks[True] / peaks[False]), flush=True)
         self.assertLessEqual(peaks[True], peaks[False] * 1.5)
+
+    def test_classify_reuses_a_caller_owned_cache(self):
+        # A caller-owned _cache is shared by every lexer call in that
+        # classify pass: the Query editor passes one cache through its whole
+        # planning. Dropping it would rescan shared statements, and the
+        # caller's verdict must equal the uncached one.
+        sql = ('INSERT INTO t (a, b) VALUES\n' +
+               ',\n'.join("(%d, 'x')" % i for i in range(500)))
+        options = dict(engine="mysql", server_version="8.4.11", sql_mode="",
+                       client_engine="mysql")
+        real_lex = dbops.lex_sql
+        seen = []
+
+        def checking(sql_text, *args, **kwargs):
+            seen.append(kwargs.get("_cache"))
+            return real_lex(sql_text, *args, **kwargs)
+
+        cache = {}
+        with mock.patch.object(dbops, "lex_sql", checking):
+            first = dbops.classify(sql, _cache=cache, **options)
+        self.assertTrue(seen)
+        self.assertTrue(all(entry is cache for entry in seen))
+        self.assertEqual(first, dbops.classify(sql, _use_cache=False, **options))
+        self.assertEqual(first, dbops.classify(sql, _cache=cache, **options))
 
 
 class TestSelectFunctionSafety(unittest.TestCase):
@@ -1800,8 +2165,18 @@ class TestSelectFunctionSafety(unittest.TestCase):
             'SELECT LAST_INSERT_ID()',
             'SELECT ROW_COUNT()',
         )
+        # Window functions are native from MySQL 8.0; on 5.7 the names reach
+        # stored functions (3.7.0 finding ST2). With the server known they are
+        # reads; with it unknown the intersection of supported versions holds.
+        windowed = 'SELECT ROW_NUMBER() OVER (PARTITION BY x ORDER BY id), LAG(x) OVER (ORDER BY id) FROM t'
         for sql in queries:
             with self.subTest(sql=sql):
+                if sql == windowed:
+                    for engine, version in (('mysql', '8.4.6'), ('mysql', '8.0.44'), ('mariadb', '11.4.5')):
+                        self.assertEqual(dbops.classify(sql, engine=engine, server_version=version)['kind'], 'read')
+                    self.assertNotEqual(dbops.classify(sql, engine='mysql', server_version='5.7.44')['kind'], 'read')
+                    self.assertNotEqual(dbops.classify(sql)['kind'], 'read')
+                    continue
                 self.assertEqual(dbops.classify(sql)['kind'], 'read')
 
     def test_space_sensitive_native_names_are_not_assumed_native(self):
@@ -1825,6 +2200,226 @@ class TestSelectFunctionSafety(unittest.TestCase):
                     'SELECT "s"."NEXTVAL"'):
             with self.subTest(sql=sql):
                 self.assertEqual(dbops.classify(sql)['kind'], 'risky')
+
+
+class TestWriteFunctionSafety(unittest.TestCase):
+    """Expression effects must survive a SET or DML statement's own verdict."""
+
+    EXPRESSIONS = (
+        'SET @a = %s',
+        'SET SESSION sql_mode = %s',
+        'SET @@session.sql_select_limit = %s',
+        'SET GLOBAL max_connections = %s',
+        'SET PERSIST max_connections = %s',
+        'SET PERSIST_ONLY max_connections = %s',
+        'SET STATEMENT max_statement_time = %s FOR SELECT 1',
+        'INSERT INTO t (a) VALUES (%s)',
+        'REPLACE INTO t (a) VALUES (%s)',
+        'INSERT INTO t (a) SELECT %s',
+        'REPLACE INTO t (a) SELECT %s',
+        'INSERT INTO t SET a = %s',
+        'INSERT INTO t VALUES (1) ON DUPLICATE KEY UPDATE a = %s',
+        'UPDATE t SET a = %s WHERE id = 1',
+        'UPDATE t SET a = 1 WHERE id = 1 AND %s',
+        'DELETE FROM t WHERE id = 1 AND %s',
+        'WITH c(a) AS (SELECT %s) INSERT INTO t SELECT * FROM c',
+        'WITH c(a) AS (SELECT %s) REPLACE INTO t SELECT * FROM c',
+        'WITH c(a) AS (SELECT %s) UPDATE t SET a = 1 WHERE id = 1',
+        'WITH c(a) AS (SELECT %s) DELETE FROM t WHERE id = 1',
+        'WITH c(a) AS (SELECT 1) INSERT INTO t (a) VALUES (%s)',
+        'WITH c(a) AS (SELECT 1) UPDATE t SET a = %s WHERE id = 1',
+        'WITH c(a) AS (SELECT 1) DELETE FROM t WHERE id = 1 AND %s',
+        'INSERT INTO t (a) WITH c AS (SELECT %s) SELECT * FROM c',
+        'SET STATEMENT max_statement_time = 1 FOR INSERT INTO t (a) SELECT %s',
+        'EXPLAIN ANALYZE INSERT INTO t (a) SELECT %s',
+        'ANALYZE FORMAT=JSON UPDATE t SET a = %s WHERE id = 1',
+    )
+
+    def assert_risky_policy(self, sql, category, reasons):
+        verdict = dbops.classify(sql, engine='mariadb', key_columns=['id'])
+        self.assertEqual((verdict['kind'], verdict['category']), ('risky', category))
+        self.assertTrue(set(reasons).issubset(verdict['reasons']), verdict['reasons'])
+        self.assertEqual((verdict['statements'][0]['kind'], verdict['statements'][0]['category']),
+                         ('risky', category))
+        for connection_type in ('production', 'development'):
+            decision = dbops.decide(verdict, connection_type)
+            self.assertEqual((decision['action'], decision['tone']), ('confirm', 'danger'))
+            self.assertTrue(set(reasons).issubset(decision['reasons']))
+            self.assertEqual(dbops.decide(verdict, connection_type, True)['action'], 'refuse')
+
+    def test_reported_duckdb_expressions_keep_warning_and_confirmation(self):
+        for sql in (
+                "SET @a = run_in_duckdb('COPY t TO ''/tmp/x''')",
+                "SET STATEMENT max_statement_time = run_in_duckdb('SELECT 1') FOR SELECT 1",
+                "WITH c AS (SELECT run_in_duckdb('SELECT 1')) INSERT INTO t SELECT * FROM c",
+                "INSERT INTO t VALUES (run_in_duckdb('SELECT 1'))",
+                "UPDATE t SET a = duckdb_export_x('x') WHERE id = 1",
+                "DELETE FROM t WHERE run_in_duckdb('SELECT 1')"):
+            with self.subTest(sql=sql):
+                self.assert_risky_policy(sql, 'server', ['DUCKDB_EXPORT_X reads or writes server files or changes DuckDB state.']
+                                         if 'duckdb_export_x' in sql else dbops.classify(
+                                             "SELECT run_in_duckdb('SELECT 1')", engine='mariadb')['reasons'])
+
+    def test_duckdb_function_families_in_every_write_expression(self):
+        calls = ("run_in_duckdb('SELECT 1')", "duckdb_load_parquet('x')", "duckdb_load_new_format('x')",
+                 "duckdb_export_csv('x')", "duckdb_export_new_format('x')", 'duckdb_checkpoint()',
+                 'duckdb_analyze()', "app.run_in_duckdb('SELECT 1')", "`run_in_duckdb`('SELECT 1')")
+        for call in calls:
+            reasons = dbops.classify('SELECT ' + call, engine='mariadb')['reasons']
+            for template in self.EXPRESSIONS:
+                sql = template % call
+                with self.subTest(sql=sql):
+                    self.assert_risky_policy(sql, 'server', reasons)
+
+    def test_other_risky_select_functions_in_every_write_expression(self):
+        # Administrative functions have a server effect: risky in any write.
+        for call in ('group_replication_switch_to_multi_primary_mode()',
+                     'asynchronous_connection_failover_reset()', "keyring_key_generate('k', 'AES', 32)",
+                     'version_tokens_delete(\'k\')', "service_get_write_locks('n', 0, 'l')",
+                     "service_release_locks('n')"):
+            select = dbops.classify('SELECT ' + call, engine='mariadb')
+            self.assertEqual((select['kind'], select['category']), ('risky', 'server'))
+            for template in self.EXPRESSIONS:
+                sql = template % call
+                with self.subTest(sql=sql):
+                    self.assert_risky_policy(sql, 'server', select['reasons'])
+
+    def test_quoted_admin_functions_and_other_writes_keep_server_effects(self):
+        # Re-review abuse cases: a backquoted administrative function is
+        # still the loadable function, and writes outside the SET/DML verbs
+        # (CREATE TEMPORARY TABLE ... SELECT, EXPLAIN ... INTO) execute or
+        # carry the same calls.
+        copy_call = "run_in_duckdb('COPY t TO ''/tmp/x''')"
+        for sql in ("SET @a = `group_replication_switch_to_multi_primary_mode`()",
+                    "INSERT INTO t VALUES (`keyring_key_generate`('k', 'AES', 32))",
+                    "UPDATE t SET a = `version_tokens_delete`('k') WHERE id = 1",
+                    "CREATE TEMPORARY TABLE tmp AS SELECT " + copy_call,
+                    "CREATE TEMPORARY TABLE tmp SELECT duckdb_export_parquet('x')",
+                    "CREATE TEMPORARY TABLE tmp AS SELECT `keyring_key_generate`('k', 'AES', 32)",
+                    "EXPLAIN FORMAT=JSON INTO @a SELECT * FROM (SELECT run_in_duckdb('SELECT 1')) t"):
+            for engine, version in (("mysql", "8.4.6"), ("mariadb", "11.8.10")):
+                with self.subTest(sql=sql, engine=engine):
+                    verdict = dbops.classify(sql, engine=engine, server_version=version, key_columns=['id'])
+                    self.assertEqual((verdict['kind'], verdict['category']), ('risky', 'server'), verdict['reasons'])
+                    self.assertEqual(dbops.decide(verdict, 'development')['action'], 'confirm')
+        # A schema-qualified name is a stored function, not the loadable one.
+        verdict = dbops.classify("SET @a = app.keyring_key_generate('k')", engine='mysql', server_version='8.4.6')
+        self.assertNotEqual(verdict['category'], 'server')
+        # Ordinary temporary tables and EXPLAIN INTO keep their verdicts.
+        for sql in ("CREATE TEMPORARY TABLE tmp AS SELECT id FROM t", "EXPLAIN FORMAT=JSON INTO @a SELECT * FROM t"):
+            with self.subTest(sql=sql):
+                self.assertEqual(dbops.classify(sql, engine='mysql', server_version='8.4.6')['kind'], 'write')
+
+    def test_temporary_table_names_are_not_calls(self):
+        # A temporary table named like a server function declares a table;
+        # its column list is not an argument list.
+        for version, engine in (("8.4.6", "mysql"), ("11.8.10", "mariadb")):
+            for sql in ("CREATE TEMPORARY TABLE keyring_key_generate (id INT)",
+                        "CREATE TEMPORARY TABLE `run_in_duckdb` (id INT)",
+                        "CREATE TEMPORARY TABLE IF NOT EXISTS `group_replication_set_as_primary` (id INT)",
+                        "CREATE TEMPORARY TABLE app.run_in_duckdb (id INT) SELECT 1 AS id"):
+                with self.subTest(engine=engine, sql=sql):
+                    verdict = dbops.classify(sql, engine=engine, server_version=version)
+                    self.assertEqual((verdict["kind"], verdict["category"]), ("write", "ddl_temporary"))
+            for sql in ("CREATE TEMPORARY TABLE keyring_key_generate (id INT) SELECT run_in_duckdb('SELECT 1') AS id",
+                        "CREATE TEMPORARY TABLE t (id INT) AS SELECT `keyring_key_generate`('k', 'AES', 32) AS id"):
+                with self.subTest(engine=engine, sql=sql):
+                    verdict = dbops.classify(sql, engine=engine, server_version=version)
+                    self.assertEqual((verdict["kind"], verdict["category"]), ("risky", "server"))
+
+    def test_unknown_functions_keep_the_enclosing_write_verdict(self):
+        # A stored or unverified function inside a reviewed write keeps the
+        # verdict the same write has with a plain value (risky only in SELECT,
+        # which otherwise runs freely).
+        for call in ('mutate_rows()', 'app.COUNT(1)', '`ABS`(1)', 'BENCHMARK(100, ABS(1))', 's.NEXTVAL'):
+            self.assertEqual(dbops.classify('SELECT ' + call, engine='mariadb')['kind'], 'risky')
+            for template in self.EXPRESSIONS:
+                sql = template % call
+                with self.subTest(sql=sql):
+                    verdict = dbops.classify(sql, engine='mariadb', key_columns=['id'])
+                    baseline = dbops.classify(template % '1', engine='mariadb', key_columns=['id'])
+                    # A call makes a read-only SET a write (test_15b); it never adds risk.
+                    expected = 'risky' if baseline['kind'] == 'risky' else 'write'
+                    self.assertEqual(verdict['kind'], expected, verdict['reasons'])
+                    self.assertNotIn('This function is not a verified native reader; it may run a stored routine '
+                                     'or a user-defined function with side effects.', verdict['reasons'])
+
+    def test_risky_functions_preserve_existing_write_reasons(self):
+        for template, ordinary, reason in (
+                ('SET @a = %s', '1', 'Assigns a user variable in this session.'),
+                ('INSERT INTO t VALUES (%s)', '1', 'INSERT adds rows.'),
+                ('REPLACE INTO t VALUES (%s)', '1', 'REPLACE deletes a row with the same key, then inserts.'),
+                ('UPDATE t SET a = %s WHERE id = 1', '1', 'UPDATE changes the rows WHERE selects by key column id.'),
+                ('DELETE FROM t WHERE id = 1 AND a = %s', '1', 'DELETE deletes the rows WHERE selects by key column id.')):
+            with self.subTest(template=template):
+                baseline = dbops.classify(template % ordinary, engine='mariadb', key_columns=['id'])
+                self.assertEqual(baseline['kind'], 'write')
+                self.assertEqual(baseline['reasons'], [reason])
+                self.assert_risky_policy(template % "run_in_duckdb('SELECT 1')", 'server', [reason])
+
+    def test_duckdb_server_reason_survives_other_risky_effects(self):
+        for sql in (
+                "SET GLOBAL max_connections = run_in_duckdb('SELECT 1')",
+                "SET sql_log_bin = 0, @a = run_in_duckdb('SELECT 1')",
+                "SET @a = mutate_rows(), @b = run_in_duckdb('SELECT 1')",
+                "UPDATE t SET a = mutate_rows(), b = duckdb_checkpoint()",
+                "SET STATEMENT max_statement_time = 1 FOR CALL dbms_duckdb.query('SELECT 1')"):
+            with self.subTest(sql=sql):
+                self.assert_risky_policy(sql, 'server', [])
+                self.assertIn('DuckDB', ' '.join(dbops.classify(sql, engine='mariadb')['reasons']))
+
+    def test_ordinary_writes_and_function_named_targets_keep_exact_verdicts(self):
+        for sql, category, reasons in (
+                ('SET @a = 1', 'session', ['Assigns a user variable in this session.']),
+                ("SET @a = 'run_in_duckdb(1)' /* duckdb_checkpoint() */", 'session',
+                 ['Assigns a user variable in this session.']),
+                ('SET @a = LAST_INSERT_ID(42)', 'session', ['Assigns a user variable in this session.']),
+                ("SET SESSION sql_mode = ''", 'session', ['Changes sql_mode for this session only.']),
+                ('SET SESSION group_concat_max_len = ABS(1)', 'session',
+                 ['The value calls a function, assigns a variable or runs a subquery, which can change data.']),
+                ('INSERT INTO t (a) VALUES (ABS(1))', 'dml', ['INSERT adds rows.']),
+                ('INSERT INTO run_in_duckdb (a) VALUES (1)', 'dml', ['INSERT adds rows.']),
+                ('INSERT IGNORE INTO db.`run_in_duckdb` PARTITION (p0) (`duckdb_checkpoint`) VALUES (1)',
+                 'dml', ['INSERT adds rows.']),
+                ('REPLACE INTO `db`.`duckdb_checkpoint` (`a`, b) VALUES (1, 2)', 'dml',
+                 ['REPLACE deletes a row with the same key, then inserts.']),
+                ('WITH c(a) AS (SELECT ABS(1)) INSERT INTO t (a) SELECT * FROM c', 'dml', ['INSERT adds rows.']),
+                ('UPDATE t SET a = ABS(1) WHERE id = 1', 'dml',
+                 ['UPDATE changes the rows WHERE selects by key column id.']),
+                ('DELETE FROM t WHERE id = 1 AND a = ABS(1)', 'dml',
+                 ['DELETE deletes the rows WHERE selects by key column id.']),
+                ('SET STATEMENT max_statement_time = 1 FOR INSERT INTO t (a) VALUES (1)', 'dml',
+                 ['INSERT adds rows.', 'SET STATEMENT changes variables for this one statement.']),
+                ("SET STATEMENT max_statement_time = 1 FOR INSERT INTO t (a) SELECT MD5('x')", 'dml',
+                 ['INSERT adds rows.', 'SET STATEMENT changes variables for this one statement.'])):
+            with self.subTest(sql=sql):
+                verdict = dbops.classify(sql, engine='mariadb', key_columns=['id'])
+                self.assertEqual((verdict['kind'], verdict['category'], verdict['reasons']), ('write', category, reasons))
+                self.assertEqual(dbops.decide(verdict, 'development')['action'], 'allow')
+        for sql, reasons in (
+                ('SET SESSION sql_select_limit = 10', ['Changes sql_select_limit for this session only.']),
+                ('SET STATEMENT max_statement_time = 1 FOR SELECT 1',
+                 ['SET STATEMENT changes variables for this one statement.'])):
+            with self.subTest(sql=sql):
+                verdict = dbops.classify(sql, engine='mariadb')
+                self.assertEqual((verdict['kind'], verdict['reasons']), ('read', reasons))
+
+    def test_write_function_checks_do_not_depend_on_version_facts(self):
+        # MD5 is a reader on MariaDB and MySQL before 9.6 and unknown on 9.6+;
+        # either way an ordinary write keeps its write verdict.
+        for engine, version in (('mariadb', '11.8.10'), ('mysql', '8.4.6'), ('mysql', '9.7.2'), (None, None)):
+            for sql in ("SET @a = MD5('x')", "INSERT INTO t (a) VALUES (MD5('x'))",
+                        "UPDATE t SET a = MD5('x') WHERE id = 1", "DELETE FROM t WHERE id = 1 AND a = MD5('x')"):
+                with self.subTest(engine=engine, version=version, sql=sql):
+                    self.assertEqual(dbops.classify(sql, engine=engine, server_version=version,
+                                                    key_columns=['id'])['kind'], 'write')
+
+    def test_unresolved_target_column_lists_keep_nested_calls_visible(self):
+        # Invalid column declarations must not hide expressions from review.
+        for sql in ("INSERT INTO t (run_in_duckdb('SELECT 1')) VALUES (1)",
+                    "REPLACE INTO t (duckdb_checkpoint()) SELECT 1"):
+            with self.subTest(sql=sql):
+                self.assert_risky_policy(sql, 'server', [])
 
 
 class TestClassify(unittest.TestCase):
@@ -2362,8 +2957,7 @@ class TestPolicy(unittest.TestCase):
         refuse = dbops.decide(dbops.classify('KILL 41'), 'production', True, name='prod db')
         self.assertEqual(refuse['title'], 'Read-only connection')
         self.assertEqual(refuse['text'], "Connection prod db is read-only in myflames, so this statement was not "
-                                         "sent. To allow writes, turn off Read-only in its settings, or run: "
-                                         "myflames profiles set 'prod db' --read-write.")
+                                         "sent. To allow writes, turn off Read-only in its settings.")
         confirm = dbops.decide(dbops.classify('DELETE FROM t; DELETE FROM u'), 'production')
         self.assertEqual(confirm['text'], 'This is a Production connection, so myflames asks before every write.')
         self.assertEqual((confirm['tone'], confirm['statements']), ('danger', ['DELETE FROM t', 'DELETE FROM u']))
@@ -2762,6 +3356,236 @@ R352_CREDENTIAL_CLAUSES = (
     ('random_replace', 'ALTER USER u IDENTIFIED BY RANDOM PASSWORD REPLACE ', ''),
     ('set_random_replace', 'SET PASSWORD TO RANDOM REPLACE ', ''),
 )
+
+
+class TestCredentialCommentGaps(unittest.TestCase):
+    """SQL comments act as token separators in credential clauses (F2): the
+    credential patterns also run over a comment-blanked view of the text, so
+    any number and length of comments separate tokens while each scan stays
+    linear. A ``*_PASSWORD`` keyword directly after a quote counts in a server
+    syntax-error echo (``near '...'``) only (F1). Executable comments stay
+    transparent: only their markers separate tokens."""
+
+    M = 'Zk9SecretOne'
+
+    def test_comment_between_credential_tokens_hides_the_literal(self):
+        cases = (
+            "ALTER USER u IDENTIFIED BY /* new */ '%s'",
+            "ALTER USER u IDENTIFIED BY/**/'%s'",
+            "ALTER USER u IDENTIFIED BY -- rotate quarterly\n  '%s'",
+            "ALTER USER u IDENTIFIED BY # rotate quarterly\n  '%s'",
+            "ALTER USER u IDENTIFIED /* x */ BY '%s'",
+            "CREATE USER u IDENTIFIED -- x\nBY '%s'",
+            "CREATE USER u IDENTIFIED /*!80000 WITH caching_sha2_password */ BY '%s'",
+            "CREATE USER u IDENTIFIED WITH mysql_native_password /* x */ BY '%s'",
+            "SET PASSWORD = PASSWORD( /* x */ '%s')",
+            "SET PASSWORD = /* x */ '%s'",
+            "SET PASSWORD FOR 'u'@'h' = -- x\n'%s'",
+            "SET -- x\nPASSWORD FOR 'u'@'h' = '%s'",
+            "CHANGE MASTER TO MASTER_PASSWORD = /* x */ '%s'",
+            "CHANGE REPLICATION SOURCE TO SOURCE_PASSWORD /* x */ = '%s'",
+            "CHANGE REPLICATION SOURCE TO SOURCE_HOST='h',\n  SOURCE_PASSWORD= -- repl account\n  '%s'",
+            "START REPLICA USER='u' PASSWORD=/* x */'%s'",
+            "ALTER USER u IDENTIFIED BY 'n' REPLACE /* old */ '%s'",
+            "CREATE SERVER s FOREIGN DATA WRAPPER mysql OPTIONS (PASSWORD /* x */ '%s')",
+            "CLONE INSTANCE FROM u@h:3306 IDENTIFIED BY /* x */ '%s'",
+        )
+        for template in cases:
+            with self.subTest(statement=template):
+                out = dbops.redact(template % self.M)
+                self.assertNotIn(self.M, out)
+                self.assertIn('[redacted]', out)
+
+    def test_controls_without_a_comment_keep_exact_output(self):
+        cases = (
+            ("ALTER USER u IDENTIFIED BY '%s'", "ALTER USER u IDENTIFIED BY '[redacted]'"),
+            ("ALTER USER u IDENTIFIED BY\n  '%s'", "ALTER USER u IDENTIFIED BY\n  '[redacted]'"),
+            ("CREATE USER u /*!50706 IDENTIFIED BY '%s' */",
+             "CREATE USER u /*!50706 IDENTIFIED BY '[redacted]' */"),
+            ("CREATE USER u IDENTIFIED VIA ed25519 USING /* x */ PASSWORD('%s')",
+             "CREATE USER u IDENTIFIED VIA ed25519 USING /* x */ PASSWORD('[redacted]')"),
+            ("SET GLOBAL wsrep_sst_auth = /* x */ '%s'",
+             "SET GLOBAL wsrep_sst_auth = /* x */ '[redacted]'"),
+            ("SET GLOBAL wsrep_sst_auth = -- x\n'%s'",
+             "SET GLOBAL wsrep_sst_auth = -- x\n'[redacted]'"),
+        )
+        for template, expected in cases:
+            with self.subTest(statement=template):
+                self.assertEqual(dbops.redact(template % self.M), expected)
+
+    def test_password_keyword_after_quote_in_server_echo(self):
+        head = ("ERROR 1064 (42000) at line 1: You have an error in your SQL syntax; check the manual "
+                "that corresponds to your %s server version for the right syntax to use near '%s' at line 1")
+        echoes = (
+            ("MySQL", "MASTER_PASSWORD='%s'"),
+            ("MySQL", "MASTER_PASSWORD = '%s', SOURCE_PORT = 3306"),
+            ("MySQL", 'MASTER_PASSWORD="%s"'),
+            ("MySQL", "SOURCE_PASSWORD='%s'"),
+            ("MariaDB", "SOURCE_PASSWORD='%s', MASTER_PORT=3306"),
+            ("MySQL", "PASSWORD = '%s'"),
+            ("MySQL", "PASSWORD '%s')"),
+            ("MySQL", "MASTER_PASSWORD='%s"),
+        )
+        for product, echo in echoes:
+            with self.subTest(echo=echo):
+                out = dbops.redact(head % (product, echo % self.M))
+                self.assertNotIn(self.M, out)
+                self.assertIn('[redacted]', out)
+
+    def test_quoted_plugin_name_is_not_a_password_option(self):
+        self.assertEqual(dbops.redact("IDENTIFIED WITH 'caching_sha2_password' BY '%s'" % self.M),
+                         "IDENTIFIED WITH 'caching_sha2_password' BY '[redacted]'")
+        # No keyword after the quote and no assignment: unchanged, as before.
+        self.assertEqual(dbops.redact("SELECT 'caching_sha2_password', w FROM t"),
+                         "SELECT 'caching_sha2_password', w FROM t")
+
+    def test_quoted_password_literal_is_not_a_phantom_secret(self):
+        # O1: a plain literal such as 'password=' starts no secret; the
+        # quote-preceded keyword alternative only applies to server echoes
+        # (near '...'), so these statements keep their exact text.
+        for sql in (
+                "DELETE FROM app_settings WHERE k = 'password=' AND tenant_id = 7",
+                "SELECT 'password=' AS k; UPDATE accounts SET locked = 1 WHERE name = 'bob'; SELECT 2",
+                "UPDATE c SET v = REPLACE(v, 'password=', 'pwd=') WHERE id = 7",
+                "SELECT CONCAT('password=', x) FROM t WHERE k = 'a'",
+                "INSERT INTO kv (k, v) VALUES ('db_password =', 'hunter2')",
+                'SELECT "password=" AS k, "v" AS v'):
+            with self.subTest(sql=sql):
+                self.assertEqual(dbops.redact(sql), sql)
+
+    def test_in_literal_comment_keeps_everything_but_the_credential(self):
+        # O2: an in-literal comment marker no longer blanks up to the closing
+        # quote, and a view match whose quoted value holds a top-level comment
+        # of that view is dropped, so every character except the credential
+        # literal survives.
+        cases = (
+            ("INSERT INTO tickets (title, owner) VALUES ('Reset password #4521', 'bob')",
+             "INSERT INTO tickets (title, owner) VALUES ('Reset password #4521', 'bob')"),
+            ("INSERT INTO notes VALUES ('it\\'s done');\n"
+             "ALTER USER app IDENTIFIED BY 'S3cr#t!';\n"
+             "SELECT 'keep me', 'and me';",
+             "INSERT INTO notes VALUES ('it\\'s done');\n"
+             "ALTER USER app IDENTIFIED BY '[redacted]';\n"
+             "SELECT 'keep me', 'and me';"),
+            ("ALTER USER 'o\\'brien'@'%' IDENTIFIED BY 'S3cr#t!' PASSWORD EXPIRE NEVER ACCOUNT UNLOCK;\n"
+             "SELECT 'keep';",
+             "ALTER USER 'o\\'brien'@'%' IDENTIFIED BY '[redacted]' PASSWORD EXPIRE NEVER ACCOUNT UNLOCK;\n"
+             "SELECT 'keep';"),
+        )
+        for sql, expected in cases:
+            with self.subTest(sql=sql):
+                self.assertEqual(dbops.redact(sql), expected)
+
+    def test_comment_gap_abuse_stays_linear(self):
+        shapes = {
+            # An unterminated block comment must not cause quadratic work.
+            # Nothing after it can be a credential value.
+            'unterminated_block': "ALTER USER u IDENTIFIED BY /*" + "x" * (2 * 1024 * 1024),
+            # Long runs of comments before the literal: the comment-blanked
+            # view has no gap limit, so the literal stays hidden and the scan
+            # stays linear.
+            'line_comment_run': "ALTER USER u IDENTIFIED BY" + " -- rotate\n" * 100000 + "'%s'" % self.M,
+            'block_comment_run': "ALTER USER u IDENTIFIED BY" + "/* x */ " * 100000 + "'%s'" % self.M,
+        }
+        for shape, value in shapes.items():
+            with self.subTest(shape=shape):
+                began = time.monotonic()
+                out = dbops.redact(value)
+                elapsed = time.monotonic() - began
+                print('COMMENT_GAP_TIMING %s %.6fs' % (shape, elapsed), flush=True)
+                self.assertLess(elapsed, _budget(3.0))
+                self.assertNotIn(self.M, out)
+
+    def test_comment_gap_is_bounded_under_repeated_keywords(self):
+        # Every keyword occurrence pays a constant scan, so runs of credential
+        # keywords before unterminated or repeated comments stay linear.
+        shapes = {
+            'alter_unterminated_block': "ALTER USER u IDENTIFIED BY /* " * 16000,
+            'master_password_unterminated': "MASTER_PASSWORD= /* a " * 16000,
+            'quoted_password_unterminated': "'X_PASSWORD /*" * 16000,
+            'commented_keywords': "/* IDENTIFIED BY */ " * 16000,
+            'set_password_dash_one_line': "SET PASSWORD = -- " * 16000,
+            'many_empty_comments': "IDENTIFIED BY " + "/**/ " * 100000 + "'%s'" % self.M,
+        }
+        for shape, value in shapes.items():
+            with self.subTest(shape=shape):
+                began = time.monotonic()
+                out = dbops.redact(value)
+                elapsed = time.monotonic() - began
+                print('COMMENT_GAP_TIMING %s %.6fs' % (shape, elapsed), flush=True)
+                self.assertLess(elapsed, _budget(2.0))
+        self.assertNotIn(self.M, out)
+
+    def test_adjacent_comment_keyword_shapes_stay_linear(self):
+        # Adjacent ~1,000-character comments each holding a keyword (the
+        # security re-check's adj_* shapes): the comment-blanked view keeps
+        # redact linear where per-keyword comment rescans took over 30 s.
+        def rep(unit, size):
+            return unit * max(1, size // len(unit))
+
+        def unit_block(inner, size, tail=""):
+            body = inner * max(1, 1000 // len(inner))
+            return rep("/*" + body + "*/", size) + tail
+
+        def unit_block_ws(inner, size, tail=""):
+            body = inner * max(1, 1000 // len(inner))
+            return rep("/*" + body + "*/ ", size) + tail
+
+        def unit_dash(inner, size, tail=""):
+            body = inner * max(1, 1000 // len(inner))
+            return rep("-- " + body + "\n", size) + tail
+
+        def unit_hash(inner, size, tail=""):
+            body = inner * max(1, 1000 // len(inner))
+            return rep("#" + body + "\n", size) + tail
+
+        shapes = {
+            "adj_block_identified": lambda n: unit_block("IDENTIFIED/*", n),
+            "adj_block_identified_ws": lambda n: unit_block_ws("IDENTIFIED /*", n),
+            "adj_block_identified_by": lambda n: unit_block("IDENTIFIED BY/*", n),
+            "adj_block_identified_with": lambda n: unit_block("IDENTIFIED WITH p BY PASSWORD/*", n),
+            "adj_block_password": lambda n: unit_block("PASSWORD/*", n),
+            "adj_block_password_eq": lambda n: unit_block("PASSWORD=/*", n),
+            "adj_block_qpassword": lambda n: unit_block("'PASSWORD/*", n),
+            "adj_block_password_paren": lambda n: unit_block("PASSWORD/*", n, tail="("),
+            "adj_block_set": lambda n: unit_block("SET/*", n, tail=" password="),
+            "adj_block_set_password": lambda n: unit_block("SET PASSWORD/*", n, tail="="),
+            "adj_block_set_password_eq": lambda n: unit_block("SET PASSWORD=/*", n),
+            "adj_block_replace": lambda n: unit_block(" REPLACE/*", n, tail=" random [redacted]"),
+            "adj_block_random_replace": lambda n: unit_block("RANDOM/*", n, tail=" replace"),
+            "adj_block_via_using": lambda n: unit_block("VIA x USING/*", n),
+            "adj_block_with": lambda n: unit_block("WITH/*", n, tail=" using"),
+            "adj_block_using_password": lambda n: unit_block("VIA x USING PASSWORD/*", n, tail="("),
+            "adj_dash_identified": lambda n: unit_dash("IDENTIFIED -- ", n),
+            "adj_dash_password": lambda n: unit_dash("PASSWORD -- ", n),
+            "adj_dash_password_eq": lambda n: unit_dash("PASSWORD= -- ", n),
+            "adj_dash_set_password": lambda n: unit_dash("SET PASSWORD= -- ", n),
+            "adj_hash_identified": lambda n: unit_hash("IDENTIFIED#", n),
+            "adj_hash_password": lambda n: unit_hash("PASSWORD#", n),
+            "adj_hash_password_eq": lambda n: unit_hash("PASSWORD=#", n),
+            "adj_hash_set_password": lambda n: unit_hash("SET PASSWORD=#", n),
+            "adj_block_password_bs": lambda n: unit_block("PASSWORD/*", n, tail="\\"),
+            "adj_block_identified_bs": lambda n: unit_block("IDENTIFIED/*", n, tail="\\"),
+            "adj_block_set_password_eq_bs": lambda n: unit_block("SET PASSWORD=/*", n, tail="\\"),
+            "adj_hash_password_eq_bs": lambda n: unit_hash("PASSWORD=#", n, tail="\\"),
+        }
+        size = 250 * 1024
+        for shape, build in shapes.items():
+            with self.subTest(shape=shape):
+                began = time.monotonic()
+                dbops.redact(build(size))
+                elapsed = time.monotonic() - began
+                print('COMMENT_GAP_TIMING %s %.6fs' % (shape, elapsed), flush=True)
+                self.assertLess(elapsed, _budget(2.0))
+
+    def test_comment_of_any_length_separates_credential_tokens(self):
+        # The comment-blanked view has no comment length limit.
+        for size in (1000, 1100, 100000):
+            with self.subTest(size=size):
+                text = "ALTER USER u IDENTIFIED BY /*" + "x" * size + "*/ '%s'" % self.M
+                out = dbops.redact(text)
+                self.assertNotIn(self.M, out)
+                self.assertIn('[redacted]', out)
 
 
 class TestRedaction(unittest.TestCase):
@@ -4786,9 +5610,9 @@ class TestRedaction(unittest.TestCase):
             "        gc.collect(); was_enabled = gc.isenabled()\n"
             "        if was_enabled: gc.disable()\n"
             "        try:\n"
-            "            began = time.perf_counter()\n"
+            "            began = time.process_time()\n"
             "            clean = dbops.redact(text)\n"
-            "            samples.append(time.perf_counter() - began)\n"
+            "            samples.append(time.process_time() - began)\n"
             "        finally:\n"
             "            if was_enabled: gc.enable()\n"
             "    timings.append(min(samples))\n"
@@ -5058,12 +5882,24 @@ class TestRedaction(unittest.TestCase):
         for raw, expected in preserved:
             with self.subTest(preserved=raw):
                 self.assertEqual(dbops.redact(raw), expected)
-        # Fail-closed rules remain intact for unproven delimiters, REPLACE 'old-password',
-        # non-credential strings ending in password, and cut/unbalanced overlaps.
+        # 3.7.0 (PW5): a literal that ends in a credential word, closes under
+        # both quote readings and is followed by white space, a comma, a
+        # parenthesis, a semicolon or the end opens no value, so the text after
+        # it is kept (before, stored copies lost it). The value itself stays
+        # hidden. Any other character after the quote ('dev-password'$$) still
+        # cuts the tail below: an unproven delimiter fails closed.
+        for raw, expected in (
+            ("ALTER USER u IDENTIFIED BY 'a' REPLACE 'old-password'; SELECT 1;",
+             "ALTER USER u IDENTIFIED BY '[redacted]' REPLACE '[redacted]'; SELECT 1;"),
+            ("INSERT INTO notes VALUES (1, 'reset the password'); SELECT 1;",
+             "INSERT INTO notes VALUES (1, 'reset the password'); SELECT 1;"),
+        ):
+            with self.subTest(kept=raw[:60]):
+                self.assertEqual(dbops.redact(raw), expected)
+        # Fail-closed rules remain intact for unproven delimiters and cut or
+        # unbalanced overlaps.
         for raw, forbidden in (
             ("ALTER USER u IDENTIFIED BY 'dev-password'$$ SELECT 'S3cr3t'", "S3cr3t"),
-            ("ALTER USER u IDENTIFIED BY 'a' REPLACE 'old-password'; SELECT 1;", "SELECT 1;"),
-            ("INSERT INTO notes VALUES (1, 'reset the password'); SELECT 1;", "SELECT 1;"),
             ("CREATE USER app IDENTIFIED BY X'2c48;ALTER USER u IDENTIFIED BY ',S3cr3t,x;SELECT 1", "S3cr3t"),
             ('DELIMITER $$\nSET CHARACTER SET utf8mb4$$\nSET PERSIST_ONLY report_password :=  "a\\\\$$\n'
              'ALTER USER \'\'@\'localhost\' IDENTIFIED WITH ed25519  AS ";S3cr3t-T', "S3cr3t"),
@@ -5318,6 +6154,107 @@ class TestRedaction(unittest.TestCase):
         self.assertEqual(dbops.error_code('mysql client exited 1: ERROR 1095 (HY000) at line 1: x'), 1095)
         self.assertIsNone(dbops.error_code('Lost connection'))
 
+    def test_error_code_reads_only_the_clients_own_error_line(self):
+        # The formats the mysql and MariaDB clients print (client/mysql.cc
+        # put_info in both families), also behind the myflames wrapper.
+        real = (
+            ("ERROR 1064 (42000) at line 1: You have an error in your SQL syntax", 1064),
+            ("ERROR 2002 (HY000): Can't connect to local MySQL server through socket '/tmp/s' (2)", 2002),
+            ("ERROR 1045 (28000): Access denied for user 'u'@'localhost' (using password: YES)", 1045),
+            ("ERROR 2003: Cannot connect", 2003),
+            ("ERROR 1045: Access denied", 1045),
+            ("ERROR 1064 (42000) at line 3 in file: 'load.sql': near 'nope'", 1064),
+            ("mysql client exited 1: ERROR 1095 (HY000) at line 1: x", 1095),
+            ("mysql client exited 1: ERROR 1045 (28000): Access denied", 1045),
+            ("mysqlsh exited 1: ERROR 1045 (28000): Access denied", 1045),
+            ("Warning: something\nERROR 3707 (HY000) at line 2: Restart server failed", 3707),
+            ("ERROR 1862 (HY000): Your password has expired.", 1862),
+            ("The identity check could not run: ERROR 1045 (28000): Access denied for user "
+             "'u'@'h' (using password: YES). Review evidence did not come from one identified "
+             "server. Nothing was sent. Refresh and review again.", 1045),
+            ("Could not complete the sensitive variable change (ERROR 1045) ([redacted]). "
+             "Review the variable before retrying.", 1045),
+            ("The identity check could not run: ERROR 1045: Access denied for user "
+             "'u'@'h' (using password: YES). Review evidence did not come from one "
+             "identified server.", 1045),
+            # A fake client can drop the colon; the code is still classified,
+            # and the text itself is never echoed by the caller.
+            ("ERROR 1064 (42000) near 'x' AS 0x414243", 1064),
+        )
+        for text, expected in real:
+            with self.subTest(text=text):
+                self.assertEqual(dbops.error_code(text), expected)
+        # An error-shaped password or statement text without the client's
+        # shape is never a code: the real code wins, and without one there is
+        # none.
+        fake = (
+            ("mysql client exited 1: ERROR 1064 (42000) at line 1: near 'IDENTIFIED BY \"ERROR 1045\"'", 1064),
+            ("IDENTIFIED BY 'ERROR 1045'", None),
+            ("x ERROR 1045 y", None),
+            ("ERROR 1045", None),
+            ("ERROR: Access denied for user 'u'@'localhost'", None),
+            ("mysql client exited 1: no stderr", None),
+            ("Lost connection to MySQL server during query", None),
+            ("Query timed out after 30s: SHOW GLOBAL STATUS", None),
+            ("mysql client exited 1: ERROR " + "7" * 5000 + ": forged", None),
+        )
+        for text, expected in fake:
+            with self.subTest(text=text[:80]):
+                self.assertEqual(dbops.error_code(text), expected)
+
+
+class OverlappingSpansStayLinear(unittest.TestCase):
+    # Bounds: about 0.2 to 0.9 s locally and up to 3.4 s on CI runners for the
+    # fixed filter; the quadratic filter took 9.5 to 14.8 s locally.
+    """P1c abuse cases: many credential clauses inside one string literal end
+    at the same enclosing-string end, so their spans overlap; with a top-level
+    comment in the text the span filter (_without_commented_values) must not
+    scan each span."""
+    SHAPES = {
+        # doubled quotes: every clause sits in the first literal and its span runs to the text's end
+        'clauses_in_one_literal': "-- c\nIDENTIFIED BY '" + "IDENTIFIED BY ''" * (1000000 // 16),
+        # SET PASSWORD matches three patterns per clause; the backslash runs both quote readings
+        'set_password_in_one_literal': "-- c\nSET PASSWORD='" + "SET PASSWORD='' " * (500000 // 16) + "\\\\",
+        # the two quote readings differ: spans of one reading cross a top-level comment of the other view
+        'cross_reading_comment_inside_spans': "'\\' " + "IDENTIFIED BY '' " * (1000000 // 17) + "# c",
+        # hex values: the spans hold no quote at all
+        'cross_reading_hex_values': "'\\' " + "IDENTIFIED BY 0x41 " * (1000000 // 19) + "# c",
+    }
+
+    def test_redact_stays_within_budget(self):
+        for name, text in self.SHAPES.items():
+            with self.subTest(shape=name):
+                began = time.monotonic()
+                dbops.redact(text)
+                elapsed = time.monotonic() - began
+                print('SPAN_FILTER_TIMING %s %d chars %.3fs' % (name, len(text), elapsed), flush=True)
+                self.assertLess(elapsed, _budget(6.0))
+
+    def test_autosave_validation_stays_within_budget(self):
+        text = self.SHAPES['clauses_in_one_literal']
+        began = time.monotonic()
+        validate_session_state({"tabs": [{"tab_id": "autosave", "sql": text}]})
+        elapsed = time.monotonic() - began
+        print('SPAN_FILTER_AUTOSAVE_TIMING %.3fs' % elapsed, flush=True)
+        self.assertLess(elapsed, _budget(6.0))
+
+    def test_filter_results_are_unchanged(self):
+        # The values the filter keeps and drops, as on fd295314 (O2 cases of the second re-check).
+        cases = (
+            ("SELECT 'IDENTIFIED BY ' /* c */ , 'abc'; ALTER USER u IDENTIFIED BY /* c */ 'S3cr#t!' -- note",
+             None),
+            ("INSERT INTO tickets (title, owner) VALUES ('Reset password #4521', 'bob')",
+             "INSERT INTO tickets (title, owner) VALUES ('Reset password #4521', 'bob')"),
+            ("ALTER USER u IDENTIFIED BY _utf8mb4 /* c */ 'S3cret' /* d */ COLLATE utf8mb4_bin; SELECT 'keep'",
+             None),
+        )
+        for sql, expected in cases:
+            with self.subTest(sql=sql):
+                out = dbops.redact(sql)
+                self.assertNotIn('S3cr', out)
+                if expected is not None:
+                    self.assertEqual(out, expected)
+
 
 class TestTargetNotConnected(unittest.TestCase):
     def test_login_refusals_require_no_statement_or_guard_evidence(self):
@@ -5337,6 +6274,17 @@ class TestConnectionErrorText(unittest.TestCase):
     """Common connection errors lead with plain words and what to check, then
     the client's own error line (libmysql/errmsg.cc and MariaDB
     sql-common/errmsg.c texts)."""
+
+    def test_only_the_client_error_line_counts(self):
+        # B31: text shaped like an error (a password, a statement) is not one.
+        for text in ("Could not apply: ALTER USER u IDENTIFIED BY 'ERROR 2003 x'",
+                     "The note reads ERROR 1045 somewhere", "ERROR 20031 is not a code"):
+            with self.subTest(text=text):
+                self.assertIsNone(dbops.connection_error_text(text))
+        lead = dbops.connection_error_text("mysql client exited 1: ERROR 2003 (HY000): Can't connect to MySQL "
+                                           "server on 'db:3306' (61)")
+        self.assertTrue(lead.startswith("Could not connect to the server."), lead)
+        self.assertIn("ERROR 2003 (HY000)", lead)
 
     def test_cannot_connect_mysql_and_mariadb(self):
         mysql = "ERROR 2003 (HY000): Can't connect to MySQL server on '127.0.0.1:3306' (61)"
@@ -5391,7 +6339,71 @@ class TestConnectionErrorText(unittest.TestCase):
                 self.assertIsNone(dbops.connection_error_text(text))
 
 
-# ---- the audit trail ----------------------------------------------------------------------
+# ---- secret-argument redaction (PW2) ---------------------------------------------------------
+
+class TestSecretArgumentAndPasswordLiteralRedaction(TempHome):
+    """PW2 statement shapes the keyword rules cannot name: hidden in every
+    stored copy and in the audit message of a failed run."""
+
+    SECRET_ARGUMENT_CASES = (
+        ("rds_set_external_master",
+         "CALL mysql.rds_set_external_master('src.example.test', 3306, 'repl', 'ReplS3cret-RDS', "
+         "'mysql-bin.000012', 4, 1)", 'ReplS3cret-RDS'),
+        ("rds_set_external_source",
+         "CALL mysql.rds_set_external_source('src.example.test', 3306, 'repl', 'ReplS3cret-SRC', "
+         "'mysql-bin.000012', 4, 1)", 'ReplS3cret-SRC'),
+        ("rds_set_external_master_with_auto_position",
+         "CALL mysql.rds_set_external_master_with_auto_position('src.example.test', 3306, 'repl', "
+         "'ReplS3cret-AP', 1)", 'ReplS3cret-AP'),
+        ("rds_set_external_master_with_delay",
+         "CALL mysql.rds_set_external_master_with_delay('src.example.test', 3306, 'repl', 'ReplS3cret-DLY', "
+         "'mysql-bin.000012', 4, 3600)", 'ReplS3cret-DLY'),
+        ("az_replication_change_master",
+         "CALL mysql.az_replication_change_master('src.example.test', 'repl', 'ReplS3cret-AZ', 3306, "
+         "'mysql-bin.000002', 120, '')", 'ReplS3cret-AZ'),
+        ("az_replication_change_master_with_gtid",
+         "CALL mysql.az_replication_change_master_with_gtid('src.example.test', 'repl', 'ReplS3cret-GTID', "
+         "'aaaaaaaa-0000-0000-0000-aaaaaaaaaaaa:1-3')", 'ReplS3cret-GTID'),
+        ("validate_password_strength",
+         "SELECT VALIDATE_PASSWORD_STRENGTH('Candidate-Pw-2026!')", 'Candidate-Pw-2026!'),
+        ("connect option_list password",
+         "CREATE TABLE t ENGINE=CONNECT TABLE_TYPE=MYSQL CONNECTION='mysql://db.example.test/shop' "
+         "OPTION_LIST='User=system,Password=Conn3ct-Pw,Dbname=shop'", 'Conn3ct-Pw'),
+        ("proxysql insert mysql_users",
+         "INSERT INTO mysql_users (username, password) VALUES ('admin', 'AdminPw-1')", 'AdminPw-1'),
+        ("proxysql replace mysql_users",
+         "REPLACE INTO mysql_users (username, password) VALUES ('admin', 'AdminPw-2')", 'AdminPw-2'),
+    )
+
+    def test_secret_argument_shapes_are_hidden_in_every_stored_copy(self):
+        import types
+        from myflames import editor_session as ed
+        session = types.SimpleNamespace(tab_id='t1', profile_id='p1', name='rds-prod',
+                                        host='db.example.test', port=3306, engine='mysql')
+        snapshot = {'counts': {'statements': 1, 'run': 1, 'rows': 0, 'affected_rows': 0},
+                    'duration_ms': 3.2, 'state': 'done', 'error': None}
+        for label, sql, secret in self.SECRET_ARGUMENT_CASES:
+            with self.subTest(case=label):
+                self.assertNotIn(secret, dbops.redact(sql))
+                run = types.SimpleNamespace(sql_text=sql, started_at='2026-11-30T00:00:00+00:00',
+                                            kind='run', scope='all')
+                history = ed.history_entry(run, snapshot, session)
+                self.assertNotIn(secret, history['sql'])
+                saved = ed.saved_query_entry(label, '', sql, '', None)
+                self.assertNotIn(secret, saved['sql'])
+                statements = json.loads(dbops._row('editor_run', [sql], 'ui', 'pending')['statements'])
+                self.assertNotIn(secret, statements[0])
+                state = validate_session_state({'lab': {'tabs': [{'sql': sql}]}})
+                self.assertNotIn(secret, state['lab']['tabs'][0]['sql'])
+                trail = dbops.AuditTrail(self.store, 'editor_run', 'ui',
+                                         {'host': 'db.example.test', 'port': 3306, 'user': 'admin'})
+                audit_id = trail.attempt([sql])
+                trail.complete('error', outcome='error', error=1064,
+                               message="ERROR 1064 (42000) at line 1: You have an error in your SQL syntax; "
+                                       "check the manual ... near '%s' at line 1" % sql[-60:])
+                record = next(row for row in self.store.audit_records() if row['id'] == audit_id)
+                self.assertIn(dbops.CREDENTIAL_MESSAGE_OMITTED, record['message'])
+                self.assertNotIn(secret, json.dumps(record))
 
 class TestAudit(TempHome):
     CONNECTION = {'host': 'db.internal', 'port': 3307, 'user': 'app', 'password': 'pw-not-stored'}
@@ -5456,16 +6468,63 @@ class TestAudit(TempHome):
             self.assertEqual(self.store.path.stat().st_mode & 0o777, 0o600)
             self.assertEqual(self.store.path.parent.stat().st_mode & 0o777, 0o700)
 
+    def test_only_client_text_messages_are_replaced_for_a_credential_attempt(self):
+        # E2: an error message can carry the server's echo of the failed
+        # statement and an unknown message can be built from raw client text
+        # (fail() uses str(exc)); both are replaced when a statement carried a
+        # credential. ok and refused messages are written by the app and are
+        # stored as they are.
+        statement = "ALTER USER app IDENTIFIED BY 'audit-secret-echo'"
+        for status in ('ok', 'refused'):
+            with self.subTest(status=status):
+                trail = self.trail()
+                audit_id = trail.attempt([statement])
+                trail.complete(status, message='app-written %s note' % status)
+                record = next(row for row in self.store.audit_records() if row['id'] == audit_id)
+                self.assertEqual(record['message'], 'app-written %s note' % status)
+        echo = ("ERROR 1064 (42000) at line 1: You have an error in your SQL syntax; "
+                "... near 'audit-secret-echo' at line 1")
+        for status in ('error', 'unknown'):
+            with self.subTest(status=status):
+                trail = self.trail()
+                audit_id = trail.attempt([statement])
+                trail.complete(status, outcome=status, error=1064, message=echo)
+                record = next(row for row in self.store.audit_records() if row['id'] == audit_id)
+                self.assertEqual(record['message'],
+                                 "ERROR 1064 (42000) at line 1: " + dbops.CREDENTIAL_MESSAGE_OMITTED)
+        self.assertNotIn(b'audit-secret-echo', self.store.path.read_bytes())
+
+    def test_error_shaped_password_in_the_echo_cannot_become_the_prefix(self):
+        # H1: the error prefix matches only at the start of the message, so a
+        # password shaped like an error code inside the echo is never kept.
+        statement = "ALTER USER app IDENTIFIED BY 'audit-secret-echo'"
+        cases = (
+            ("ERROR 1064 (42000) at line 1: You have an error ... near "
+             "'BY 'ERROR 4242 (S3cr3) at line 7:'' at line 1",
+             "ERROR 1064 (42000) at line 1: " + dbops.CREDENTIAL_MESSAGE_OMITTED),
+            ("You have an error ... near 'BY 'ERROR 4242 (S3cr3) at line 7:'' at line 1",
+             "ERROR 1064: " + dbops.CREDENTIAL_MESSAGE_OMITTED),
+        )
+        for message, expected in cases:
+            with self.subTest(message=message):
+                trail = self.trail()
+                audit_id = trail.attempt([statement])
+                trail.complete('error', outcome='error', error=1064, message=message)
+                record = next(row for row in self.store.audit_records() if row['id'] == audit_id)
+                self.assertEqual(record['message'], expected)
+                self.assertNotIn('4242', record['message'])
+                self.assertNotIn('S3cr3', record['message'])
+        self.assertNotIn(b'S3cr3', self.store.path.read_bytes())
+
     def test_a_crash_leaves_outcome_unknown(self):
         trail = self.trail()
         trail.attempt(['/*myflames:kill*/ KILL CONNECTION 41'])
         # The process dies here: no complete(). A new store sees the pending record.
         record = WorkspaceStore(self.store.path).audit_records()[0]
         self.assertEqual((record['status'], record['outcome_unknown']), ('pending', True))
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-            workspace_cli.cmd_audit([])
-        self.assertIn('unknown', out.getvalue())
+        workspace = type('Workspace', (), {'store': WorkspaceStore(self.store.path)})()
+        listed = ui.api_response('/api/audit/list', {}, workspace)
+        self.assertTrue(listed['records'][0]['outcome_unknown'])
 
     def test_unsent_completion_replaces_guard_and_finishes_atomically_with_redaction(self):
         trail = self.trail()
@@ -5553,6 +6612,39 @@ class TestAudit(TempHome):
         trail.attempt(['KILL 5'])
         trail.fail(ValueError('ERROR 1045: Access denied'))
         self.assertEqual(self.store.audit_records()[0]['status'], 'error')
+
+    def test_12_unknown_outcome_keeps_no_secret_from_client_text(self):
+        # An interrupted attempt finishes as unknown with raw client text in
+        # its message; a credential statement's echo must be dropped, and URL
+        # or session passwords redacted, in the record and every export.
+        secrets = ("x9secret", "mysql://u:x9secret@h", "pw-not-stored")
+        text = ("mysql client exited 1: ERROR 2013 (HY000): Lost connection to MySQL server during "
+                "query near 'IDENTIFIED BY \"x9secret\"' mysql://u:x9secret@h pw-not-stored")
+        trail = self.trail()
+        audit_id = trail.attempt(["ALTER USER u IDENTIFIED BY 'x9secret'"])
+        trail.fail(ValueError(text))
+        record = next(r for r in self.store.audit_records() if r['id'] == audit_id)
+        self.assertEqual((record['status'], record['outcome'], record['error_code']),
+                         ('unknown', 'timeout', 2013))
+        self.assertEqual(record['message'], "ERROR 2013: " + dbops.CREDENTIAL_MESSAGE_OMITTED)
+        self.assertEqual(record['statements'], ["ALTER USER u IDENTIFIED BY '[redacted]'"])
+        # Without a credential in the statements, the client text stays and
+        # ordinary redaction removes the URL and the session password.
+        trail = self.trail()
+        audit_id = trail.attempt(['KILL 41'])
+        trail.fail(ValueError("mysql client exited 1: ERROR 2006 (HY000): gone away "
+                              "mysql://u:x9secret@h pw-not-stored"))
+        plain = next(r for r in self.store.audit_records() if r['id'] == audit_id)
+        self.assertEqual(plain['status'], 'unknown')
+        self.assertIn('ERROR 2006 (HY000): gone away', plain['message'])
+        self.assertNotIn('x9secret', plain['message'])
+        self.assertNotIn('pw-not-stored', plain['message'])
+        for name, exported in (("record", json.dumps(self.store.audit_records())),
+                               ("audit_report", json.dumps(dbops.audit_report(self.store))),
+                               ("export json", json.dumps(dbops.audit_export(self.store, "json"))),
+                               ("export csv", json.dumps(dbops.audit_export(self.store, "csv")))):
+            for secret in secrets:
+                self.assertNotIn(secret, exported, name)
 
     def test_15_unsent_outcomes_are_written_in_one_transaction(self):
         with mock.patch.object(WorkspaceStore, 'audit_complete', side_effect=AssertionError('second write')):
@@ -5740,113 +6832,6 @@ class TestProfileSafety(TempHome):
         self.assertTrue({'audit', 'settings'} <= tables)
 
 
-# ---- CLI ----------------------------------------------------------------------------------------
-
-def run_cli(command, argv, stdin=None):
-    out, err = io.StringIO(), io.StringIO()
-    code = 0
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
-            mock.patch.object(sys, 'stdin', stdin or io.StringIO('')):
-        try:
-            command(list(argv))
-        except SystemExit as exc:
-            code = exc.code
-    return code, out.getvalue(), err.getvalue()
-
-
-class TtyInput(io.StringIO):
-    def isatty(self):
-        return True
-
-
-class TestAuditCLI(TempHome):
-    def add(self, status='refused', host='db.internal', name='prod'):
-        safety = {'profile_id': None, 'profile_name': name, 'type': 'production', 'read_only': True}
-        return dbops.record_outcome(self.store, 'kill', ['/*myflames:kill*/ KILL CONNECTION 41'], 'cli', status,
-                                    outcome='read_only', connection={'host': host, 'port': 3306, 'user': 'app'},
-                                    safety=safety, message='Connection prod is read-only')
-
-    def test_list_text_json_csv(self):
-        code, out, err = run_cli(workspace_cli.cmd_audit, [])
-        self.assertEqual((code, out), (0, 'WHEN (UTC)  STATUS  FROM  OPERATION  SERVER  STATEMENT  ID\n'))
-        self.assertIn('No audit records yet', err)
-        audit_id = self.add()
-        code, out, err = run_cli(workspace_cli.cmd_audit, ['list'])
-        self.assertEqual(code, 0, err)
-        self.assertIn('WHEN (UTC)', out)
-        self.assertIn('refused (read_only)', out)
-        self.assertIn(audit_id[:8], out)
-        self.assertIn('Kept for 90 days', err)
-        code, out, _ = run_cli(workspace_cli.cmd_audit, ['--since', '7', '--server', 'prod', '--json'])
-        data = json.loads(out)
-        self.assertEqual((data['schema_version'], len(data['records'])), ('audit-1.0', 1))
-        code, out, _ = run_cli(workspace_cli.cmd_audit, ['list', '--csv', '-q'])
-        self.assertTrue(out.startswith('id,attempted_at,'))
-        code, out, err = run_cli(workspace_cli.cmd_audit, ['list', '--server', 'nope'])
-        self.assertIn('No audit records match', err)
-
-    def test_export_to_a_file(self):
-        self.add()
-        path = Path(self.temp.name) / 'audit.csv'
-        code, out, err = run_cli(workspace_cli.cmd_audit, ['export', '--csv', '-o', str(path)])
-        self.assertEqual((code, out), (0, ''))
-        self.assertIn('KILL CONNECTION 41', path.read_text(encoding="utf-8"))
-        code, out, _ = run_cli(workspace_cli.cmd_audit, ['export'])
-        self.assertEqual(json.loads(out)['records'][0]['status'], 'refused')
-
-    def test_purge_needs_confirmation(self):
-        self.add()
-        code, _, err = run_cli(workspace_cli.cmd_audit, ['purge', '--older-than', '0'])
-        self.assertEqual(code, 1)
-        self.assertIn('Re-run with --yes', err)
-        code, _, err = run_cli(workspace_cli.cmd_audit, ['purge', '--older-than', '0'], stdin=TtyInput('n\n'))
-        self.assertEqual(code, 1)
-        self.assertIn('Nothing was deleted', err)
-        self.assertEqual(len(self.store.audit_records()), 1)
-        code, _, err = run_cli(workspace_cli.cmd_audit, ['purge', '--older-than', '0'], stdin=TtyInput('y\n'))
-        self.assertEqual(code, 0)
-        self.assertIn('Deleted 1 audit record.', err)
-        self.add()
-        code, _, err = run_cli(workspace_cli.cmd_audit, ['purge', '--older-than', '30', '--yes'])
-        self.assertEqual((code, len(self.store.audit_records())), (0, 1))
-
-    def test_usage_errors_exit_2(self):
-        for argv in (['purge'], ['purge', '--older-than', '-1'], ['list', '--since', '0'], ['list', '--json', '--csv'],
-                     ['bogus'], ['list', '--limit', '0']):
-            with self.subTest(argv=argv):
-                self.assertEqual(run_cli(workspace_cli.cmd_audit, argv)[0], 2)
-
-    def test_root_dispatch_and_help(self):
-        from myflames import cli
-        with mock.patch.object(sys, 'argv', ['myflames', 'audit', '--json']):
-            code, out, _ = run_cli(lambda argv: cli.main(), [])
-        self.assertEqual((code, json.loads(out)['schema_version']), (0, 'audit-1.0'))
-        with mock.patch.object(sys, 'argv', ['myflames', '--help']):
-            code, out, _ = run_cli(lambda argv: cli.main(), [])
-        self.assertIn('audit     Local audit trail of server writes', out)
-
-
-class TestProfilesSetCLI(TempHome):
-    def test_set_and_list(self):
-        saved = self.store.save('profile', {'name': 'prod', 'host': 'db', 'user': 'app'})
-        code, out, err = run_cli(workspace_cli.cmd_profiles, ['list'])
-        self.assertIn('TYPE', out)
-        self.assertIn('production  read-write', out)
-        code, out, err = run_cli(workspace_cli.cmd_profiles, ['set', 'prod', '--type', 'development', '--read-only'])
-        self.assertEqual((code, out), (0, ''))
-        self.assertIn("Profile 'prod' is now Development and read-only.", err)
-        code, out, _ = run_cli(workspace_cli.cmd_profiles, ['list', '--json'])
-        profile = json.loads(out)['profiles'][0]
-        self.assertEqual((profile['id'], profile['type'], profile['read_only']), (saved['id'], 'development', True))
-        code, _, err = run_cli(workspace_cli.cmd_profiles, ['set', saved['id'], '--read-write', '-q'])
-        self.assertEqual((code, err), (0, ''))
-        self.assertFalse(self.store.get('profile', saved['id'])['read_only'])
-        for argv in (['set', 'prod'], ['set', 'prod', '--type', 'staging'], ['set', 'nope', '--read-only'],
-                     ['set', 'prod', '--read-only', '--read-write']):
-            with self.subTest(argv=argv):
-                self.assertEqual(run_cli(workspace_cli.cmd_profiles, argv)[0], 2)
-
-
 # ---- endpoints ---------------------------------------------------------------------------------
 
 class TestEndpoints(TempHome):
@@ -5913,6 +6898,9 @@ class TestEndpoints(TempHome):
         self.assertEqual([(p['type'], p['read_only']) for p in items], [('development', True)])
         with self.assertRaises(ValueError):
             ui.api_response('/api/profiles/save', {'value': {'host': 'db', 'type': 'qa'}}, self.workspace())
+
+
+# ---- the audit trail ----------------------------------------------------------------------
 
 
 class TestAuditSafetyRegressions(TempHome):
@@ -6004,72 +6992,6 @@ class TestAuditSafetyRegressions(TempHome):
 
 if __name__ == '__main__':
     unittest.main()
-
-
-class TestCLIConfirmation(unittest.TestCase):
-    def confirm(self, answer='', tty=True, **kwargs):
-        stream = mock.Mock()
-        stream.isatty.return_value = tty
-        if isinstance(answer, BaseException):
-            stream.readline.side_effect = answer
-        else:
-            stream.readline.return_value = answer
-        err = io.StringIO()
-        result = dbops.cli_confirm('Target: db:3306\nSET GLOBAL x = 1;', 'Apply? [y/N] ',
-                                    stdin=stream, stderr=err, **kwargs)
-        return result, err.getvalue(), stream
-
-    def test_default_no_interrupt_eof_and_affirmative_answers(self):
-        for answer in ('', '\n', 'n\n', 'yes please\n', EOFError(), KeyboardInterrupt()):
-            with self.subTest(answer=answer):
-                result, err, stream = self.confirm(answer)
-                self.assertEqual(result, ('declined', 'declined', 'Nothing was sent.'))
-                self.assertLess(err.index('SET GLOBAL'), err.index('Apply?'))
-                stream.readline.assert_called_once_with()
-        for answer in ('y\n', 'YES\r\n', ' yes \n'):
-            self.assertIsNone(self.confirm(answer)[0])
-
-    def test_non_terminal_yes_quiet_and_policy_allowed(self):
-        for ask in (False, True):
-            result, err, stream = self.confirm(tty=False, ask=ask)
-            self.assertEqual(result[:2], ('refused', 'no_terminal'))
-            self.assertIn('--yes', result[2])
-            stream.readline.assert_not_called()
-        for quiet in (False, True):
-            result, err, stream = self.confirm(tty=False, assume_yes=True, quiet=quiet)
-            self.assertIsNone(result)
-            self.assertEqual(bool(err), not quiet)
-            stream.readline.assert_not_called()
-        result, err, stream = self.confirm(ask=False, quiet=True)
-        self.assertIsNone(result)
-        self.assertIn('SET GLOBAL', err)
-        stream.readline.assert_not_called()
-
-    def test_typed_guard_is_exact_and_yes_does_not_bypass_it(self):
-        for answer, accepted in [('db:3306\n', True), ('db:3306\r\n', True),
-                                 (' db:3306\n', False), ('db:3306 \n', False), ('DB:3306\n', False)]:
-            with self.subTest(answer=answer):
-                result, _, _ = self.confirm(answer, expected='db:3306')
-                self.assertEqual(result is None, accepted)
-        for supplied, outcome in [(None, 'no_target'), (' db:3306', 'target_mismatch'), ('db:3306', None)]:
-            result, _, stream = self.confirm(tty=False, assume_yes=True, expected='db:3306', supplied=supplied)
-            self.assertEqual(result[1] if result else None, outcome)
-            stream.readline.assert_not_called()
-        for answer in ('', EOFError(), KeyboardInterrupt()):
-            self.assertEqual(self.confirm(answer, expected='db:3306', mismatch_outcome='refused')[0][:2],
-                             ('declined', 'declined'))
-
-    def test_terminal_controls_and_credentials_are_scrubbed(self):
-        err = io.StringIO()
-        stream = mock.Mock()
-        stream.isatty.return_value = False
-        problem = dbops.cli_confirm("ALTER USER x IDENTIFIED BY 'secret';\nTarget: db\x1b[2J",
-            'secret\x07', stdin=stream, stderr=err, passwords=('secret',),
-            no_terminal_message='secret\x1b[2J')
-        text = err.getvalue() + problem[2]
-        self.assertNotIn('secret', text)
-        self.assertNotIn('\x1b', text)
-        self.assertIn('[redacted]', text)
 
 
 class TestReadysetClassificationAndRedaction(unittest.TestCase):

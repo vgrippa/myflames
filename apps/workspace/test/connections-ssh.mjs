@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { build } from 'esbuild';
 import puppeteer from 'puppeteer';
-import { connectionAction } from './connection-helpers.mjs';
+import { connectionAction, listView } from './connection-helpers.mjs';
 
 // Every write review and confirmation sheet starts with ConnectionTypeBand:
 // for a connection through SSH it names the SSH host, like connectionLabel,
@@ -74,6 +74,7 @@ try {
   });
   browser = await puppeteer.launch({ headless: 'shell' });
   const page = await browser.newPage();
+  await listView(page);
   const errors = [];
   page.on('pageerror', e => errors.push(String(e)));
   await page.setRequestInterception(true);

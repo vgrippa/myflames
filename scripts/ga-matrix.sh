@@ -614,7 +614,31 @@ profile_names() {   # name -> "profile user type readonly password-var"
   return 0
 }
 
-mf() { ( cd "$REPO" && HOME="$MYFLAMES_HOME" MYFLAMES_SECRET_BACKEND=vault python3 -m myflames "$@" ); }
+# Health smoke through the workspace endpoint (/api/live/health ->
+# health.health_report, myflames/ui.py): the read the removed
+# `myflames health` command ran. Writes the report JSON to "$2".
+health_smoke() {
+  ( cd "$REPO" && HOME="$MYFLAMES_HOME" MYFLAMES_SECRET_BACKEND=vault PYTHONPATH="$REPO" \
+    python3 - "$1" "$2" <<'PY'
+import json, sys
+from myflames import ui
+from myflames.workspace_store import WorkspaceStore
+name, out = sys.argv[1:3]
+
+
+class Workspace(object):
+    store = WorkspaceStore()
+
+
+profile = [p for p in Workspace.store.list('profile') if p['name'] == name][0]
+connection = dict((k, profile.get(k)) for k in ('host', 'port', 'user', 'ssl_mode', 'ssl_ca', 'type', 'read_only'))
+connection['profile_id'] = profile['id']
+report = ui.api_response('/api/live/health', {'connection': connection, 'interval': 1}, Workspace())
+with open(out, 'w') as f:
+    json.dump(report, f, indent=1)
+PY
+  )
+}
 
 # physical_path PATH: PATH with symlinks, "." and ".." resolved by the kernel
 # (cd -P, pwd -P), also when it does not exist yet: the physical path of its
@@ -691,7 +715,7 @@ PY
     # the subshell itself is a job of this shell, so the wait below covers all.
     profile_names "$n" | {
       while read -r p _; do
-        ( mf health --profile "$p" --interval 1 --json -q -o "$STATE/smoke/$p.json" > "$STATE/smoke/$p.out" 2>&1 \
+        ( health_smoke "$p" "$STATE/smoke/$p.json" > "$STATE/smoke/$p.out" 2>&1 \
             && echo pass > "$STATE/smoke/$p.result" || echo fail > "$STATE/smoke/$p.result" ) &
       done
       wait

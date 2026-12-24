@@ -11,7 +11,7 @@ const bundle = await build({ stdin: { resolveDir: path.join(here, '../src'), loa
   import React, { useState } from 'react';
   import { createRoot } from 'react-dom/client';
   import { SplitButton, SplitPane, FormGrid, FormRow, PendingBar, Fields, DataTable,
-    WindowStatusProvider, WindowStatusBar, useWindowStatus, Checkbox, IconButton, ContextMenu, Popover } from './kit';
+    WindowStatusProvider, WindowStatusBar, useWindowStatus, Checkbox, IconButton, ContextMenu, Popover, ConfirmSheet, DialogCloseButton } from './kit';
   import { SchemaPicker } from './PerfShared';
   import { TablePicker } from './DumpTables';
   function Status() {
@@ -26,7 +26,32 @@ const bundle = await build({ stdin: { resolveDir: path.join(here, '../src'), loa
     const [emptyMenu, setEmptyMenu] = useState(false);
     const [pickersDisabled, setPickersDisabled] = useState(false);
     const [menuPoint, setMenuPoint] = useState<{ x: number; y: number; tall: boolean } | null>(null);
+    const [sheet, setSheet] = useState('');
+    const [declines, setDeclines] = useState(0);
+    const dismissSheet = () => { setDeclines(n => n + 1); setSheet(''); };
+    const [flip, setFlip] = useState(false);
+    (window as unknown as { closeSheet: () => void; setFlip: (on: boolean) => void }).closeSheet = () => setSheet('');
+    (window as unknown as { setFlip: (on: boolean) => void }).setFlip = setFlip;
     return <WindowStatusProvider>
+      {['form', 'empty', 'danger', 'review', 'busy', 'busy-solo', 'plain', 'toggle-cancel', 'toggle-tone', 'done'].map(kind =>
+        <button key={kind} id={'sheet-' + kind} onClick={() => setSheet(kind)}>Open {kind}</button>)}
+      <output id="sheet-declines">{declines}</output>
+      {sheet && <ConfirmSheet eyebrow={sheet === 'plain' ? undefined : 'Review'} title={'A long title '.repeat(12) + 'n'.repeat(120)}
+        band={<div id="sheet-band">Development</div>}
+        confirmTone={sheet === 'danger' || (sheet === 'toggle-tone' && flip) ? 'danger' : 'primary'}
+        cancelButton={sheet === 'review' ? true : sheet === 'toggle-cancel' ? flip : undefined}
+        confirmLabel="Apply" busy={sheet === 'busy' || sheet === 'busy-solo' || sheet === 'done'}
+        doneLabel={sheet === 'done' ? 'Done' : undefined}
+        onLeave={sheet === 'busy-solo' ? undefined : () => setSheet('')} onCancel={dismissSheet} onConfirm={() => {}}>
+        {sheet === 'form' && <><input disabled aria-label="Unavailable" /><input id="sheet-field" /></>}
+      </ConfirmSheet>}
+
+      <dialog id="recovery-heading-fixture" className="cluster-recovery-review">
+        <div className="dialog-heading">
+          <span className="eyebrow">Run over SSH on {'n'.repeat(120)}</span>
+          <DialogCloseButton aria-disabled blockedReason="available when the rename finishes" />
+        </div>
+      </dialog>
       <section id="portal-fixture">
         <div id="portal-scroll" className="view-main" style={{ height: 260, overflow: 'auto',
           fontFamily: 'var(--font-sans)', '--text-sm': '17px', '--leading-sm': '25px',
@@ -70,9 +95,12 @@ const bundle = await build({ stdin: { resolveDir: path.join(here, '../src'), loa
         {menuPoint && <ContextMenu x={menuPoint.x} y={menuPoint.y} label="Measured actions"
           opener={document.getElementById(menuPoint.tall ? 'tall-menu' : 'short-menu')} onClose={() => setMenuPoint(null)}
           actions={Array.from({ length: menuPoint.tall ? 30 : 1 }, (_, index) => ({ label: 'Action ' + index, onClick() {} }))} />}
-        <DataTable label="Custom row actions" rows={[{ id: 'copyable', text: '' }]} rowKey={r => r.id}
+        <DataTable label="Custom row actions" rows={[{ id: 'copyable', text: '' }, { id: 'selectable', text: 'SELECT 42' }]} rowKey={r => r.id}
           columns={[{ key: 'text', label: 'Text', render: r => r.text }]} selection={{ key: 'copyable', select() {} }}
           rowContextMenu={() => [{ label: 'Inspect row', onClick() {} }, { label: 'Unavailable action', disabled: true, hint: 'Read-only connection', onClick() {} }]} />
+        <DataTable label="Input selection" rows={[{ id: 'input-row' }, { id: 'input-other' }]} rowKey={r => r.id}
+          columns={[{ key: 'text', label: 'Text', render: r => r.id === 'input-row' ? <input aria-label="Selectable row input" defaultValue="COPY ME" /> : 'Other row' }]}
+          rowContextMenu={() => [{ label: 'Inspect row', onClick() {} }]} />
       </div>
       <section id="gutter-fixture">
         {[false, true].map(actions => <DataTable key={String(actions)} label={'Gutter ' + actions}
@@ -95,7 +123,7 @@ const bundle = await build({ stdin: { resolveDir: path.join(here, '../src'), loa
   }
   createRoot(document.getElementById('root')).render(<Demo />);
 ` }, bundle: true, platform: 'browser', format: 'iife', write: false, jsx: 'automatic', loader: { '.css': 'empty' } });
-const css = (await Promise.all(['style.css', 'kit.css'].map(file => readFile(path.join(here, '../src', file), 'utf8')))).join('\n') + '\n#gutter-fixture { max-width: 1000px; }';
+const css = (await Promise.all(['kit.css', 'style.css', 'cluster.css'].map(file => readFile(path.join(here, '../src', file), 'utf8')))).join('\n') + '\n#gutter-fixture { max-width: 1000px; }';
 if (process.argv.includes('--compile-only')) { console.log('kit-primitives browser fixture compiled; interactions not run'); process.exit(0); }
 const browser = await puppeteer.launch({ headless: 'shell' });
 try {
@@ -109,6 +137,152 @@ try {
   await page.goto('http://kit.test/');
   await page.addScriptTag({ content: bundle.outputFiles[0].text });
   await page.waitForSelector('[aria-label="Run options"]');
+  // Recovery headings use flex, while ConfirmSheet headings below use grid.
+  // Both must retain the close control beside an unbroken server name.
+  await page.setViewport({ width: 720, height: 900 });
+  await page.$eval('#recovery-heading-fixture', dialog => dialog.showModal());
+  const recovery = await page.$eval('#recovery-heading-fixture', dialog => {
+    const close = dialog.querySelector('.dialog-close-button');
+    const text = dialog.querySelector('.eyebrow');
+    const bounds = dialog.getBoundingClientRect(), button = close.getBoundingClientRect();
+    return { left: button.left, right: button.right, top: button.top, bottom: button.bottom,
+      dialogLeft: bounds.left, dialogRight: bounds.right, dialogTop: bounds.top, dialogBottom: bounds.bottom,
+      textRight: text.getBoundingClientRect().right, label: close.getAttribute('aria-label'), title: close.title,
+      disabled: close.getAttribute('aria-disabled') };
+  });
+  assert.ok(recovery.left >= recovery.dialogLeft && recovery.right <= recovery.dialogRight,
+    '120-character recovery node name keeps close inside the dialog at 720 px');
+  assert.ok(recovery.top >= recovery.dialogTop && recovery.bottom <= recovery.dialogBottom);
+  assert.ok(recovery.textRight <= recovery.left, 'recovery heading text wraps beside close');
+  assert.equal(recovery.disabled, 'true');
+  assert.equal(recovery.label, 'Close (available when the rename finishes)');
+  assert.equal(recovery.title, recovery.label, 'blocked close explains availability to pointer and screen reader users');
+  await page.$eval('#recovery-heading-fixture', dialog => dialog.close());
+  await page.$eval('#recovery-heading-fixture', dialog => dialog.remove());
+  // ConfirmSheet uses one dismissal path, with safe initial focus for each mode.
+  const sheetClose = 'dialog.confirm-sheet .dialog-heading [aria-label="Close"]';
+  const sheetCloseButton = 'dialog.confirm-sheet .dialog-heading .dialog-close-button';
+  for (const width of [1440, 720]) {
+    await page.setViewport({ width, height: 900 });
+    await page.click('#sheet-form');
+    await page.waitForFunction(() => document.activeElement?.id === 'sheet-field');
+    assert.deepEqual(await page.$$eval('dialog .sheet-actions button', buttons => buttons.map(b => b.textContent)), ['Apply']);
+    const layout = await page.$eval(sheetClose, close => {
+      const heading = close.parentElement.getBoundingClientRect();
+      const button = close.getBoundingClientRect();
+      const title = close.parentElement.querySelector('h2').getBoundingClientRect();
+      const band = document.querySelector('#sheet-band').getBoundingClientRect();
+      return { width: button.width, height: button.height, top: button.top, headingTop: title.top,
+        right: button.right, headingRight: heading.right, titleRight: title.right, left: button.left,
+        bandBottom: band.bottom, titleHeight: title.height, title: close.title };
+    });
+    assert.ok(layout.width >= 28 && layout.height >= 28, 'close hit target');
+    assert.equal(layout.top, layout.headingTop, 'close aligns with the top of the title');
+    assert.equal(layout.right, layout.headingRight, 'close sits at the right edge');
+    assert.ok(layout.titleRight <= layout.left && layout.titleHeight > 28, 'long title wraps beside close');
+    assert.ok(layout.bandBottom <= layout.top, 'connection band stays above the heading');
+    assert.match(layout.title, /Escape/);
+    await page.click(sheetClose);
+    await page.waitForFunction(() => !document.querySelector('dialog[open]'));
+  }
+  await page.click('#sheet-empty');
+  await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Close');
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => !document.querySelector('dialog[open]'));
+  await page.click('#sheet-review');
+  await page.waitForFunction(() => document.activeElement?.textContent === 'Cancel');
+  assert.deepEqual(await page.$$eval('dialog .sheet-actions button', buttons => buttons.map(b => b.textContent)), ['Cancel', 'Apply'],
+    'a primary server review explicitly retains Cancel');
+  await page.click(sheetClose);
+  await page.waitForFunction(() => !document.querySelector('dialog[open]'));
+  const declinesBefore = Number(await page.$eval('#sheet-declines', e => e.textContent));
+  for (const via of ['cancel', 'close', 'escape']) {
+    await page.click('#sheet-danger');
+    await page.waitForFunction(() => document.activeElement?.textContent === 'Cancel');
+    assert.deepEqual(await page.$$eval('dialog .sheet-actions button', buttons => buttons.map(b => b.textContent)), ['Cancel', 'Apply']);
+    if (via === 'escape') await page.keyboard.press('Escape');
+    else await page.click(via === 'close' ? sheetClose : 'dialog .sheet-buttons button');
+    await page.waitForFunction(() => !document.querySelector('dialog[open]'));
+  }
+  assert.equal(Number(await page.$eval('#sheet-declines', e => e.textContent)), declinesBefore + 3,
+    'Cancel, close and Escape each run onCancel exactly once');
+  await page.click('#sheet-busy');
+  await page.waitForSelector(sheetCloseButton);
+  assert.equal(await page.$eval(sheetCloseButton, e => e.getAttribute('aria-disabled')), 'true');
+  assert.equal(await page.$eval(sheetCloseButton, e => e.getAttribute('aria-label')), 'Close (unavailable while the request is pending)');
+  assert.equal(await page.$eval(sheetCloseButton, e => e.title), 'Close (unavailable while the request is pending)');
+  await page.click(sheetCloseButton);
+  await page.keyboard.press('Escape');
+  assert.ok(await page.$('dialog[open]'), 'busy close and Escape send nothing');
+  await page.waitForFunction(sel => document.querySelector(sel)?.getAttribute('aria-disabled') !== 'true', { timeout: 15000 }, sheetCloseButton);
+  assert.equal(await page.$eval(sheetCloseButton, e => e.getAttribute('aria-label')), 'Close');
+  assert.equal(await page.$eval(sheetCloseButton, e => e.title), 'Close (Escape)');
+  await page.click(sheetCloseButton);
+  await page.waitForFunction(() => !document.querySelector('dialog[open]'));
+  assert.equal(Number(await page.$eval('#sheet-declines', e => e.textContent)), declinesBefore + 3, 'slow close calls onLeave without decline');
+  // Cancel disappearing from an open sheet moves focus to close, never to the page.
+  await page.evaluate(() => window.setFlip(true));
+  await page.click('#sheet-toggle-cancel');
+  await page.waitForFunction(() => document.activeElement?.textContent === 'Cancel');
+  await page.evaluate(() => window.setFlip(false));
+  await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Close' &&
+    !!document.activeElement.closest('dialog'));
+  await page.evaluate(() => window.closeSheet());
+  await page.waitForFunction(() => !document.querySelector('dialog[open]'));
+  // A form that turns into a destructive review never leaves focus on the confirm button.
+  await page.evaluate(() => window.setFlip(false));
+  await page.click('#sheet-toggle-tone');
+  await page.waitForFunction(() => document.querySelector('dialog .sheet-actions') && document.activeElement?.closest('dialog'));
+  assert.deepEqual(await page.$$eval('dialog .sheet-actions button', buttons => buttons.map(b => b.textContent)), ['Apply']);
+  await page.focus('dialog .sheet-actions button');
+  await page.evaluate(() => window.setFlip(true));
+  await page.waitForFunction(() => document.activeElement?.textContent === 'Cancel');
+  await page.evaluate(() => window.closeSheet());
+  await page.waitForFunction(() => !document.querySelector('dialog[open]'));
+  // Busy without onLeave: the sheet cannot be left, however long it waits.
+  await page.click('#sheet-busy-solo');
+  await page.waitForSelector(sheetCloseButton);
+  await new Promise(resolve => setTimeout(resolve, 11000));
+  assert.equal(await page.$eval(sheetCloseButton, e => e.getAttribute('aria-disabled')), 'true', 'busy without onLeave never enables close');
+  assert.equal(await page.$eval(sheetCloseButton, e => e.getAttribute('aria-label')), 'Close (unavailable while the request is pending)');
+  assert.equal(await page.$('dialog .sheet-leave-note'), null, 'no leave note without onLeave');
+  await page.click(sheetCloseButton);
+  await page.keyboard.press('Escape');
+  assert.ok(await page.$('dialog[open]'), 'busy without onLeave: close and Escape stay inert');
+  assert.equal(Number(await page.$eval('#sheet-declines', e => e.textContent)), declinesBefore + 3, 'inert close sends no decline');
+  await page.evaluate(() => window.closeSheet());
+  await page.waitForFunction(() => !document.querySelector('dialog[open]'));
+  // No eyebrow, at the 720x520 minimum window: close shares the title row and the actions stay in view.
+  await page.setViewport({ width: 720, height: 520 });
+  await page.click('#sheet-plain');
+  await page.waitForSelector(sheetClose);
+  const plain = await page.$eval(sheetClose, close => {
+    const heading = close.parentElement.getBoundingClientRect();
+    const title = close.parentElement.querySelector('h2').getBoundingClientRect();
+    const button = close.getBoundingClientRect();
+    const confirm = [...document.querySelectorAll('dialog .sheet-actions button')].pop().getBoundingClientRect();
+    return { top: button.top, titleTop: title.top, right: button.right, headingRight: heading.right, titleRight: title.right,
+      left: button.left, eyebrow: !!document.querySelector('dialog .eyebrow'), confirmBottom: confirm.bottom, innerHeight: window.innerHeight };
+  });
+  assert.equal(plain.eyebrow, false);
+  assert.equal(plain.top, plain.titleTop, 'without an eyebrow, close aligns with the top of the title');
+  assert.equal(plain.right, plain.headingRight, 'without an eyebrow, close sits at the right edge');
+  assert.ok(plain.titleRight <= plain.left, 'without an eyebrow, the title wraps beside close');
+  assert.ok(plain.confirmBottom <= plain.innerHeight, 'the actions stay inside a 520 px window');
+  await page.click(sheetClose);
+  await page.waitForFunction(() => !document.querySelector('dialog[open]'));
+  await page.setViewport({ width: 1000, height: 900 });
+  // Answered: busy is ignored, so nothing looks pending and focus starts on the done button.
+  await page.click('#sheet-done');
+  await page.waitForFunction(() => document.activeElement?.textContent === 'Done');
+  assert.equal(await page.$eval('dialog', e => e.getAttribute('aria-busy')), null, 'answered sheet is not aria-busy');
+  assert.equal(await page.$eval('dialog .sheet-progress', e => e.textContent + (e.getAttribute('data-busy') || '')), '', 'answered sheet shows no progress');
+  assert.equal(await page.$('dialog .sheet-leave-note'), null, 'answered sheet has no leave note');
+  assert.equal(await page.$eval(sheetClose, e => e.getAttribute('aria-disabled')), null, 'answered close is enabled');
+  await page.click(sheetClose);
+  await page.waitForFunction(() => !document.querySelector('dialog[open]'));
+  assert.equal(Number(await page.$eval('#sheet-declines', e => e.textContent)), declinesBefore + 5, 'answered close uses onCancel');
+  await page.setViewport({ width: 1000, height: 900 });
   await page.click('.split-button > button');
   assert.equal(await page.$eval('#runs', e => e.textContent), '1');
   await page.focus('[aria-label="Run options"]');
@@ -338,6 +512,62 @@ try {
   await page.keyboard.press('Escape');
   await page.waitForFunction(() => !document.querySelector('[aria-label="Row actions"]'));
   assert.equal(await page.evaluate(() => document.activeElement?.dataset.rowKey), 'copyable');
+  // Right-clicking a row that intersects a text selection leaves the native menu alone;
+  // another row and keyboard Shift+F10 still open the row menu.
+  const selectableRow = '#menu-fixture [data-row-key="selectable"]';
+  const selectionContextPrevented = await page.$eval(`${selectableRow} td[data-col="text"]`, cell => {
+    const range = document.createRange();
+    range.selectNodeContents(cell);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2, clientX: 20, clientY: 20 });
+    cell.dispatchEvent(event);
+    return event.defaultPrevented;
+  });
+  assert.equal(selectionContextPrevented, false, 'selected text inside a DataTable row keeps the native context menu');
+  assert.equal(await page.$('[role="menu"][aria-label="Row actions"]'), null, 'no app row menu opens over selected text');
+  const inputRowPrevented = await page.$eval('[data-row-key="input-row"] input', input => {
+    input.focus();
+    input.setSelectionRange(0, 4);
+    const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2, clientX: 20, clientY: 20 });
+    input.dispatchEvent(event);
+    return event.defaultPrevented;
+  });
+  assert.equal(inputRowPrevented, false, 'selected input text inside a row keeps the native context menu');
+  assert.equal(await page.$('[role="menu"][aria-label="Row actions"]'), null, 'no app row menu opens over selected input text');
+  const otherInputRowPrevented = await page.$eval('[data-row-key="input-other"]', row => {
+    const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2, clientX: 20, clientY: 20 });
+    row.dispatchEvent(event);
+    return event.defaultPrevented;
+  });
+  assert.equal(otherInputRowPrevented, true, 'right-clicking another row opens its app menu');
+  await page.waitForSelector('[role="menu"][aria-label="Row actions"]');
+  await page.keyboard.press('Escape');
+  const otherRowPrevented = await page.$eval(`${customRow} td[data-col="text"]`, cell => {
+    const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2, clientX: 20, clientY: 20 });
+    cell.dispatchEvent(event);
+    return event.defaultPrevented;
+  });
+  assert.equal(otherRowPrevented, true, 'right-clicking a different row still opens the row menu');
+  await page.waitForSelector('[role="menu"][aria-label="Row actions"]');
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => !document.querySelector('[aria-label="Row actions"]'));
+  await page.$eval(`${selectableRow} td[data-col="text"]`, cell => {
+    const range = document.createRange();
+    range.selectNodeContents(cell);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    cell.closest('tr').focus();
+  });
+  await page.keyboard.down('Shift');
+  await page.keyboard.press('F10');
+  await page.keyboard.up('Shift');
+  await page.waitForSelector('[role="menu"][aria-label="Row actions"]');
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => !document.querySelector('[aria-label="Row actions"]'));
+  await page.evaluate(() => window.getSelection()?.removeAllRanges());
   for (const viewport of [{ width: 1000, height: 900 }, { width: 390, height: 320 }]) {
     await page.setViewport(viewport);
     for (const id of ['short-menu', 'tall-menu']) {

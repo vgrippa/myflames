@@ -13,7 +13,7 @@ import { appVersion } from "./api";
 import { ClientToolsDialog } from "./ClientTools";
 import { Icon, type IconName } from "./components";
 import { Checkbox, Select, SourceList } from "./kit";
-import { loadUiPreferences, setUiPreference, useUiPreferences, type UiPreferences } from "./uiPreferences";
+import { loadUiPreferences, setUiPreference, useUiPreferences, usePendingParameterHide, useFailedParameterHide, PARAMETER_HIDE_PENDING_MESSAGE, type UiPreferences } from "./uiPreferences";
 import { CODE_TEXT_SIZE_MAX, CODE_TEXT_SIZE_MIN, fontChoices, type FontKind } from "./fonts";
 import { NewsSetting } from "./HomeNews";
 import { QueryEditorSettings } from "./QueryEditorSettings";
@@ -25,12 +25,13 @@ import "./settings.css";
 
 /** The sections with controls, in list order. Audit log and About myflames
  * are actions at the bottom of the list, not sections. */
-export type SettingsSection = "appearance" | "editor" | "workspace" | "updates" | "clients";
+export type SettingsSection = "appearance" | "editor" | "workspace" | "clusters" | "updates" | "clients";
 
 const SECTIONS: { id: SettingsSection; label: string; icon: IconName }[] = [
   { id: "appearance", label: "Appearance", icon: "view" },
   { id: "editor", label: "Query editor", icon: "query" },
   { id: "workspace", label: "Workspace", icon: "home" },
+  { id: "clusters", label: "Clusters", icon: "cluster" },
   { id: "updates", label: "Updates and news", icon: "refresh" },
   { id: "clients", label: "Client tools", icon: "wrench" },
 ];
@@ -150,6 +151,46 @@ function TextSettings() {
   );
 }
 
+/** Clusters: how the Cluster place offers Galera host commands. The stored
+ * preference (galera_host_commands) is the same one the Recovery advisor's
+ * first-use chooser writes; "Run over SSH after review" still asks for the
+ * node's typed name before every run. */
+function ClusterSettings() {
+  const preferences = useUiPreferences();
+  const [ready, setReady] = useState(false);
+  const [error, setError] = useState("");
+  const requests = useRef(0);
+  useEffect(() => {
+    let active = true;
+    void loadUiPreferences().then(() => { if (active) setReady(true); }, () => {
+      if (active) setError("Could not load the host commands setting. Reopen Settings to try again.");
+    });
+    return () => { active = false; requests.current++; };
+  }, []);
+  function save(write: Promise<unknown>) {
+    const request = ++requests.current;
+    setError("");
+    void write.catch(() => {
+      if (request === requests.current) setError("Could not save the host commands setting. Try again.");
+    });
+  }
+  return (
+    <div className="settings-clusters-group">
+      <div className="settings-option-row settings-select-row">
+        <label htmlFor="galera-host-commands">Host commands</label>
+        <Select id="galera-host-commands" value={preferences.galera_host_commands}
+          options={[["show", "Show commands"], ["ssh_after_review", "Run over SSH after review"]]}
+          disabled={!ready} onChange={(value) => save(setUiPreference("galera_host_commands", value as UiPreferences["galera_host_commands"]))}
+          describedBy="galera-host-commands-hint galera-host-commands-error" />
+      </div>
+      <p className="hint" id="galera-host-commands-hint">
+        Show commands lists each host command with Copy. Run over SSH after review runs it on the node after a review that requires typing the node name.
+      </p>
+      <p className={error ? "hint error" : "visually-hidden"} id="galera-host-commands-error" role="alert">{error}</p>
+    </div>
+  );
+}
+
 function AppearanceSettings() {
   const [theme, setTheme] = useState<ThemeId>(appliedThemeId);
   const group = useRef<HTMLDivElement>(null);
@@ -231,6 +272,10 @@ export function SettingsPage({
   const preferences = useUiPreferences();
   const [preferencesReady, setPreferencesReady] = useState(false);
   const [zoomError, setZoomError] = useState("");
+  const privacyPending = usePendingParameterHide();
+  const privacyFailed = useFailedParameterHide();
+  const [privacyError, setPrivacyError] = useState("");
+  const [privacySaving, setPrivacySaving] = useState(false);
   const zoomRequest = useRef(0);
   useEffect(() => {
     let active = true;
@@ -239,6 +284,15 @@ export function SettingsPage({
     });
     return () => { active = false; zoomRequest.current++; };
   }, []);
+  async function saveParameterPrivacy(hide: boolean) {
+    setPrivacySaving(true); setPrivacyError("");
+    try { await setUiPreference("hide_secret_parameter_values", hide); }
+    catch (error) {
+      if (!hide) setPrivacyError(error instanceof Error && error.message === PARAMETER_HIDE_PENDING_MESSAGE
+        ? PARAMETER_HIDE_PENDING_MESSAGE : "Could not save; values stay hidden.");
+    }
+    finally { setPrivacySaving(false); }
+  }
   function saveZoomSpeed(value: string) {
     const request = ++zoomRequest.current;
     setZoomError("");
@@ -314,6 +368,7 @@ export function SettingsPage({
         </h2>
         {section === "appearance" && <AppearanceSettings />}
         {section === "editor" && <QueryEditorSettings />}
+        {section === "clusters" && <ClusterSettings />}
         {section === "workspace" && (
           <>
             <div className="settings-option-row">
@@ -332,6 +387,16 @@ export function SettingsPage({
                 ? "Off for this launch (--no-restore); the saved workspace is kept."
                 : "Off clears the saved workspace. Passwords are never saved in it."}
             </p>
+            <div className="settings-option-row">
+              <Checkbox checked={preferences.hide_secret_parameter_values}
+                disabled={!ready || !preferencesReady || privacySaving}
+                onChange={hide => void saveParameterPrivacy(privacyPending ? true : hide)}>
+                Hide secret parameter values
+              </Checkbox>
+            </div>
+            <p className="hint">Applies to parameter screens; exports and snapshots always hide secrets.</p>
+            {privacyPending && privacyFailed && <p className="hint error" role="alert">Not saved yet; retrying <button type="button" className="text-button" disabled={privacySaving} onClick={() => void saveParameterPrivacy(true)}>Retry</button></p>}
+            {privacyError && <p className="hint error" role="alert">{privacyError}</p>}
             <div className="settings-option-row settings-select-row">
               <label htmlFor="diagram-zoom-speed">Diagram wheel zoom speed</label>
               <Select id="diagram-zoom-speed" value={preferences.diagram_zoom_speed}

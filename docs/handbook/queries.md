@@ -4,7 +4,7 @@ The Query editor combines multi-tab SQL sessions, schema browsing, completion, f
 
 ## Work with SQL and results
 
-**New query tab** opens a tab. Right-click a tab, or press **Shift+F10** on it, to open the tab menu: **Rename…**, **Duplicate**, **Save query…**, **Open SQL file…**, **Close** and **Close others**.
+**New query tab** opens a tab. Right-click a tab, or press **Shift+F10** on it, to open the tab menu: **Rename…**, **Duplicate**, **Save query…**, **Open SQL file…**, **Close** and **Close others**. Right-clicking selected text anywhere in the workspace keeps the browser's **Copy** menu.
 
 Choose a connection and the tab's default **Database**, enter SQL, then run the statement or selection. Its database list is read only while the Query editor is on screen; it is read again after a run that creates or drops a database and when you open the list after more than 10 seconds, so a database created elsewhere shows up without a restart. Choosing a database with an open session sends `USE` there; **None** keeps that session's database until it closes, then starts the next session without one, including after restore. A tab with a session on another connection refuses a database change.
 
@@ -21,6 +21,8 @@ After a run, the line beside the results reports the server's examined and retur
 Live work runs through the `mysql` or `mariadb` client selected for that server: the matching engine and major.minor series first, otherwise the nearest newer series or the newest older series with a warning. **Settings > Client tools…** shows the program, version, origin and reason, and lets you choose an installation for each engine. A tab keeps the client it started with, including for its plan and Stop helpers; a new session uses the current choice. If the outcome of a transaction operation is unknown, inspect the session before retrying a change; **Reconnect** starts a new session when the tab's session has ended.
 
 ## Edit SQL, suggestions and checks
+
+myflames checks statements as UTF-8, the character set the editor sends. Changing the session's client character set to one outside UTF-8 (for example `SET NAMES gbk`) asks for confirmation like other session changes; `SET NAMES utf8mb4` and the other UTF-8 forms run without asking. While a tab's character set is not UTF-8, a run whose text holds non-ASCII characters is refused until you run `SET NAMES utf8mb4`. Non-ASCII statements (including single reads, editor helpers and one-shot workspace reads) also verify the session's client character set inside the same packet before running, so a server-side character-set change stops the statement. On a tab behind a statement-routing proxy (such as ProxySQL or Readyset) where a session cannot be bound to one backend, non-ASCII SQL is refused while ASCII statements still run. A script with a custom delimiter that holds several statements and non-ASCII text is refused too: run its statements with the `;` delimiter (a single procedure, function, trigger or event definition is still accepted).
 
 Try the step-by-step guides in [Query editor](howto.md) for multiple cursors and suggestions.
 
@@ -44,13 +46,13 @@ In **Settings** (the gear at the bottom of the sidebar, **⌘,** / **Ctrl+,**, o
 
 **Explain** and **Run analysis** substitute `:name` placeholders with literal values from the tab's **Parameters**, a JSON object under **Parameters and execution conditions** in the **Run analysis options**; **Run** sends SQL as written. When a statement from **Top statements** or **Query digest** was recorded without its values, **Fill in values…** opens the **Fill in the values of** sheet; the values go into Parameters and nothing runs yet.
 
-**Save query…** in the tab menu keeps the tab's SQL with your saved queries. The side panel (the history button on the editor toolbar) has two tabs: **History** lists past runs on this computer, and **Saved** lists the queries you saved, in folders. Opening or inserting from either puts the SQL in a tab without running it.
+**Save query…** in the tab menu keeps the tab's SQL with your saved queries. The side panel (the history button on the editor toolbar) has two tabs: **History** lists past runs on this computer, and **Saved** lists the queries you saved, in folders. Opening or inserting from either puts the SQL in a tab without running it, and right-clicking (or pressing Shift+F10 on) a **History** entry offers **Insert at cursor** and **Copy SQL**.
 
 ## Results and exports
 
 A result can be searched without running the query again: the filter field matches the loaded rows, and a cell's menu offers **Show only this value** and **Hide this value** as removable chips. Selection totals, copy and export then work on the filtered rows. **Pin result** keeps a result in the tab (up to 5,000 rows), and **Compare with pinned** lines a later result with the same columns up against it by a key column, marking added, removed and changed rows. The row inspector lays out larger values, including JSON, with **Copy JSON**.
 
-The **Export** menu of a result saves the rows as **CSV**, **JSON** or **Markdown**, copies them as **Copy as TSV**, or writes **SQL INSERT** statements for a table name you choose. **Protect spreadsheet formulas (CSV)** prefixes values starting with `=`, `+`, `-` or `@` with a single quote. NULL is an empty CSV field and JSON null.
+The **Export** menu of a result saves the rows as **CSV**, **JSON** or **Markdown**, copies them as **Copy as TSV**, or writes **SQL INSERT** statements for a table name you choose. **Protect spreadsheet formulas (CSV, TSV)** starts on and prefixes values starting with `=`, `+`, `-` or `@` (or a tab) with a single quote; plain numbers such as `-5` or `-1.5e3` stay unchanged. Turn it off to keep the values exactly as returned. NULL is an empty CSV field and JSON null.
 
 ## Browse and edit table data
 
@@ -66,7 +68,7 @@ Explain does not run the statement, but the server evaluates constant expression
 
 ## Find slow queries
 
-**Workload > Top statements** reads the Performance Schema statement digests, heaviest first. Each row offers **Explain**, **Run analysis** (asks first) and **Use this query**, and **Explain top N** captures estimated plans for the first runnable SELECTs, at most 20. Both places share one statement inspector, so a statement found here opens with the same sections as one found in [Query digest and baselines](#query-digest-and-baselines).
+**Workload > Top statements** reads the Performance Schema statement digests, heaviest first. Each row offers **Explain**, **Run analysis** (asks first) and **Use this query**, and **Explain top N** captures estimated plans for the first runnable SELECTs, at most 20. Both places share one statement inspector, so a statement found here opens with the same sections as one found in [Query digest and baselines](#query-digest-and-baselines). When a statement's recorded text held a hidden value (shown as `[redacted]`), **Explain**, **Explain top N** and **Run analysis** use the normalized text with parameters: the form says "The recorded statement held a hidden value ([redacted]), so myflames uses the normalized text." and asks for real values. **Open in Query editor** of text that holds `[redacted]` says so and never runs it as is. When even the normalized text holds `[redacted]` (a hidden value written without quotes) or the statement text was omitted, **Explain** opens it in a new tab with that notice and runs nothing, **Run analysis** is off with the reason, and **Explain top N** skips it on its own line.
 
 When a statement in **Top statements** or **Query digest** was cut off ("ON DUPLICATE ..."), its details name the server setting that cut it, its current value, a suggested value and about how much memory raising it costs. Both settings need a restart: copy the option-file lines, or on MySQL 8.0 and later the `SET PERSIST_ONLY` statements, which you can also apply from Server > Parameters as a reviewed change.
 
@@ -86,7 +88,11 @@ For Performance Schema, a **Time range** (**Any time**, or **From** and **To**) 
 
 With Statement digests, **Save baseline…** in the **Refresh options** menu keeps the statement totals on this computer for that server (`server_uuid` on MySQL, or `hostname:port` on MariaDB, read with the digest list; literal values hidden, no sample statements). **Compare with baseline…** lists what is new since the baseline and what got more than 50% slower or more frequent, before and after; the information button next to the list states the rule. Growth needs at least ten calls since the baseline. After a restart or when the digest table's oldest `first_seen` timestamp moved forward (a digest table reset), only average latency is compared.
 
-The file's timestamps are interpreted in the log's own clock.
+With **Slow log table** or **Slow log file**, choose the range and filters, then click **Run** (⌘↵ on macOS, Ctrl+Enter on Windows). A change to **Rank by**, the number of statements (**Top 50**), **Time range** or **User** waits for **Run**, and the page says "Filters changed. Run to apply them." **Schema** and **Filter statements** narrow the rows already loaded at once. While a read runs, **Run** becomes **Stop**. For the table, **Stop** ends the wait at once; for a file, it asks myflames to stop reading the file. **Statement digests** still reads again when **Rank by** or the number of statements changes.
+
+**Slow log table** starts at **Last hour**. **Last hour**, **Last 24 hours** and **Today** work before the first read, using the server's own clock. The report shows the resolved range. The file's timestamps are interpreted in the log's own clock, and its quick ranges end at the newest timestamp in the report.
+
+**Build and read from cache** is on by default for both slow log sources. After a first **Run**, a **Run** with another **Rank by**, number of statements or **User**, or for a range already read, takes its entries from the cache instead of reading the source again. The page says when a report comes from the cache and whether the chosen range is in it. Save the connection to use the table's cache. **Read again** reads the source even when the cache could answer; **Clear** removes that source's local cache.
 
 With the **Slow log table** source, opening a statement also reads its **Tables** section (metadata only, no table rows).
 

@@ -21,6 +21,8 @@ export type WorkspaceActions = {
   openAccount: () => void;
   newConnection: () => void;
   openSettings: (section?: SettingsSection) => void;
+  /** Topology > Cluster: the cluster of the connection in use. */
+  openCluster: () => void;
   withLab: (call: (lab: QueryLabHandle) => void) => void;
 };
 
@@ -31,9 +33,9 @@ export function buildWorkspaceCommands(actions: WorkspaceActions, queryText: str
     { id: "place-home", label: "Home", group: "Places", icon: "home", run: () => go("home") },
     { id: "place-server", label: "Server", group: "Places", icon: "server", keywords: "database status", run: () => go("server") },
     { id: "place-workload", label: "Workload", group: "Places", icon: "statements", keywords: "queries top processes waits io", run: () => go("workload") },
-    { id: "place-topology", label: "Topology", group: "Places", icon: "topology", keywords: "connection group members parameters accounts plugins map servers fleet drift", run: () => go("topology") },
+    { id: "place-topology", label: "Topology", group: "Places", icon: "topology", keywords: "topologies group members parameters accounts plugins map servers fleet drift", run: () => go("topology") },
+    { id: "place-cluster", label: "Topology · Cluster", group: "Places", icon: "cluster", keywords: "galera percona xtradb pxc innodb cluster clusterset group replication wsrep members nodes quorum router recovery bootstrap", run: () => actions.openCluster() },
     { id: "place-replication", label: "Replication", group: "Places", icon: "replication", keywords: "slave replica topology channels lag gtid", run: () => go("replication") },
-    { id: "place-cluster", label: "Cluster", group: "Places", icon: "cluster", keywords: "galera percona xtradb pxc innodb cluster group replication wsrep members quorum router", run: () => go("cluster") },
     { id: "place-proxysql", label: "ProxySQL", group: "Places", icon: "proxy", keywords: "proxysql proxy hostgroups mysql_servers query rules digest connection pool admin", run: () => go("proxysql") },
     { id: "place-readyset", label: "Readyset", group: "Places", icon: "readyset", keywords: "readyset cache shallow deep querypilot resnapshot cdc replication", run: () => go("readyset") },
     { id: "place-tuning", label: "Tuning", group: "Places", icon: "tuning", keywords: "mysql tuning mariadb tuning advisor health score optimization", run: () => go("tuning") },

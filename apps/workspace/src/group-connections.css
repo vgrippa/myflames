@@ -142,7 +142,14 @@ button.group-connection-open {
   min-width: 0;
 }
 
-.group-editor-item {
+.group-editor-heading {
+  margin: 14px 0 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.group-editor-item,
+.group-editor-ssh-item {
   display: flex;
   flex-wrap: wrap;
   align-items: center;

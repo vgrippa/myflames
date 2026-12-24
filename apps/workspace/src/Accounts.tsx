@@ -133,7 +133,11 @@ function AccountsListView({ connection, disabled = false, onBack, selection, rep
 
   useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; const r = reviewRef.current; if (r && !operation.current) void declineAccountGroups(r.via.connection, r.groups); };
+    return () => {
+      mounted.current = false;
+      const r = reviewRef.current;
+      if (r && !operation.current) void declineAccountGroups(r.via.connection, r.groups);
+    };
   }, []);
   useEffect(() => { setForm(null); setError(""); }, [reads.key]);
   useEffect(() => { setPending([]); setNextSelection(null); }, [reads.key]);
@@ -274,14 +278,16 @@ function AccountsListView({ connection, disabled = false, onBack, selection, rep
   const rows = (report?.accounts || []).filter(a => accountLabel(a).toLocaleLowerCase().includes(search.toLocaleLowerCase()));
   const roles = report ? report.accounts.filter(a => isRole(a, report)).length : 0;
   let inspector: InspectorContent | null = null;
+  const accountActionBlocked = blocked || (busy || review ? "Finish the current review first." : "") ||
+    (pending.length ? "Review or discard pending changes first." : "");
   if (selected) inspector = { key: selection.key, title: accountLabel(selected), meta: currentDetail ? engineLabel({ engine: currentDetail.engine, server_version: currentDetail.version }) : undefined,
-    actions: currentDetail ? <AccountActions detail={currentDetail} blocked={blocked || (busy || review ? "Finish the current review first." : "") || (pending.length ? "Review or discard pending changes first." : "")}
+    actions: currentDetail ? <AccountActions detail={currentDetail} blocked={accountActionBlocked}
       onPrepare={prepare} onForm={setForm} /> : undefined,
     body: currentDetail ? <AccountInspector key={`${reads.key}:${selection.key}:${currentDetail.fingerprint}:${editorRevision}`} detail={currentDetail} connection={connection} report={report!}
       blocked={blocked || (busy || review ? "Finish the current review first." : "")} pending={pending} onPending={setPending} onPrepare={prepare} /> :
       details.loading || details.error ? <ViewStatus loading={details.loading} error={details.error} errorCode={details.errorCode}
         onRetry={details.error ? readDetail : undefined} /> :
-      <p className="account-note">{other ? "Refresh to inspect this account on the connection in use." : "Select an account to read its grants."}</p> };
+      <p className="account-note">{other ? "Refresh for the active connection." : "Select an account to read its grants."}</p> };
 
   return <ViewLayout id="accounts" title="Users and roles" className="accounts-view" onBack={onBack} otherConnection={other}
     info="Review users, roles and grants. Pending changes run only after you review the server's exact statements and confirm."
@@ -302,7 +308,7 @@ function AccountsListView({ connection, disabled = false, onBack, selection, rep
         account={secret.report.account} connection={secret.label}
         onDismiss={() => setGenerated(old => old.filter(item => item.id !== secret.id))} />)}
     </>} inspector={inspector}
-    inspectorEmpty="Select an account to view its grants, account settings and roles.">
+    inspectorEmpty="Select an account to inspect.">
     {createNote && <p className="account-note account-create-note" role="note">{createNote}</p>}
     {!report ? <EmptyState icon="server" title="Users and roles" action={<>
       <ActionButton primary busy={!!reads.loading} busyLabel="Loading…"
@@ -313,13 +319,49 @@ function AccountsListView({ connection, disabled = false, onBack, selection, rep
       <SummaryLine tone={metadataUnreadable ? "unknown" : report.complete ? undefined : "watch"} toneLabel={metadataUnreadable ? "Not judged" : undefined} notes={report.warnings}>
         {metadataUnreadable ? report.warnings[0] || "Account metadata could not be read." : `${report.complete ? "Accounts read" : "Partial list"} · ${(report.accounts.length - roles).toLocaleString()} ${report.accounts.length - roles === 1 ? "user" : "users"} · ${roles.toLocaleString()} ${roles === 1 ? "role" : "roles"}`}
       </SummaryLine>
-      <DataTable id="accounts.list" label="Users and roles" columns={shownColumns} rows={rows} rowKey={accountKey} selection={{ key: selection.key, select: selectAccount }} empty="No matching accounts." />
+      <DataTable id="accounts.list" label="Users and roles" columns={shownColumns} rows={rows} rowKey={accountKey} selection={{ key: selection.key, select: selectAccount }}
+        contextMenuSelects={false}
+        rowContextMenu={(row, { copy, close }) => {
+            const detailForRow = currentDetail && accountKey(currentDetail) === accountKey(row) ? currentDetail : null;
+            const rowIsRole = report ? isRole(row, report) : !!row.role;
+            const rowLabel = accountLabel({ ...row, role: rowIsRole });
+            const keys = detailForRow ? accountActionKeys(detailForRow, privileges?.report?.account) : rowIsRole
+              ? ["drop_role"] : ["lock_account", "expire_password", "set_password", "rename_user", "drop_user"];
+            const gated = keys.map(key => {
+              if (!detailForRow) {
+                const label = key === "lock_account" ? row.locked ? "Unlock" : "Lock" : key === "expire_password" ? "Expire password" :
+                  key === "set_password" ? "Set password…" : key === "rename_user" ? "Rename…" : `Drop ${rowIsRole ? "role" : "user"}…`;
+                return { label, danger: key === "drop_user" || key === "drop_role", disabled: true,
+                  hint: accountActionBlocked || "Select the account to load its details.", onClick: close };
+              }
+              const action = key === "lock_account" || key === "unlock_account" ? (detailForRow.attributes.locked ? "unlock_account" : "lock_account") : key;
+              const gate = privilegeResult(privileges?.report?.actions[action], privileges?.report?.account);
+              const why = accountActionBlocked || (detailForRow.system || SYSTEM_ACCOUNTS.has(detailForRow.name) ? "System accounts are read-only." : "") ||
+                (detailForRow.role && detailForRow.engine === "mariadb" && detailForRow.name === "PUBLIC" && key === "drop_role" ? "PUBLIC cannot be dropped." : "") || gate.disabledReason;
+              const label = key === "lock_account" ? (detailForRow.attributes.locked ? "Unlock" : "Lock") : key === "unlock_account" ? "Unlock" :
+                key === "expire_password" ? "Expire password" : key === "set_own_password" || key === "set_password" ? "Set password…" : key === "rename_user" ? "Rename…" : `Drop ${detailForRow.role ? "role" : "user"}…`;
+              return { label, danger: key === "drop_user" || key === "drop_role", disabled: !!why, hint: why || undefined,
+                onClick: () => { close(); if (why) return; if (key === "set_password" || key === "set_own_password") setForm({ target: detailForRow, operation: "password" });
+                  else if (key === "rename_user") setForm({ target: detailForRow, operation: "rename" });
+                  else void prepare(detailForRow, [{ operation: key === "lock_account" ? "lock" : key === "unlock_account" ? "unlock" : key === "expire_password" ? "expire" : "drop" }]); } };
+            });
+            return [...gated, ...(gated.length ? [{ divider: true as const }] : []),
+              { label: "Copy account", onClick: () => { void copy(rowLabel, "Account copied."); close(); } },
+              { label: "Copy grants", disabled: !detailForRow, hint: detailForRow ? undefined : "Read this account's details first.",
+                onClick: () => { if (detailForRow) void copy(detailForRow.grants.join(";\n"), "Grants copied."); close(); } }];
+          }}
+          rowContextMenuHeader={row => {
+            const rowIsRole = report ? isRole(row, report) : !!row.role;
+            const rowLabel = accountLabel({ ...row, role: rowIsRole });
+            return <><span>Account {rowLabel}</span><span>Type {metadataUnreadable ? "unknown" : rowIsRole ? "Role" : "User"}</span></>;
+          }}
+          empty="No matching accounts." />
     </>}
     {nextSelection && <ConfirmSheet className="account-selection-review"
       band={<ConnectionTypeBand connection={connection} />}
       title="Keep pending account changes?"
       description={`There are pending changes for ${selected ? accountLabel(selected) : "the selected account"}. Review them before choosing another account, or discard them.`}
-      confirmLabel="Review changes" confirmTone="primary" confirmDisabled={!currentDetail || !!blocked || !!review}
+      cancelButton confirmLabel="Review changes" confirmTone="primary" confirmDisabled={!currentDetail || !!blocked || !!review}
       busy={!!busy} onCancel={() => {
         const open = nextSelection.open;
         setNextSelection(null);
@@ -341,14 +383,19 @@ function AccountsListView({ connection, disabled = false, onBack, selection, rep
   </ViewLayout>;
 }
 
+function accountActionKeys(detail: AccountDetail, ownAccount: string | undefined) {
+  const own = ownAccount === accountLabel(detail);
+  return detail.role ? ["drop_role"] : [detail.attributes.locked ? "unlock_account" : "lock_account", "expire_password",
+    own ? "set_own_password" : "set_password", "rename_user", "drop_user"];
+}
+
 function AccountActions({ detail, blocked, onPrepare, onForm }: {
   detail: AccountDetail; blocked: string; onPrepare: Prepare; onForm: (form: Form) => void;
 }) {
   const privileges = usePrivileges();
   const reason = blocked || (detail.system || SYSTEM_ACCOUNTS.has(detail.name) ? "System accounts are read-only." : "");
   const own = privileges?.report?.account === accountLabel(detail);
-  const keys = detail.role ? ["drop_role"] : [detail.attributes.locked ? "unlock_account" : "lock_account", "expire_password",
-    own ? "set_own_password" : "set_password", "rename_user", "drop_user"];
+  const keys = accountActionKeys(detail, privileges?.report?.account);
   const unknown = keys.some(k => privilegeResult(privileges?.report?.actions[k]).state === "unknown");
   // No status inside the buttons: a reason that applies to every action is
   // said once below them, a denial under its own control, and unknown
@@ -368,7 +415,7 @@ function AccountActions({ detail, blocked, onPrepare, onForm }: {
         onClick={() => void onPrepare(detail, [{ operation: "drop" }])}>Drop {detail.role ? "role" : "user"}</Gate>
     </div>
     {reason ? <p className="account-note" role="note">{reason}</p> :
-      unknown && <p className="account-note">Some privileges are unverified. The server checks each action during review.</p>}
+      unknown && <p className="account-note">Privileges unverified; checked at review.</p>}
   </div>;
 }
 
@@ -379,12 +426,15 @@ function AccountInspector({ detail, connection, report, blocked, pending, onPend
   const [tab, setTab] = useState("grants");
   const [draft, setDraft] = useState<GrantDraft>({ level: "global", added: [], chosen: "", newScope: false });
   const reason = blocked || (SYSTEM_ACCOUNTS.has(detail.name) ? "System accounts are read-only." : "");
+  const privileges = usePrivileges();
   const grant = usePrivilege("grant");
   const revoke = usePrivilege("revoke");
   const rolesGate = usePrivilege("grant_role");
   const revokeRoles = usePrivilege("revoke_role");
   const defaultsGate = usePrivilege("default_roles");
   const unverified = (tab === "grants" ? [grant, revoke] : tab === "roles" ? [rolesGate, revokeRoles, defaultsGate] : []).some(g => g.state === "unknown");
+  const actionsNoteShown = !!(blocked || pending.length || detail.system || SYSTEM_ACCOUNTS.has(detail.name))
+    || accountActionKeys(detail, privileges?.report?.account).some(k => privilegeResult(privileges?.report?.actions[k]).state === "unknown");
   function stage(id: string, label: string, edit: AccountEdit | null) {
     if (reason) return;
     onPending(old => [...old.filter(p => p.id !== id), ...(edit ? [{ id, label, edit }] : [])]);
@@ -392,8 +442,7 @@ function AccountInspector({ detail, connection, report, blocked, pending, onPend
   const edits = compactChanges(pending.map(p => p.edit));
   return <div className="account-inspector">
     <Segmented label="Account details" value={tab} onChange={setTab} options={[{ value: "grants", label: "Grants" }, { value: "account", label: "Account" }, { value: "roles", label: "Roles" }]} />
-    {reason && <p className="account-note" role="status">{reason}</p>}
-    {!reason && unverified && <p className="account-note">Unverified privileges. The server checks the selected changes during review.</p>}
+    {!reason && unverified && !actionsNoteShown && <p className="account-note">Privileges unverified; checked at review.</p>}
     {tab === "grants" && <GrantMatrix detail={detail} connection={connection} accounts={report.accounts} draft={draft} setDraft={setDraft} pending={pending} blocked={reason} grantReason={grant.disabledReason} revokeReason={revoke.disabledReason} onStage={stage} />}
     {tab === "account" && <>
       <InspectorSection title="Account"><Fields rows={[["Type", detail.role ? "Role" : "User"], ["Host", detail.host || "None"], ["Locked", yesNo(detail.attributes.locked)],
@@ -495,7 +544,7 @@ function GrantMatrix({ detail, connection, accounts, draft, setDraft, pending, b
     !!scope?.cells.some(c => c.grantable && !detail.model?.dynamic.includes(c.privilege)) : !!scope?.cells.some(c => c.grantable);
   const scopeOptionChecked = scopeOption ? scopeOption.edit.operation === "grant" : staticGrantable;
   const scopeOptionReason = blocked || scopeReason || (scopeOptionChecked ? revokeReason : grantReason);
-  const addScopeReason = blocked || (!catalog?.length ? "The server must supply the privilege catalog for new scopes." : "");
+  const addScopeReason = blocked || (!catalog?.length ? "Privilege catalog unavailable; new scopes disabled." : "");
   const addScopeReasonId = useId();
   return <InspectorSection title="Privileges">
     <Select label="Grant level" value={level} options={LEVELS} onChange={v => update({ level: v as GrantLevel, chosen: "", newScope: false })} />
@@ -508,7 +557,9 @@ function GrantMatrix({ detail, connection, accounts, draft, setDraft, pending, b
           if (addScopeReason) { e.preventDefault(); e.stopPropagation(); openWhyDisabled({ anchor: e.currentTarget, reason: addScopeReason }); }
           else update({ newScope: !newScope });
         }}>Add scope</button>
-      {addScopeReason && <p id={addScopeReasonId} className="account-note">{addScopeReason}</p>}
+      {addScopeReason && (blocked
+        ? <span id={addScopeReasonId} className="account-sr">{addScopeReason}</span>
+        : <p id={addScopeReasonId} className="account-note">{addScopeReason}</p>)}
     </>}
     {newScope && <ScopeForm key={level} level={level} connection={connection} engine={detail.engine} version={detail.version} scopes={all} accounts={accounts} blocked={blocked}
       onCancel={() => update({ newScope: false })} onAdd={s => {
@@ -552,7 +603,7 @@ function GrantMatrix({ detail, connection, accounts, draft, setDraft, pending, b
         </tr>;
       })}</tbody>
     </table></div>}
-    {(!catalog || incomplete) && <p className="account-note">{!catalog ? "Only observed privileges are listed; the server did not supply a privilege catalog. " : ""}{incomplete ? "Inherited privileges and restrictions are not projected here. An empty cell means no direct grant was read." : ""}</p>}
+    {incomplete && <p className="account-note">{!catalog ? "No privilege catalog; inherited grants and restrictions omitted. Empty means no direct grant read." : "Inherited grants and restrictions omitted; empty means no direct grant read."}</p>}
   </InspectorSection>;
 }
 
@@ -630,8 +681,8 @@ function ScopeForm({ level, connection, engine, version, scopes, accounts, block
     {objectLevel && (manualDatabase || !databases.length) && database && <button className="button" onClick={() => setLookup(database)}>Read objects</button>}
     {level === "routine" && <Select label="Routine kind" value={kind} options={routineKinds(engine, version)}
       onChange={value => { setKind(value); setObject(""); }} />}
-    {level === "routine" && !["PROCEDURE", "FUNCTION"].includes(kind) && <p className="account-note">Enter the exact name. {kind === "LIBRARY" ? "The server must provide the MLE component and library." : "The review includes a temporary Oracle SQL mode for package syntax, then restores the session mode."}</p>}
-    {level === "proxy" && <p className="account-note">Leave the user empty for an anonymous account.</p>}
+    {level === "routine" && !["PROCEDURE", "FUNCTION"].includes(kind) && <p className="account-note">Enter the exact name; {kind === "LIBRARY" ? "requires the server MLE component and library." : "review uses temporary Oracle SQL mode."}</p>}
+    {level === "proxy" && <p className="account-note">Leave user empty for anonymous.</p>}
     {level === "proxy" && <>
       <label>Proxied host<input value={object} list={proxyHostListId} onChange={e => setObject(e.target.value)} /></label>
       <datalist id={proxyHostListId}>{proxyHosts.map(h => <option key={h} value={h} />)}</datalist>
@@ -643,7 +694,7 @@ function ScopeForm({ level, connection, engine, version, scopes, accounts, block
         <Select label={level === "routine" ? "Routine" : "Table"} value={object} options={[["", "Choose an object"], ...names.map(n => [n.name, n.name] as [string, string])]} onChange={setObject} />)}
       {database && !!names.length && <button className="button ghost" type="button" onClick={() => { setManualObject(!manualObject); setObject(""); }}>{manualObject ? "Choose from objects" : "Enter an exact name"}</button>}
       {error && <p className="account-note" role="alert">{error} Enter the exact name to continue.</p>}
-      {catalog?.truncated && <p className="account-note">Showing the first 500 objects. Enter an exact name if yours is missing.</p>}
+      {catalog?.truncated && <p className="account-note">First 500 objects shown; enter an exact name if missing.</p>}
       {!!catalog?.warnings.length && <Disclosure title="Object list notes"><ul>{catalog.warnings.map((w, i) => <li key={i}>{w}</li>)}</ul></Disclosure>}
     </>}
     {level === "column" && !(database && object) && <label>Column name<input value={column} onChange={e => setColumn(e.target.value)} /></label>}

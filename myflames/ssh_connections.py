@@ -71,6 +71,7 @@ def validate(value):
     key = _text(value.get('key_path', ''), 'Key file')
     if auth == 'key':
         sftp.quoted_path(key)
+        secret_store.check_public_path(os.path.realpath(key))
         if not os.path.isfile(key):
             raise ValueError('The SSH key file must be an existing regular file.')
     elif key:
@@ -81,6 +82,8 @@ def validate(value):
         raise ValueError('The remote folder must be an absolute POSIX path.')
     if local and not os.path.isabs(local):
         raise ValueError('The local folder must be an absolute path.')
+    if local:
+        secret_store.check_public_path(os.path.realpath(local))
     return dict(name=name, host=fields['ssh_host'], user=fields.get('ssh_user', ''),
                 port=fields.get('ssh_port'), auth=auth, key_path=key, remote_dir=remote, local_dir=local)
 
@@ -99,7 +102,9 @@ def _bound(record):
 
 def _public(record):
     out = {key: record[key] for key in _FIELDS}
-    out.update(id=record['id'], updated=record['updated_at'], has_secret=bool(record.get('secret_ref')))
+    group = record.get('group')
+    out.update(id=record['id'], updated=record['updated_at'], has_secret=bool(record.get('secret_ref')),
+               group=group if isinstance(group, str) else '')
     return out
 
 
@@ -107,9 +112,12 @@ def known_hosts_file(store):
     directory = os.path.dirname(os.path.abspath(str(store.path)))
     path = os.path.join(directory, 'ssh_known_hosts')
     sftp.quoted_path(path)
-    secret_store._ensure_private_directory(directory)
-    fd, _ = secret_store._open_private_file(path, os.O_RDWR, create=True)
-    os.close(fd)
+    try:
+        secret_store._ensure_private_directory(directory)
+        fd, _ = secret_store._open_private_file(path, os.O_RDWR, create=True)
+        os.close(fd)
+    except OSError:
+        raise secret_store.SecretStoreError('The trusted host keys could not be read.') from None
     return path
 
 
@@ -117,14 +125,23 @@ def get(store, key):
     record = store.get(KIND, identifier(key))
     if record is None:
         raise ValueError('No SSH connection has that ID.')
+    # Topology membership is drawn, never used to connect: leaving it out of
+    # the transport record keeps a topology edit from looking like a changed
+    # SSH connection to a running host read or file transfer.
+    record.pop('group', None)
     record['_known_hosts'] = known_hosts_file(store)
     return record
 
 
+def public_list(store):
+    """Every saved SSH connection as list_connections returns it, by name."""
+    records = sorted(store.list(KIND), key=lambda row: (row['name'].casefold(), row['id']))
+    return [_public(row) for row in records]
+
+
 def list_connections(store):
     with _LOCK:
-        records = sorted(store.list(KIND), key=lambda row: (row['name'].casefold(), row['id']))
-        return {'connections': [_public(row) for row in records], 'known_hosts_file': known_hosts_file(store)}
+        return {'connections': public_list(store), 'known_hosts_file': known_hosts_file(store)}
 
 
 def _delete_secret(record):
@@ -169,6 +186,7 @@ def save(store, payload):
         try:
             # The generic writer accepts a kind in the existing records table;
             # public save() validates only database profiles and investigations.
+            # It keeps the stored topology (group): this request cannot set it.
             record = store._write(KIND, value, key)
         except BaseException:
             # The old record still points at the old secret, which is intact.
@@ -182,8 +200,7 @@ def save(store, payload):
                 _delete_secret(old)
             except ValueError:
                 pass  # An orphaned entry in the store is safer than a lost one.
-    from . import sftp_api
-    sftp_api.drop(key)
+    sftp.drop(key)
     return {'connection': _public(record)}
 
 
@@ -192,18 +209,17 @@ def delete(store, key):
         record = get(store, key)
         if record.get('secret_ref') and not _bound(record):
             raise ValueError('The saved SSH secret belongs to different connection details.')
-        # The record goes first: a store failure afterwards leaves an orphaned
-        # secret, never a connection that says it has one and does not.
+        # The store removes this record and clears its Galera node links in
+        # one transaction, bumping their revisions. Only then retire the
+        # secret: a failed store write keeps both the connection and links.
         store.delete(KIND, key)
         try:
             _delete_secret(record)
         except ValueError:
-            from . import sftp_api
-            sftp_api.drop(key)
+            sftp.drop(key)
             raise ValueError('The SSH connection was deleted, but its saved password or passphrase could not be '
                              'removed from the credential store.') from None
-    from . import sftp_api
-    sftp_api.drop(key)
+    sftp.drop(key)
     return {'deleted': True}
 
 
@@ -213,7 +229,8 @@ def session_spec(record):
             'auth': record['auth'], 'key_path': record['key_path'], 'known_hosts': record['_known_hosts']}
 
 
-def open_session(record_or_draft, secret=None):
+def open_session(record_or_draft, secret=None, *, before_login=None,
+                 host_key_alias=None, pin_known_hosts=False):
     record = record_or_draft
     if secret is None and record.get('secret_ref'):
         if not _bound(record):
@@ -225,7 +242,9 @@ def open_session(record_or_draft, secret=None):
         if secret is None:
             raise ValueError('The saved SSH secret is missing. Save it again or forget the saved secret.')
     request_secrets.capture(secret)
-    return sftp.SftpSession(secret=secret, **session_spec(record))
+    return sftp.SftpSession(secret=secret, before_login=before_login,
+                            host_key_alias=host_key_alias, pin_known_hosts=pin_known_hosts,
+                            **session_spec(record))
 
 
 def _target(store, payload):
@@ -269,7 +288,9 @@ def scan(store, payload):
         fd, _ = secret_store._open_private_file(path, os.O_RDWR, create=True)
         os.close(fd)
         argv = [binary, '-T', '-o', 'StrictHostKeyChecking=accept-new',
-                '-o', 'UserKnownHostsFile=' + sftp.quoted_path(path), '-o', 'GlobalKnownHostsFile=/dev/null',
+                '-o', 'UserKnownHostsFile=' + sftp.quoted_path(path),
+                # Only the temporary file: never a machine-wide one (NUL on Windows).
+                '-o', 'GlobalKnownHostsFile=' + ssh_tunnel.null_file(),
                 '-o', 'HashKnownHosts=no', '-o', 'BatchMode=yes', '-o', 'UpdateHostKeys=no',
                 '-o', 'PermitLocalCommand=no', '-o', 'ControlMaster=no', '-o', 'ControlPath=none',
                 '-o', 'ClearAllForwardings=yes', '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no',
@@ -315,7 +336,7 @@ def scan(store, payload):
         if result.returncode or len(matches) != len(lines) or not all(matches):
             raise ValueError('The SSH host key fingerprint could not be read.')
         keys = [{'type': m.group(3), 'bits': int(m.group(1)), 'fingerprint': m.group(2)} for m in matches]
-        _refuse_other_trusted_key(binary, keygen, record, lines, env)
+        warnings = _refuse_other_trusted_key(binary, keygen, record, lines, env)
     with _LOCK:
         _prune_tokens()
         if len(_TOKENS) >= MAX_TOKENS:
@@ -325,13 +346,15 @@ def scan(store, payload):
                               expires=time.monotonic() + TOKEN_SECONDS)
     # The first field of a captured line is the name ssh checks, with its port
     # ("[db.example]:2222") or a HostKeyAlias.
-    return {'host': lines[0].split(' ', 1)[0], 'keys': keys, 'token': token}
+    return {'host': lines[0].split(' ', 1)[0], 'keys': keys, 'token': token,
+            'warning': ' '.join(warnings) if warnings else None}
 
 
 def _known_hosts_files(binary, record, env):
     """Exactly the known_hosts files a session for this connection consults
-    (sftp.known_hosts_config: the user's files, the global ones, and the
-    myflames file), so the scan and the session judge trust alike."""
+    (sftp.known_hosts_config: the user's files, the global ones on POSIX,
+    none on Windows, and the myflames file), so the scan and the session
+    judge trust alike."""
     user, global_files = sftp.known_hosts_config(binary, session_spec(record)['spec'])
     return user + global_files + [record['_known_hosts']]
 
@@ -340,13 +363,31 @@ def _refuse_other_trusted_key(binary, keygen, record, lines, env):
     """A host already trusted with other keys is a changed host, not a first
     contact. ssh treats a key of a type it has not stored for the host as
     unknown (an impersonator offering RSA where ED25519 is known), and trusting
-    it would add the impersonator's key beside the real one."""
+    it would add the impersonator's key beside the real one.
+
+    Returns a list of warnings. Only a key trusted under the exact looked-up
+    name is a refusal: under a pinned user file and an explicit alias a key
+    stored for the bare host name of a non-default port (a bastion or a
+    forwarded port on port 22 of the same name) never matches this session's
+    lookup, so the scan reports it for the user to confirm instead."""
     captured = set(tuple(line.split(' ')[1:3]) for line in lines)
     names = set(name for line in lines for name in line.split(' ', 1)[0].split(','))
+    # Check the port-less spelling too: the trust scan must not miss a key
+    # or certificate authority under that name on non-default SSH ports.
+    # Captured names also cover HostName/Port settings from ssh_config.
+    bare = set()
+    for name in tuple(names):
+        match = re.fullmatch(r'\[(.+)\]:(\d+)', name)
+        if match and int(match.group(2)) != 22:
+            bare.add(match.group(1))
+    if (record.get('port') or 22) != 22:
+        bare.add(record['host'])
+    bare -= names
+    warnings = []
     for path in _known_hosts_files(binary, record, env):
         if not os.path.isfile(path):
             continue
-        for name in names:
+        for name in sorted(names) + sorted(bare):
             # A file that cannot be searched is not "not known": refuse to issue
             # a token rather than miss a key trusted there (exit 1: no match).
             try:
@@ -357,7 +398,7 @@ def _refuse_other_trusted_key(binary, keygen, record, lines, env):
             if found is None or found.returncode not in (0, 1):
                 raise ValueError('The trusted host keys in %s could not be checked, so %s is not offered for '
                                  'trust. Check that the file is readable.' % (path, name))
-            where, known = None, set()
+            where, known, marked = None, set(), False
             for line in found.stdout.decode('utf-8', 'replace').splitlines():
                 mark = re.match(r'# Host .* found: line (\d+)', line)
                 if mark:
@@ -365,13 +406,23 @@ def _refuse_other_trusted_key(binary, keygen, record, lines, env):
                 elif line and not line.startswith('#'):
                     parts = line.split()
                     if parts and parts[0].startswith('@'):
+                        marked = True
                         parts = parts[1:]  # @cert-authority or @revoked marker
                     if len(parts) >= 3:
                         known.add((parts[1], parts[2]))
-            if known and not known & captured:
+            if marked:
                 raise sftp.SftpHostKeyChanged(
-                    '%s is already trusted with a different host key (%s, line %s). The server now offers another '
-                    'key: verify the change with the host administrator before trusting it.' % (name, path, where or '?'))
+                    '%s has a certificate authority or revoked-key entry (%s, line %s). '
+                    'Verify its host keys with the host administrator before trusting it.' % (name, path, where or '?'))
+            if known and not known & captured:
+                text = ('%s is already trusted with a different host key (%s, line %s). The server now offers '
+                        'another key: verify the change with the host administrator before trusting it.'
+                        % (name, path, where or '?'))
+                if name in bare:
+                    warnings.append(text)
+                else:
+                    raise sftp.SftpHostKeyChanged(text)
+    return warnings
 
 
 def trust(store, token):
@@ -398,6 +449,10 @@ def trust(store, token):
                 stream.flush()
                 os.fsync(stream.fileno())
         del _TOKENS[token]
+    if added:
+        # The file is shared by saved connections and lookup aliases. Retire
+        # both Files and Remote management sessions authenticated before it.
+        sftp.drop_known_hosts(path)
     return {'trusted': True, 'host': record['host']}
 
 

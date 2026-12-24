@@ -183,7 +183,7 @@ try{
  assert.ok(Math.abs(aspect.actual-aspect.expected)<1e-9,"SVG dimensions retain the diagram viewBox aspect ratio");
  // Lossy export is reviewed before any download.
  await click("Export");await click("SQL schema");await page.waitForSelector("dialog[open]");assert.equal(await page.evaluate(()=>window.diagramDownloads.length),2);
- assert.match(await page.$eval("dialog",e=>e.textContent),/Conceptual relationships/);await click("Cancel");assert.equal(await page.evaluate(()=>window.diagramDownloads.length),2);
+ assert.match(await page.$eval("dialog",e=>e.textContent),/Conceptual relationships/);await page.click('dialog .dialog-heading [aria-label="Close"]');assert.equal(await page.evaluate(()=>window.diagramDownloads.length),2);
  await click("Export");await page.click(".diagram-export-menu button:last-child");await page.waitForSelector("dialog[open]");await click("Download file");await page.waitForFunction(()=>window.diagramDownloads.length===3);
  // Mermaid shares the current model without changing the editable layout.
  await page.emulateMediaFeatures([{name:"prefers-color-scheme",value:"light"}]);
@@ -247,11 +247,11 @@ try{
  const jsonFile=path.join(temp,"layout.json");await fs.writeFile(jsonFile,JSON.stringify(exported));
  await click("Import");const chooser=await page.waitForSelector('input[type="file"]');await chooser.uploadFile(jsonFile);await page.waitForFunction(()=>document.querySelector(".diagram-paste textarea").value.includes("schema-diagram-1.0"));
  await click("Import diagram");await page.waitForFunction(()=>!document.querySelector("dialog[open]"));assert.deepEqual(await page.evaluate(()=>window.diagramDocument.diagram.layout.positions.customers),moved);
- const huge=path.join(temp,"large.sql");await fs.writeFile(huge,"x".repeat(2*1024*1024+1));await click("Import");await page.$('input[type="file"]').then(e=>e.uploadFile(huge));
- await page.waitForFunction(()=>document.querySelector("dialog")?.textContent.includes("2 MiB"));await click("Cancel");
+ const huge=path.join(temp,"large.sql");await fs.writeFile(huge,"x".repeat(4*1024*1024+1));await click("Import");await page.$('input[type="file"]').then(e=>e.uploadFile(huge));
+ await page.waitForFunction(()=>document.querySelector("dialog")?.textContent.includes("4 MiB"));await page.click('dialog .dialog-heading [aria-label="Close"]');
  // Parser failure retains the diagram and stays in the import sheet.
  importFailure=true;await click("Import");await input(".diagram-paste textarea","DROP DATABASE shop");await click("Import diagram");await page.waitForFunction(()=>document.querySelector("dialog")?.textContent.includes("Unsupported SQL"));
- assert.equal(await page.$$(".diagram-table").then(x=>x.length),6);await click("Cancel");importFailure=false;
+ assert.equal(await page.$$(".diagram-table").then(x=>x.length),6);await page.click('dialog .dialog-heading [aria-label="Close"]');importFailure=false;
  // Conceptual relationships have explicit metadata, no inferred FK columns.
  await input('[aria-label="Find a table or column"]',"reviews");await click("Fit");await page.click('[data-table-id="reviews"]');await page.waitForSelector(".diagram-relationship-details");
  assert.match(await page.$eval(".view-inspector",e=>e.textContent),/Conceptual relationship; no column mapping supplied/);assert.match(await page.$eval(".view-inspector",e=>e.textContent),/one → zero-or-many/);
@@ -309,7 +309,7 @@ try{
  assert.match(await page.evaluate(()=>window.diagramDownloads.at(-1).text),/phone/);
  // Changing the selected database asks before replacing the displayed diagram.
  await input('[aria-label="Database"]',"inventory");await page.click('[data-action="refresh"]');
- await page.waitForSelector("dialog[open]");await click("Cancel");
+ await page.waitForSelector("dialog[open]");await page.click('dialog .dialog-heading [aria-label="Close"]');
  assert.equal(requests("read").at(-1).body.database,"shop");
  // Failed rebuilds preserve the last good model and clearly expose the failure.
  await input('[aria-label="Database"]',"shop");readFailure=true;await page.click('[data-action="refresh"]');
@@ -336,6 +336,11 @@ try{
  assert.equal(requests("read").at(-1).body.database,"shop");
  assert.equal(await page.evaluate(()=>window.diagramDocument.diagram.tables.length),7);
  await click("Switch connection");await page.waitForSelector('[data-other-connection="true"]');
+ await page.waitForSelector('.other-connection-empty',{visible:true});
+ assert.match(await page.$eval('.other-connection-empty h3',e=>e.textContent),/Not read on .* yet/);
+ assert.equal(await page.$eval('.diagram-canvas',e=>e.getClientRects().length),0,"switching connections hides the previous diagram");
+ await page.click('[data-action="other-connection-show"]');
+ await page.waitForSelector('.diagram-canvas',{visible:true});
  // A diagram read from another connection names it and offers to load the
  // chosen database from the connection in use.
  assert.match(await page.$eval(".other-connection",e=>e.textContent),/This diagram was read from .*127\.0\.0\.\d:3306/);

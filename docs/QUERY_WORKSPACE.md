@@ -1,10 +1,10 @@
 # Query investigations
 
 This guide covers query investigations in the
-[myflames Performance workspace](LOCAL_UI.md) (`myflames ui`): exploring and
+[myflames Performance workspace](LOCAL_UI.md): exploring and
 comparing plans, capturing queries from a database, and the Server views that
-find the statement to investigate. The workspace uses the same Python parser,
-analysis, renderers, and comparison engine as the CLI. Its places are **Home**
+find the statement to investigate. The workspace runs on the Python parser,
+analysis, renderers, and comparison engine in the backend. Its places are **Home**
 (getting started, connections, recent work), **Server**, **Workload**,
 **Replication**, **Tuning**, **Query editor**, **Plans**, **Investigations**,
 and **Learn**; see [Find your way around](LOCAL_UI.md#find-your-way-around). Its interface uses the
@@ -69,7 +69,7 @@ keeps the open workspace across reloads and restarts.
 The workspace saves itself and reopens where you left off, the way a text
 editor reopens its files. About one second after each change, and again when
 the page is hidden or closed, the UI saves a snapshot to the local server. The
-next time you open `myflames ui`, or reload the page, it restores:
+next time you open the workspace, or reload the page, it restores:
 
 - open plans (raw text, names, plan notes, and imported or captured evidence)
   and the active plan
@@ -196,8 +196,7 @@ default for new and existing connections, asks before every write.
 without a key in WHERE, KILL, SET GLOBAL, replication commands, and CLONE.
 **Read-only** refuses every write, whatever the type, before a connection is
 opened. Choose them in the connection form (**Type** and **Read-only**, in
-Home > Connections), or with `myflames profiles set NAME --type development`
-or `--read-only` / `--read-write`. A connection used without saving is
+Home > Connections). A connection used without saving is
 Production and may only choose Read-only. A saved connection used with another
 host, port, user or TLS setting counts as Production; the form warns when you
 change them on a Development connection, and saves it as Production unless you
@@ -210,7 +209,7 @@ connection picker shows a dot of the same color with the type pill and, when
 set, a Read-only outline pill (a short Prod or Dev in narrow windows,
 outlined when read-only). Every write
 attempt, including declined and refused ones, is recorded in the local audit
-trail: **Settings > Audit log** in the workspace, or `myflames audit`.
+trail: **Settings > Audit log** in the workspace.
 
 Then open the **Query editor**. Its header shows the connection in use, with a
 switch to another saved connection, **Manage connections** (back to Home), and
@@ -264,7 +263,7 @@ against copies of the vault or the workspace database made without the key file,
 such as backups and synced folders. It does not protect against malware or
 anyone who can run programs as your user account, because they can read the key
 file too. With a passphrase, the key file is not needed, but the passphrase must
-be in the environment of `myflames ui` and the CLI.
+be in the environment of the backend process.
 
 `MYFLAMES_SECRET_BACKEND` overrides the automatic choice: `keychain` (the OS
 store only), `vault` (the encrypted file), or `none` (turn remembering off; the
@@ -373,7 +372,7 @@ Explain too, the rest to Run analysis only.
 
 Capture accepts one read-only SELECT (including a WITH…SELECT), without
 assignments, file output, locking clauses, or client commands. SQL validation is
-conservative; use the existing CLI workflow for unsupported statement forms.
+conservative; use the Query editor for statement forms Capture refuses.
 Write a quote inside a string by doubling it (`'it''s'`): a backslash before a
 quote (`'it\'s'`) is refused, because with sql_mode NO_BACKSLASH_ESCAPES the
 same text would end the string early and could run as several statements.
@@ -759,8 +758,9 @@ outcome. Cancelling or failing a save or close keeps unsaved edits.
   once). At most 500 saved queries and 4 MB are kept; a full list refuses a
   new one rather than drop an old one.
 - **Export** on a result: CSV (RFC 4180; NULL is an empty field, an empty
-  string `""`; an option prefixes values that start with `=`, `+`, `-` or `@`
-  against spreadsheet formulas), JSON (`columns` and `rows`, NULL as null, every
+  string `""`; an option (on by default) prefixes values that start with
+  `=`, `+`, `-` or `@` against spreadsheet formulas, plain numbers such as
+  `-5` unchanged), JSON (`columns` and `rows`, NULL as null, every
   value as text), SQL INSERT (you name the table; columns you mark **Treat as
   binary** are written as `X'..'`, because hex is only a guess), Markdown, and
   **Copy as TSV**. Exports use the values as loaded and never include
@@ -919,14 +919,14 @@ instruments](#performance-schema-instruments) for Instruments.
 
 - **Health** (the first Server view, open by default) shows how the server is doing
   right now. See [Server health](#server-health).
-- **Replication** (a standalone sidebar place; `POST /api/live/replication`, the same report as
-  `myflames replication`) lists each channel or connection with its threads,
+- **Replication** (a standalone sidebar place; `POST /api/live/replication`)
+  lists each channel or connection with its threads,
   lag and last error. **Skip this transaction…** and **Skip until stopped…**
   in the inspector are the changes, each confirmed with the exact statements
   and recorded in the Audit log; see [The Server place](LOCAL_UI.md#the-server-place).
   Its badge is the number of failed channels, or the worst status.
-- **Cluster** (a standalone sidebar place after Replication; `POST /api/live/cluster`, the same
-  `cluster-1.0` report as `myflames cluster`) shows the cluster's members with their state and
+- **Cluster** (a standalone sidebar place after Replication; `POST /api/live/cluster`,
+  `cluster-1.0`) shows the cluster's members with their state and
   role as this server sees them, quorum, flow control and queues, and InnoDB Cluster routers, in
   Topology, Members and Routers. Read-only. Once a read says the connection is not part of a
   cluster, the sidebar item looks disabled but still opens the place; see
@@ -938,8 +938,8 @@ instruments](#performance-schema-instruments) for Instruments.
   or failed jobs of the connection in use; see [The Server
   place](LOCAL_UI.md#the-server-place).
 - **Full analysis** (the second tab in the **Tuning** place) runs every Server view once when you choose **Run full
-  analysis** (about 10 to 20 seconds, read-only; `POST /api/live/report`, the
-  same report as `myflames report`). It shows the summary and server facts,
+  analysis** (about 10 to 20 seconds, read-only; `POST /api/live/report`).
+  It shows the summary and server facts,
   **Look at first**, the problem and watch findings as one-line rows in the
   report's ranking, **Not judged** (checks that could not run, with the
   reason, and views that failed), and the sections (including **Parameters**). A finding's inspector has
@@ -1007,14 +1007,13 @@ instruments](#performance-schema-instruments) for Instruments.
   seconds; see [The Server place](LOCAL_UI.md#the-server-place).
 - **Locks** shows who is blocking whom, including who blocks a waiting DDL
   statement, and can end one blocker after you confirm. See [Locks](#locks).
-- **Users and roles** (`/api/accounts/*`, `POST /api/live/privileges`, the same work as
-  `myflames privileges` and `accounts`) lists accounts and roles without password hashes,
+- **Users and roles** (`/api/accounts/*`, `POST /api/live/privileges`)
+  lists accounts and roles without password hashes,
   inspects grants and account details, and plans guarded user, password, grant, revoke,
   and role changes with before and after grant diffs. Its **Compare** tab
   compares accounts between two servers and exports the chosen accounts'
   grants as SQL without passwords (`/api/accounts/compare`,
-  `/api/accounts/export`, the same as `myflames accounts compare` and
-  `accounts export`); nothing is executed.
+  `/api/accounts/export`); nothing is executed.
 
 ### Explain a top statement
 
@@ -1400,9 +1399,7 @@ Schema table or changes an instrument, consumer, or parameter.
   parameters), **Change this parameter…** (the single-parameter sheet with every mode,
   including **This session only**, which opens the statement in the Query
   editor; see [The Server place](LOCAL_UI.md#the-server-place)), and
-  **Reset persisted value…** (MySQL, when persisted). The CLI `myflames config`
-  is unchanged (no parameter list, no new flags), and `myflames config set`
-  supports `--session` alongside `--persist` and `--persist-only`.
+  **Reset persisted value…** (MySQL, when persisted).
 
 The schema you enter is shared by I/O and Top statements, and a link from
 another view fills it in. Indexes and Tables each keep their own database
@@ -1649,241 +1646,6 @@ statement so later collection queries do not replace its trace. Truncation and
 privilege restrictions are displayed. A considered alternative is not
 necessarily the selected plan. See [MySQL optimizer tracing](https://dev.mysql.com/doc/refman/8.4/en/optimizer-tracing.html).
 
-## CLI equivalents
-
-The command line is deprecated (it keeps working and gets no new features; see the README's Python CLI section). Capture uses the same execution engine as the UI. Bare `-p` prompts for a
-password. The default mode produces an estimated plan; `--mode analyze` runs the
-SELECT. Output is a versioned `capture-1.0` document that the UI can import.
-The root command also accepts `-e` or `--execute` to connect to a server and render a live plan directly.
-
-```bash
-myflames capture -h 127.0.0.1 -P 3306 -u analyst -p -D app \
-  -e 'SELECT * FROM orders WHERE customer_id = :id' \
-  --parameters '{"id": 42}' --mode analyze --repeat 3 --timeout 30 \
-  --trace --conditions 'Warm cache, test dataset' -o capture.json
-
-myflames explore explain.json --type workbench \
-  --metric estimate_error -o exploration.html
-```
-
-Find a statement first, or import evidence that MySQL Shell collected:
-
-```bash
-myflames top -h 127.0.0.1 -u analyst -p --order examined --limit 10 --json
-myflames capture -h 127.0.0.1 -u analyst -p --statement-digest 028d37443170 --mode analyze -o capture.json
-myflames sessions -h 127.0.0.1 -u analyst -p                # summary, flagged sessions, the list
-myflames sessions --profile prod --all --min-seconds 10 --json -o sessions.json
-myflames sessions --profile prod --explain 42 > running-plan.json   # was: myflames running --explain 42
-myflames innodb -h 127.0.0.1 -u analyst -p                  # SHOW ENGINE INNODB STATUS, parsed
-myflames innodb --profile prod --fail-on problem -q         # exit 1 on a problem section
-myflames innodb --profile prod --raw > innodb-status.txt    # the raw text, for support only
-myflames locks -h 127.0.0.1 -u analyst -p                  # tree, transactions, row locks
-myflames locks --profile prod --waits-only --json -o locks.json
-myflames locks --profile prod --deadlock                   # latest deadlock, parsed and raw
-myflames locks --profile prod --kill 42                    # Kill blocker: shows it, asks y/N
-myflames health -h 127.0.0.1 -u analyst -p --interval 10   # server health over 10 s
-myflames health --profile prod --json -o health.json
-myflames health --profile prod --fail-on watch -q          # exit 1 at watch or worse
-myflames waits -h 127.0.0.1 -u analyst -p --interval 10    # top wait events over 10 s
-myflames indexes --profile prod --schema shop --json -o indexes.json
-myflames indexes --profile prod --schema shop --schema billing  # several schemas
-myflames tables --profile prod                             # no primary key, free space
-myflames tables --profile prod --fresh --fail-on problem -q  # fresh statistics; exit 1 on a problem
-myflames io --profile prod --schema shop --interval 15     # table and file I/O
-myflames config --profile prod --fail-on problem -q        # exit 1 on a problem
-myflames config snapshot save --profile prod --label before-upgrade  # keep global parameters locally
-myflames config compare latest profile:prod --fail-on different     # what changed since the snapshot
-myflames accounts compare profile:prod profile:staging --json -o accounts.json
-myflames accounts export profile:prod --account app@% -o grants.sql  # SQL text without passwords; never run
-myflames schema lint live --profile prod -D shop --fail-on watch    # Checks; Not judged never trips
-myflames instruments --profile prod                        # P_S instruments: state, gain, cost
-myflames instruments --profile prod --preset waits         # one preset's SQL and my.cnf lines
-myflames report --profile prod --html -o report.html       # full analysis of every Server view
-myflames top --profile prod --order full_join              # statements behind joins without an index
-myflames top --profile prod --table shop.orders            # statements that name a scanned table
-myflames sql --profile prod -e 'SELECT * FROM users' --format insert --insert-table users -o users.sql # emit INSERT statements
-myflames import-shell diagnostics.zip -o capture.json   # then Import in the UI
-```
-
-`myflames sessions` adds a DDL PROGRESS section for running DDL that reports
-stage counters (for example "ALTER on 42: copying rows (stage/sql/copy to tmp
-table) 42%, about 2 min 54 s left (estimate)") and one line naming what to
-turn on when stage tracking is off; `--json` carries the same data as `ddl`.
-`myflames explore`, `myflames compare` and the root command take
-`--hide-literals` to replace literal values with `?` in a plan you share.
-
-`myflames sql` runs scripts from `-e`, `-f` or standard input in one Query
-editor session, sharing write safety policies, confirmations, audit logging,
-row limits, and output formats (`table`, `csv`, `json`, `tsv`, `markdown`,
-`insert`). With `--format insert`, it emits rows as SQL `INSERT` statements
-into `--insert-table NAME` (default `result`), quoted as one identifier; a dot is
-part of that name, not a schema separator. Typed binary values use hex literals
-(`X'...'`). `-o/--output PATH` writes any format to a file; messages stay on
-stderr and unsent refusals preserve the file. DROP DATABASE/SCHEMA requires the
-exact name from a terminal prompt or `--yes --confirm-target NAME`. DDL and ALTER
-review follow the editor rules, including the same-session lock-wait guard;
-an ALTER TABLE confirmation adds an `ALTER predicted:` line on stderr with the
-same prediction, and its `ALTER preflight:` JSON carries `prediction`.
-Live results carry no column types (the mysql and mariadb clients print none
-with `--xml`, and myflames sends no second metadata query), so `json` keeps
-numbers as strings, `table` quotes them, and `insert` writes numbers and
-hex-shown binary values as quoted text. NULL stays NULL in every format.
-
-`top` shows the first 12 characters of each digest in its DIGEST column (the
-JSON has the full value). `capture --statement-digest HASH` (with `--digest` as a
-deprecated alias) takes the full digest or a
-prefix of at least 8 hexadecimal characters, and cannot be combined with `-e`.
-It reads the statement from `performance_schema.events_statements_summary_by_digest`;
-when the same digest was recorded under several schemas, the row for `-D` wins,
-otherwise the one with the most total time. It runs the sample text, uses the
-recorded schema as the default database unless `-D` or the profile sets one,
-and records `source` in the capture. When there is no runnable sample, it exits
-2 and prints the statement with `:p1`, `:p2` parameters for `-e` and
-`--parameters`:
-
-```text
-myflames: Digest d05d74f87385 (schema shop) has no runnable sample statement: ...
-  myflames capture -D shop -e 'SELECT * FROM `orders` WHERE `customer_id` IN (:p1) AND `created_at` > :p2' --parameters '{"p1": null, "p2": null}'
-note: p1 replaces a collapsed list of values; give it a JSON list, such as [1, 2], or write the list into the SQL.
-```
-
-An unknown or ambiguous digest, a statement that is not a SELECT, and
-Performance Schema being off also exit 2.
-
-`locks` prints the blocking tree first, then transactions, row locks, metadata
-lock waits, and the latest deadlock; notes about the server go to stderr
-(`-q` hides them). `--limit N` (1 to 5000, default 500) bounds each section.
-`--waits-only` and `--deadlock` cannot be combined. It exits 0 on success and 2
-on bad input or a connection failure. `--json` emits `locks-1.0`: `engine`,
-`server_version`, `captured_at`, `scope` (`all`, `waits`, or `deadlock`),
-`capabilities`, `notes`, `summary`, `blocking_tree`, `transactions`,
-`row_locks`, `waits`, `metadata_locks` (`locks`, `waits`, `truncated`), and
-`deadlock`.
-
-`health` prints a DIAGNOSTICS block first (a status marker, the title, the key
-number, the verdict, and for watch or problem the rule, the suggestion, and its
-caveat), then a compact table grouped like the Health tab, with a status
-marker on each line (`ok`, `WATCH`, `PROBLEM`, `-` for no threshold, `?` for
-unknown) and a WHY section for flagged metrics; notes go to stderr (`-q` hides
-them). `--interval N` (1 to 60, default 5) sets the window. `--fail-on problem`
-exits 1 when any diagnostic or metric is a problem, `--fail-on watch` when any
-is watch or worse, in the same contract as `check`: 0 otherwise, 2 on bad input
-or a connection failure; the FAIL lines list diagnostics first. `--json` emits
-`health-1.0`: `engine`, `server_version`, `interval`, `elapsed_s` (measured),
-`started_at`, `taken_at`, `uptime_s`, `restarted`, `server` (version, uptime,
-`max_connections`, `table_open_cache`, buffer pool size, page size, redo
-capacity), `summary` (the worst status of metrics and diagnostics, the metric
-counts, and `diagnostics` with the diagnostic counts), `groups`,
-`diagnostics`, `metrics`, and `notes`. Each diagnostic has `key`, `title`,
-`status`, `state` (`full`, `warming`, or `room` for the buffer pool,
-`not_applicable` when the binary log is off or a thread pool runs, otherwise
-null), `headline`, `value` and `unit` (the key number), `verdict`, `why`,
-`rule`, `numbers` (each with `key`, `label`, `value`, `unit`, `text`, and
-`estimate` for projections), `settings` (`name`, `value`, `display`,
-`default`), `recommendation` (`text` and `caveat`, only at watch or problem),
-`sources`, `learn`, `link`, and `trend` (bytes read from disk and redo bytes
-per second). Each metric has `key`, `group`, `label`, `explain`, `unit`,
-`value`, `delta`, `rate`, `max`, `status`, `why`, `rule`, `detail`, `link` (a
-Server view), `learn` (a lesson key), `sources`, `inputs`, and `sparkline`.
-
-`waits`, `indexes`, `tables`, `io`, and `config` print a compact text report,
-notes on stderr (`-q` hides them), and exit 0 on success and 2 on bad input or
-a connection failure; `config --fail-on problem|watch` and `tables --fail-on
-problem|watch` also exit 1 like `health`. With Performance Schema off, `waits` still exits 0 and its report
-says so (`available: false`, `unavailable: "performance_schema_off"`).
-`top`, `sessions`, and `io` reject repeated `--schema` flags (accepting at most one).
-`indexes` and `tables` take `--schema NAME` more than once, or `--all-schemas`
-(every schema except mysql, sys, performance_schema and information_schema).
-`indexes` without either reads every user schema and warns on stderr; for
-`tables` that is the default. `tables --fresh` sets
-`information_schema_stats_expiry = 0` for myflames' own connection (MySQL
-only), so row counts and sizes come from InnoDB now instead of a cache up to a
-day old. `tables` never runs `ALTER TABLE` or `OPTIMIZE TABLE`: the text output
-lists the statements to review, and `--json` adds the checks and caveats.
-JSON shapes:
-
-- `waits-1.0`: `engine`, `server_version`, `taken_at`, `uptime_s`,
-  `performance_schema`, `interval`, `elapsed_s`, `started_at`, `restarted`,
-  `available`, `unavailable`, `coverage` (per class: `enabled`, `timed`,
-  `total`, `state`, and `enable` with `runtime` and `config` statements),
-  `enable_caveat`, `window` (`status`: `ok`, `reset`, or `restarted`;
-  `events` with `count`, `wait_ms`, `avg_ms`, `wait_ms_per_s`, `meaning`;
-  `classes`; `untimed`), `since_start` (events with `max_ms`), and `notes`.
-- `indexes-1.0`: `scope` (`schema` when one was chosen, `schemas`,
-  `server_wide`), `source` (`performance_schema`, `userstat`, or
-  null), `available`, `unused` (`verdict` `candidate` or `keep`,
-  `foreign_keys`, `why`, `test_sql`, `drop_sql`, `caveat`), `redundant`
-  (`dominant`, `reason`, `why`, `test_sql`, `drop_sql`, `caveat`),
-  `full_scans` (`rows_without_index`, `rows_with_index`, `share_rows`,
-  `fetch_ms_without_index`, `share_time`, `mostly`), `no_data` (`reason`:
-  `not_opened`, `no_activity`, `not_instrumented`, or `not_read`), `summary`,
-  `more`, and `notes`.
-- `schema-2.0` (`tables`): `scope` (`schemas`, `all_user_schemas`,
-  `excluded`), `statistics` (`fresh`, `cached`, `cache_expiry_s`),
-  `tablespaces_known`, `summary`, `thresholds`, `rules`, `why` (titles and
-  texts for this engine and version), `missing_primary_keys` (`kind`
-  `no_usable_key` or `not_null_unique`, `status`, `engine`, `rows`,
-  `size_bytes`, `partitioned`, `clustered_on`, `unique_keys` with `usable` and
-  `why_not`, `why`, `checks` and `fixes` with `label`, `sql` and `template`,
-  `caveat`), `generated_primary_keys`, `fragmentation` (`data_bytes`,
-  `index_bytes`, `free_bytes`, nullable `free_pct`, `tablespace` `file_per_table`,
-  `system`, `general` or `shared`, `tablespace_name`, `status` `ok`, `info`,
-  `shared` or `unknown`, `why`, and optional
-  `fix_sql`, `online_sql`, `caveat`), `shared_tablespaces`, `more`, and
-  `notes`.
-- `schemas-1.0` (the workspace picker's list): `schemas` (`name`, `tables`,
-  `system`), `user_tables`, `all_limit`, `all_note`, `system`.
-- `io-1.0`: `interval`, `elapsed_s`, `scope`, `source` (`performance_schema`,
-  `userstat`, or `status`), `global` (rates with `explain` and `sources`),
-  `window` (`tables`, `files` with `kind`, `schema`, `table`, `partition`,
-  bytes and times, `file_classes`), `since_start`, and `notes`.
-- `config-1.0`: `summary`, `groups`, `checks` (`key`, `group`, `label`,
-  `explain`, `value`, `status`, `why`, `rule`, `caveat`, `action` with `sql`,
-  `config` or `text`, `settings` with `display`, `default`, `set_by`, and
-  `alias`, and `sources`), and `notes` (the CLI `myflames config` is unchanged; `/api/live/config` adds `parameters`).
-
-Reuse a connection saved in the workspace (a profile, on the command line), with
-its remembered password:
-
-```bash
-myflames capture --profile prod -e 'SELECT * FROM orders WHERE id = 1' -o capture.json
-myflames top --profile prod --order avg      # -D, --ssl-mode, ... override the profile
-myflames profiles list                       # add --json for profiles-1.0 JSON
-myflames profiles set prod --type production --read-only   # guard writes on this connection
-myflames profiles forget prod                # delete the saved password, keep the profile
-myflames profiles delete prod                # delete the profile and its password
-myflames audit --since 7                     # writes sent, refused or declined (export: --csv)
-```
-
-`--profile` takes a profile name or ID. Explicit flags override the profile's
-fields. A missing profile exits 2. Pointing `-h`, `-P`, or `-u` at a different
-server, or changing `--ssl-mode` or `--ssl-ca`, also exits 2 unless you pass
-`-p`, because the saved
-password is only sent to its own host, port, user, and TLS settings.
-
-Start the workspace without restoring the last session:
-
-```bash
-myflames ui --no-restore    # clean for this launch; the saved session is kept
-```
-
-With `--no-restore`, the UI neither restores nor autosaves during that launch,
-so the stored session is unchanged for the next normal launch. The **Restore
-workspace on startup** option still turns restoring off for good.
-
-`explore` accepts `--focus NODE_ID`, repeatable `--collapse NODE_ID`, and
-`--selected NODE_ID`; IDs come from the canonical sidecar. `--type` accepts the
-four chart types plus `diagram`, a compatibility alias for `workbench`. Both commands accept `--help`, send payloads to stdout
-when `-o` is omitted, and return exit code 2 for invalid input or failed capture.
-
-CLI server writes share one confirmation helper. The exact statements and
-target precede required prompts on stderr, with No as the default. Every
-non-terminal write needs `--yes`, including ordinary Development SQL. Typed
-guards match exactly, including spaces and case. EOF or Ctrl+C before sending
-is an audited decline. Unsent refusals and declines exit 2 with empty stdout,
-even with `--json`, and leave `-o` files untouched. Sent and partial results
-retain their operation schemas. See the [CLI contract](DEVELOPER_REFERENCE.md#shared-cli-confirmation).
-
 Session restore removes password fields and recognized SQL credential literals
 from editor drafts before persistence; ordinary SELECT text is retained.
 Editor history uses the actual live session password for redaction even when a
@@ -1893,7 +1655,6 @@ status or export request.
 
 The [Database diagram guide](LOCAL_UI.md#database-diagram) covers the Schema
 view, the **Diagram | Mermaid** switch, SQL/Mermaid/JSON imports, editable layout, SVG/Mermaid export, and model limits.
-
 
 ## API additions
 
@@ -2006,7 +1767,7 @@ and never lowers a saved connection's protection.
 | `live/replication/skip-loop/start` | `connection`, `channel`, `codes` (chosen error numbers), `max_skips` (1 to 1000), `max_minutes` (1 to 1440), `poll_s`, `confirmed: true` | `replication-skip-loop-1.0` (`job_id`, `state` starting, running, stopping, stopped, refused or needs_confirmation, `message`, codes, limits, `skips_done`, `skips`, `last_error`, `stop_reason`, `needs_attention`, `drift_warning`). One loop per channel and connection; each skip is planned, checked and audited on its own |
 | `live/replication/skip-loop/status` | `connection`, optional `job_id` | `loops` of this connection (or one loop). Opens no database connection; loops are matched by the connection's endpoint (saved connection, host, port, user, TLS), so changing its type or Read-only keeps them. A myflames restart starts with none |
 | `live/replication/skip-loop/stop` | `connection`, `job_id` | The loop's status; it stops before its next skip. Not subject to the write policy (it ends a confirmed change) |
-| `live/cluster` | `connection` | `cluster-1.0` report (`cluster.read_status`, the same as `myflames cluster`): kind, members with their state, role, address and version as this server sees them, quorum and failures tolerated (null when this server cannot see them, such as a read replica), flow control and queues, InnoDB Cluster read replicas and routers, findings, status, notes. Reads only; query timeout 30 s |
+| `live/cluster` | `connection` | `cluster-1.0` report (`cluster.read_status`): kind, members with their state, role, address and version as this server sees them, quorum and failures tolerated (null when this server cannot see them, such as a read replica), flow control and queues, InnoDB Cluster read replicas and routers, findings, status, notes. Reads only; query timeout 30 s |
 | `client/tools` | `connection` (optional), `refresh` (optional, true to re-probe) | `client-tools-1.0`: installations, Shell copies, skipped paths/reasons and per-engine choices; with a connection, the server or read error and selected programs per job. See the [client tools contract](DEVELOPER_REFERENCE.md#local-ui) |
 | `client/tools/choose` | `engine`, `path` (absolute client/folder, `bundled`, or null for Automatic), optional `connection` | Validates and stores one engine's choice, returning `client-tools-1.0`; a refused choice leaves the current choice intact |
 | `lifecycle/tools` | `connection` (optional), `check_updates` (optional) | `lifecycle-tools-2.0`: selected `tools` and every discovered `copies` entry with origin, path and used status; with a connection, the server is read before selection and the response adds `used` roles and `offered` operations. Client failures retain inventory with empty server/offered and `server_error` (currently `client-missing`, including plugin failures) |

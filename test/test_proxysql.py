@@ -2010,6 +2010,38 @@ class Endpoints(Home):
         self.assertEqual(self.conn.rows("SELECT status FROM main.mysql_servers WHERE hostname='mf-ic-2'"),
                          [('ONLINE',)], 'the statement after the guard never ran')
 
+    def test_k16_reviewed_statements_carry_no_identity_check_and_load_save_stay_exact_commands(self):
+        # Admin takes every LOAD and SAVE as a fixed command it matches by text
+        # (proxysql lib/Admin_Handler.cpp: is_admin_command_or_alias against the
+        # LOAD MYSQL SERVERS ... lists, ~209-218), so no guard can be put inside one;
+        # a reviewed UPDATE guarded by its own WHERE would change the reviewed
+        # text and match zero rows without an error on a mismatch. The identity
+        # check therefore stays a separate statement, first in the same login.
+        cases = (('server_offline_soft', {'config': [30, 'mf-ic-2', 3306]}), ('rule_disable', {'rule_id': 30}),
+                 ('servers_load', None), ('query_rules_load', None), ('servers_save', None), ('query_rules_save', None))
+        for action, target in cases:
+            with self.subTest(action=action):
+                self.conn = self.admin()
+                if action.startswith('servers_'):
+                    self.conn.db.execute("UPDATE main.mysql_servers SET weight = 50 WHERE hostname='mf-ic-2'")
+                elif action.startswith('query_rules_'):
+                    self.conn.db.execute('UPDATE main.mysql_query_rules SET active = 0 WHERE rule_id = 30')
+                plan = self.plan(action, target)
+                self.assertEqual(len(plan['session_guard']), 1)
+                for statement in plan['statements']:
+                    self.assertNotIn(ADMIN_UUID, statement)
+                    self.assertNotIn('global_settings', statement)
+                    self.assertNotIn('\n', statement)
+                if action.endswith('_load') or action.endswith('_save'):
+                    self.assertEqual(plan['statements'], [proxysql.LOAD[('servers' if action.startswith('servers_')
+                                                                         else 'query_rules')]]
+                                     if action.endswith('_load') else
+                                     [proxysql.SAVE[('servers' if action.startswith('servers_') else 'query_rules')]])
+                result = self.send(plan)
+                self.assertEqual(result['status'], 'done', result)
+                self.assertEqual(self.conn.writes, ['\n'.join(plan['session_guard'] + plan['statements'])],
+                                 'one login carries the guard, then exactly the reviewed statements')
+
     def test_guard_error_text_distinguishes_mismatch_from_unavailable_identity(self):
         errors = ((GUARD_MISMATCH_ERROR, 'identity_mismatch', 'not the one you reviewed'),
                   ('--------------\nSELECT \'NOT NULL constraint failed: global_variables.variable_name\';\n'

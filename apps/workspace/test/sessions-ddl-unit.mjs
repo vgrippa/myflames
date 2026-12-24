@@ -41,4 +41,26 @@ for (const sql of ["SELECT 'ALTER'", "-- DROP TABLE t", "# CREATE TABLE t", "/* 
   "/**/-- CREATE TABLE t", "CREATEd", "/* unclosed CREATE TABLE t"]) {
   assert.equal(startsDdl(sql), false, sql);
 }
+
+// V3: the Follow progress hint never reads projected text (a [redacted] value
+// or a statement the redaction budget omitted), like Kill sessions' pattern.
+function compileNamed(file, names) {
+  const src = ts.createSourceFile(file, readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8"),
+    ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const found = src.statements.filter(st => ts.isFunctionDeclaration(st) && names.includes(st.name?.text));
+  assert.equal(found.length, names.length, `${file}: ${names.join(", ")} found`);
+  return ts.transpileModule(found.map(st => st.getText(src).replace(/^export /, "")).join("\n"),
+    { compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.None } }).outputText;
+}
+const { sessionStartsDdl } = new Function("startsDdl",
+  `${compileNamed("MassKillDialog.tsx", ["readableText"])}\n${compileNamed("Sessions.tsx", ["sessionStartsDdl"])}\nreturn { sessionStartsDdl };`)(startsDdl);
+assert.equal(sessionStartsDdl({ command: "Query", info: "ALTER TABLE t ADD c INT", info_redacted: false, info_omitted: false }), true);
+assert.equal(sessionStartsDdl({ command: "Sleep", info: "ALTER TABLE t ADD c INT" }), false, "idle sessions give no hint");
+assert.equal(sessionStartsDdl({ command: "Query", info: "ALTER USER u IDENTIFIED BY '[redacted]'", info_redacted: true, info_omitted: false }), false,
+  "no hint from a redacted statement");
+assert.equal(sessionStartsDdl({ command: "Query", info: "[redacted] (statement omitted)", info_redacted: true, info_omitted: true }), false,
+  "no hint from an omitted statement");
+assert.equal(sessionStartsDdl({ command: "Query", info: "CREATE USER u IDENTIFIED BY '[redacted]'" }), false,
+  "an older backend without flags: the marker alone hides the text");
+assert.equal(sessionStartsDdl({ command: "Query", info: null }), false);
 console.log("Sessions DDL unit tests passed.");

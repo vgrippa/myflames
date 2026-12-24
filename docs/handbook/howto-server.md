@@ -9,10 +9,12 @@ Task guides for the Server and Workload places and the Tuning place. Reading a s
 - [Test dropping an index by hiding it first](howto-server.md#test-dropping-an-index-by-hiding-it-first)
 - [Add a column or rebuild a fragmented table](howto-server.md#add-a-column-or-rebuild-a-fragmented-table)
 - [Change server parameters and compare two servers](howto-server.md#change-server-parameters-and-compare-two-servers)
+- [Read a VillageSQL server's extensions](howto-server.md#read-a-villagesql-servers-extensions)
 - [Enable a Performance Schema preset](howto-server.md#enable-a-performance-schema-preset)
 - [Check an upgrade and dump or restore a database](howto-server.md#check-an-upgrade-and-dump-or-restore-a-database)
 - [Get MySQL Shell](howto-server.md#get-mysql-shell)
 - [Create a database user and edit its grants](howto-server.md#create-a-database-user-and-edit-its-grants)
+- [Read host metrics and record a CPU profile](howto-server.md#read-host-metrics-and-record-a-cpu-profile)
 - [Grade a server and run a full analysis](howto-server.md#grade-a-server-and-run-a-full-analysis)
 
 ## Capture diagnostics automatically when load spikes
@@ -24,6 +26,8 @@ Use this when a problem comes and goes before you can look at it: a spike in run
 3. Check one or more conditions and fill in their thresholds: **Threads running at or above**, **A row lock wait older than** or **A statement running longer than**, and choose how often to check.
 4. Keep **Stop after the first capture** checked to capture once, or uncheck it to keep watching.
 5. Click **Start**.
+
+![Open Server > Health, click Capture when… in the toolbar, tick A row lock wait older than 10 s next to the default threads condition, set Check interval to 5 s with Stop after the first capture kept on, click Start, see the watch check until a 47 s row lock wait fires the capture, and open the saved investigation with its Watch trigger snapshot, Processlist, InnoDB status and Locks evidence.](../screenshots/howto-health-capture-when.gif)
 
 What you see: Health checks the server at the chosen interval while it stays on screen. When a condition is met, myflames reads the processlist, the InnoDB status and the locks, and saves them as a new investigation named after the condition that fired; open it from **Investigations**.
 
@@ -50,6 +54,7 @@ Good to know:
 
 - **Kill query only** stops the running statement but leaves a longer transaction and its locks open, so blocked sessions can keep waiting; **Kill connection** rolls the transaction back, and the rollback itself can take a long time.
 - Ending another user's session needs CONNECTION_ADMIN or SUPER on MySQL, CONNECTION ADMIN on MariaDB. The sheet greys the action with the reason when a privilege is missing.
+- Right-click a blocking-tree or **Waiting DDL** row (or press Shift+F10) for **Show plan**, **Kill query…**, **Kill connection…**, branch toggles and copy actions.
 
 ## Find the heaviest statements and explain their plans
 
@@ -146,6 +151,16 @@ Good to know:
 - Recommendations are rules of thumb; read a parameter's evidence before applying it.
 - The **Versions** tab shows in which releases a parameter's default changed, which matters before an upgrade.
 
+## Read a VillageSQL server's extensions
+
+Use this on a VillageSQL connection to see which extensions are installed, what they register and whether their protocol is still supported.
+
+1. Open **Server** on a VillageSQL connection. Once a read on this connection (the connection check, for example) identifies the server as VillageSQL, **Setup** gains the **Extensions** view, which reads the server when opened.
+2. Read the summary and the table: each extension's installed version, its negotiated protocol with its status, and counts of its registered types, functions and columns using its types.
+3. Select an extension to open its details: registered type and function names, SDK version and protocol, and the columns and routines using its types.
+
+![On a connection whose server is VillageSQL 0.0.8 (MySQL 8.4.11), open Server, open Setup > Extensions to read the installed extensions with their versions, protocols and registration counts, then select vsql_vector to inspect its protocol status, SDK version, registered types and functions, and the column using its SVECTOR type.](../screenshots/howto-villagesql-extensions.gif)
+
 ## Enable a Performance Schema preset
 
 Use this when a view reports missing data because the matching instruments or consumers are off.
@@ -174,6 +189,8 @@ Use this before a server upgrade, or when you need a logical backup or restore w
 4. Switch to **Dump**, choose **Whole instance** or **Databases** in **Scope**, set an **Output folder** and click **Start dump…**. To load a dump later, use **Restore** and **Start restore…**.
 5. After the preflight checks, review the exact commands and confirm.
 
+![Open Server > Maintenance and read the Tools section, switch to Upgrade check, choose Other version… in Target version and enter 9.7.0, click Check upgrade, read the findings and select the first one, switch to Dump, keep Scope on Whole instance, set the Output folder, click Start dump…, review the exact mysqldump command in the sheet, confirm, and watch the job's progress until it completes and opens the dump folder.](../screenshots/howto-maintenance-upgrade-dump.gif)
+
 What you see: the preflight runs reads only, then the review sheet shows the commands; a running job shows its progress, and a finished dump opens its folder.
 
 Good to know:
@@ -183,15 +200,17 @@ Good to know:
 
 ## Get MySQL Shell
 
-Use this when no usable MySQL Shell is on this computer and you want myflames to download Oracle's pinned MySQL Shell build for **Cluster** and **Maintenance**.
+Use this when no usable MySQL Shell is on this computer and you want myflames to download Oracle's pinned MySQL Shell build for **Topology** (cluster actions) and **Maintenance**.
 
-1. Click the gear at the bottom of the sidebar (**⌘,** / **Ctrl+,**) to open **Settings**, choose **Client tools**, and click **Client tools…** (or click **Change…** under **Used for this server** in **Server** > **Maintenance**).
+1. Click the gear at the bottom of the sidebar (**⌘,** / **Ctrl+,**) to open **Settings**, choose **Client tools**, and click **Client tools…** (or click **Change…** under **Used for this server** in **Server** > **Maintenance**). Opening the dialog never signs in to a server by itself. On a first start, before you use a connection, it names none. Once you use one, **Used for** names it when myflames has read its version, and until then the dialog says `myflames has not read the server for <connection> yet.` and offers **Read server version**. When myflames already read the server earlier in this session, **Used for** shows it with a small **Read again** button, for after an upgrade or a failover. Neither button signs in unless you click it. A view you open (for example **Health** after a relaunch that restores it) still reads the connection in use, as every view does when it opens.
 2. In the **Client tools** dialog, scroll to **MySQL Shell**. When no usable copy is found, it offers **Get MySQL Shell** and notes that it downloads MySQL Shell 9.7.0 from Oracle into myflames's data folder (`tools/mysqlsh`), with **GPLv2 license (Oracle)** and **Oracle downloads** links (myflames does not redistribute MySQL Shell). If an installed copy is older than 9.7.0, it says `MySQL Shell <version> on this computer is older than 9.7.0, the version myflames works with.` and offers **Get MySQL Shell 9.7.0**; on an unsupported platform, it explains why and offers **Open Oracle downloads** instead.
 3. Click **Get MySQL Shell** (or **Get MySQL Shell 9.7.0**). The progress bar shows `Downloading MySQL Shell 9.7.0 from Oracle` with the percentage and megabytes received (or `Still waiting for cdn.mysql.com.` after 10 seconds with no progress), then `Checking the SHA-256 checksum and archive files…` and `Checking MySQL Shell 9.7.0 and moving it into place…`; the SHA-256 checksum and archive files are verified before anything runs.
 4. To cancel a running download, click **Stop** (`Download stopped; nothing was installed.`). If a download or check fails, the section reports `Could not install MySQL Shell:` with the error (`Nothing was installed.`) and offers **Try again** (and **Get MySQL Shell 9.7.0**).
-5. When the install finishes, the status reads `MySQL Shell 9.7.0 is ready.` and the copy appears under **Found on this computer** as `Downloaded by myflames`, preferred over other MySQL Shell copies. Close the dialog with its **×** button; **Cluster** and **Server** > **Maintenance** use it afterwards where supported. VillageSQL dumps use mysqldump because MySQL Shell cannot dump VillageSQL custom types.
+5. When the install finishes, the status reads `MySQL Shell 9.7.0 is ready.` and the copy appears under **Found on this computer** as `Downloaded by myflames`, preferred over other MySQL Shell copies. Close the dialog with its **×** button; **Topology** (its **Cluster** view) and **Server** > **Maintenance** use it afterwards where supported. VillageSQL dumps use mysqldump because MySQL Shell cannot dump VillageSQL custom types.
 
-Related: [Maintenance](server.md#maintenance), [Cluster](server.md#cluster) and [Connect to a server](quickstart.md#connect-to-a-server).
+![Open Settings with ⌘,, choose Client tools, click Client tools…, scroll to MySQL Shell, click Get MySQL Shell, watch the download progress with the Stop button beside it, the checksum and archive check, the MySQL Shell 9.7.0 is ready state and the copy listed as Downloaded by myflames under Found on this computer, then close the dialog.](../screenshots/howto-get-mysql-shell.gif)
+
+Related: [Maintenance](server.md#maintenance), [Cluster in Topology](server.md#cluster) and [Connect to a server](quickstart.md#connect-to-a-server).
 
 ## Create a database user and edit its grants
 
@@ -210,7 +229,29 @@ What you see: the account or its grants change as reviewed, and the change appea
 Good to know:
 
 - The typed name binds the review to that account, so a mistake in the list cannot redirect the grants.
+- Right-click an account row (or press Shift+F10) for lock, expire, password, rename, drop and copy actions.
 - To find privilege drift between two servers, open the **Compare** tab and pick another saved connection; accounts only on one side and differing grants are listed.
+
+## Read host metrics and record a CPU profile
+
+Use this on a saved connection linked to a Linux host in **Remote management** when you want to see whether the host or `mysqld` is the bottleneck, then profile where `mysqld` spends CPU time.
+
+1. Open **Workload** > **Host**. If the connection is not linked yet, click **Link SSH host**, pair it with its saved **File transfer** SSH connection, and save the link (see [Set up Remote management](howto-connections.md#set-up-remote-management)).
+2. Choose a **Window** (default **10 s**) and click **Read host**. Read the top tiles (**CPU busy**, **Waiting for disk**, **Memory available**, **Swap traffic**, **mysqld memory**, **Busiest disk**), **Checks**, **mysqld threads by kind**, **Disks**, **Pressure**, and **Network**.
+3. Click **Record CPU over time (eBPF)** (or go directly to **Workload** > **Recordings** without reading Host first), then click **Open SSH session** if offered, or **Check this host**. The status line under the toolbar says whether a recording is running on this host. These checks and **Refresh all** never start a recording. If `bpftrace` or passwordless `sudo` is missing, run the shown install command or add the shown `NOPASSWD:` `sudoers` line on the host first.
+4. On **CPU profile**, keep **Seconds** at **30** (or choose 5 to 120 s) and click **Record**. Review **Command on the host** and **bpftrace program**, then click **Start recording**.
+5. Wait through **Recording** and **Resolving symbols** until **Done** appears, then click frames in the flame graph to inspect where `mysqld` spends CPU, and click **Keep this recording** to save the parsed result on this computer.
+
+![Open Workload > Host, click Read host, click Record CPU over time (eBPF), click Record on CPU profile, review the command and program, click Start recording, and read the done flame graph with the note about Top statements and Waits over the same window.](../screenshots/howto-host-recordings.gif)
+
+What you see: **Host** shows whether CPU, memory, swap, cgroup limits, disk wait, filesystem free space, or network overflows constrain `mysqld`, and **Recordings** turns the `CPU profile` into an interactive flame graph with a note under it of how many **Top statements** and **Waits** events changed over the same window (and **Open Top statements**).
+
+Good to know:
+
+- SSH never opens when you browse to **Host**, **Recordings**, **Health**, or **Tuning**; it opens only when you click **Read host**, **Open SSH session**, **Check this host**, or **Record**. While that SSH session remains open, **Health** and **Full analysis** include the Host checks automatically.
+- Clicking **Cancel** while a recording runs stops waiting locally; the `bpftrace` timer stops on the host when its set seconds end, and the host stays marked busy until then.
+
+Related: [Host and Recordings](server.md#host-and-recordings) explains every host metric and recording option, and [Set up Remote management](howto-connections.md#set-up-remote-management) covers linking an SSH login.
 
 ## Grade a server and run a full analysis
 
@@ -221,6 +262,8 @@ Use this for a periodic health check or a first look at an unfamiliar server.
 3. Select a check to read its measured evidence, the workload context and the suggested parameter or SQL action.
 4. Switch to **Full analysis** and click **Run full analysis** for the complete health, workload and schema report; start from its **Look at first** list.
 5. Use **Export** to save the scorecard or the report as HTML, Markdown or JSON.
+
+![Open Tuning, read the provisional Scorecard, filter by Not measured and Needs attention, select the Buffer pool check to read its measured evidence, rule and suggested SET PERSIST statement, switch to Full analysis and click Run full analysis, start from its Look at first list, export the report as HTML, and return to the Scorecard now showing Grade C capped by the account without a password.](../screenshots/howto-server-full-analysis.gif)
 
 What you see: the scorecard groups checks by area with a verdict each; the full analysis ranks its findings so the most urgent come first.
 

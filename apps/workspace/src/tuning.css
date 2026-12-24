@@ -97,19 +97,23 @@
   margin-right: var(--space-2);
   vertical-align: 2px;
 }
-.tuning-grade-reason,
-.tuning-score-coverage,
-.tuning-score-hint {
+.tuning-score-coverage {
   margin: 2px 0 0;
   font-size: var(--text-sm);
   line-height: var(--leading-sm);
   color: var(--ink-muted);
   font-variant-numeric: tabular-nums;
 }
-.tuning-grade-reason {
-  color: var(--ink);
+.tuning-score-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin: var(--space-1) 0 0;
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
 }
-.tuning-score-hint .text-button {
+.tuning-score-meta .text-button {
   font-size: inherit;
 }
 
