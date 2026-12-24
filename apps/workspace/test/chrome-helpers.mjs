@@ -1,18 +1,81 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 
+/** Race `promise` against `deadline`, disposing any late handle on timeout. */
+export function withinDeadline(promise, deadline, label) {
+  let settled = false;
+  let timedOut = false;
+  let timer;
+  promise.then(
+    (value) => {
+      if (timedOut && value && typeof value.dispose === 'function') {
+        Promise.resolve(value.dispose()).catch(() => {});
+      }
+    },
+    () => {},
+  );
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) {
+    timedOut = true;
+    return Promise.reject(Object.assign(new Error(`Timed out waiting for ${label}`), { name: 'TimeoutError' }));
+  }
+  const timeoutPromise = new Promise((_, reject) => {
+    const check = () => {
+      if (settled) return;
+      const left = deadline - Date.now();
+      if (left <= 0) {
+        timedOut = true;
+        settled = true;
+        reject(Object.assign(new Error(`Timed out waiting for ${label}`), { name: 'TimeoutError' }));
+        return;
+      }
+      timer = setTimeout(check, left);
+    };
+    timer = setTimeout(check, remaining);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    settled = true;
+    clearTimeout(timer);
+  });
+}
+
+/** Sleep up to `ms` without exceeding `deadline`. */
+export function sleepWithin(deadline, ms = 50) {
+  const delayMs = Math.min(ms, deadline - Date.now());
+  if (delayMs <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, delayMs));
+}
+
 /** Return the iframe's current frame only after its real document is ready. */
 export async function readyFrame(page, iframeSelector, documentSelector, timeout = 15000) {
   const deadline = Date.now() + timeout;
   let lastError;
-  while (Date.now() < deadline) {
+  while (true) {
     const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
     let element;
+    let documentElement;
     try {
-      element = await page.waitForSelector(iframeSelector, { timeout: Math.min(1000, remaining) });
-      const frame = await element.contentFrame();
-      if (!frame) continue;
-      await frame.waitForSelector(documentSelector, { timeout: Math.min(1000, Math.max(1, deadline - Date.now())) });
+      element = await withinDeadline(
+        page.waitForSelector(iframeSelector, { timeout: Math.max(1, Math.min(1000, remaining)) }),
+        deadline,
+        `iframe ${iframeSelector}`,
+      );
+      const frameRemaining = deadline - Date.now();
+      if (frameRemaining <= 0) break;
+      const frame = await withinDeadline(element.contentFrame(), deadline, `content frame for ${iframeSelector}`);
+      if (!frame) {
+        lastError = new Error('iframe has no content frame yet');
+        await sleepWithin(deadline);
+        continue;
+      }
+      const documentRemaining = deadline - Date.now();
+      if (documentRemaining <= 0) break;
+      documentElement = await withinDeadline(
+        frame.waitForSelector(documentSelector, { timeout: Math.max(1, Math.min(1000, documentRemaining)) }),
+        deadline,
+        `document selector ${documentSelector}`,
+      );
       return frame;
     } catch (error) {
       lastError = error;
@@ -20,15 +83,17 @@ export async function readyFrame(page, iframeSelector, documentSelector, timeout
       let cause = error;
       for (let level = 0; cause && level < 3; level += 1) {
         const message = String(cause?.message || cause);
-        if (/execution context was destroyed|cannot find context with specified id|detached/i.test(message)) {
+        if (/execution context was destroyed|cannot find context with specified id|detached|does not belong to the document|no node with given id found/i.test(message)) {
           retryable = true;
           break;
         }
         cause = cause.cause;
       }
       if (!retryable) throw error;
+      await sleepWithin(deadline);
     } finally {
-      await element?.dispose().catch(() => {});
+      documentElement?.dispose()?.catch(() => {});
+      element?.dispose()?.catch(() => {});
     }
   }
   throw new Error(`Timed out waiting for iframe ${iframeSelector} document selector ${documentSelector}`, { cause: lastError });

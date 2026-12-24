@@ -8,7 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import puppeteer from "puppeteer";
 import ts from "typescript";
-import { readyFrame } from "./chrome-helpers.mjs";
+import { readyFrame, sleepWithin, withinDeadline } from "./chrome-helpers.mjs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 // These controller checks run without Chrome. Keep a focused entry point for
@@ -198,17 +198,32 @@ try {
   await frameRetryPage.evaluate(() => {
     setTimeout(() => {
       document.querySelector("#changing-frame").srcdoc = "<p id='second-document'>second document</p>";
-    }, 700);
+    }, 1600);
   });
   const retriedFrame = await readyFrame(frameRetryPage, "#changing-frame", "#second-document", 5000);
   assert.equal(await retriedFrame.$eval("#second-document", (element) => element.textContent), "second document");
+  await frameRetryPage.setContent('<iframe id="replaced-frame" srcdoc="<p>first document</p>"></iframe>');
+  await frameRetryPage.evaluate(() => {
+    setTimeout(() => {
+      const replacement = document.createElement("iframe");
+      replacement.id = "replaced-frame";
+      replacement.srcdoc = "<p id='replacement-document'>replacement document</p>";
+      document.querySelector("#replaced-frame").replaceWith(replacement);
+    }, 300);
+  });
+  const replacementFrame = await readyFrame(frameRetryPage, "#replaced-frame", "#replacement-document", 5000);
+  assert.equal(await replacementFrame.$eval("#replacement-document", (element) => element.textContent), "replacement document");
   await frameRetryPage.setContent('<iframe id="empty-frame" srcdoc="<p>no target</p>"></iframe>');
   await assert.rejects(
     readyFrame(frameRetryPage, "#empty-frame", "#never-appears", 1500),
     (error) => error.message.includes("#empty-frame") && error.message.includes("#never-appears"),
   );
+  await assert.rejects(
+    readyFrame(frameRetryPage, "#empty-frame", "#never-appears", 0),
+    /Timed out waiting for iframe #empty-frame document selector #never-appears/,
+  );
   await frameRetryPage.close();
-  console.log("readyFrame retry checks passed (iframe navigation and final timeout naming).");
+  console.log("readyFrame retry checks passed (iframe navigation, replacement, timeout 0 and final timeout naming).");
   const page = await browser.newPage();
   const errors = [];
   page.on("pageerror", (error) => errors.push(String(error)));
@@ -304,15 +319,72 @@ try {
     await page.click(`.plan-fold .segmented[aria-label="Inspector section"] button[data-value="${section}"]`);
   }
   async function downloaded(filename) {
+    const target = path.join(directory, filename);
+    const partial = path.join(directory, filename + ".crdownload");
     const deadline = Date.now() + 10000;
+    let previous = null;
+    let previousAt = 0;
+    let status = "missing";
+    let lastError;
     while (Date.now() < deadline) {
+      let hasPartial = false;
+      let partialTimedOut = false;
       try {
-        return await fs.readFile(path.join(directory, filename), "utf8");
-      } catch {
-        await new Promise((resolve) => setTimeout(resolve, 50));
+        await withinDeadline(fs.access(partial), deadline, `access ${filename}.crdownload`);
+        hasPartial = true;
+      } catch (error) {
+        if (error?.name === "TimeoutError") {
+          partialTimedOut = true;
+          lastError ??= error;
+        } else if (error?.code !== "ENOENT") {
+          hasPartial = true;
+        }
       }
+      if (partialTimedOut) break;
+      if (hasPartial) {
+        previous = null;
+        previousAt = 0;
+        status = "still growing";
+        lastError = undefined;
+      } else {
+        if (Date.now() >= deadline) break;
+        try {
+          const readStartedAt = Date.now();
+          const text = await withinDeadline(fs.readFile(target, "utf8"), deadline, `read ${filename}`);
+          const readEndedAt = Date.now();
+          lastError = undefined;
+          if (text.length === 0) {
+            previous = null;
+            previousAt = 0;
+            status = "empty";
+          } else if (previous !== null && text === previous && readStartedAt - previousAt >= 50) {
+            if (readEndedAt >= deadline || Date.now() >= deadline) break;
+            return text;
+          } else {
+            if (text !== previous) {
+              previous = text;
+              previousAt = readEndedAt;
+            }
+            status = "still growing";
+          }
+          if (readEndedAt >= deadline) break;
+        } catch (error) {
+          if (error?.name === "TimeoutError") {
+            lastError ??= error;
+            break;
+          }
+          previous = null;
+          previousAt = 0;
+          status = "missing";
+          lastError = error;
+        }
+      }
+      if (Date.now() >= deadline) break;
+      await sleepWithin(deadline);
     }
-    throw new Error("Download missing: " + filename);
+    throw lastError
+      ? new Error(`Download ${status}: ${filename}`, { cause: lastError })
+      : new Error(`Download ${status}: ${filename}`);
   }
 
   await page.waitForSelector('.home [aria-label="Get started"]');
@@ -1241,6 +1313,11 @@ print(json.dumps(build_sidecar(root, analyze_plan(root), source_type="file", eng
     });
     return (await r.json()).state?.plans.length === 2;
   });
+  // The server can hold the plans before the page processes the save response.
+  // Wait for the page to confirm autosave before exercising its unload guard.
+  await page.waitForFunction(
+    () => document.querySelector(".session-status")?.dataset.state === "saved",
+  );
   let prompted = false;
   page.once("dialog", (dialog) => {
     prompted = true;
