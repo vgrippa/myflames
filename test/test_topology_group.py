@@ -282,7 +282,7 @@ def run_one(part_sql):
             fail(cfg['readyset_clients_error'])
         rows = cfg.get('readyset_clients', [])
         emit(['PROCESSLIST_HOST', 'PROCESSLIST_USER'], [[row.get('host'), row.get('user')] for row in rows])
-    elif 'from performance_schema.session_connect_attrs' in lower:
+    elif 'from performance_schema.session_account_connect_attrs' in lower:
         if cfg.get('attrs_error'):
             fail(cfg['attrs_error'])
         routed = cfg.get('routed')
@@ -2781,7 +2781,7 @@ class TopologyReadTests(GroupCase):
             self.assertEqual(members['active']['duplicate_of'], 'z-node')
             for host in ('active.example', 'z-node.example'):
                 queries = [sql for sql in self.statements(observed, host)
-                           if 'performance_schema.session_connect_attrs' in sql]
+                           if 'performance_schema.session_account_connect_attrs' in sql]
                 self.assertEqual(len(queries), 1)
                 self.assertIn('/*myflames:topology*/ ', queries[0])
                 self.assertIn("ATTR_NAME IN ('_client_ip','_client_socket')", queries[0])
@@ -2819,7 +2819,7 @@ class TopologyReadTests(GroupCase):
                 self.assertIs(members['z-node']['routed'], False)
                 self.assertIs(members['active']['routed'], True)
                 for host in ('active.example', 'z-node.example'):
-                    queries = [sql for sql in self.statements(observed, host) if 'FROM performance_schema.session_connect_attrs' in sql]
+                    queries = [sql for sql in self.statements(observed, host) if 'FROM performance_schema.session_account_connect_attrs' in sql]
                     self.assertEqual(len(queries), 1, (section, host))
 
     def test_routed_preference_applies_in_direct_and_port_match_steps(self):
@@ -2843,7 +2843,7 @@ class TopologyReadTests(GroupCase):
         time.sleep(0.002)
         self.save('z-node', 'G', name='cluster-ic-1', port=34301)
         rows = [[UUID_A, 'cluster-ic-1', 3306, 'ONLINE', 'PRIMARY']]
-        err = "ERROR 1142 (42000): SELECT command denied to user 'dba'@'%' for table 'session_connect_attrs'"
+        err = "ERROR 1142 (42000): SELECT command denied to user 'dba'@'%' for table 'session_account_connect_attrs'"
         router = self.gr_map_fixture(UUID_A, 'PRIMARY', rows, gtid=UUID_A + ':1-10', attrs_error=err)
         direct = self.gr_map_fixture(UUID_A, 'PRIMARY', rows, gtid=UUID_A + ':1-10', attrs_error=err)
         schema = json.loads((ROOT / 'docs/schemas/topology-group-1.0.json').read_text(encoding='utf-8'))
@@ -2883,9 +2883,9 @@ class TopologyReadTests(GroupCase):
                 report = self.read(section)
             self.assertEqual(report['summary']['read'], 4, report)
             for host in ('proxy.example', 'readyset.example', 'maria.example'):
-                self.assertFalse(any('FROM performance_schema.session_connect_attrs' in sql for sql in self.statements(observed, host)),
+                self.assertFalse(any('FROM performance_schema.session_account_connect_attrs' in sql for sql in self.statements(observed, host)),
                                  (section, host))
-            queries = [sql for sql in self.statements(observed, 'active.example') if 'FROM performance_schema.session_connect_attrs' in sql]
+            queries = [sql for sql in self.statements(observed, 'active.example') if 'FROM performance_schema.session_account_connect_attrs' in sql]
             self.assertEqual(len(queries), 1, section)
             members = {member['profile_id']: member for member in report['members']}
             self.assertIs(members['active']['routed'], False)
