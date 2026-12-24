@@ -313,6 +313,17 @@ class AffectedSafetySuiteTests(unittest.TestCase):
             "iframe-attributes-unit", "auth", "safe-frames", "report-teach-abuse",
             "decline-review-token-unit", "extensions", "instruments", "villagesql-identity-unit")}
         self.assertTrue(omissions <= safety, omissions - safety)
+        # Suites asserting cancelled/blocked actions send nothing, review tokens,
+        # kill, apply, or SQL/credential safety must carry the safety marker.
+        fa5_safety = {
+            "connections-hub.mjs", "remote-service.mjs", "indexes.mjs",
+            "tables.mjs", "editor-fixes.mjs", "host-recordings.mjs", "host-refresh-all.mjs",
+            "files-browser.mjs", "schema-versions.mjs", "server-compare.mjs", "connections.mjs",
+            "query-selection.mjs", "redacted-sample-unit.mjs", "sql-paste-safety-unit.mjs",
+            "startup-reads.mjs", "editor-abuse.mjs", "completion-browser.mjs",
+            "settings-page.mjs", "ui-preferences-unit.mjs", "schema-export.mjs",
+        }
+        self.assertTrue(fa5_safety <= safety, fa5_safety - safety)
         for changed in ("apps/workspace/src/ConnectionsGrid.tsx", "apps/workspace/index.html"):
             with self.subTest(changed=changed):
                 data = self._select_real(changed)

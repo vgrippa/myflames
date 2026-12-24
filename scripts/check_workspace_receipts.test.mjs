@@ -268,3 +268,44 @@ test('empty shard receipts are accepted when the remaining shards cover every su
   missingSuite[1] = clone(emptyReceipt);
   assert.throws(() => checkReceipts(manifest, missingSuite, SHA), /Missing suites: suite-1\.mjs/);
 });
+
+test('real manifest rejects flaky retries on connections-hub, remote-service, indexes and peer safety suites', async () => {
+  const manifest = JSON.parse(await fs.readFile(path.join(ROOT, 'scripts', 'workspace-suites.json'), 'utf8'));
+  const requiredSafety = [
+    'connections-hub.mjs', 'remote-service.mjs', 'indexes.mjs',
+    'tables.mjs', 'editor-fixes.mjs', 'host-recordings.mjs', 'host-refresh-all.mjs',
+    'files-browser.mjs', 'schema-versions.mjs', 'server-compare.mjs', 'connections.mjs',
+    'query-selection.mjs', 'redacted-sample-unit.mjs', 'sql-paste-safety-unit.mjs',
+    'startup-reads.mjs', 'editor-abuse.mjs', 'completion-browser.mjs',
+    'settings-page.mjs', 'ui-preferences-unit.mjs', 'schema-export.mjs',
+  ];
+  const suites = Object.entries(manifest.entries).filter(([, entry]) => entry.kind === 'suite');
+  for (const target of requiredSafety) {
+    assert.equal(typeof manifest.entries[target]?.safety, 'string', `${target} must carry a safety marker`);
+    assert.ok(manifest.entries[target].safety.trim().length > 0, `${target} safety marker must be nonempty`);
+    const receipts = Array.from({ length: 6 }, () => ({
+      exit_status: 0,
+      commit: SHA,
+      clean_tree: true,
+      counts: { passed: 0, flaky: 0, failed: 0, timed_out: 0, quarantined_failed: 0, quarantined_passed: 0 },
+      suites: [],
+    }));
+    suites.forEach(([file, entry], index) => {
+      const receipt = receipts[index % 6];
+      if (file === target) {
+        receipt.suites.push({ file, seconds: 1, attempts: 2, status: 'flaky' });
+        receipt.counts.flaky += 1;
+      } else if (entry.quarantine) {
+        receipt.suites.push({ file, seconds: 1, attempts: 1, status: 'quarantined-passed' });
+        receipt.counts.quarantined_passed += 1;
+      } else {
+        receipt.suites.push({ file, seconds: 1, attempts: 1, status: 'passed' });
+        receipt.counts.passed += 1;
+      }
+    });
+    assert.throws(
+      () => checkReceipts(manifest, receipts, SHA),
+      new RegExp(`${target.replace('.', '\\.')} must have passed without retries \\(safety suite\\)`),
+    );
+  }
+});

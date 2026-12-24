@@ -7,12 +7,12 @@ The record is docs/release-verification/VERSION.json (DEVELOPER_REFERENCE
 "Release verification record"). Checks, all reported at once:
 
 - the record exists, parses and its "version" is VERSION;
-- every bullet under New features, Improvements and Bug fixes in
-  docs/release-notes/VERSION.md matches exactly one item: the item's "entry"
-  is a prefix of the bullet's text as plain words (Markdown emphasis, links
-  and code marks removed, link text kept, whitespace collapsed), its "section"
-  is the bullet's section, and each item matches exactly one bullet in that
-  section;
+- every bullet under New features, Improvements, Bug fixes and (from
+  3.8.1 onward) Security fixes in docs/release-notes/VERSION.md matches
+  exactly one item: the item's "entry" is a prefix of the bullet's text as
+  plain words (Markdown emphasis, links and code marks removed, link text kept,
+  whitespace collapsed), its "section" is the bullet's section, and each item
+  matches exactly one bullet in that section;
 - "needs" is a non-empty subset of tests, live, layout, reviews, always with
   tests, and each need is met by at least one evidence entry of that kind or
   by an "unverified" entry with that need and a non-empty accepted_by_owner;
@@ -48,6 +48,14 @@ ROOT = HERE.parent
 
 EVIDENCE_KINDS = ("tests", "live", "layout", "reviews")
 NOTE_SECTIONS = ("New features", "Improvements", "Bug fixes")
+SECURITY_FIXES_FROM = (3, 8, 1)
+
+
+def _sections_for(version):
+    """Release-note sections requiring evidence items for *version*."""
+    if release_notes.version_key(version)[:3] >= SECURITY_FIXES_FROM:
+        return NOTE_SECTIONS + ("Security fixes",)
+    return NOTE_SECTIONS
 
 # Only the release version values in these files may change after evidence.
 VERSION_FILES = frozenset((
@@ -75,7 +83,7 @@ def _plain(text):
     return " ".join(text.split())
 
 
-def _bullets(text):
+def _bullets(text, sections=NOTE_SECTIONS):
     """[(section, text)] of the bullets under the evidence sections of a notes page."""
     found = []
     section = None
@@ -88,7 +96,7 @@ def _bullets(text):
                 current = None
             section = heading.group("text")
             continue
-        if section not in NOTE_SECTIONS:
+        if section not in sections:
             continue
         stripped = line.strip()
         if stripped.startswith("- "):
@@ -357,7 +365,7 @@ def check(root, version, head="HEAD"):
     bullets = None
     name = "docs/release-notes/%s.md" % version
     try:
-        bullets = _bullets(_read(root / name))
+        bullets = _bullets(_read(root / name), sections=_sections_for(version))
     except OSError as exc:
         problems.append("%s: cannot read (%s)." % (name, exc))
 

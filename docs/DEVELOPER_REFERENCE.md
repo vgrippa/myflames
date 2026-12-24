@@ -2079,9 +2079,11 @@ are the contracts of the tools that check them.
 A release is verified, not only in sync: every entry of its release notes page
 carries evidence from the code that ships. The record for X.Y.Z is
 `docs/release-verification/X.Y.Z.json`, a JSON object with `version` (X.Y.Z)
-and `items`, one item per bullet under New features, Improvements and Bug
-fixes in `docs/release-notes/X.Y.Z.md` (Release highlights, Packaging notes
-and the other sections have no items):
+and `items`, one item per bullet under New features, Improvements, Bug
+fixes and (from 3.8.1 onward) Security fixes in
+`docs/release-notes/X.Y.Z.md` (Release highlights, Packaging notes and the
+other sections have no items; records for 3.8.0 and earlier continue to cover
+New features, Improvements and Bug fixes only):
 
 - `entry` is the start of the bullet's text as plain words (Markdown emphasis,
   links and code marks removed, link text kept, whitespace collapsed), long

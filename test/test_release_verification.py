@@ -271,6 +271,61 @@ class TestRecord(RepoTest):
         self._write_record(self.record)
         self.assertEqual(self.check(), [])
 
+    def test_security_fixes_required_from_3_8_1(self):
+        security_bullet = "Refuses unsafe cluster targets before planning."
+        security_page = PAGE.replace(
+            "## Additional resources",
+            "## Security fixes\n\n- %s\n\n## Additional resources" % security_bullet,
+        )
+        # Include 3.10.0 so integer-tuple comparison is exercised against lexicographic order.
+        for ver in ("3.8.1", "3.10.0"):
+            with self.subTest(version=ver):
+                self._write("docs/release-notes/%s.md" % ver, security_page.replace(VERSION, ver))
+                rec = _record(self.evidence)
+                rec["version"] = ver
+                self._write("docs/release-verification/%s.json" % ver, json.dumps(rec, indent=2) + "\n")
+                problems = verification.check(self.root, ver, "HEAD")
+                self.assertTrue(
+                    any("no item covers" in p and "Security fixes" in p for p in problems),
+                    problems,
+                )
+                rec["items"].append({
+                    "entry": "Refuses unsafe cluster targets",
+                    "section": "Security fixes",
+                    "needs": ["tests"],
+                    "tests": [_tests(self.evidence)],
+                })
+                self._write("docs/release-verification/%s.json" % ver, json.dumps(rec, indent=2) + "\n")
+                self.assertEqual(verification.check(self.root, ver, "HEAD"), [])
+
+    def test_earlier_records_with_security_fixes_in_notes_still_pass(self):
+        security_page = PAGE.replace(
+            "## Additional resources",
+            "## Security fixes\n\n- Earlier release security bullet.\n\n## Additional resources",
+        )
+        self._write("docs/release-notes/3.8.0.md", security_page.replace(VERSION, "3.8.0"))
+        rec = _record(self.evidence)
+        rec["version"] = "3.8.0"
+        self._write("docs/release-verification/3.8.0.json", json.dumps(rec, indent=2) + "\n")
+        self.assertEqual(verification.check(self.root, "3.8.0", "HEAD"), [])
+
+        # Existing records under the current schema (3.4.4 onward, including
+        # 3.8.0 and 3.5.0-3.7.1 with Security fixes in notes) pass unchanged.
+        for record_path in sorted((REPO / "docs/release-verification").glob("3.*.json")):
+            ver = record_path.stem
+            if verification.release_notes.version_key(ver)[:3] < (3, 4, 4):
+                continue
+            with self.subTest(record=ver):
+                notes_text = (REPO / "docs/release-notes" / ("%s.md" % ver)).read_text(encoding="utf-8")
+                self._write("docs/release-notes/%s.md" % ver, notes_text)
+                real_record = json.loads(record_path.read_text(encoding="utf-8"))
+                for item in real_record["items"]:
+                    for kind in verification.EVIDENCE_KINDS:
+                        for entry in item.get(kind, []) or []:
+                            entry["commit"] = self.evidence
+                self._write("docs/release-verification/%s.json" % ver, json.dumps(real_record, indent=2) + "\n")
+                self.assertEqual(verification.check(self.root, ver, "HEAD"), [])
+
 
 class TestNeeds(RepoTest):
 
