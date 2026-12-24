@@ -173,7 +173,7 @@
     "cluster.mjs": {
       "kind": "suite",
       "script": "test:cluster",
-      "timeout": 180,
+      "timeout": 360,
       "safety": "Cluster switchover sends only from the review sheet; Cancel is recorded as declined with the reviewed statements (line 231).",
       "reason": "Cluster place on mocked /api/live/cluster with backend-computed reports and the real Python server for sessions; no cluster contacted."
     },

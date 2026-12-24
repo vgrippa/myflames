@@ -9905,8 +9905,10 @@ and reviewed write routes stay unchanged, with no additional login or query.
 list. Coverage: `test_connection_groups` and `apps/workspace/test/cluster.mjs`.
 
 Member cards and rows offer Use saved connection, Cluster actions, Copy address
-and Copy UUID. Switching requires a current report and a safe saved match in the
-scope below; unavailable actions retain their reasons. Cluster actions opens
+and Copy UUID. An available switch names the saved connection as **Use &lt;name&gt;**,
+with a bidi-isolated, single-line preview of at most 36 characters and the full
+name in its tooltip. Switching requires a current report and a safe saved match
+in the scope below; unavailable actions retain their reasons. Cluster actions opens
 the existing actions tab and its reviews. Router cards and rows copy their
 address or ports. Right click, Shift+F10 and the ContextMenu key open the menus;
 Escape returns focus to the card or row.
@@ -9916,10 +9918,13 @@ the active topology when one is open, or all saved connections in a
 single-connection view. Within that scope, a unique recorded
 `server_uuid` (or `wsrep_node_uuid` for a Galera member) takes precedence over
 the reported address; conflicting identity matches offer no suggestion.
-Address fallback requires a unique direct host-and-port match without
-contradictory stored identity. It excludes SSH-tunneled profiles and loopback or unspecified hosts
-(`127.0.0.0/8`, `localhost`, `::1`, `0.0.0.0`, `::`, including normalized IPv4
-and IPv6 forms). A verified identity can still identify a tunneled connection.
+Address fallback requires a unique direct host-and-port match with neither a
+recorded `server_uuid` nor `wsrep_node_uuid`, including when the reported UUID
+is missing or malformed. It excludes SSH-tunneled profiles and loopback or
+unspecified hosts
+(`127.0.0.0/8`, `0.0.0.0/8`, `localhost`, `::1`, `::`, including normalized IPv4
+and IPv4-compatible, mapped and translated IPv6 forms). A verified identity can
+still identify a tunneled connection.
 These navigation hints neither prove current identity nor authorize a write.
 Disabled-action hints (`fixProfile`) stay topology-only and resolve the
 store-owned `fix_profile_id` by exact ID, never from display text.

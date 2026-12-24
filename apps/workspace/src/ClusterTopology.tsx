@@ -84,8 +84,23 @@ function suggestionHost(value: string): string {
   try {
     host = new URL(`http://${raw.includes(":") ? `[${raw}]` : raw}`).hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "");
   } catch { return ""; }
-  return host === "localhost" || host.endsWith(".localhost") || /^127\./.test(host) ||
-    ["0.0.0.0", "::", "::1", "::ffff:0:0"].includes(host) || /^::ffff:7f[0-9a-f]{2}:[0-9a-f]+$/.test(host) ? "" : host;
+  if (host === "localhost" || host.endsWith(".localhost")) return "";
+  let firstOctet: number;
+  if (host.includes(":")) {
+    // URL has canonicalized IPv6 to hex. Expand it once to recognize the
+    // compatible, mapped and translated IPv4 prefixes regardless of spelling.
+    const [start, end] = host.split("::");
+    const left = start ? start.split(":").map((word) => parseInt(word, 16)) : [];
+    const right = end ? end.split(":").map((word) => parseInt(word, 16)) : [];
+    const words = end === undefined ? left : [...left, ...Array(8 - left.length - right.length).fill(0), ...right];
+    const compatible = words.slice(0, 6).every((word) => word === 0);
+    const mapped = words.slice(0, 5).every((word) => word === 0) && words[5] === 0xffff;
+    const translated = words.slice(0, 4).every((word) => word === 0) && words[4] === 0xffff && words[5] === 0;
+    if (!compatible && !mapped && !translated) return host;
+    firstOctet = words[6] >> 8;
+  } else firstOctet = /^\d+\.\d+\.\d+\.\d+$/.test(host) ? Number(host.split(".")[0]) : NaN;
+  // Also covers :: and ::1 through their IPv4-compatible representation.
+  return firstOctet === 0 || firstOctet === 127 ? "" : host;
 }
 
 function profileIdentity(value: unknown): string | undefined {
@@ -108,13 +123,14 @@ function memberProfile(uuid: string | null, host: string | null, port: number,
   const address = suggestionHost(host || "");
   if (!address) return undefined;
   const matches = candidates.filter((p) => !p.ssh_host && suggestionHost(p.host) === address && p.port === port &&
-    // A recorded different server cannot be replaced by its reported address.
-    (!identity || !identities(p).some(Boolean)));
+    // An address cannot replace any recorded node identity, even when the
+    // member omitted its UUID or reported an invalid one.
+    !p.topology_identity?.server_uuid && !p.topology_identity?.wsrep_node_uuid);
   return matches.length === 1 ? matches[0] : undefined;
 }
 
 /** Prefer one verified identity within the current scope; an address is only a
- * fallback for a unique direct, non-local saved endpoint without conflicting identity. */
+ * fallback for a unique direct, non-local saved endpoint without recorded identity. */
 export function matchingProfile(m: ClusterMember, profiles?: Profile[], groupName?: string): Profile | undefined {
   return m.local ? undefined : memberProfile(m.uuid, m.host, m.port || 3306, profiles, groupName);
 }
@@ -126,8 +142,11 @@ export function clusterMemberMenu(m: ClusterMember, profiles: Profile[] | undefi
   const match = current ? matchingProfile(m, profiles, groupName) : undefined;
   const reason = !current ? "Refresh the connection in use first." : m.local ? "This connection is already in use."
     : !match ? (groupName ? "No saved connection matches in this topology." : "No saved connection matches safely.") : !onSwitchConnection ? "Connection switching is unavailable." : "";
+  const name = Array.from((match?.name || "").replace(/[\r\n\t]+/g, " "));
+  const preview = name.length > 36 ? `${name.slice(0, 35).join("")}…` : name.join("");
   return [
-    { label: "Use saved connection", disabled: !!reason, hint: reason || undefined,
+    { label: match ? `Use \u2068${preview}\u2069` : "Use saved connection",
+      title: match ? `Use \u2068${match.name}\u2069` : undefined, disabled: !!reason, hint: reason || undefined,
       onClick: () => { if (!reason && match) onSwitchConnection?.(match.id); } },
     { label: "Cluster actions…", disabled: !current || !onClusterActions,
       hint: !current ? "Refresh the connection in use first." : !onClusterActions ? "Cluster actions require a topology." : undefined,

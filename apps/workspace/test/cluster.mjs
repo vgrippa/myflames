@@ -5761,9 +5761,16 @@ try {
     { name: "fb2-localhost", host: "localhost" },
     { name: "fb2-loopback", host: "127.42.0.3" },
     { name: "fb2-unspecified", host: "0.0.0.0" },
+    { name: "fb2-zero-net", host: "0.0.0.1" },
     { name: "fb2-ipv6-loopback", host: "::1" },
     { name: "fb2-ipv6-unspecified", host: "::" },
+    { name: "fb2-compatible-loopback", host: "::127.0.0.1" },
+    { name: "fb2-compatible-hex-loopback", host: "::7f00:1" },
+    { name: "fb2-translated-loopback", host: "::ffff:0:127.0.0.1" },
+    { name: "fb2-translated-hex-loopback", host: "::ffff:0:7f00:1" },
+    { name: "fb2-mapped-loopback", host: "::ffff:127.0.0.1" },
     { name: "fb2-direct", host: "fb2-direct.test" },
+    { name: "fb2-routable", host: "8.8.8.8" },
     { name: "fb2-outside", host: "fb2-outside.test", group: "production" },
     { name: "fb2-ambiguous-a", host: "fb2-ambiguous.test", group: "production" },
     { name: "fb2-ambiguous-b", host: "fb2-ambiguous.test", group: "production" },
@@ -5793,8 +5800,11 @@ try {
   await tab("Overview");
   await page.click(`${view} .cluster-card[data-row-key="${fb2Member.key}"]`);
   const fb2OpenReason = async () => {
-    await page.evaluate(() => [...document.querySelectorAll(".view-inspector .review-actions > button")]
-      .find((b) => b.textContent.trim() === "Stop Group Replication…").click());
+    await page.evaluate(() => { const button = [...document.querySelectorAll(".view-inspector .review-actions > button")]
+      .find((b) => b.textContent.trim() === "Stop Group Replication…");
+    // A pointer click focuses the button, which is what makes the popover own
+    // Escape; a bare DOM click() does not, and Escape then closes the inspector.
+    button.focus(); button.click(); });
     await page.waitForSelector(".view-inspector .cluster-action-why:popover-open", { visible: true });
   };
   await fb2OpenReason();
@@ -5818,22 +5828,28 @@ try {
   await backToList();
   // Exercise the card and context-menu address matcher with an unknown UUID.
   // The positive direct case proves these assertions are on the active map.
+  const fb2GroupSafe = new Set(["fb2-direct", "fb2-routable"]);
   for (const profile of fb2Profiles.filter((p) => p.name !== "prod-db-3")) {
     fb2Member.host = profile.host;
     fb2Member.port = 3306;
     await refreshTo(fb2Report);
     const use = await visible(`${view} .cluster-members .cluster-node:has([data-row-key="${fb2Member.key}"]) .cluster-use-node`);
-    assert.deepEqual(use, profile.name === "fb2-direct" ? ["Use fb2-direct"] : [],
+    assert.deepEqual(use, fb2GroupSafe.has(profile.name) ? [`Use ${profile.name}`] : [],
       `${profile.name}: only a safe direct endpoint inside the active topology is suggested`);
     await page.click(`${view} .cluster-card[data-row-key="${fb2Member.key}"]`, { button: "right" });
     await page.waitForSelector('[role="menu"]', { visible: true });
     assert.equal(await page.$eval('[role="menu"] .context-menu-header bdi', (e) => e.textContent.trim()), fb2Member.name,
       "cluster member context menu header isolates member name in bdi");
     const useItem = await page.$$eval('[role="menu"] [role="menuitem"]', (items) => items
-      .filter((item) => item.textContent.includes("Use saved connection"))
-      .map((item) => item.getAttribute("aria-disabled")));
-    assert.deepEqual(useItem, [profile.name === "fb2-direct" ? null : "true"],
+      .filter((item) => item.textContent.startsWith("Use "))
+      .map((item) => ({ disabled: item.getAttribute("aria-disabled"),
+        label: item.querySelector("span").textContent,
+        hint: item.querySelector(".context-menu-hint")?.textContent || "" })));
+    assert.deepEqual(useItem.map((item) => item.disabled), [fb2GroupSafe.has(profile.name) ? null : "true"],
       `${profile.name}: context menu shares the same suggestion gate`);
+    if (fb2GroupSafe.has(profile.name)) assert.equal(useItem[0].label, `Use \u2068${profile.name}\u2069`,
+      "the menu names and isolates the saved connection before switching");
+    else assert.equal(useItem[0].hint, "No saved connection matches in this topology.");
     await page.keyboard.press("Escape");
   }
   fb2Member.uuid = galeraNodeUuids["galera-2"].toUpperCase();
@@ -5853,7 +5869,7 @@ try {
     await refreshTo(fb2Metadata);
     await openCluster("drcluster", "button");
     assert.deepEqual(await visible(`${view} .clusterset-metadata-only .cluster-use-node`),
-      profile.name === "fb2-direct" ? ["Use fb2-direct"] : [],
+      fb2GroupSafe.has(profile.name) ? [`Use ${profile.name}`] : [],
       `${profile.name}: metadata suggests only a safe endpoint inside the active topology`);
     await zoomOut("button");
   }
@@ -5864,7 +5880,7 @@ try {
   delete fb2SingleReport.connection_group;
   const fb2SingleMember = fb2SingleReport.members.find((m) => m.key === fb2Member.key);
   const fb2SingleUse = `${view} .cluster-members .cluster-node:has([data-row-key="${fb2Member.key}"]) .cluster-use-node`;
-  const fb2SafeSingles = new Set(["prod-db-3", "fb2-direct", "fb2-outside"]);
+  const fb2SafeSingles = new Set(["prod-db-3", "fb2-direct", "fb2-routable", "fb2-outside"]);
   const fb2SingleCases = fb2Profiles.map((p) => ({ ...p, port: 3306,
     expected: fb2SafeSingles.has(p.name) ? [`Use ${p.name}`] : [] }));
   fb2SingleCases.push({ name: "different port", host: "fb2-direct.test", port: 3307, expected: [] });
@@ -5874,7 +5890,10 @@ try {
   await refreshTo(fb2SingleReport);
   await tab("Overview");
   for (const profile of [...fb2SingleCases,
-    { name: "conflicting recorded UUID", host: "192.168.80.13", port: 3306, expected: [] }]) {
+    { name: "conflicting recorded UUID", host: "192.168.80.13", port: 3306, expected: [] },
+    { name: "null UUID with recorded identity", uuid: null, host: "192.168.80.13", port: 3306, expected: [] },
+    { name: "malformed UUID with recorded identity", uuid: "not-a-uuid", host: "192.168.80.13", port: 3306, expected: [] }]) {
+    fb2SingleMember.uuid = "uuid" in profile ? profile.uuid : "ffffffff-ffff-ffff-ffff-ffffffffffff";
     fb2SingleMember.host = profile.host;
     fb2SingleMember.port = profile.port;
     await refreshTo(fb2SingleReport);
@@ -5882,10 +5901,15 @@ try {
       `${profile.name}: a single connection suggests only a unique safe saved endpoint`);
     await page.click(`${view} .cluster-card[data-row-key="${fb2Member.key}"]`, { button: "right" });
     await page.waitForSelector('[role="menu"]', { visible: true });
-    assert.deepEqual(await page.$$eval('[role="menu"] [role="menuitem"]', (items) => items
-      .filter((item) => item.textContent.includes("Use saved connection"))
-      .map((item) => item.getAttribute("aria-disabled"))), [profile.expected.length ? null : "true"],
+    const useItems = await page.$$eval('[role="menu"] [role="menuitem"]', (items) => items
+      .filter((item) => item.textContent.startsWith("Use "))
+      .map((item) => ({ disabled: item.getAttribute("aria-disabled"), label: item.querySelector("span").textContent,
+        hint: item.querySelector(".context-menu-hint")?.textContent || "" })));
+    assert.deepEqual(useItems.map((item) => item.disabled), [profile.expected.length ? null : "true"],
     `${profile.name}: the single-connection menu uses the same safe match`);
+    if (profile.expected.length) assert.equal(useItems[0].label, `Use \u2068${profile.name}\u2069`,
+      "the single-connection menu identifies the saved target");
+    else assert.equal(useItems[0].hint, "No saved connection matches safely.");
     await page.keyboard.press("Escape");
   }
   fb2SingleMember.uuid = galeraNodeUuids["galera-2"].toUpperCase();
@@ -5894,6 +5918,13 @@ try {
   await refreshTo(fb2SingleReport);
   assert.deepEqual(await visible(fb2SingleUse), ["Use galera-2"],
     "a single connection prefers the recorded UUID even when another saved endpoint matches the address");
+  await page.click(`${view} .cluster-card[data-row-key="${fb2Member.key}"]`, { button: "right" });
+  await page.waitForSelector('[role="menu"]', { visible: true });
+  assert.deepEqual(await page.$$eval('[role="menu"] [role="menuitem"]', (items) => items
+    .filter((item) => item.textContent.startsWith("Use "))
+    .map((item) => [item.textContent, item.getAttribute("aria-disabled")])), [["Use \u2068galera-2\u2069", null]],
+    "a UUID match also names and isolates its saved target");
+  await page.keyboard.press("Escape");
   // A disabled action's exact store-owned hint still needs an open topology.
   await page.click(`${view} .cluster-card[data-row-key="${fb2Member.key}"]`);
   await fb2OpenReason();
