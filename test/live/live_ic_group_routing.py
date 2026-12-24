@@ -92,28 +92,34 @@ class GroupRoutingTest(unittest.TestCase):
         wait_for(lambda: self.state_of("mf-ic-2"), until=lambda s: s == "ONLINE",
                  timeout=150, interval=4, what="mf-ic-2 back ONLINE")
 
-    def test_04_two_connections_claiming_one_member_fail_closed(self):
-        # The router always lands on the primary, so after it joins the group
-        # both cluster-ic-1 and cluster-ic-router-rw claim mf-ic-1.
+    def test_04_router_evidence_invalidates_identity_and_routes_primary_to_self(self):
         router = self.lab.profile("cluster-ic-router-rw")
         save_group(self.lab, GROUP, self.ic + [router], previous_name=GROUP)
         self.addCleanup(save_group, self.lab, GROUP, self.ic, GROUP)
         report = self.read_group()
         m1 = member_named(report, "mf-ic-1")
         stop = {a["id"]: a for a in m1.get("actions") or ()}.get("stop_member") or {}
-        self.assertFalse(stop.get("enabled"),
-                         "primary's stop stayed enabled with two connections claiming it")
-        self.assertIn("both reach this member", stop.get("why_not") or "",
-                      "unexpected why_not: %s" % redact(stop.get("why_not") or ""))
+        self.assertTrue(stop.get("enabled"), redact(stop.get("why_not") or "stop_member not offered"))
+        self.assertEqual((stop.get("target") or {}).get("profile_id"), self.ic[0]["id"],
+                         "primary stop does not route to cluster-ic-1")
+        self.assertIsNone(self.lab.identity(router),
+                          "Router-routed read retained a server_uuid topology identity")
+
+        # When Router evidence is unknown, two profiles can still claim this
+        # member and fail closed. This lab has positive Router evidence, so it
+        # does not simulate the unknown-evidence case.
         m3 = member_named(report, "mf-ic-3")
         stop3 = {a["id"]: a for a in m3.get("actions") or ()}.get("stop_member") or {}
         self.assertTrue(stop3.get("enabled"), redact(stop3.get("why_not") or "stop_member not offered"))
         self.assertEqual((stop3.get("target") or {}).get("profile_id"), self.ic[2]["id"],
                          "a secondary's action no longer routes to its own connection")
-        with self.assertRaises(Exception, msg="a plan was issued for the ambiguous member"):
+        with self.assertRaises(LabError, msg="a plan was issued through MySQL Router") as caught:
             self.lab.api("/api/live/cluster/plan", {
                 "connection": self.group_conn(), "action": "stop_member",
                 "member_key": m1["key"], "target_profile_id": router["id"]})
+        refusal = str(caught.exception).lower()
+        self.assertTrue("router" in refusal or "saved connection" in refusal,
+                        "unexpected refusal: %s" % redact(str(caught.exception)))
 
     def _local_member(self, profile):
         report = self.lab.api("/api/live/cluster", {"connection": conn_for(profile)})
