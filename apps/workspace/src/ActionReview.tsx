@@ -233,11 +233,13 @@ export function useReviewedActions({ connection, operation, send, onSent, onNext
   // keeps an answered Outcome unknown panel: the Audit log row alone does
   // not show whether the change ran, so it stays until it is closed.
   const resetRef = useRef(resetKey);
-  // The resetKey generation of this render, current before the effect below
-  // runs: a review tags its plan request with it and drops an answer that
-  // returns after a reset changed it.
-  const genRef = useRef(resetKey);
-  genRef.current = resetKey;
+  // The reset revision of this render, current before the effect below runs:
+  // a review tags its plan request with it and drops an answer that returns
+  // after a reset changed it. It only increases (one step per resetKey
+  // change), so changing resetKey away and back never restores an old value.
+  const genRef = useRef(0);
+  const genKeyRef = useRef(resetKey);
+  if (genKeyRef.current !== resetKey) { genKeyRef.current = resetKey; genRef.current += 1; }
   useEffect(() => {
     const reset = resetRef.current !== resetKey;
     resetRef.current = resetKey;

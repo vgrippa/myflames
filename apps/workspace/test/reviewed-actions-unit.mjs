@@ -16,7 +16,7 @@ export async function reviewedActionsUnit() {
   });
   let cases = 0;
   for (const waitForPolicy of [false, true]) for (const outcome of ["done", "partial", "unknown", "refused", "error", "lost"]) {
-    for (const switchTo of (waitForPolicy ? [null, "B", "ABA", "reset"] : [null, "B", "ABA"])) for (const leave of [false, true]) {
+    for (const switchTo of (waitForPolicy ? [null, "B", "ABA", "reset", "reset-back"] : [null, "B", "ABA"])) for (const leave of [false, true]) {
       cases++;
       const slots = [], effects = [];
       let cursor = 0, resolve, reject, resolvePolicy, sent = 0, refreshed = 0, followed = 0, declined = 0;
@@ -79,6 +79,9 @@ export async function reviewedActionsUnit() {
         assert.equal(declined, 0, "Close is not a declined write");
       }
       if (switchTo === "reset") { resetKey = "stale-review"; render(); }
+      // Away and back restores the same key string while the policy refresh is
+      // still pending: the monotonic revision must still refuse the old review.
+      else if (switchTo === "reset-back") { resetKey = "stale-review"; render(); resetKey = ""; render(); }
       else if (switchTo) {
         connection = { host: "B" }; render();
         if (switchTo === "ABA") { connection = { host: "A" }; render(); }
