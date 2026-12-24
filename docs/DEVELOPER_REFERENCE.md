@@ -14619,6 +14619,9 @@ Contract for the Home > Connections pane (`ConnectionsView.tsx`, `Connections.ts
   `busy`, never showing a secret. A stale link explains `"The database
   connection's address changed after this link was saved; link it again."`, and
   a missing link explains `"The SSH connection was deleted."`.
+  Opening a related item focuses its heading without scrolling, keeping Escape
+  available and announcing the new item, only while focus remains inside the
+  inspector or on the document body; selections elsewhere do not move focus.
   - Database actions: `Use` (`onUse`), `Edit…` (`onEditDatabase`), `Link SSH
     connection…` (`onLinkSsh`), `Topology…` (`onEditTopology` /
     `onNewTopology`), `Delete…` (`onDeleteDatabase`).

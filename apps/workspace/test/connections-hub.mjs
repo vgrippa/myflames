@@ -157,6 +157,8 @@ try {
   await page.locator(".connections-inspector .conn-inspector-rel-button ::-p-text(Bastion)").click();
   await page.waitForSelector(`${prodGroupSel} [data-ckey="ssh:ssh-1"]`);
   assert.equal(await page.$eval(`${prodGroupSel} [data-ckey="ssh:ssh-1"]`, (e) => e.getAttribute("aria-pressed")), "true");
+  await page.waitForFunction(() => document.activeElement?.classList.contains("conn-inspector-name"));
+  assert.equal(await page.evaluate(() => document.activeElement?.textContent.trim()), "Bastion");
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => !document.querySelector(".conn-inspector-actions"));
 
@@ -827,11 +829,24 @@ try {
   await page.waitForSelector(`${galeraGroupSel} [data-ckey="ssh:ssh-g2"]`);
   assert.ok(await page.$(`${galeraGroupSel} [data-ckey="ssh:ssh-g1"]`), "all linked SSH hosts unfold when a linked host is selected from the inspector");
   assert.equal(await page.$eval(`${galeraGroupSel} [data-ckey="ssh:ssh-g2"]`, (e) => e.getAttribute("aria-pressed")), "true");
+  await page.waitForFunction(() => document.activeElement?.classList.contains("conn-inspector-name"));
+  assert.equal(await page.evaluate(() => document.activeElement?.textContent.trim()), "Galera Host 2");
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => !document.querySelector(".conn-inspector-actions"));
   assert.ok((await page.$eval(`.connections .cgrid [data-ckey='database:${cIds.g1}'] .ctile-chips`, (e) => e.textContent)).includes("Galera Host 1"));
   assert.ok((await page.$eval(`.connections .cgrid [data-ckey='database:${cIds.g3}'] .ctile-chips`, (e) => e.textContent)).includes("Address changed"));
   assert.ok((await page.$eval(`.connections .cgrid [data-ckey='database:${cIds.g5}'] .ctile-chips`, (e) => e.textContent)).includes("Needs review"));
+
+  // Keyboard activation follows the related item, then Escape returns to its tile.
+  await selectServerFromGrid(page, cIds.g2, "Galera 2");
+  await page.$eval(".connections-inspector .conn-inspector-rel-button ::-p-text(Galera Host 2)", (el) => el.closest("button").focus());
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => document.activeElement?.classList.contains("conn-inspector-name"));
+  assert.equal(await page.evaluate(() => document.activeElement?.textContent.trim()), "Galera Host 2");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".connections-inspector"));
+  await page.waitForFunction(() => document.activeElement?.getAttribute("data-ckey") === "ssh:ssh-g2");
+  assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-ckey")), "ssh:ssh-g2", "Escape returns focus to the opened SSH item's tile");
 
   // Switch to Stack for ShopGalera: HostPlates carry server:<id> and open ServerInspector.
   await page.locator('.connections .cgrid button[aria-label="Show ShopGalera as a stack"]').click();
