@@ -3742,14 +3742,15 @@ def _host_attach(conn, connection, workspace):
     does not hold.
     """
     import copy
-    from . import host_metrics, remote_actions, remote_trace
+    from . import remote_actions, remote_trace
     profile_id = connection.get('profile_id')
     if workspace is None or not profile_id:
         return None
-    with host_metrics.session_for(workspace.store, profile_id) as remote:
+    target = remote_trace._target(workspace, connection)
+    profile_id = target['profile_id']
+    with remote_trace._look_session(workspace, target) as remote:
         if remote is None:
             return None
-        target = remote_trace._target(workspace, connection)
         with remote_trace._LOCK:
             cached = copy.deepcopy(remote_trace._registry(workspace)['proofs'].get(profile_id))
         if (not isinstance(cached, dict)
@@ -3765,6 +3766,7 @@ def _host_attach(conn, connection, workspace):
         if pid is None or pid != cached['proof']['pid']:
             raise ValueError('The proved process changed. Read host again.')
         try:
+            remote_trace._current(workspace, target)
             start_time = remote_trace._start_time(remote, pid)
         except remote_actions.RemoteActionRefusal as exc:
             if exc.code == 'pid_unreadable':
@@ -3792,10 +3794,11 @@ def _host_second_sample(conn, workspace, attached, profile_id):
         if current_pid != pid or remote_trace._start_time(remote, pid) != start_time:
             raise ValueError('The database process changed between host samples.')
 
-    with host_metrics.session_for(workspace.store, profile_id) as remote:
+    with remote_trace._look_session(workspace, target) as remote:
         if remote is None:
             raise ValueError('The SSH session closed. Read host to open it again.')
         check_process(remote)
+        remote_trace._current(workspace, target)
         sample = host_metrics.take_sample(remote, pid, paths=paths)
         check_process(remote)
         return sample
@@ -3833,9 +3836,11 @@ def _report_host(conn, connection, workspace):
             return unavailable
         variables = remote_trace._sql_variables(conn)
         sql_first = health.take_sample(conn)
-        with host_metrics.session_for(workspace.store, profile_id) as remote:
+        target = attached[0]
+        with remote_trace._look_session(workspace, target) as remote:
             if remote is None:
                 raise ValueError('The SSH session closed. Read host to open it again.')
+            remote_trace._current(workspace, target)
             host_first = host_metrics.take_sample(remote, attached[1], paths=attached[2])
     except (ValueError, ConnectorError) as exc:
         secrets = _host_secrets(conn, connection, attached[0] if attached else None, workspace)
@@ -3893,10 +3898,12 @@ def _health_host_response(conn, payload, workspace):
         first = health.take_sample(conn)
     host_first = None
     try:
-        with host_metrics.session_for(workspace.store, profile_id) as remote:
+        target = attached[0]
+        with remote_trace._look_session(workspace, target) as remote:
             if remote is None:
                 unavailable['reason'] = 'The SSH session closed. Read host to open it again.'
             else:
+                remote_trace._current(workspace, target)
                 host_first = host_metrics.take_sample(remote, attached[1], paths=attached[2])
     except (ValueError, ConnectorError) as exc:
         secrets = _host_secrets(conn, connection, attached[0], workspace)

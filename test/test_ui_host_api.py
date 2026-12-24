@@ -239,6 +239,7 @@ class HostApiTests(TraceHarness):
     def test_health_with_session_samples_own_window_and_passes_sql_rates(self):
         self._record_proof()
         self._establish_session_proof()
+        self.metrics.session_for.reset_mock()
         conn = mock.Mock()
         def rows(sql):
             if 'THREAD_OS_ID' in sql:
@@ -264,6 +265,13 @@ class HostApiTests(TraceHarness):
         self.assertEqual(args[1]['variables']['max_connections'], '100')
         self.session_opener.assert_not_called()
         self.assertFalse(self.ro_cmds)
+        self.assertEqual(len(self.metrics.session_for.call_args_list), 3)
+        for call in self.metrics.session_for.call_args_list:
+            self.assertEqual(call[0][:2], (self.store, 'p1'))
+            self.assertFalse(call[1]['open_new'])
+            self.assertEqual(call[1]['expected_ssh'], self.ssh)
+            self.assertEqual(call[1]['host_key_alias'], 'db1.example')
+            self.assertTrue(callable(call[1]['before_login']))
 
     def _report_conn(self):
         conn = mock.Mock()
@@ -306,7 +314,8 @@ class HostApiTests(TraceHarness):
                 self.metrics.take_sample.reset_mock(side_effect=True)
                 self.metrics.take_sample.return_value = {'t': 15}
                 with mock.patch.object(remote_trace, '_current',
-                                       side_effect=[None, ValueError('Link changed')] if changed == 'link' else None), \
+                                       side_effect=[None, None, None, None, ValueError('Link changed')]
+                                       if changed == 'link' else None), \
                         mock.patch.object(remote_trace, '_refresh_pid',
                                           side_effect=[attached[1], 999] if changed == 'pid' else None,
                                           return_value=attached[1]), \
@@ -382,6 +391,77 @@ class HostApiTests(TraceHarness):
         self.assertEqual(result['state'], 'no_session')
         self.session_opener.assert_not_called()
         self.metrics.take_sample.assert_not_called()
+
+    def test_report_host_rejects_link_swap_to_another_open_ssh_session(self):
+        ssh_b, sessions = self._seed_passive_host_sessions()
+        self._seed_passive_host_proof()
+        sampled, started = [], []
+        conn = self._report_conn()
+
+        def start_time(remote, _pid):
+            started.append(remote.label)
+            return '333'
+
+        def sql_sample(_conn):
+            link = self.store.remote_access_get('p1')
+            self.store.remote_access_save('p1', {'ssh_connection_id': ssh_b['id'],
+                                                  'unit': 'mysql.service'}, link['revision'])
+            return {'t': 10, 'status': {}}
+
+        def take_sample(remote, _pid, paths=None):
+            sampled.append(remote.label)
+            return {'t': 10}
+
+        with mock.patch.object(self.metrics, 'session_for', real_host_metrics.session_for), \
+                mock.patch.object(remote_trace, '_refresh_pid', return_value=104), \
+                mock.patch.object(remote_trace, '_start_time', side_effect=start_time), \
+                mock.patch.object(remote_trace, '_paths', return_value={}), \
+                mock.patch.object(remote_trace, '_sql_variables', return_value={}), \
+                mock.patch.object(health, 'take_sample', side_effect=sql_sample), \
+                mock.patch.object(self.metrics, 'take_sample', side_effect=take_sample), \
+                mock.patch.object(ssh_connections, 'open_session', side_effect=AssertionError('opened')) as opener:
+            result = ui._report_host(conn, self._conn_dict(), self.workspace)
+
+        self.assertEqual(result['state'], 'no_session')
+        self.assertIn('Remote management link changed', result['reason'])
+        self.assertEqual(started, ['HOST-A'])
+        self.assertEqual(sampled, [])
+        self.assertTrue(sessions[self.ssh['id']].alive())
+        self.assertTrue(sessions[ssh_b['id']].alive())
+        opener.assert_not_called()
+
+    def test_report_host_without_link_swap_reads_the_bound_open_ssh_session(self):
+        ssh_b, sessions = self._seed_passive_host_sessions()
+        self._seed_passive_host_proof()
+        sampled, started = [], []
+        conn = self._report_conn()
+
+        def start_time(remote, _pid):
+            started.append(remote.label)
+            return '333'
+
+        def take_sample(remote, _pid, paths=None):
+            sampled.append(remote.label)
+            return {'t': 10}
+
+        with mock.patch.object(self.metrics, 'session_for', real_host_metrics.session_for), \
+                mock.patch.object(remote_trace, '_refresh_pid', return_value=104), \
+                mock.patch.object(remote_trace, '_start_time', side_effect=start_time), \
+                mock.patch.object(remote_trace, '_paths', return_value={}), \
+                mock.patch.object(remote_trace, '_sql_variables', return_value={}), \
+                mock.patch.object(health, 'take_sample', side_effect=[{'t': 10, 'status': {}},
+                                                                       {'t': 11, 'status': {}}]), \
+                mock.patch.object(self.metrics, 'take_sample', side_effect=take_sample), \
+                mock.patch.object(ssh_connections, 'open_session', side_effect=AssertionError('opened')) as opener:
+            finish = ui._report_host(conn, self._conn_dict(), self.workspace)
+            result = finish({})
+
+        self.assertEqual(result, {'family': {'family': 'host', 'status': 'ok'}})
+        self.assertEqual(started, ['HOST-A', 'HOST-A', 'HOST-A'])
+        self.assertEqual(sampled, ['HOST-A', 'HOST-A'])
+        self.assertTrue(sessions[self.ssh['id']].alive())
+        self.assertTrue(sessions[ssh_b['id']].alive())
+        opener.assert_not_called()
 
     def test_report_host_spans_the_report_and_passes_sql_rates(self):
         self._record_proof()
