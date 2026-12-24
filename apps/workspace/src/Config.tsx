@@ -485,9 +485,9 @@ function VariableSheet({
   onOpenSql?: (sql: string) => void;
 }) {
   const policy = useWritePolicy();
-  // Close hides the sheet while the policy check waits; a member switch then
-  // must not let the old review send (including A → B → A and unmount).
-  const captureScope = useKeyScope(activeKey, left);
+  // Close only hides this mounted sheet, even while checking policy. A move
+  // (including A → B → A), a policy edit or unmount still invalidates the review.
+  const captureScope = useKeyScope(activeKey);
   const [info, setInfo] = useState<VariableInfo | null>(null);
   const [readError, setReadError] = useState("");
   const [mode, setMode] = useState<VariableMode | null>(null);
@@ -733,7 +733,7 @@ function VariableSheet({
     : "";
   const fieldHint = [baseHint, sendsHint].filter(Boolean).join(" · ");
 
-  // Keep the owner mounted while hidden: Close never cancels or repeats a send.
+  // Keep tracking scope while hidden: Close lets an unchanged review finish once.
   if (left) return null;
   return (
     <ConfirmSheet
@@ -1079,7 +1079,7 @@ function hasSetPersist(engine: string | null, version: string | null | undefined
   const major = Number(/^\s*(\d+)\./.exec(version || "")?.[1]);
   return !(major > 0 && major < 8);
 }
-type BatchResult = { name: string; status: string; message: string; result?: VariableChange; type?: VariableInfo["type"] };
+type BatchResult = { name: string; status: string; message: string; sent?: boolean; result?: VariableChange; type?: VariableInfo["type"] };
 type BatchPlans = { signature: string; plans: Record<string, VariablePlan>; errors: Record<string, string> };
 const BATCH_LIMIT = 25;
 
@@ -1110,19 +1110,24 @@ async function planParameterBatch(intents: ParameterIntent[], signal: AbortSigna
 async function applyParameterBatch(rows: StagedParameter[], intents: ParameterIntent[], via: Via,
   plans: Record<string, VariablePlan>, check: (() => Promise<Connection>) | undefined,
   currentKey: () => string, apply: (intent: ParameterIntent, plan: VariablePlan) => Promise<VariableChange>,
+  live?: ReturnType<ReturnType<typeof useKeyScope>>,
 ): Promise<BatchResult[]> {
-  const results: BatchResult[] = rows.map(r => ({ name: r.parameter.name, status: "not_sent", message: "Not sent because an earlier change stopped the batch." }));
+  const results: BatchResult[] = rows.map(r => ({ name: r.parameter.name, status: "not_sent", sent: false, message: "Not sent because an earlier change stopped the batch." }));
+  const moved = () => live ? live.moved() : connectionIdentityKey(currentKey()) !== connectionIdentityKey(via.key);
+  const unchanged = () => currentKey() === via.key && (!live || live());
+  const refuse = (message: string) => { results.forEach(r => { r.message = message; }); return results; };
   try {
-    if (check && connectionKey(await check()) !== via.key) throw new Error("The connection's settings changed after this sheet opened.");
-    if (currentKey() !== via.key) throw new Error("The connection in use changed.");
+    const active = check ? await check() : via.connection;
+    if (moved()) return refuse(scopeChangedText(via.label));
+    if (connectionKey(active) !== via.key) throw new Error("The connection's settings changed after this sheet opened.");
   } catch (e) {
-    results.forEach(r => { r.message = `Could not confirm the connection's settings; nothing was sent. ${(e as Error).message}`; });
-    return results;
+    return refuse(moved() ? scopeChangedText(via.label) : `Could not confirm the connection's settings; nothing was sent. ${(e as Error).message}`);
   }
+  if (!unchanged()) return refuse(scopeChangedText(via.label));
   for (let i = 0; i < intents.length; i++) {
     const intent = intents[i];
-    if (currentKey() !== via.key) {
-      results[i].message = "The connection in use changed; this change was not sent.";
+    if (!unchanged()) {
+      results[i].message = scopeChangedText(via.label);
       break;
     }
     try {
@@ -1180,6 +1185,8 @@ function ParameterBatchSheet({ request, activeKey, left, onLeave, onClose, onRem
   onRemove: (name: string) => void; onDone: (results: BatchResult[]) => void;
 }) {
   const policy = useWritePolicy();
+  // Close only hides this sheet; keep tracking moves through the whole batch.
+  const captureScope = useKeyScope(activeKey);
   const [rows, setRows] = useState(request.rows);
   const [persist, setPersist] = useState(true);
   const [answers, setAnswers] = useState<BatchPlans>({ signature: "", plans: {}, errors: {} });
@@ -1272,6 +1279,7 @@ function ParameterBatchSheet({ request, activeKey, left, onLeave, onClose, onRem
   }
   async function confirm() {
     if (!ready || sending.current || stale || blocked || gate.disabledReason) return;
+    const live = captureScope();
     sending.current = true; setBusy(true);
     const byName = new Map(rows.map(r => [r.parameter.name, r.parameter]));
     const results = await applyParameterBatch(rows, intents, request.via, plans, policy ? () => policy.check(request.via.connection) : undefined,
@@ -1283,6 +1291,7 @@ function ParameterBatchSheet({ request, activeKey, left, onLeave, onClose, onRem
           ...(isSensitive ? { sensitive: true } : {}),
         });
       },
+      live,
     );
     // A sent change consumed its plan's token; the tokens of the changes the
     // batch never reached go back.
@@ -1693,9 +1702,9 @@ function ConfigListView({ connection, disabled, onBack, selection, report: bound
     status={<><ViewStatus loading={reads.loading} error={reads.error} errorCode={reads.errorCode}
       onStop={reads.loading ? reads.stop : undefined} onRetry={reads.error ? () => void load() : undefined} doneAt={reads.doneAt} />
       {change && changeLeft !== null && <div className="view-status variable-pending"><ActionStatus state={{ phase: "pending", startedAt: changeLeft,
-        message: `Waiting for the reply to the change to ${change.name}${change.via.key !== reads.key ? ` on ${change.via.label}` : ""}. Its outcome shows here.` }} /></div>}
+        message: `Waiting for the reply to the change to ${change.name}${connectionIdentityKey(change.via.key) !== connectionIdentityKey(reads.key) ? ` on ${change.via.label}` : ""}. Its outcome shows here.` }} /></div>}
       {batch && batchLeft !== null && <div className="view-status parameter-batch-pending"><ActionStatus state={{ phase: "pending", startedAt: batchLeft,
-        message: `Waiting for the replies to the parameter changes${batch.via.key !== reads.key ? ` on ${batch.via.label}` : ""}. Their outcomes show here.` }} /></div>}
+        message: `Waiting for the replies to the parameter changes${connectionIdentityKey(batch.via.key) !== connectionIdentityKey(reads.key) ? ` on ${batch.via.label}` : ""}. Their outcomes show here.` }} /></div>}
       {note && <ChangeResultNote note={note} currentKey={reads.key} noteRef={noteRef} onDismiss={() => setNote(null)} />}
       {batchResults.length > 0 && <div ref={resultsRef} tabIndex={-1} className="parameter-results variable-result" role="status">
         {batchResultVia && connectionIdentityKey(batchResultVia.key) !== connectionIdentityKey(reads.key) && <p className="hint">{batchResults.every(r => r.status === "not_sent") ? "Reviewed on" : "Sent on"} {batchResultVia.label}, not the connection in use.</p>}

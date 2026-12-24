@@ -10,7 +10,7 @@ import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { useOpenRead } from "./viewOnScreen";
 import { api, number, sessionHistory, type SessionHistory, type Connection, type Session, type SessionBreakdown, type SessionFlag, type SessionsReport } from "./api";
 import type { ServerKind } from "./session";
-import { connectionKey, useConnectionReads, useKeyScope, type Bound } from "./binding";
+import { connectionIdentityKey, connectionKey, useConnectionReads, useKeyScope, type Bound } from "./binding";
 import { PriorityTable, Duration, engineLabel, ms } from "./PerfShared";
 import { isRedactedSql, REDACTED_SQL_NOTICE } from "./placeholders";
 import type { SqlOpenOptions } from "./statementThread";
@@ -323,7 +323,7 @@ export function SessionsView({
   const reads = useConnectionReads(connection);
   const policy = useWritePolicy();
   // A Kill whose policy check waits is refused if the member changes meanwhile.
-  const captureScope = useKeyScope(reads.key, killLeft !== null);
+  const captureScope = useKeyScope(reads.key);
   const report = bound?.report ?? null;
   // A report read from another connection stays on screen, greyed, and none
   // of its actions run until it is refreshed on the connection in use.
@@ -905,7 +905,7 @@ export function SessionsView({
         onStop={reads.loading ? reads.stop : undefined}
         onRetry={reads.error ? () => void load(scope === "active") : undefined} doneAt={reads.doneAt} />
         {killLeft && <div className="view-status"><ActionStatus state={{ phase: "pending", startedAt: killLeft.startedAt,
-          message: `Waiting for the reply to the KILL of connection ${killLeft.id}${killLeft.key !== reads.key ? ` on ${killLeft.label}` : ""}. Its outcome shows here.` }} /></div>}
+          message: `Waiting for the reply to the KILL of connection ${killLeft.id}${connectionIdentityKey(killLeft.key) !== connectionIdentityKey(reads.key) ? ` on ${killLeft.label}` : ""}. Its outcome shows here.` }} /></div>}
         {note && <KillResultNote note={note} currentKey={reads.key} noteRef={noteRef} onDismiss={() => { cancelKillFollow(); setNote(null); }} onRefresh={() => void loadRef.current(undefined, true)} />}</>}
     >
       <div ref={root}>
@@ -938,6 +938,7 @@ export function SessionsView({
             sessions={report.sessions}
             connection={connection}
             serverIdentity={report.server_identity}
+            captureConnectionScope={captureScope}
             onClose={() => setMassKillOpen(false)}
             onSuccess={(n) => {
               cancelKillFollow();

@@ -1799,6 +1799,8 @@ try {
   await page.waitForFunction(() => !document.querySelector(".context-menu[role=menu]"));
   // The stored name keeps its control characters, so search for its plain prefix.
   await search("bidi", 1);
+  // The previous filter also left one row: wait for this one, not just the count.
+  await page.waitForSelector(`${row("bidi\u2069\u202Eparam")} td`);
   await page.click(`${row("bidi\u2069\u202Eparam")} td`, { button: "right" });
   await page.waitForSelector(".context-menu[role=menu]");
   const bidiLabels = await page.$$eval(".context-menu[role=menu] [role=menuitem]", items => items.map(e => e.textContent.trim()));

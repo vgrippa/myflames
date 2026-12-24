@@ -17573,9 +17573,13 @@ Rules:
   and delivers the generic scope-changed refusal; otherwise a policy-read
   error takes precedence over a policy-change refusal, and both retain their
   specific message after Close or unmount. With unchanged identity and policy,
-  Close or unmount still refuses before sending; every refusal returns the
-  unused review token once, and only a live, unchanged review sends once with
-  its reviewed token. Result labels compare that same connection identity,
+  Close only hides a sheet whose owner stays mounted (single Kill and single
+  or batch parameter changes), so its unchanged review may send and its outcome arrives
+  in the view; an unmount (Kill sessions on Close, or Import CSV) refuses before
+  sending. Kill sessions tracks movement in its mounted Processlist owner,
+  including moves after Close. Every refusal returns the unused review token
+  once, and only a live, unchanged review sends once with its reviewed token.
+  Pending and result labels compare that same connection identity,
   so a policy-only edit never says "not the connection in use".
 - A successful Kill note (`KillResultNote`, shared by Locks and Processlist)
   starts with "Done." before the server's message, using `killStatusWord` as

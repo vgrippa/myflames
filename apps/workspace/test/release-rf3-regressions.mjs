@@ -76,9 +76,10 @@ function harness() {
     useEffect: effect => { scopeCleanup = effect(); },
   });
   env.captureScope = useKeyScope(connectionKey(connection));
+  env.captureConnectionScope = env.captureScope;
   env.scopeChangedText = scopeChangedText;
   // The component sets pendingRef.current = pending on every render.
-  env.pendingRef = { get current() { return env.pending; } };
+  env.pendingRef = { get current() { return env.pending; }, set current(value) { env.pending = value; } };
   env.waitingNote = run(`(${named(bulk, 'waitingNote')})`, {});
   const send = run(`(${named(bulk, 'sendBulk')})`, env);
   const leave = run(`(${named(bulk, 'leave')})`, env);

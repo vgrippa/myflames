@@ -126,7 +126,10 @@ checks++;
 // Evaluate each owner's actual status JSX and ViewLayout's actual JSX tree.
 // With a detail open, the list is hidden; the pending review must stay outside
 // that subtree. This tests placement without pretending to verify pixels.
-const React = { Fragment: 'fragment', createElement: (type, props, ...children) => ({ type, props: { ...props, children } }) };
+const React = { Fragment: 'fragment', createElement: (type, props, ...children) => {
+  assert.notEqual(type, undefined, 'the JSX harness supplies every component and context Provider');
+  return { type, props: { ...props, children } };
+} };
 function contains(node, target, hidden = false) {
   if (!node || typeof node !== 'object') return [];
   hidden ||= !!node.props?.hidden;
@@ -150,7 +153,7 @@ for (const file of ['ClusterPlace.tsx', 'ProxySqlPlace.tsx']) {
     INSPECTOR_DEFAULT: 340,
     useInspector: () => ({ open: true, sheet: false }),
     RefreshAllContext: {}, ViewActivityContext: {}, ViewBackLabelContext: {}, ViewSwitcherContext: { Provider: 'provider' },
-    ViewServerContext: {}, HiddenReportContext: {},
+    ViewServerContext: {}, HiddenReportContext: { Provider: 'provider' },
     Inspector: 'inspector', InfoPopover: 'info', Icon: 'icon',
   });
   const list = React.createElement('list', null, ...layout.parent.children.filter(n =>

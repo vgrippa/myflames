@@ -729,7 +729,7 @@ export async function sendKill(active: Connection, target: KillTarget, mode: "co
           ? "The connection's type or read-only setting changed after this dialog opened, so nothing was sent. Check it and try again."
           : "The connection in use changed after this dialog opened, so nothing was sent. Refresh to load this server.",
     });
-  // Close or unmount with unchanged policy still refuses before sending.
+  // An unmounted owner refuses; closing a sheet whose owner stays mounted keeps it live.
   if (!live()) return stale();
   try {
     if (!target.server_identity || !("server_uuid" in target.server_identity
@@ -1390,8 +1390,8 @@ export function LocksView({
   const [killing, setKilling] = useState(false);
   // The Kill sheet was closed while its KILL had no reply yet: the view says so.
   const [killLeft, setKillLeft] = useState<{ id: number; startedAt: number; key: string; label: string } | null>(null);
-  // Close during the policy check refuses the unsent KILL as well.
-  const captureScope = useKeyScope(reads.key, killLeft !== null);
+  // Close hides the sheet; movement or unmount still refuses an unsent KILL.
+  const captureScope = useKeyScope(reads.key);
   const killSentAt = useRef(0);
   const [killNote, setKillNoteState] = useState<KillNote | null>(null);
   // Update synchronously so an in-flight answer observes Dismiss or replacement.
@@ -2163,7 +2163,7 @@ export function LocksView({
         onRetry={reads.error ? () => void load() : undefined} doneAt={reads.doneAt} />
         {/* A KILL whose sheet was closed, and its answer, name their connection once another is in use. */}
         {killLeft && <div className="view-status"><ActionStatus state={{ phase: "pending", startedAt: killLeft.startedAt,
-          message: `Waiting for the reply to the KILL of connection ${killLeft.id}${killLeft.key !== reads.key ? ` on ${killLeft.label}` : ""}. Its outcome shows here.` }} /></div>}
+          message: `Waiting for the reply to the KILL of connection ${killLeft.id}${connectionIdentityKey(killLeft.key) !== connectionIdentityKey(reads.key) ? ` on ${killLeft.label}` : ""}. Its outcome shows here.` }} /></div>}
         {killNote && <KillResultNote note={killNote} noteRef={killNoteRef} currentKey={reads.key} onDismiss={() => { cancelKillFollow(); setKillNote(null); }} onRefresh={() => void loadRef.current(true)} />}</>}
     >
       <div ref={root} onContextMenu={onRowContextMenu} onKeyDown={onRowMenuKey}>
