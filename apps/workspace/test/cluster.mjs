@@ -2677,6 +2677,22 @@ try {
   await page.keyboard.press("Escape");
   await pause(300);
   assert.equal(state.seen.length, before, "switching while on screen keeps the old report until Refresh");
+  // A hidden report shows nothing of itself in the toolbar: an InnoDB Cluster
+  // read on Node A keeps its Routers count out of sight on Solo until revealed.
+  await refreshTo(R["ic-8.4-healthy"]);
+  const routersCount = () => page.evaluate((sel) => {
+    const live = [...document.querySelectorAll(sel)].find((e) => e.offsetParent);
+    return live?.querySelector('.toolbar-controls [data-value="routers"] .segment-count')?.textContent ?? null;
+  }, view);
+  assert.match(await routersCount() || "", /^\d+$/, "the Routers tab counts the routers read here");
+  await chooseConnection(page, await connectionOption(page, "Solo"));
+  await page.waitForSelector(`${view} .other-connection-empty`, { visible: true });
+  assert.equal(await routersCount(), null, "a hidden report's router count is not shown in the toolbar");
+  await page.click(`${view} [data-action="other-connection-show"]`);
+  await page.waitForSelector(`${view} .other-connection`, { visible: true });
+  assert.match(await routersCount() || "", /^\d+$/, "the revealed report shows its router count again");
+  await chooseConnection(page, nodeA);
+  await page.waitForFunction((sel) => ![...document.querySelectorAll(sel)].some((e) => e.offsetParent && e.hasAttribute("data-other-connection")), {}, view);
   await refreshTo(R["mysql-8.4-standalone"]);
   assert.equal(state.seen.at(-1).connection.host, "node-a.test");
   // Changed: Topology is never muted (the view above says "Not part of a cluster").

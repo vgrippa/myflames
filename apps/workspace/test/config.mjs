@@ -1513,6 +1513,21 @@ try {
   assert.equal(await page.$eval(`${view} [data-action="edit-parameters"]`, e => e.disabled), true);
   assert.equal(await page.$eval('.view-inspector [data-change="max_connections"]', e => e.disabled), true);
   assert.match(await page.$eval('.view-inspector [data-change="max_connections"]', e => e.title), /refresh to load this server/);
+  // Revealed, the row menu's "Edit parameter value…" is off with the same
+  // reason as the inspector's Change button (one blocker for both).
+  await page.click(`${view} [data-action="other-connection-show"]`);
+  await page.waitForSelector(`${view} .other-connection`, { visible: true });
+  await page.click(`${row("max_connections")} td`, { button: "right" });
+  await page.waitForSelector(".context-menu[role=menu]");
+  const editItem = await page.$$eval(".context-menu [role=menuitem]", items => {
+    const b = items.find(e => e.textContent.startsWith("Edit parameter value"));
+    return b ? { off: b.disabled || b.getAttribute("aria-disabled") === "true", title: b.getAttribute("title") || "" } : null;
+  });
+  assert.ok(editItem, "the row menu offers Edit parameter value…");
+  assert.equal(editItem.off, true, "Edit parameter value… is off on another server's report");
+  assert.equal(editItem.title, await page.$eval('.view-inspector [data-change="max_connections"]', e => e.title), "the menu item and the button give one reason");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".context-menu[role=menu]"));
   await h.view("health"); await h.view("config");
   await page.waitForFunction(v => !document.querySelector(`${v}[data-other-connection=true]`) && !document.querySelector(`${v} .spinner`), {}, view);
   assert.equal(await page.$eval(`${view} [data-action="edit-parameters"]`, e => e.disabled), true);

@@ -634,8 +634,16 @@ try {
   await page.waitForFunction((v) => [...document.querySelectorAll(v)].some((e) => e.offsetParent && e.hasAttribute("data-other-connection")), {}, view);
   assert.equal(await page.$(`${view} .ops-loop`), null, "the Replica loops are not shown for Archive");
   assert.match(await text(`${view} .other-connection-empty`), /Not read on .* yet/);
+  // Hidden, the Replica report shows nothing of itself in the toolbar: the
+  // Recovery tab keeps its name but not the Replica's failure count.
+  const recoveryCount = () => page.evaluate((v) => {
+    const live = [...document.querySelectorAll(v)].find((e) => e.offsetParent);
+    return live?.querySelector('.toolbar-controls [data-value="recovery"] .segment-count')?.textContent ?? null;
+  }, view);
+  assert.equal(await recoveryCount(), null, "a hidden report's failure count is not shown in the toolbar");
   await page.click(`${view} [data-action=other-connection-show]`);
   assert.match(await text(`${view} .other-connection`), /From .*refresh to load this server/);
+  assert.match(await recoveryCount() || "", /^\d+$/, "the revealed report shows its failure count again");
   await h.select(row(""));
   assert.equal(await actionDisabled("Skip this transaction"), true);
   assert.equal(await actionDisabled("Skip until stopped"), true);

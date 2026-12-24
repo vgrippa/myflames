@@ -1477,6 +1477,12 @@ function ConfigListView({ connection, disabled, onBack, selection, report: bound
   const actionsOff = disabled || loading || !!other || !!change || !!batch;
   const offTitle = other ? `From ${other}: refresh to load this server` : policy?.blocked || (connection.read_only ? "This connection is read-only." : disabled ? "Select an available connection." : "");
   const editOff = actionsOff || !!offTitle || !report;
+  // "Change this parameter…" in the inspector and "Edit parameter value…" in
+  // the row menu: one blocker and one reason for both.
+  const changeBlock = (p: ConfigParameter) => ({
+    off: actionsOff || !!offTitle || p.modifiable === "none",
+    why: offTitle || (p.modifiable === "none" ? unmodifiable(p, report?.engine ?? null) : "") || "",
+  });
 
   async function load(force = false) {
     if (disabled) return;
@@ -1608,8 +1614,8 @@ function ConfigListView({ connection, disabled, onBack, selection, report: bound
       actions: <div className="config-actions">
         <button type="button" className="button primary" disabled={editOff || !!reason} title={offTitle || reason || undefined} onClick={() => editParameter(p)}>Stage value for review</button>
         {resettable && <button type="button" className="button" disabled={editOff || !!reason} title={offTitle || reason || undefined} onClick={() => { setEditing(true); stage(p, "DEFAULT"); sharedInspector?.setOpen(false); setPreview(true); }}>Reset to default</button>}
-        <button type="button" className="button" data-change={p.name} disabled={actionsOff || !!offTitle || p.modifiable === "none"}
-          title={offTitle || (p.modifiable === "none" ? reason : undefined) || undefined} onClick={e => openChange(p.name, null, e.currentTarget, p.sensitive)}>Change this parameter…</button>
+        <button type="button" className="button" data-change={p.name} disabled={changeBlock(p).off}
+          title={changeBlock(p).why || undefined} onClick={e => openChange(p.name, null, e.currentTarget, p.sensitive)}>Change this parameter…</button>
         {p.persisted === true && <button type="button" className="button" data-reset={p.name} disabled={actionsOff || !!offTitle} title={offTitle || undefined} onClick={e => openChange(p.name, "reset_persist", e.currentTarget, p.sensitive)}>Reset persisted value…</button>}
         {onVersionHistory && <button type="button" className="button" data-action="version-history" title={`Every ${report.engine === "mariadb" ? "MariaDB" : "MySQL"} release where ${p.name} changed or was deprecated`}
           onClick={() => onVersionHistory(p.name, report.engine === "mariadb" ? "mariadb" : report.engine === "mysql" ? "mysql" : null)}>Version history</button>}
@@ -1723,6 +1729,8 @@ function ConfigListView({ connection, disabled, onBack, selection, report: bound
           ...(p.modifiable !== "none" ? [{
             label: "Edit parameter value…",
             icon: "edit",
+            disabled: changeBlock(p).off,
+            hint: changeBlock(p).why || undefined,
             onClick: () => openChange(p.name, p.modifiable === "now" ? "global" : p.modifiable === "restart" ? "persist_only" : null, document.body, p.sensitive),
           }] : []),
           {

@@ -520,10 +520,21 @@ export type ExportFormat = { key: string; label: string; onSelect: () => void; d
  * formats and toggled with Space or Return; the menu stays open. */
 export type ExportToggle = { key: string; label: string; checked: boolean; onChange: (checked: boolean) => void; busy?: boolean; title?: string };
 
+/** Set by ViewLayout around its toolbar controls while the report on screen
+ * was read on another connection and is not shown: the view's reason ("Not
+ * read on X yet."). Toolbar counts drop and Export turns off with it, so a
+ * hidden report never shows through the toolbar. Null otherwise. */
+export const HiddenReportContext = createContext<string | null>(null);
+/** The reason the report on screen is hidden (see HiddenReportContext), or null. */
+export function useHiddenReport() {
+  return useContext(HiddenReportContext);
+}
+
 /** The one Export control: export icon, "Export" and a chevron-down pull-down
  * menu of formats (a macOS pull-down button). With a single format it is a
- * plain button without the chevron. Every place that exports uses this. */
-export function ExportMenu({ label, formats, disabled = false, className = "", title, busy = false, busyLabel, toggles = [] }: {
+ * plain button without the chevron. Every place that exports uses this.
+ * In a toolbar whose report is hidden it is off, titled with the view's reason. */
+export function ExportMenu({ label, formats, disabled: disabledProp = false, className = "", title: titleProp, busy = false, busyLabel, toggles = [] }: {
   /** Accessible name, e.g. "Export plan". */
   label: string;
   formats: ExportFormat[];
@@ -536,6 +547,9 @@ export function ExportMenu({ label, formats, disabled = false, className = "", t
   /** Tooltip; defaults to the accessible name. */
   title?: string;
 }) {
+  const hiddenReport = useHiddenReport();
+  const disabled = disabledProp || !!hiddenReport;
+  const title = hiddenReport || titleProp;
   const face = <>{busy ? <span className="spinner" aria-hidden="true" /> : <Icon name="export" size={14} />}
     {busyLabel ? <span className="action-button-label" data-reserve={busy ? "Export" : busyLabel}><span>{busy ? busyLabel : "Export"}</span></span> : <span>Export</span>}</>;
   if (formats.length === 1 && !toggles.length) {
@@ -635,6 +649,8 @@ export function Segmented<T extends string>({
   tabs?: string;
 }) {
   const group = useRef<HTMLDivElement>(null);
+  // A toolbar over a hidden report shows no counts read from it.
+  const hiddenReport = useHiddenReport();
   function onKey(event: KeyboardEvent<HTMLButtonElement>, index: number) {
     const enabled = options.map((o, i) => (o.disabled ? -1 : i)).filter((i) => i >= 0);
     const at = enabled.indexOf(index);
@@ -665,7 +681,7 @@ export function Segmented<T extends string>({
           onKeyDown={(e) => onKey(e, i)}
         >
           {o.label}
-          {o.count !== undefined && o.count !== null && <span className="segment-count">{o.count.toLocaleString()}</span>}
+          {!hiddenReport && o.count !== undefined && o.count !== null && <span className="segment-count">{o.count.toLocaleString()}</span>}
         </button>
       ))}
     </div>
@@ -3798,7 +3814,9 @@ export function ViewLayout({
           {info && <InfoPopover label={`About ${title}`}>{info}</InfoPopover>}
         </div>
         {viewServer && <div className="view-server-row">{viewServer}</div>}
-        <div className="toolbar-controls" hidden={detailOpen && !otherHidden}>{controls}</div>
+        <div className="toolbar-controls" hidden={detailOpen && !otherHidden}>
+          <HiddenReportContext.Provider value={otherHidden ? `Not read on ${inUseLabel} yet.` : null}>{controls}</HiddenReportContext.Provider>
+        </div>
         <div className="toolbar-end">
           {onRefresh && (
             // While it reads: a spinner and "Refreshing…", aria-busy, clicks
