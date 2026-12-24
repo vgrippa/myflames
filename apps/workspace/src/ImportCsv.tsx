@@ -30,7 +30,7 @@ import {
 } from "./kit";
 import { CopySql, bytes, useSchemaCatalog } from "./PerfShared";
 import {
-  ENCODINGS, QUOTES, SEPARATORS, TYPE_CHOICES, applyCsvImport, chooseCsvFile, columnNames, csvImportProgress, encodingLabel, encodingValue,
+  ENCODINGS, QUOTES, SEPARATORS, TYPE_CHOICES, applyCsvImport, chooseCsvFile, columnNames, csvImportProgress, declineCsvImport, encodingLabel, encodingValue,
   inspectCsv, matchColumns, nameProblem, openCsvPath, planCsvImport, progressId, separatorName, stopCsvImport, tableNameFromFile, typeProblem,
   type CsvChoice, type CsvFile, type CsvFormat, type CsvInspect, type CsvMethod, type CsvOnError, type CsvPlan, type CsvPlanRequest,
   type CsvProgress, type CsvResult, type CsvServerWarning, type ImportCsvSession,
@@ -470,6 +470,7 @@ export function ImportCsv({ session, currentKey, show, onRunning, onEnd }: {
     // While Import waits for the policy check, that flow records the outcome.
     if (!p || !p.token || declined.current.has(p.token) || run || refusingRef.current) return;
     declined.current.add(p.token);
+    void declineCsvImport(p.token).catch(() => {});
     void recordDeclined(OPERATION, [p.statements.create, p.statements.data_summary].filter(Boolean) as string[], conn, {
       target: targetText, file: file?.name, rows: p.rows?.total, method: p.method?.chosen, transaction: p.transaction, on_error: p.on_error ?? onError,
     });
@@ -502,6 +503,7 @@ export function ImportCsv({ session, currentKey, show, onRunning, onEnd }: {
     // the Audit log only when the record was written.
     const refuse = async (reason: "policy_unknown" | "policy_changed", message: string) => {
       declined.current.add(p.token!);
+      void declineCsvImport(p.token!).catch(() => {});
       const record = await api<{ audit_id?: string }>("audit/declined", { operation: OPERATION,
         statements: [p.statements.create, p.statements.data_summary].filter(Boolean), connection: conn, reason,
         target: { target: targetText, file: file?.name } }).catch(() => null);

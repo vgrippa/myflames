@@ -196,6 +196,8 @@ export const planCsvImport = (request: CsvPlanRequest, signal?: AbortSignal) => 
 /** Sends the reviewed plan once. A reply with an error (4xx) means nothing was sent. */
 export const applyCsvImport = (connection: Connection, token: string, progressId: string) =>
   api<CsvResult>("import/csv/apply", { connection, token, progress_id: progressId });
+/** Discard an unclaimed review and revoke its token without connecting. */
+export const declineCsvImport = (token: string) => api<{ discarded: boolean }>("import/csv/decline", { token });
 export const csvImportProgress = (progressId: string, signal?: AbortSignal) =>
   api<CsvProgress>("import/csv/progress", { progress_id: progressId }, signal);
 /** Between batches: all or nothing rolls back, Commit every N keeps the committed rows. */

@@ -363,7 +363,7 @@ export async function importCsvScopeUnit() {
   let cases = 0;
   for (const change of SCOPE_CHANGES) for (const cancelWhilePending of [false, true]) {
     cases++;
-    const rt = hookRuntime(), sent = [], refused = [], declined = [];
+    const rt = hookRuntime(), sent = [], refused = [], declined = [], discarded = [];
     const check = deferred();
     const mod = await loadComponent("ImportCsv.tsx", { ...rt,
       // Debounces (250 ms) run at once; progress polling stays parked.
@@ -382,6 +382,7 @@ export async function importCsvScopeUnit() {
         method: { chosen: "insert", load_data_available: true }, transaction: { mode: "all", commits: 1, every: 0 }, batches: 1, target: { rows_estimate: 0 } }),
       applyCsvImport: async (connection, token) => { sent.push({ host: connection.host, token }); return { status: "done" }; },
       csvImportProgress: () => new Promise(() => undefined), stopCsvImport: async () => ({}),
+      declineCsvImport: async (token) => { discarded.push(token); return { discarded: true }; },
       api: async (path, body) => {
         if (path === "audit/declined") { refused.push({ reason: body.reason, host: body.connection.host }); return { audit_id: "a1" }; }
         if (path === "live/catalog") return { tables: [] };
@@ -424,9 +425,11 @@ export async function importCsvScopeUnit() {
     if (change) {
       assert.equal(sent.length, 0, `${change}: a stale import is never sent`);
       assert.deepEqual(refused, [{ reason: "policy_changed", host: "A" }], `${change}: the refusal is recorded once`);
+      assert.deepEqual(discarded, ["csv-review-A"], `${change}: the refused review is discarded on the server once`);
     } else {
       assert.deepEqual(sent, [{ host: "A", token: "csv-review-A" }], "an unchanged scope sends once");
       assert.deepEqual(refused, []);
+      assert.deepEqual(discarded, [], "a sent review is not discarded");
     }
   }
   console.log(`ImportCsv: ${cases} scope/pending-policy/Cancel cases passed`);

@@ -246,17 +246,25 @@ class CsvImports(object):
     def claim(self, record):
         """True for the first apply of a plan; a second one is refused."""
         with self.lock:
-            if record.internal.get("claimed"):
+            if self.plans.get(record.token) is not record or record.internal.get("claimed"):
                 return False
             record.internal["claimed"] = True
             record.internal["in_use"] = True
             return True
 
-    def drop_plan(self, token):
+    def drop_plan(self, token, declined=False):
+        """Discard a plan; a decline revokes only an unclaimed review."""
         with self.lock:
+            record = self.plans.get(token)
+            if declined and record is not None and record.internal.get("claimed"):
+                return False
+            # Serialize revocation and removal with claim, so a decline cannot
+            # revoke an apply that already owns the plan's checked-copy files.
+            discarded = self.tokens.revoke(token) if declined else False
             record = self.plans.pop(token, None)
         if record is not None:
             _discard(record)
+        return discarded
 
     # progress
     def start_progress(self, progress_id, kind):
@@ -2191,6 +2199,11 @@ def response(path, payload, workspace, fill_password):
             raise ValueError("The file cannot be read now (%s). Choose it again." % (exc.strerror or exc)) from None
     if path == "/api/import/csv/apply":
         return apply(payload, workspace, fill_password)
+    if path == "/api/import/csv/decline":
+        token = payload.get("token")
+        if not isinstance(token, str) or len(token) > 128:
+            return {"discarded": False}
+        return {"discarded": imports.drop_plan(token, declined=True)}
     if path == "/api/import/csv/progress":
         progress = imports.get_progress(payload.get("progress_id"))
         if progress is None:

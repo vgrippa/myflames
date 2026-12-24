@@ -16475,6 +16475,7 @@ when the estimate plus the committed rows is at most 1,000,000), `drop_hint`
 and the audit id. `/api/import/csv/progress {progress_id}` answers
 `csv-import-progress-1.0` (an unknown id gets a synthetic `phase: "unknown"`);
 `/api/import/csv/stop {progress_id}` answers `{stop_requested, message}`.
+Declining a review or refusing before sending calls `/api/import/csv/decline {token}` to discard the plan and revoke its token, answering `{discarded: true}` for a live unclaimed review and `{discarded: false}` for an unknown, expired or malformed token or a plan already claimed by an apply, which is left alone.
 Plan and apply carry the connection so the write gate and the saved password
 apply.
 

@@ -31,7 +31,7 @@ ACCOUNT_WRITE_PATHS = ('/api/accounts/apply',)
 #: Import CSV (csv_import_api.py).
 CSV_IMPORT_PATHS = ('/api/import/csv/choose', '/api/import/csv/open-path', '/api/import/csv/inspect',
                     '/api/import/csv/plan', '/api/import/csv/apply', '/api/import/csv/progress',
-                    '/api/import/csv/stop')
+                    '/api/import/csv/stop', '/api/import/csv/decline')
 CSV_IMPORT_WRITE_PATHS = ('/api/import/csv/apply',)
 #: Slow log files (slowlog_api.py).
 SLOW_LOG_PATHS = ('/api/slow-log/choose', '/api/slow-log/open-path', '/api/slow-log/read',
