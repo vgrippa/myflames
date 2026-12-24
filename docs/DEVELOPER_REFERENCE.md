@@ -4137,6 +4137,14 @@ Saved connections and their saved passwords are managed in the Connections UI
   `wsrep_node_uuid` refuses without writing identity or issuing a review token:
   "<saved connection name> already identifies this server. Nothing was sent.
   Review the action there." The name comes only from the saved profile.
+  Reviews pass `refuse_conflicts=True` through `publish_identity` to
+  `record_topology_identity`, which repeats that check against the resulting
+  identity inside its `BEGIN IMMEDIATE` write transaction. Node UUID claims
+  compare after trimming whitespace and lowercasing, including older saved
+  rows. A `TopologyIdentityConflict` rolls back the profile, observation row
+  and any clock reservation made by that transaction, and reaches the review
+  UI with the same refusal text. Status reads leave this option off and retain
+  their existing observation and alias-election behavior.
   Confirmed Router targets say "This connection goes through MySQL Router.
   Nothing was sent. Review node actions on a saved connection to the node
   itself." Only storage or consent write refusals say "Could not save the

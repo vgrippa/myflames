@@ -293,6 +293,62 @@ class TestWorkspaceStore(unittest.TestCase):
         self.store.record_topology_identity('db', {'server_uuid': 'aaaaaaaa-0000-4000-8000-000000000004'}, expected=profile)
         self.assertEqual(self.store._profile('db')['topology_identity']['server_uuid'], 'aaaaaaaa-0000-4000-8000-000000000004')
 
+    def test_review_identity_conflict_rolls_back_profile_observation_and_clock(self):
+        target = self.store.save('profile', dict(name='target', host='target', user='u', group='G'), 'target')
+        peer = self.store.save('profile', dict(name='peer', host='peer', user='u', group='G'), 'peer')
+        own_uuid = 'aaaaaaaa-0000-4000-8000-000000000001'
+        claimed_uuid = 'bbbbbbbb-0000-4000-8000-000000000002'
+
+        def snapshot():
+            with contextlib.closing(self.store._connect()) as conn:
+                return tuple(conn.iterdump())
+
+        for field in ('server_uuid', 'wsrep_node_uuid'):
+            for saved_uuid in (claimed_uuid, claimed_uuid.upper(), ' ' + claimed_uuid.upper() + ' '):
+                for reserve in (False, True):
+                    with self.subTest(field=field, saved_uuid=saved_uuid, reserve=reserve):
+                        self.store.record_topology_identity(target['id'], {field: own_uuid})
+                        # Older saved claims need not already be canonical.
+                        with contextlib.closing(self.store._connect()) as conn, conn:
+                            kind, value = self.store._record(conn, peer['id'])
+                            value['topology_identity'] = {field: saved_uuid}
+                            conn.execute('UPDATE records SET payload=? WHERE id=?',
+                                         (json.dumps(value), peer['id']))
+                        observation = self.store.begin_topology_observation() if reserve else None
+                        before = snapshot()
+                        with self.assertRaisesRegex(workspace_store.TopologyIdentityConflict,
+                                                    '^peer already identifies this server'):
+                            self.store.record_topology_identity(target['id'], {field: claimed_uuid.upper()},
+                                expected=target, observation=observation, refuse_conflicts=True)
+                        self.assertEqual(snapshot(), before)
+
+    def test_review_identity_allows_own_claim_and_claims_outside_its_group(self):
+        own_uuid = 'aaaaaaaa-0000-4000-8000-000000000001'
+        for target_group, peer_group in (('G', 'H'), ('G', ''), ('', '')):
+            with self.subTest(target_group=target_group, peer_group=peer_group):
+                target = self.store.save('profile', dict(name='target', host='target', user='u',
+                                                       group=target_group), 'target')
+                peer = self.store.save('profile', dict(name='peer', host='peer', user='u',
+                                                     group=peer_group), 'peer')
+                for field in ('server_uuid', 'wsrep_node_uuid'):
+                    self.store.record_topology_identity(peer['id'], {field: own_uuid})
+                    self.store.record_topology_identity(target['id'], {field: own_uuid})
+                    self.store.record_topology_identity(target['id'], {field: own_uuid.upper(), 'last_role': 'node'},
+                                                       expected=target, refuse_conflicts=True)
+                    identity = self.store.get('profile', target['id'])['topology_identity']
+                    self.assertEqual(identity[field], own_uuid)
+                    self.assertEqual(identity['last_role'], 'node')
+
+    def test_status_identity_observations_keep_existing_duplicate_claim_policy(self):
+        identity = {'server_uuid': 'aaaaaaaa-0000-4000-8000-000000000001',
+                    'wsrep_node_uuid': 'bbbbbbbb-0000-4000-8000-000000000002'}
+        for pid in ('one', 'two'):
+            profile = self.store.save('profile', dict(name=pid, host=pid, user='u', group='G'), pid)
+            self.store.record_topology_identity(pid, identity, expected=profile)
+        for pid in ('one', 'two'):
+            saved = self.store.get('profile', pid)['topology_identity']
+            self.assertEqual({field: saved[field] for field in identity}, identity)
+
     def test_topology_observation_rejects_tokens_from_another_store(self):
         self.store.save('profile', {'name': 'db', 'host': 'db.example', 'user': 'monitor'}, 'db')
         other = WorkspaceStore(self.path.parent / 'other.sqlite3')

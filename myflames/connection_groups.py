@@ -200,13 +200,15 @@ def routing_evidence(conn, variables=None, reader=None, strict_read=False):
 
 
 def publish_identity(store, profile, probe, *, profiles=(), probes=(), identity=None,
-                     observation=None, active=None, require_password=False):
+                     observation=None, active=None, require_password=False, refuse_conflicts=False):
     """The sole publication gate for a successful bound observation.
 
     Cached peers participate in election, never publication. No query or login
     occurs here. Storage rechecks both consent snapshots atomically. Return
     whether node identity reached storage; required reads also verify the row.
+    Reviews may request atomic conflict refusal, which propagates to their UI.
     """
+    from .workspace_store import TopologyIdentityConflict
     if (not probe or probe.get('available') is False or
             probe.get('outcome', 'read') not in ('read', 'skipped_active', 'duplicate_of') or
             observation is None or observation is False):
@@ -217,6 +219,8 @@ def publish_identity(store, profile, probe, *, profiles=(), probes=(), identity=
     mark_probe_aliases(candidates, profiles, linked=linked_node_profiles(store))
     kwargs = dict(expected=profile, observation=observation, active=active,
                   require_password=require_password)
+    if refuse_conflicts:
+        kwargs['refuse_conflicts'] = True
     try:
         if probe.get('routed') is True:
             store.invalidate_topology_identity(profile['id'], **kwargs)
@@ -229,6 +233,9 @@ def publish_identity(store, profile, probe, *, profiles=(), probes=(), identity=
             if candidate:
                 store.record_topology_identity(profile['id'], candidate, **kwargs)
                 return True
+    except TopologyIdentityConflict:
+        if refuse_conflicts:
+            raise
     except Exception:
         # Optional stored evidence must never fail the user's status read.
         pass

@@ -3417,6 +3417,7 @@ def _action_response(path, payload, workspace):
                     current_target()
                     live_identity = plan["expect"]["target"]["server_identity"]
                     from .connection_groups import publish_identity
+                    from .workspace_store import TopologyIdentityConflict
                     save_refusal = ("Could not save the target server's identity. Nothing was sent. "
                                     "Try reviewing the action again.")
                     try:
@@ -3424,7 +3425,7 @@ def _action_response(path, payload, workspace):
                     except Exception:
                         raise ValueError(save_refusal) from None
                     publication = dict(profiles=profiles, identity=live_identity, observation=observation,
-                                       active=active_profile,
+                                       active=active_profile, refuse_conflicts=True,
                                        require_password=target_profile["id"] != active_profile["id"])
                     # Saved claims are conflicts, not live election evidence.
                     # They have no routing or endpoint facts and cannot lose to
@@ -3435,8 +3436,7 @@ def _action_response(path, payload, workspace):
                                 module.normalize_target_uuid((p.get("topology_identity") or {}).get(key))
                                 for key in ("server_uuid", "wsrep_node_uuid"))), None)
                     if conflict:
-                        raise ValueError("%s already identifies this server. Nothing was sent. Review the action there."
-                                         % (conflict.get("name") or conflict["id"]))
+                        raise TopologyIdentityConflict(conflict["id"], conflict.get("name"))
                     if target_probe.get("routed") is True:
                         publish_identity(workspace.store, target_profile, target_probe, **publication)
                         raise ValueError("This connection goes through MySQL Router. Nothing was sent. "
@@ -3449,6 +3449,8 @@ def _action_response(path, payload, workspace):
                                 module.normalize_target_uuid((stored.get("topology_identity") or {}).get(key)) !=
                                 module.normalize_target_uuid(value) for key, value in live_identity.items()):
                             raise ValueError("Target identity was not published.")
+                    except TopologyIdentityConflict:
+                        raise
                     except Exception:
                         raise ValueError(save_refusal) from None
                     # Persist the actual node identity before issuing the token, so

@@ -74,6 +74,13 @@ _TOPOLOGY_START_ORDER = itertools.count(1)
 _TOPOLOGY_CLOCK_SETTING = 'topology.observation_clock'
 
 
+class TopologyIdentityConflict(ValueError):
+    """A review cannot publish a node already claimed by a saved group member."""
+    def __init__(self, profile_id, name=None):
+        super().__init__('%s already identifies this server. Nothing was sent. Review the action there.'
+                         % (name or profile_id))
+
+
 class _TopologyObservation(object):
     """Private start-order evidence, never a field in a server report.
 
@@ -1964,11 +1971,13 @@ class WorkspaceStore:
         return self.record_topology_identity(profile_id, identity, **kwargs)
 
     def record_topology_identity(self, profile_id, identity, expected=None, observation=None,
-                                 active=None, require_password=False):
+                                 active=None, require_password=False, refuse_conflicts=False):
         """Record evidence from the opened connection without touching other fields.
 
         An endpoint edit or a newer observation invalidates the evidence. The
         profile timestamp stays unchanged: this is not a credential edit.
+        Reviews opt into refusing another group member's node UUID claim in
+        this write transaction. Ordinary status observations keep their policy.
         """
         from .connection_groups import CLUSTER_IDENTITY_FIELDS, IDENTITY_FIELDS, LAST_STATES, LAST_ROLES, _uuid
         import unicodedata
@@ -2008,9 +2017,10 @@ class WorkspaceStore:
             return
         if observation is None:
             observation = identity.get('_topology_observation')
-        if observation is None:
+        if observation is None and not refuse_conflicts:
             observation = self.begin_topology_observation()
-        if not isinstance(observation, _TopologyObservation) or observation.epoch != _TOPOLOGY_EPOCH:
+        if observation is not None and (not isinstance(observation, _TopologyObservation) or
+                                        observation.epoch != _TOPOLOGY_EPOCH):
             return
         now = _now()
         conn = self._transaction()
@@ -2031,6 +2041,10 @@ class WorkspaceStore:
             if (kind == 'profile' and active_ok and
                     (expected is None or unchanged(expected, value)) and
                     (not require_password or value.get('remember_password'))):
+                if observation is None:
+                    # A refused review must also roll back its fallback clock
+                    # reservation, not only the profile and observation rows.
+                    observation = self._issue_topology_observation(conn)
                 raw_previous = value.get('topology_identity')
                 previous = dict(raw_previous) if isinstance(raw_previous, dict) else {}
                 row = conn.execute('SELECT sequence, epoch, started FROM topology_observations WHERE profile_id=?',
@@ -2114,6 +2128,25 @@ class WorkspaceStore:
                 if identity.get('_invalidate_backend'):
                     value.pop('topology_identity', None)
                 else:
+                    if refuse_conflicts and value.get('group'):
+                        # BEGIN IMMEDIATE holds the write lock from this saved
+                        # claim check through publication. Match route UUID
+                        # normalization (strip + lower), including legacy rows.
+                        def node_uuid(identity, field):
+                            raw = identity.get(field) if isinstance(identity, dict) else None
+                            return raw.strip().lower() if isinstance(raw, str) else None
+
+                        for other_id, payload in conn.execute(
+                                "SELECT id, payload FROM records WHERE kind='profile'").fetchall():
+                            if other_id == profile_id:
+                                continue
+                            other = json.loads(payload)
+                            if other.get('group') != value['group']:
+                                continue
+                            if any(node_uuid(merged, field) and node_uuid(merged, field) ==
+                                   node_uuid(other.get('topology_identity'), field)
+                                   for field in ('server_uuid', 'wsrep_node_uuid')):
+                                raise TopologyIdentityConflict(other_id, other.get('name'))
                     value['topology_identity'] = merged
                 conn.execute('UPDATE records SET payload=? WHERE id=? AND kind=?',
                              (json.dumps(value, allow_nan=False), profile_id, 'profile'))

@@ -388,7 +388,8 @@ class GroupActionTests(unittest.TestCase):
         with mock.patch.object(self.store, 'record_topology_identity', wraps=self.store.record_topology_identity) as record:
             plan = self.plan(target_profile_id=action['target']['profile_id'])
         record.assert_called_once_with(self.target['id'], {'server_uuid': F.SERVER_UUIDS[1]},
-                                       expected=before, observation=mock.ANY, active=self.active, require_password=True)
+                                       expected=before, observation=mock.ANY, active=self.active,
+                                       require_password=True, refuse_conflicts=True)
         self.assertIsNotNone(record.call_args[1]['observation'])
         self.assertEqual(self.store.get('profile', self.target['id'])['topology_identity']['server_uuid'],
                          F.SERVER_UUIDS[1])
@@ -933,6 +934,46 @@ class GroupActionTests(unittest.TestCase):
                          {'server_uuid': expected})
         self.assertEqual(cluster.target_server_identity(BoundReport(kind='galera', galera={'gcomm_uuid': upper})),
                          {'wsrep_node_uuid': expected})
+
+    def assert_competing_identity_refuses_publication(self, identity, **plan_options):
+        node = self.store.save('profile', dict(name='Competing node', host='node', user='dba', group='G'), 'node')
+        before = self.store.get('profile', self.target['id'])
+        record = self.store.record_topology_identity
+        competing_store = WorkspaceStore(self.store.path)
+
+        def claim_at_storage(*args, **kwargs):
+            # Commit after the UI's saved-claim check, immediately before the
+            # target's real storage transaction, through another store instance.
+            competing_store.record_topology_identity(node['id'], identity)
+            return record(*args, **kwargs)
+
+        tokens = ui._review_tokens(self.workspace)
+        with mock.patch.object(self.store, 'record_topology_identity', side_effect=claim_at_storage) as publish, \
+                mock.patch.object(tokens, 'issue', wraps=tokens.issue) as issue, \
+                self.assertRaises(ValueError) as caught:
+            self.plan(**plan_options)
+        publish.assert_called_once()
+        issue.assert_not_called()
+        self.assertEqual(len(tokens.entries), 0)
+        self.assert_no_writes()
+        self.assertEqual(self.store.get('profile', self.target['id']), before)
+        self.assertEqual(str(caught.exception), 'Competing node already identifies this server. '
+                         'Nothing was sent. Review the action there.')
+        for field, value in identity.items():
+            self.assertEqual(competing_store.get('profile', node['id'])['topology_identity'][field], value.lower())
+
+    def test_competing_mysql_identity_rolls_back_publication_before_token(self):
+        self.store.record_topology_identity(self.target['id'], {'server_uuid': None})
+        upper = self.upper_target_uuid()
+        self.routing_attributes(0)
+        self.assert_competing_identity_refuses_publication({'server_uuid': F.SERVER_UUIDS[1]},
+                                                          member_key='member:' + upper)
+
+    def test_competing_galera_identity_rolls_back_publication_before_token(self):
+        client = self.clients['db-2'] = MemberClient(F.conn('galera-11.8-healthy'))
+        local = next(member for member in cluster.read_status(client)['members'] if member['local'])
+        self.assert_competing_identity_refuses_publication({'wsrep_node_uuid': local['uuid'].upper()},
+                                                          action='desync_node', member_key=local['key'])
 
     def test_uppercase_uuid_without_conflict_issues_token(self):
         self.store.record_topology_identity(self.target['id'], {'server_uuid': None})
