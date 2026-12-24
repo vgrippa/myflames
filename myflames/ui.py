@@ -3399,6 +3399,9 @@ def _action_response(path, payload, workspace):
                     if kind == "cluster":
                         # Topology identity publication requires one bound node.
                         target_probe, values, bound_values = _cluster_routing_probe(conn, module, bind_node=routed)
+                        if target_probe.get("router_attributes_readable") is True:
+                            # Token-bound review evidence, never an apply field.
+                            plan["expect"]["router_attributes_readable"] = True
                         if routed:
                             live_identity = plan["expect"]["target"]["server_identity"]
                             target_probe.update(profile_id=target_profile["id"], **live_identity)

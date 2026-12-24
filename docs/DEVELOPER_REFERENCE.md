@@ -3825,7 +3825,21 @@ a partial outcome. No after-read or retry follows a definite mismatch. Other
 packet errors use that statement's existing failure contract. Account plans
 that need several client invocations guard each invocation and retain earlier
 accepted statements after a later refusal. Cluster SQL and UDF actions are covered
-by `reviewed_writes`; myflames runs the MySQL Shell scripts it builds in Python
+by `reviewed_writes`. When the Cluster review's MySQL Router probe reads valid
+session-attribute counts with Performance Schema enabled and attribute storage
+available, it binds `expect.router_attributes_readable: true` into the review
+token, including when that read session has no attributes. Every protected SQL
+packet then also rejects `_client_ip` or `_client_socket` in
+`performance_schema.session_connect_attrs` for `PROCESSLIST_ID = CONNECTION_ID()`.
+Replanning preserves this reviewed requirement; a later read cannot remove it.
+The MySQL Shell guard checks the same attributes in its global session on
+physical line 1 before any AdminAPI call; ClusterSet's private canonical guard
+marker carries the requirement too. A Router-caused guard failure uses the
+existing identity-mismatch refusal. The early Router probes still provide the
+specific Router explanation. MariaDB and reviews with Performance Schema off
+or no attribute storage add no Router clause and keep unknown routing allowed.
+
+myflames runs the MySQL Shell scripts it builds in Python
 mode (`--py`), deriving a Python guard instead:
 the first line reads `@@global.server_uuid` through the Shell's global
 `session.run_sql(...).fetch_one()`, before any `dba` or AdminAPI call. It then

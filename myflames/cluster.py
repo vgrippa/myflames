@@ -7188,6 +7188,10 @@ def execute_action(conn, reviewed, audit=None, typed=None, before_send=None, pro
         binding = target() if callable(target) else target
         plan = plan_action(report, reviewed["action"], reviewed.get("member_key"), checks, target=binding,
                            parameters=reviewed.get("parameters"))
+        if "router_attributes_readable" in expect:
+            # This requirement came from the token-bound review probe. A
+            # subsequent read must never downgrade the write-session guard.
+            plan["expect"]["router_attributes_readable"] = expect["router_attributes_readable"]
         state["before"] = _after(report, reviewed)
         state["before_report"], state["read_options"] = report, checks.get("read_options") or {}
         state["plan"], state["shell"] = plan, _shell(checks)

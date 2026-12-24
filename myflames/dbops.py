@@ -2909,7 +2909,12 @@ def target_galera_identity(conn, engine, identity, variables, tag=""):
     return out
 
 
-def target_session_guard(engine, identity):
+MYSQL_ROUTER_SESSION_CLAUSE = (
+    "EXISTS (SELECT 1 FROM performance_schema.session_connect_attrs "
+    "WHERE PROCESSLIST_ID = CONNECTION_ID() AND ATTR_NAME IN ('_client_ip','_client_socket'))")
+
+
+def target_session_guard(engine, identity, *, reject_router=False):
     """One SQL line bound only to a previously reviewed server identity.
 
     A scalar subquery returns NULL on a match and two rows on a mismatch
@@ -2920,6 +2925,8 @@ def target_session_guard(engine, identity):
     """
     from .collectors import _sql_string
     identity = identity if isinstance(identity, dict) else {}
+    if not isinstance(reject_router, bool):
+        raise ValueError("The reviewed Router evidence is invalid. Nothing was sent. Refresh and review again.")
     if "wsrep_disconnected_provider" in identity and identity["wsrep_disconnected_provider"] is not True:
         # Client JSON can contain 1, which compares equal to True in a
         # reviewed identity but would omit the waiver checks below.
@@ -2930,6 +2937,10 @@ def target_session_guard(engine, identity):
         if not isinstance(uuid, str) or not _TARGET_UUID.fullmatch(uuid):
             raise ValueError("The reviewed server UUID is missing or invalid. Nothing was sent. Refresh and review again.")
         different = "@@global.server_uuid <> %s" % _sql_string(uuid)
+        if reject_router:
+            # MySQL 8.0/8.4/9.x table_session_connect_attrs.cc defines
+            # PROCESSLIST_ID and ATTR_NAME. This must share the write packet.
+            different += " OR " + MYSQL_ROUTER_SESSION_CLAUSE
     elif engine == "mariadb":
         values = {}
         for key, maximum in (("server_id", 4294967295), ("port", 65535)):

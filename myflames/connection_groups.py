@@ -189,6 +189,9 @@ def routing_evidence(conn, variables=None, reader=None, strict_read=False):
             if (isinstance(total, int) and total >= 0 and
                     isinstance(routers, int) and 0 <= routers <= total):
                 valid_counts = True
+                # Readability is separate from a direct-route observation:
+                # even an empty session must retain the write-session check.
+                result['router_attributes_readable'] = True
                 if total:
                     result['routed'] = routers > 0
         if strict_read and not valid_counts:

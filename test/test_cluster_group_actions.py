@@ -797,6 +797,89 @@ class GroupActionTests(unittest.TestCase):
         member = next(m for m in report['members'] if m['local'])
         return dict(connection=connection, action='stop_member', member_key=member['key'])
 
+    def test_review_binds_router_guard_only_with_readable_attribute_storage(self):
+        state = {'routers': 0}
+        self.routing_for_host('db-2', state)
+        variables = self.clients['db-2'].conn.scenario['variables']
+        base_plan = self.plan()
+        for enabled, size, rows, required in (
+                ('ON', '512', '4\t0\n', True),
+                ('ON', '512', '0\t0\n', True),
+                ('OFF', '512', '4\t0\n', False),
+                ('ON', '0', '4\t0\n', False),
+                ('ON', None, '4\t0\n', False)):
+            with self.subTest(performance_schema=enabled, size=size, rows=rows):
+                variables.update(performance_schema=enabled,
+                                 performance_schema_session_connect_attrs_size=size)
+                state['raw'] = rows
+                probe, _, _ = ui._cluster_routing_probe(self.clients['db-2'], cluster, bind_node=True)
+                self.assertEqual(probe.get('router_attributes_readable', False), required)
+                # PFS-off hides Group Replication itself, so it cannot produce
+                # this fixture's action plan. Preserve that existing behavior
+                # and test its optional guard against the same reviewed node.
+                plan = self.plan() if required else copy.deepcopy(base_plan)
+                if not required:
+                    plan['expect'].pop('router_attributes_readable', None)
+                    plan['session_guard'] = reviewed_writes.session_guard(plan)
+                self.assertEqual(plan['expect'].get('router_attributes_readable', False), required)
+                self.assertEqual('session_connect_attrs' in plan['session_guard'][0], required)
+
+    def test_router_appearing_only_in_write_login_refuses_single_and_group(self):
+        # All read logins, including before_send's final probe, remain direct.
+        # The transport changes only when the separate write client logs in.
+        for grouped in (False, True):
+            for attribute in ('_client_ip', '_client_socket'):
+                with self.subTest(grouped=grouped, attribute=attribute):
+                    host = 'db-2' if grouped else 'db-1'
+                    self.routing_for_host(host, {'routers': 0})
+                    payload = self.payload() if grouped else self.single_payload()
+                    plan = self.api('/api/live/cluster/plan', payload)
+                    token = plan.pop('review_token')
+                    client = self.clients[host]
+                    write = client.run_write
+                    submitted = []
+
+                    def router_write(sql, extra_flags=None, timeout=None):
+                        client.check_consent()
+                        submitted.append(sql)
+                        for guard, statement, line in guarded_packets(sql):
+                            if ('performance_schema.session_connect_attrs' in guard and
+                                    repr(attribute) in guard):
+                                # MySQL stops this COM_QUERY before its private
+                                # acknowledgement and protected statement.
+                                raise ConnectorError('ERROR 1242 (21000) at line %d: '
+                                                     'Subquery returns more than 1 row' % line)
+                        return write(sql, extra_flags=extra_flags, timeout=timeout)
+
+                    with mock.patch.object(client, 'run_write', side_effect=router_write):
+                        result = self.api('/api/live/cluster/action', dict(payload, plan=plan,
+                                          review_token=token, confirmed=True, typed=plan.get('typed_guard')))
+                    self.assertEqual(result['status'], 'refused', 'Recorded writes: %d' % len(client.writes))
+                    self.assertEqual(result['outcome'], 'identity_mismatch')
+                    self.assertEqual((result['sent'], result['not_sent']), ([], plan['statements']))
+                    self.assertEqual(result['states'], ['not_sent'] * len(plan['statements']))
+                    self.assertEqual(len(submitted), 1)
+                    self.assert_no_writes()
+                    self.assertEqual(self.records()[0]['status'], 'refused')
+
+    def test_router_guard_requirement_cannot_be_removed_from_review(self):
+        self.routing_for_host('db-2', {'routers': 0})
+        for tamper in ('remove', 'false', 'integer'):
+            with self.subTest(tamper=tamper):
+                plan = self.plan()
+                plan = copy.deepcopy(plan)
+                if tamper == 'remove':
+                    del plan['expect']['router_attributes_readable']
+                else:
+                    plan['expect']['router_attributes_readable'] = False if tamper == 'false' else 1
+                self.opened.clear()
+                with mock.patch.object(secret_store, 'get_secret') as lookup:
+                    result = self.apply(plan)
+                self.assertEqual(result['status'], 'refused')
+                lookup.assert_not_called()
+                self.assertEqual(self.opened, [])
+                self.assert_no_writes()
+
     def test_single_connection_router_refuses_review_without_token(self):
         self.routing_for_host('db-1', {'routers': 1})
         with self.assertRaisesRegex(ValueError, 'MySQL Router'):
@@ -1686,6 +1769,77 @@ class SingleRoutingProbeTests(unittest.TestCase):
         self.assertIsNone(probe['routed'])
         self.assertEqual(len(conn.queries), 1)
         self.assertNotIn('session_connect_attrs WHERE', conn.queries[0])
+
+
+class RouterWriteSessionGuardTests(unittest.TestCase):
+    def test_router_clause_is_repeated_in_each_sql_write_packet(self):
+        plan = {'statements': ['STOP GROUP_REPLICATION;', 'START GROUP_REPLICATION;'],
+                'expect': {'engine': 'mysql', 'server': {'server_uuid': F.SERVER_UUIDS[0]},
+                           'router_attributes_readable': True}}
+        guard = reviewed_writes.session_guard(plan)
+        script, _ = dbops.target_guarded_script(guard, plan['statements'])
+        packets = guarded_packets(script)
+        self.assertEqual(len(packets), 2)
+        for prefix, statement, _ in packets:
+            self.assertIn(dbops.MYSQL_ROUTER_SESSION_CLAUSE, prefix)
+            self.assertIn('PROCESSLIST_ID = CONNECTION_ID()', prefix)
+        del plan['expect']['router_attributes_readable']
+        self.assertNotIn('session_connect_attrs', reviewed_writes.session_guard(plan)[0])
+
+    def test_mariadb_does_not_read_mysql_router_attributes(self):
+        conn = types.SimpleNamespace(variables={})
+        reader = mock.Mock()
+        probe = connection_groups.routing_evidence(conn, dict(version='11.4.0-MariaDB',
+                    version_comment='MariaDB Server', performance_schema='ON',
+                    performance_schema_session_connect_attrs_size='512'), reader=reader, strict_read=True)
+        self.assertNotIn('router_attributes_readable', probe)
+        reader.rows.assert_not_called()
+        guard = dbops.target_session_guard('mariadb', dict(server_id=1, hostname='db', port=3306))
+        self.assertNotIn('session_connect_attrs', guard[0])
+
+    def test_shell_router_guard_runs_before_adminapi_on_first_physical_line(self):
+        from myflames import shell_guard
+        group = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+        identity = {'server_uuid': F.SERVER_UUIDS[0],
+                    'adminapi': {'kind': 'cluster', 'group_name': group}}
+        plan = {'via': 'mysqlsh', 'expect': {'engine': 'mysql', 'server_identity': identity,
+                                          'router_attributes_readable': True}}
+        guard = reviewed_writes.session_guard(plan)[0]
+        self.assertNotIn('\n', guard)
+        self.assertIn(dbops.MYSQL_ROUTER_SESSION_CLAUSE, guard)
+        for routed in (False, True):
+            with self.subTest(routed=routed):
+                dba = mock.Mock()
+                dba.get_cluster.return_value.status.return_value = {'defaultReplicaSet': {'groupName': group}}
+                queries, writes = [], []
+
+                def run_sql(sql):
+                    queries.append(sql)
+                    return types.SimpleNamespace(fetch_one=lambda: [F.SERVER_UUIDS[0], int(routed)])
+
+                session = types.SimpleNamespace(run_sql=run_sql)
+                script = guard + '\nwrites.append("action")\n'
+                with mock.patch('builtins.print'):
+                    if routed:
+                        with self.assertRaisesRegex(RuntimeError, shell_guard.IDENTITY_MISMATCH_MARKER):
+                            exec(compile(script, '<string>', 'exec'), dict(session=session, dba=dba, writes=writes))
+                        dba.get_cluster.assert_not_called()
+                        self.assertEqual(writes, [])
+                    else:
+                        exec(compile(script, '<string>', 'exec'), dict(session=session, dba=dba, writes=writes))
+                        self.assertEqual(writes, ['action'])
+                self.assertEqual(len(queries), 1)
+
+    def test_clusterset_private_marker_rebuild_keeps_router_guard(self):
+        import test_cluster_shell as fixtures
+        from myflames import cluster_shell, shell_guard
+        report = fixtures.action_report('ic-8.4-clusterset-replica')
+        plan = cluster.plan_action(report, 'check_clusterset', checks=fixtures.CHECKS)
+        plan['expect']['router_attributes_readable'] = True
+        guard = reviewed_writes.session_guard(plan)[0]
+        identity = cluster_shell._clusterset_identity(guard + '\n' + plan['statements'][0], full=True)
+        self.assertTrue(identity['router_attributes_readable'])
+        self.assertEqual(shell_guard.target_session_guard(identity), [guard])
 
 
 if __name__ == '__main__':
