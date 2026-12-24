@@ -60,7 +60,7 @@ The **Connection in use** picker groups rows under **Topologies**, **Database co
 
 ### Import saved connections
 
-To bring existing connections over from MySQL Workbench or DBeaver, go to **Home** > **Connections**, open the **Connections menu** (`⋯` beside **Add connection**), and choose **Import from MySQL Workbench or DBeaver…**.
+To bring existing connections over from MySQL Workbench or DBeaver, go to **Home** > **Connections**, open the **Connections menu** (`⋯` beside **Grid** / **Stack** / **List**), and choose **Import from MySQL Workbench or DBeaver…**.
 
 In **Import connections**, pick **MySQL Workbench** (`connections.xml`) or **DBeaver** (`data-sources.json`) in **From**. If your connection file is not in its default folder, choose **Choose file…** to select it. Review the preview rows, where duplicate names and endpoints are unchecked with the reason shown, then choose **Import** (for example **Import 3 connections**). Password stores and SSH keys are never read: imported connections are saved as **Production** with TLS mode `PREFERRED`, an empty **Topology**, and no saved password, so review their TLS and SSH settings and run **Test connection** before using them.
 
