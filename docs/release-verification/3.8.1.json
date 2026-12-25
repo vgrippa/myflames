@@ -1,0 +1,2650 @@
+{
+  "version": "3.8.1",
+  "items": [
+    {
+      "entry": "Adds a right-click menu to every topology, database, server and SSH connection",
+      "section": "New features",
+      "needs": [
+        "tests",
+        "layout",
+        "reviews"
+      ],
+      "tests": [
+        {
+          "command": "node scripts/run_workspace_suites.mjs --no-build --retries 0 --jobs 3 --receipt (throwaway HOME, vault backend, after npm run build)",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 195,
+          "skipped": 0,
+          "outcome": "pass",
+          "result": "195 workspace browser suites passed on the first attempt, 0 live-lab suites skipped (receipt local/rel381/evidence/4181a53a/browser-receipt.json)."
+        }
+      ],
+      "layout": [
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "view": "connections-menu: Home > Connections menu in List, Grid and Stack (local/rel381/shots/release-shots.mjs, throwaway HOME; looked at every shot)",
+          "looked_at": true,
+          "shots": [
+            {
+              "width": 1440,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/connections-menu/connections-menu-light-1440.png",
+              "sha256": "e0c765dba9436ea436c000a7171741204751952db1ae65f315baaf309056f271"
+            },
+            {
+              "width": 1440,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/connections-menu/connections-menu-dark-1440.png",
+              "sha256": "22b524e55156b853351f15661fbd7b4fef5cdc7a56b59c377afff3012d006616"
+            },
+            {
+              "width": 720,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/connections-menu/connections-menu-light-720.png",
+              "sha256": "6a6c13fe7691871867737c3a206c802d3b3c8c2aadde2354dc5951ea4aa86d1a"
+            },
+            {
+              "width": 720,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/connections-menu/connections-menu-dark-720.png",
+              "sha256": "3f948fe3aaed10548ceaa2fa0970e5fc259a79a51fb90f83c997f4230b359854"
+            }
+          ]
+        }
+      ],
+      "reviews": [
+        {
+          "reviewer": "3.8.1 release review gate: three independent reviewers (one at maximum effort) over the release candidate, then a security review by two independent reviewers over every change that crosses a trust boundary (cluster actions and MySQL Router, reviewed writes and their connection scope, Remote management sign-ins, Import CSV reviews, text rendered from servers). Every finding above Low was fixed with a test that fails without the fix, and each fix diff was re-reviewed by a different reviewer until only Low findings were left.",
+          "verdict": "ship-with-follow-ups",
+          "follow_ups": [
+            "Low follow-ups are tracked outside the repository."
+          ],
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407"
+        }
+      ]
+    },
+    {
+      "entry": "Adds Settings > Workspace > Hide secret parameter values",
+      "section": "New features",
+      "needs": [
+        "tests",
+        "live",
+        "layout",
+        "reviews"
+      ],
+      "tests": [
+        {
+          "command": "./run-tests.sh --result-json (throwaway HOME, MYFLAMES_SECRET_BACKEND=vault); python3 -I scripts/check_python_receipts.py",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 14038,
+          "skipped": 31,
+          "outcome": "pass",
+          "result": "Ran 14038 tests in 313.989s, OK (skipped=31), clean tree; the receipt covers every module exactly once (log local/rel381/evidence/4181a53a/fullsuite.log)."
+        },
+        {
+          "command": "node scripts/run_workspace_suites.mjs --no-build --retries 0 --jobs 3 --receipt (throwaway HOME, vault backend, after npm run build)",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 195,
+          "skipped": 0,
+          "outcome": "pass",
+          "result": "195 workspace browser suites passed on the first attempt, 0 live-lab suites skipped (receipt local/rel381/evidence/4181a53a/browser-receipt.json)."
+        }
+      ],
+      "live": [
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "outcome": "pass",
+          "driver": "scripts/live-tests.sh all (throwaway HOME, vault backend; record local/rel381/evidence/4181a53a/live-evidence-all.json): Topology Map, Members, Cluster actions, Parameters and Compare servers on the Galera lab",
+          "servers": [
+            "galera lab: 3 node(s), 11.8.10-MariaDB-ubu2404-log",
+            "ic lab: 4 node(s), 8.4.13, mysqlrouter",
+            "mysql_shell: mysqlsh Ver 8.4.10 for Linux on aarch64 - for MySQL 8.4.10 (MySQL Community Server (GPL))",
+            "proxysql: 3.0.11-797-g7c91137",
+            "pxc lab: 3 node(s), 8.4.11-12.1"
+          ],
+          "tools": [
+            "myflames backend in-process against the Docker labs"
+          ],
+          "checks": [
+            {
+              "action": "live_topology_galera.TopologyGaleraTest.test_01_group_saved",
+              "outcome": "pass in 0.0 s"
+            },
+            {
+              "action": "live_topology_galera.TopologyGaleraTest.test_02_map_galera_cluster",
+              "outcome": "pass in 1.1 s"
+            },
+            {
+              "action": "live_topology_galera.TopologyGaleraTest.test_03_members_all_synced",
+              "outcome": "pass in 0.5 s"
+            },
+            {
+              "action": "live_topology_galera.TopologyGaleraTest.test_04_parameters_accounts_plugins",
+              "outcome": "pass in 2.1 s"
+            },
+            {
+              "action": "live_topology_galera.TopologyGaleraTest.test_05_rolling_change_global_and_restore",
+              "outcome": "pass in 20.1 s"
+            },
+            {
+              "action": "live_topology_galera.TopologyGaleraTest.test_06_config_positions_visible",
+              "outcome": "pass in 0.2 s"
+            },
+            {
+              "action": "live_topology_galera.TopologyGaleraTest.test_07_config_wsrep_sst_auth_redacted",
+              "outcome": "pass in 0.2 s"
+            },
+            {
+              "action": "live_topology_galera.TopologyGaleraTest.test_08_compare_servers_positions_and_secrets_hidden",
+              "outcome": "pass in 0.6 s"
+            },
+            {
+              "action": "live_topology_galera.TopologyGaleraTest.test_09_compare_servers_secret_equality_reported",
+              "outcome": "pass in 0.6 s"
+            }
+          ]
+        },
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "outcome": "pass",
+          "driver": "scripts/live-tests.sh all (throwaway HOME, vault backend; record local/rel381/evidence/4181a53a/live-evidence-all.json): Topology, Parameters and Compare servers on the InnoDB Cluster lab",
+          "servers": [
+            "galera lab: 3 node(s), 11.8.10-MariaDB-ubu2404-log",
+            "ic lab: 4 node(s), 8.4.13, mysqlrouter",
+            "mysql_shell: mysqlsh Ver 8.4.10 for Linux on aarch64 - for MySQL 8.4.10 (MySQL Community Server (GPL))",
+            "proxysql: 3.0.11-797-g7c91137",
+            "pxc lab: 3 node(s), 8.4.11-12.1"
+          ],
+          "tools": [
+            "myflames backend in-process against the Docker labs"
+          ],
+          "checks": [
+            {
+              "action": "live_topology_ic.TopologyICTest.test_01_group_saved",
+              "outcome": "pass in 0.0 s"
+            },
+            {
+              "action": "live_topology_ic.TopologyICTest.test_02_map_cluster_and_router_alias",
+              "outcome": "pass in 1.8 s"
+            },
+            {
+              "action": "live_topology_ic.TopologyICTest.test_03_map_proxysql_routes",
+              "outcome": "pass in 1.3 s"
+            },
+            {
+              "action": "live_topology_ic.TopologyICTest.test_04_members",
+              "outcome": "pass in 0.7 s"
+            },
+            {
+              "action": "live_topology_ic.TopologyICTest.test_05_parameters_accounts_plugins",
+              "outcome": "pass in 2.8 s"
+            },
+            {
+              "action": "live_topology_ic.TopologyICTest.test_06_rolling_change_persist_and_restore",
+              "outcome": "pass in 28.5 s"
+            },
+            {
+              "action": "live_topology_ic.TopologyICTest.test_07_config_gtid_executed_visible",
+              "outcome": "pass in 0.2 s"
+            },
+            {
+              "action": "live_topology_ic.TopologyICTest.test_08_config_report_password_redacted",
+              "outcome": "pass in 0.2 s"
+            },
+            {
+              "action": "live_topology_ic.TopologyICTest.test_09_compare_servers_positions_and_secrets",
+              "outcome": "pass in 0.6 s"
+            }
+          ]
+        }
+      ],
+      "layout": [
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "view": "settings-workspace: Settings > Workspace with Hide secret parameter values (local/rel381/shots/release-shots.mjs, throwaway HOME; looked at every shot)",
+          "looked_at": true,
+          "shots": [
+            {
+              "width": 1440,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/settings-workspace/settings-workspace-light-1440.png",
+              "sha256": "b504d18b0b6525b86c21572caa73c16a66553c592b166c1dd1b7c01bdd9b6f1c"
+            },
+            {
+              "width": 1440,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/settings-workspace/settings-workspace-dark-1440.png",
+              "sha256": "51ff39c796b22d77b720e7bbbaf27340533945c07065b78004bf5a8a74bdaf95"
+            },
+            {
+              "width": 720,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/settings-workspace/settings-workspace-light-720.png",
+              "sha256": "101608f0075197fa525247b52985082571697fed07a940b96a6f37f65238d5ad"
+            },
+            {
+              "width": 720,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/settings-workspace/settings-workspace-dark-720.png",
+              "sha256": "1fa82ace6b1ce6ba10aed584847f732f9fb0cc08fc02653c5b79727c52006c32"
+            }
+          ]
+        }
+      ],
+      "reviews": [
+        {
+          "reviewer": "3.8.1 release review gate: three independent reviewers (one at maximum effort) over the release candidate, then a security review by two independent reviewers over every change that crosses a trust boundary (cluster actions and MySQL Router, reviewed writes and their connection scope, Remote management sign-ins, Import CSV reviews, text rendered from servers). Every finding above Low was fixed with a test that fails without the fix, and each fix diff was re-reviewed by a different reviewer until only Low findings were left.",
+          "verdict": "ship-with-follow-ups",
+          "follow_ups": [
+            "Low follow-ups are tracked outside the repository."
+          ],
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407"
+        }
+      ]
+    },
+    {
+      "entry": "Adds each member's last seen state",
+      "section": "New features",
+      "needs": [
+        "tests",
+        "live",
+        "layout",
+        "reviews"
+      ],
+      "tests": [
+        {
+          "command": "./run-tests.sh --result-json (throwaway HOME, MYFLAMES_SECRET_BACKEND=vault); python3 -I scripts/check_python_receipts.py",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 14038,
+          "skipped": 31,
+          "outcome": "pass",
+          "result": "Ran 14038 tests in 313.989s, OK (skipped=31), clean tree; the receipt covers every module exactly once (log local/rel381/evidence/4181a53a/fullsuite.log)."
+        },
+        {
+          "command": "node scripts/run_workspace_suites.mjs --no-build --retries 0 --jobs 3 --receipt (throwaway HOME, vault backend, after npm run build)",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 195,
+          "skipped": 0,
+          "outcome": "pass",
+          "result": "195 workspace browser suites passed on the first attempt, 0 live-lab suites skipped (receipt local/rel381/evidence/4181a53a/browser-receipt.json)."
+        }
+      ],
+      "live": [
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "outcome": "pass",
+          "driver": "scripts/live-tests.sh galera-systemd (throwaway HOME, vault backend; record local/rel381/evidence/4181a53a/live-evidence-galera-systemd.json): stopped nodes, saved state and Start / Rejoin over SSH and systemd",
+          "servers": [
+            "Docker lab on the release Mac"
+          ],
+          "tools": [
+            "myflames backend in-process against the Docker labs"
+          ],
+          "checks": [
+            {
+              "action": "live_galera_systemd_recovery.GaleraSystemdRecoveryLiveTest.test_01_effective_config_and_run_mode_gates",
+              "outcome": "pass in 21.1 s"
+            },
+            {
+              "action": "live_galera_systemd_recovery.GaleraSystemdRecoveryLiveTest.test_02_full_crash_recover_and_restart_all_over_ssh",
+              "outcome": "pass in 17.5 s"
+            },
+            {
+              "action": "live_galera_systemd_recovery.GaleraSystemdRecoveryLiveTest.test_03_clean_shutdown_bootstrap_over_ssh",
+              "outcome": "pass in 15.5 s"
+            },
+            {
+              "action": "live_galera_systemd_recovery.GaleraSystemdRecoveryLiveTest.test_04_mixed_outage_safe_flag_edit_and_bootstrap_over_ssh",
+              "outcome": "pass in 17.2 s"
+            }
+          ]
+        },
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "outcome": "pass",
+          "driver": "g_restart_scenario.py on the galera-systemd lab (MariaDB 10.11 Galera with systemd and SSH, nodes 1-3; log local/rel381/evidence/4181a53a/live-g-restart.log): stop keeps the last seen state; Start / Rejoin",
+          "servers": [
+            "galera-systemd lab: 3 MariaDB 10.11 Galera nodes in Docker with systemd and OpenSSH"
+          ],
+          "tools": [
+            "myflames workspace API in-process over SQL and SSH"
+          ],
+          "checks": [
+            {
+              "action": "b: Remote management proof gal-1 ready",
+              "outcome": "pass"
+            },
+            {
+              "action": "b: Remote management proof gal-2 ready",
+              "outcome": "pass"
+            },
+            {
+              "action": "b: Remote management proof gal-3 ready",
+              "outcome": "pass"
+            },
+            {
+              "action": "b: cluster report available kind galera galera",
+              "outcome": "pass"
+            },
+            {
+              "action": "b: gal-1 identity galera + Synced + role {'cluster_kind': 'galera', 'last_state': 'Synced', 'last_role': 'node'}",
+              "outcome": "pass"
+            },
+            {
+              "action": "b: gal-2 identity galera + Synced + role {'cluster_kind': 'galera', 'last_state': 'Synced', 'last_role': 'node'}",
+              "outcome": "pass"
+            },
+            {
+              "action": "b: gal-3 identity galera + Synced + role {'cluster_kind': 'galera', 'last_state': 'Synced', 'last_role': 'node'}",
+              "outcome": "pass"
+            },
+            {
+              "action": "b: same wsrep_cluster_uuid, distinct own wsrep_node_uuid",
+              "outcome": "pass"
+            },
+            {
+              "action": "c: lab stop 3",
+              "outcome": "pass"
+            },
+            {
+              "action": "c: node 3 saved identity kept {'cluster_kind': 'galera', 'last_state': 'Synced', 'last_role': 'node'}",
+              "outcome": "pass"
+            },
+            {
+              "action": "c: topology Map/Members read marks node 3 not read (unreachable) [True, True, True]",
+              "outcome": "pass"
+            },
+            {
+              "action": "c: cluster/peers marks node 3 not read [True, True, True]",
+              "outcome": "pass"
+            },
+            {
+              "action": "c: cluster read marks node 3 not read in connection_group {'id': '74d594cbfca64decae63030059033533', 'name': 'gal-3', 'type': 'development', 'outcome': 'not_reached', 'message': 'This node is not in the component in the current cluster read; it may be down or still joining.'}",
+              "outcome": "pass"
+            },
+            {
+              "action": "c: cluster summary says mf-galera-sd-3 may be down",
+              "outcome": "pass"
+            },
+            {
+              "action": "c: saved identity keeps galera kind so Start / Rejoin is offered",
+              "outcome": "pass"
+            },
+            {
+              "action": "d: plan galera_rejoin status 200 with review_token",
+              "outcome": "pass"
+            },
+            {
+              "action": "d: run status done/ok {'status': 'done', 'outcome': 'ok'}",
+              "outcome": "pass"
+            },
+            {
+              "action": "d: lab check all Synced",
+              "outcome": "pass"
+            },
+            {
+              "action": "d: saved identity updated (Synced; new wsrep_node_uuid expected) node_uuid changed=True",
+              "outcome": "pass"
+            }
+          ]
+        }
+      ],
+      "layout": [
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "view": "topology-cluster-stopped: a stopped Galera node keeps its row and Start / Rejoin (local/rel381/shots/release-shots.mjs, throwaway HOME; looked at every shot)",
+          "looked_at": true,
+          "shots": [
+            {
+              "width": 1440,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/topology-cluster-stopped/topology-cluster-stopped-light-1440.png",
+              "sha256": "3bb4c901af4f90311273634f69ee81a36d54c1ebeb9dbdb9bbf199783bd37eab"
+            },
+            {
+              "width": 1440,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/topology-cluster-stopped/topology-cluster-stopped-dark-1440.png",
+              "sha256": "064aae53b2c4eed282d7622069f0421f9e2786b7272fef5cb8a97390f4a88c13"
+            },
+            {
+              "width": 720,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/topology-cluster-stopped/topology-cluster-stopped-light-720.png",
+              "sha256": "57421eafb5ea6f7851ee2d58ed5003367c999ef67df2a50e0336a44d0028d3de"
+            },
+            {
+              "width": 720,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/topology-cluster-stopped/topology-cluster-stopped-dark-720.png",
+              "sha256": "111af6b00f95b4b762168d86298655d7aeb5bd5a400b2a338bfb6c0f969b31ae"
+            }
+          ]
+        },
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "view": "cluster-actions: Topology > Cluster actions with last seen states (local/rel381/shots/release-shots.mjs, throwaway HOME; looked at every shot; 3 server read(s) the shot harness refuses with 400 because this scene does not stage them; no console errors, no page overflow)",
+          "looked_at": true,
+          "shots": [
+            {
+              "width": 1440,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/cluster-actions/cluster-actions-light-1440.png",
+              "sha256": "c77332f64cd81e5d166cae984253dff221d5322fe47b583a11adec87e0811179"
+            },
+            {
+              "width": 1440,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/cluster-actions/cluster-actions-dark-1440.png",
+              "sha256": "226bd3c57c2f387cb281d73713168bac7a59c0714ccd885daaa45898dfdabfbd"
+            },
+            {
+              "width": 720,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/cluster-actions/cluster-actions-light-720.png",
+              "sha256": "d7ea49cf702ff49a0c8a82c67b212a302e052e2065840c2763ebc2cab4733ecc"
+            },
+            {
+              "width": 720,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/cluster-actions/cluster-actions-dark-720.png",
+              "sha256": "35d3f6aeefd292d55794317ae47aef90108bf7ca5e9d96e6eb20bfc09c54844f"
+            }
+          ]
+        }
+      ],
+      "reviews": [
+        {
+          "reviewer": "3.8.1 release review gate: three independent reviewers (one at maximum effort) over the release candidate, then a security review by two independent reviewers over every change that crosses a trust boundary (cluster actions and MySQL Router, reviewed writes and their connection scope, Remote management sign-ins, Import CSV reviews, text rendered from servers). Every finding above Low was fixed with a test that fails without the fix, and each fix diff was re-reviewed by a different reviewer until only Low findings were left.",
+          "verdict": "ship-with-follow-ups",
+          "follow_ups": [
+            "Low follow-ups are tracked outside the repository."
+          ],
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407"
+        }
+      ]
+    },
+    {
+      "entry": "Adds right-click menus (also with Shift+F10 or the menu key) to Locks",
+      "section": "New features",
+      "needs": [
+        "tests",
+        "layout",
+        "reviews"
+      ],
+      "tests": [
+        {
+          "command": "node scripts/run_workspace_suites.mjs --no-build --retries 0 --jobs 3 --receipt (throwaway HOME, vault backend, after npm run build)",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 195,
+          "skipped": 0,
+          "outcome": "pass",
+          "result": "195 workspace browser suites passed on the first attempt, 0 live-lab suites skipped (receipt local/rel381/evidence/4181a53a/browser-receipt.json)."
+        }
+      ],
+      "layout": [
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "view": "locks-menu: Locks row menu (local/rel381/shots/release-shots.mjs, throwaway HOME; looked at every shot; 1 server read(s) the shot harness refuses with 400 because this scene does not stage them; no console errors, no page overflow)",
+          "looked_at": true,
+          "shots": [
+            {
+              "width": 1440,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/locks-menu/locks-menu-light-1440.png",
+              "sha256": "672bab7e9ae80047f42b808f0c2004a0ee75d453078b21f39c41f1a679d4f3da"
+            },
+            {
+              "width": 1440,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/locks-menu/locks-menu-dark-1440.png",
+              "sha256": "4e517be829de9396d1fa455ac89034d7f36cf1c42d341cb15cd51582e611d9da"
+            },
+            {
+              "width": 720,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/locks-menu/locks-menu-light-720.png",
+              "sha256": "80bc7fc3f376328c0653c972bfdf365330dde2e1634d59a631fba6aa5ec97354"
+            },
+            {
+              "width": 720,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/locks-menu/locks-menu-dark-720.png",
+              "sha256": "24de5015bdc1e5209a490c26eb74357ffdd68d8eab910837b1d84381a49d4dc0"
+            }
+          ]
+        },
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "view": "chart-menu: plan chart operator menu (local/rel381/shots/release-shots.mjs, throwaway HOME; looked at every shot)",
+          "looked_at": true,
+          "shots": [
+            {
+              "width": 1440,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/chart-menu/chart-menu-light-1440.png",
+              "sha256": "a227e23f099afedc98c4e94b0abc943a397b0ecf965b5c801a3251622ba4d56b"
+            },
+            {
+              "width": 1440,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/chart-menu/chart-menu-dark-1440.png",
+              "sha256": "201d188aa2acc890f2d9779087f9ae22be4cb326e3bfda491557cab407a53c39"
+            },
+            {
+              "width": 720,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/chart-menu/chart-menu-light-720.png",
+              "sha256": "3832c76c27bbdda1fe9c3b3ecb19b264b8365eaf3229d141d0678cd8f37811a5"
+            },
+            {
+              "width": 720,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/chart-menu/chart-menu-dark-720.png",
+              "sha256": "47b427aa525ae18096888717a4c164b6adae514938cba587e5824c1e4599766e"
+            }
+          ]
+        }
+      ],
+      "reviews": [
+        {
+          "reviewer": "3.8.1 release review gate: three independent reviewers (one at maximum effort) over the release candidate, then a security review by two independent reviewers over every change that crosses a trust boundary (cluster actions and MySQL Router, reviewed writes and their connection scope, Remote management sign-ins, Import CSV reviews, text rendered from servers). Every finding above Low was fixed with a test that fails without the fix, and each fix diff was re-reviewed by a different reviewer until only Low findings were left.",
+          "verdict": "ship-with-follow-ups",
+          "follow_ups": [
+            "Low follow-ups are tracked outside the repository."
+          ],
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407"
+        }
+      ]
+    },
+    {
+      "entry": "Every sheet and dialog has a close button at its top right",
+      "section": "Improvements",
+      "needs": [
+        "tests",
+        "layout",
+        "reviews"
+      ],
+      "tests": [
+        {
+          "command": "node scripts/run_workspace_suites.mjs --no-build --retries 0 --jobs 3 --receipt (throwaway HOME, vault backend, after npm run build)",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 195,
+          "skipped": 0,
+          "outcome": "pass",
+          "result": "195 workspace browser suites passed on the first attempt, 0 live-lab suites skipped (receipt local/rel381/evidence/4181a53a/browser-receipt.json)."
+        }
+      ],
+      "layout": [
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "view": "sheet-close: sheet close button and the blocked reason (local/rel381/shots/release-shots.mjs, throwaway HOME; looked at every shot)",
+          "looked_at": true,
+          "shots": [
+            {
+              "width": 1440,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/sheet-close/sheet-close-light-1440.png",
+              "sha256": "1195054038d70a4bff992bf6b79424a9addea46c0495ceaefc090d1a5c383abe"
+            },
+            {
+              "width": 1440,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/sheet-close/sheet-close-dark-1440.png",
+              "sha256": "92163f6f1ccc0bbebef3f6bf7a34633e493386c99a9d8440139cdb345eb64d61"
+            },
+            {
+              "width": 720,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/sheet-close/sheet-close-light-720.png",
+              "sha256": "c02dfc9acfd47c8018ad731483e3b137493f13133da0e0dc421d91fe3532ad24"
+            },
+            {
+              "width": 720,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/sheet-close/sheet-close-dark-720.png",
+              "sha256": "a0702e2c0625d9c3733fc3f0c344640352bb64c8a139995b6dda2c2aa3e45c94"
+            }
+          ]
+        }
+      ],
+      "reviews": [
+        {
+          "reviewer": "3.8.1 release review gate: three independent reviewers (one at maximum effort) over the release candidate, then a security review by two independent reviewers over every change that crosses a trust boundary (cluster actions and MySQL Router, reviewed writes and their connection scope, Remote management sign-ins, Import CSV reviews, text rendered from servers). Every finding above Low was fixed with a test that fails without the fix, and each fix diff was re-reviewed by a different reviewer until only Low findings were left.",
+          "verdict": "ship-with-follow-ups",
+          "follow_ups": [
+            "Low follow-ups are tracked outside the repository."
+          ],
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407"
+        }
+      ]
+    },
+    {
+      "entry": "The Connection in use picker now groups choices",
+      "section": "Improvements",
+      "needs": [
+        "tests",
+        "layout",
+        "reviews"
+      ],
+      "tests": [
+        {
+          "command": "node scripts/run_workspace_suites.mjs --no-build --retries 0 --jobs 3 --receipt (throwaway HOME, vault backend, after npm run build)",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 195,
+          "skipped": 0,
+          "outcome": "pass",
+          "result": "195 workspace browser suites passed on the first attempt, 0 live-lab suites skipped (receipt local/rel381/evidence/4181a53a/browser-receipt.json)."
+        }
+      ],
+      "layout": [
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "view": "picker: Connection in use picker groups and search (local/rel381/shots/release-shots.mjs, throwaway HOME; looked at every shot; 6 server read(s) the shot harness refuses with 400 because this scene does not stage them; no console errors, no page overflow)",
+          "looked_at": true,
+          "shots": [
+            {
+              "width": 1440,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/picker/picker-light-1440.png",
+              "sha256": "38b43dd55c5529fb6ced02f92a0e94211f2754105554c92f9a9046f7e0d6ddee"
+            },
+            {
+              "width": 1440,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/picker/picker-dark-1440.png",
+              "sha256": "bbe80a52606fc1e4dc85e1f34b7e40fd6a23cbd65e77ea9aa5944dfa763d5054"
+            },
+            {
+              "width": 720,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/picker/picker-light-720.png",
+              "sha256": "cb2f26705b7940d4ee3b2670feff7bf95e7c18cb451269921ea2d092ba7f3c95"
+            },
+            {
+              "width": 720,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/picker/picker-dark-720.png",
+              "sha256": "cdbac8934c594430cdee408b933b81866abd330292f09fecc579788d43b36ea6"
+            }
+          ]
+        }
+      ],
+      "reviews": [
+        {
+          "reviewer": "3.8.1 release review gate: three independent reviewers (one at maximum effort) over the release candidate, then a security review by two independent reviewers over every change that crosses a trust boundary (cluster actions and MySQL Router, reviewed writes and their connection scope, Remote management sign-ins, Import CSV reviews, text rendered from servers). Every finding above Low was fixed with a test that fails without the fix, and each fix diff was re-reviewed by a different reviewer until only Low findings were left.",
+          "verdict": "ship-with-follow-ups",
+          "follow_ups": [
+            "Low follow-ups are tracked outside the repository."
+          ],
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407"
+        }
+      ]
+    },
+    {
+      "entry": "Home > Connections List view shows one category at a time",
+      "section": "Improvements",
+      "needs": [
+        "tests",
+        "layout",
+        "reviews"
+      ],
+      "tests": [
+        {
+          "command": "node scripts/run_workspace_suites.mjs --no-build --retries 0 --jobs 3 --receipt (throwaway HOME, vault backend, after npm run build)",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 195,
+          "skipped": 0,
+          "outcome": "pass",
+          "result": "195 workspace browser suites passed on the first attempt, 0 live-lab suites skipped (receipt local/rel381/evidence/4181a53a/browser-receipt.json)."
+        }
+      ],
+      "layout": [
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "view": "connections-list: List view categories (local/rel381/shots/release-shots.mjs, throwaway HOME; looked at every shot)",
+          "looked_at": true,
+          "shots": [
+            {
+              "width": 1440,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/connections-list/connections-list-light-1440.png",
+              "sha256": "0a7949ea4906631b2f6cd26333afd2e0871784f1ebdbc090273aa7fd2a203417"
+            },
+            {
+              "width": 1440,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/connections-list/connections-list-dark-1440.png",
+              "sha256": "9925658d033bb77b66ee9733d62d56ac36aee56e215617b126105f4262edf857"
+            },
+            {
+              "width": 720,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/connections-list/connections-list-light-720.png",
+              "sha256": "3cbc8c111c3534d182716e47d12007b86d65e9af6f748595dfa9fd72b8e19403"
+            },
+            {
+              "width": 720,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/connections-list/connections-list-dark-720.png",
+              "sha256": "a05fa70ebf4dab4772276bd83a46ab3f25767992255d2dfca47635a297a7ebea"
+            }
+          ]
+        }
+      ],
+      "reviews": [
+        {
+          "reviewer": "3.8.1 release review gate: three independent reviewers (one at maximum effort) over the release candidate, then a security review by two independent reviewers over every change that crosses a trust boundary (cluster actions and MySQL Router, reviewed writes and their connection scope, Remote management sign-ins, Import CSV reviews, text rendered from servers). Every finding above Low was fixed with a test that fails without the fix, and each fix diff was re-reviewed by a different reviewer until only Low findings were left.",
+          "verdict": "ship-with-follow-ups",
+          "follow_ups": [
+            "Low follow-ups are tracked outside the repository."
+          ],
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407"
+        }
+      ]
+    },
+    {
+      "entry": "Parameters shortens inspector recommendations",
+      "section": "Improvements",
+      "needs": [
+        "tests",
+        "live",
+        "layout",
+        "reviews"
+      ],
+      "tests": [
+        {
+          "command": "./run-tests.sh --result-json (throwaway HOME, MYFLAMES_SECRET_BACKEND=vault); python3 -I scripts/check_python_receipts.py",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 14038,
+          "skipped": 31,
+          "outcome": "pass",
+          "result": "Ran 14038 tests in 313.989s, OK (skipped=31), clean tree; the receipt covers every module exactly once (log local/rel381/evidence/4181a53a/fullsuite.log)."
+        },
+        {
+          "command": "node scripts/run_workspace_suites.mjs --no-build --retries 0 --jobs 3 --receipt (throwaway HOME, vault backend, after npm run build)",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 195,
+          "skipped": 0,
+          "outcome": "pass",
+          "result": "195 workspace browser suites passed on the first attempt, 0 live-lab suites skipped (receipt local/rel381/evidence/4181a53a/browser-receipt.json)."
+        }
+      ],
+      "live": [
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "outcome": "pass",
+          "driver": "scripts/live-tests.sh all (throwaway HOME, vault backend; record local/rel381/evidence/4181a53a/live-evidence-all.json): Topology Map, Members, Cluster actions, Parameters and Compare servers on the Galera lab",
+          "servers": [
+            "galera lab: 3 node(s), 11.8.10-MariaDB-ubu2404-log",
+            "ic lab: 4 node(s), 8.4.13, mysqlrouter",
+            "mysql_shell: mysqlsh Ver 8.4.10 for Linux on aarch64 - for MySQL 8.4.10 (MySQL Community Server (GPL))",
+            "proxysql: 3.0.11-797-g7c91137",
+            "pxc lab: 3 node(s), 8.4.11-12.1"
+          ],
+          "tools": [
+            "myflames backend in-process against the Docker labs"
+          ],
+          "checks": [
+            {
+              "action": "live_topology_galera.TopologyGaleraTest.test_01_group_saved",
+              "outcome": "pass in 0.0 s"
+            },
+            {
+              "action": "live_topology_galera.TopologyGaleraTest.test_02_map_galera_cluster",
+              "outcome": "pass in 1.1 s"
+            },
+            {
+              "action": "live_topology_galera.TopologyGaleraTest.test_03_members_all_synced",
+              "outcome": "pass in 0.5 s"
+            },
+            {
+              "action": "live_topology_galera.TopologyGaleraTest.test_04_parameters_accounts_plugins",
+              "outcome": "pass in 2.1 s"
+            },
+            {
+              "action": "live_topology_galera.TopologyGaleraTest.test_05_rolling_change_global_and_restore",
+              "outcome": "pass in 20.1 s"
+            },
+            {
+              "action": "live_topology_galera.TopologyGaleraTest.test_06_config_positions_visible",
+              "outcome": "pass in 0.2 s"
+            },
+            {
+              "action": "live_topology_galera.TopologyGaleraTest.test_07_config_wsrep_sst_auth_redacted",
+              "outcome": "pass in 0.2 s"
+            },
+            {
+              "action": "live_topology_galera.TopologyGaleraTest.test_08_compare_servers_positions_and_secrets_hidden",
+              "outcome": "pass in 0.6 s"
+            },
+            {
+              "action": "live_topology_galera.TopologyGaleraTest.test_09_compare_servers_secret_equality_reported",
+              "outcome": "pass in 0.6 s"
+            }
+          ]
+        },
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "outcome": "pass",
+          "driver": "scripts/live-tests.sh all (throwaway HOME, vault backend; record local/rel381/evidence/4181a53a/live-evidence-all.json): Topology, Parameters and Compare servers on the InnoDB Cluster lab",
+          "servers": [
+            "galera lab: 3 node(s), 11.8.10-MariaDB-ubu2404-log",
+            "ic lab: 4 node(s), 8.4.13, mysqlrouter",
+            "mysql_shell: mysqlsh Ver 8.4.10 for Linux on aarch64 - for MySQL 8.4.10 (MySQL Community Server (GPL))",
+            "proxysql: 3.0.11-797-g7c91137",
+            "pxc lab: 3 node(s), 8.4.11-12.1"
+          ],
+          "tools": [
+            "myflames backend in-process against the Docker labs"
+          ],
+          "checks": [
+            {
+              "action": "live_topology_ic.TopologyICTest.test_01_group_saved",
+              "outcome": "pass in 0.0 s"
+            },
+            {
+              "action": "live_topology_ic.TopologyICTest.test_02_map_cluster_and_router_alias",
+              "outcome": "pass in 1.8 s"
+            },
+            {
+              "action": "live_topology_ic.TopologyICTest.test_03_map_proxysql_routes",
+              "outcome": "pass in 1.3 s"
+            },
+            {
+              "action": "live_topology_ic.TopologyICTest.test_04_members",
+              "outcome": "pass in 0.7 s"
+            },
+            {
+              "action": "live_topology_ic.TopologyICTest.test_05_parameters_accounts_plugins",
+              "outcome": "pass in 2.8 s"
+            },
+            {
+              "action": "live_topology_ic.TopologyICTest.test_06_rolling_change_persist_and_restore",
+              "outcome": "pass in 28.5 s"
+            },
+            {
+              "action": "live_topology_ic.TopologyICTest.test_07_config_gtid_executed_visible",
+              "outcome": "pass in 0.2 s"
+            },
+            {
+              "action": "live_topology_ic.TopologyICTest.test_08_config_report_password_redacted",
+              "outcome": "pass in 0.2 s"
+            },
+            {
+              "action": "live_topology_ic.TopologyICTest.test_09_compare_servers_positions_and_secrets",
+              "outcome": "pass in 0.6 s"
+            }
+          ]
+        }
+      ],
+      "layout": [
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "view": "parameters: Parameters inspector and change review sheet (local/rel381/shots/release-shots.mjs, throwaway HOME; looked at every shot; 1 server read(s) the shot harness refuses with 400 because this scene does not stage them; no console errors, no page overflow)",
+          "looked_at": true,
+          "shots": [
+            {
+              "width": 1440,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/parameters/parameters-light-1440.png",
+              "sha256": "1e481b3dde0024528a06558a2c96f7f8d53db494e8ada9bfb0e59e8ffa56a0ec"
+            },
+            {
+              "width": 1440,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/parameters/parameters-dark-1440.png",
+              "sha256": "dc70f68cc5582ecdd76490f73cf703e7aeef5aaaa4f2e5d528048ce4f183c29d"
+            },
+            {
+              "width": 720,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/parameters/parameters-light-720.png",
+              "sha256": "4fcaa2739da2188ad43872760ce3c40b5bef742f29432944378bef2f10662867"
+            },
+            {
+              "width": 720,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/parameters/parameters-dark-720.png",
+              "sha256": "6fba038cd87c6ecf8bf6c32c383b68ca928f9da573884221cd0ad221172c3ec0"
+            }
+          ]
+        }
+      ],
+      "reviews": [
+        {
+          "reviewer": "3.8.1 release review gate: three independent reviewers (one at maximum effort) over the release candidate, then a security review by two independent reviewers over every change that crosses a trust boundary (cluster actions and MySQL Router, reviewed writes and their connection scope, Remote management sign-ins, Import CSV reviews, text rendered from servers). Every finding above Low was fixed with a test that fails without the fix, and each fix diff was re-reviewed by a different reviewer until only Low findings were left.",
+          "verdict": "ship-with-follow-ups",
+          "follow_ups": [
+            "Low follow-ups are tracked outside the repository."
+          ],
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407"
+        }
+      ]
+    },
+    {
+      "entry": "Shortened empty states, hints and labels",
+      "section": "Improvements",
+      "needs": [
+        "tests",
+        "layout",
+        "reviews"
+      ],
+      "tests": [
+        {
+          "command": "node scripts/run_workspace_suites.mjs --no-build --retries 0 --jobs 3 --receipt (throwaway HOME, vault backend, after npm run build)",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 195,
+          "skipped": 0,
+          "outcome": "pass",
+          "result": "195 workspace browser suites passed on the first attempt, 0 live-lab suites skipped (receipt local/rel381/evidence/4181a53a/browser-receipt.json)."
+        }
+      ],
+      "layout": [
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "view": "empty-states: empty states and hints (local/rel381/shots/release-shots.mjs, throwaway HOME; looked at every shot; 2 server read(s) the shot harness refuses with 400 because this scene does not stage them; no console errors, no page overflow)",
+          "looked_at": true,
+          "shots": [
+            {
+              "width": 1440,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/empty-states/empty-states-light-1440.png",
+              "sha256": "984e19d0ee9d76dce056220e31241c6c28b7b34bdedbd73c94349aa99328b611"
+            },
+            {
+              "width": 1440,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/empty-states/empty-states-dark-1440.png",
+              "sha256": "df5cc79562df105f7c87662e7ac55b0cb272057e74c1a56d0ff8d6669a1df5a3"
+            },
+            {
+              "width": 720,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/empty-states/empty-states-light-720.png",
+              "sha256": "0dda29bae3ff0f70a967e31b77d12b82ca2eb02a65495195790219ae38386a18"
+            },
+            {
+              "width": 720,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/empty-states/empty-states-dark-720.png",
+              "sha256": "16c1eb34e89f080980d53332ad667107c9e09cb0279ff3f4e7d0e9e9365e6e11"
+            }
+          ]
+        }
+      ],
+      "reviews": [
+        {
+          "reviewer": "3.8.1 release review gate: three independent reviewers (one at maximum effort) over the release candidate, then a security review by two independent reviewers over every change that crosses a trust boundary (cluster actions and MySQL Router, reviewed writes and their connection scope, Remote management sign-ins, Import CSV reviews, text rendered from servers). Every finding above Low was fixed with a test that fails without the fix, and each fix diff was re-reviewed by a different reviewer until only Low findings were left.",
+          "verdict": "ship-with-follow-ups",
+          "follow_ups": [
+            "Low follow-ups are tracked outside the repository."
+          ],
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407"
+        }
+      ]
+    },
+    {
+      "entry": "Read members on Topology > Cluster actions reads the members in place",
+      "section": "Improvements",
+      "needs": [
+        "tests",
+        "live",
+        "layout",
+        "reviews"
+      ],
+      "tests": [
+        {
+          "command": "./run-tests.sh --result-json (throwaway HOME, MYFLAMES_SECRET_BACKEND=vault); python3 -I scripts/check_python_receipts.py",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 14038,
+          "skipped": 31,
+          "outcome": "pass",
+          "result": "Ran 14038 tests in 313.989s, OK (skipped=31), clean tree; the receipt covers every module exactly once (log local/rel381/evidence/4181a53a/fullsuite.log)."
+        },
+        {
+          "command": "node scripts/run_workspace_suites.mjs --no-build --retries 0 --jobs 3 --receipt (throwaway HOME, vault backend, after npm run build)",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 195,
+          "skipped": 0,
+          "outcome": "pass",
+          "result": "195 workspace browser suites passed on the first attempt, 0 live-lab suites skipped (receipt local/rel381/evidence/4181a53a/browser-receipt.json)."
+        }
+      ],
+      "live": [
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "outcome": "pass",
+          "driver": "scripts/live-tests.sh galera-systemd (throwaway HOME, vault backend; record local/rel381/evidence/4181a53a/live-evidence-galera-systemd.json): stopped nodes, saved state and Start / Rejoin over SSH and systemd",
+          "servers": [
+            "Docker lab on the release Mac"
+          ],
+          "tools": [
+            "myflames backend in-process against the Docker labs"
+          ],
+          "checks": [
+            {
+              "action": "live_galera_systemd_recovery.GaleraSystemdRecoveryLiveTest.test_01_effective_config_and_run_mode_gates",
+              "outcome": "pass in 21.1 s"
+            },
+            {
+              "action": "live_galera_systemd_recovery.GaleraSystemdRecoveryLiveTest.test_02_full_crash_recover_and_restart_all_over_ssh",
+              "outcome": "pass in 17.5 s"
+            },
+            {
+              "action": "live_galera_systemd_recovery.GaleraSystemdRecoveryLiveTest.test_03_clean_shutdown_bootstrap_over_ssh",
+              "outcome": "pass in 15.5 s"
+            },
+            {
+              "action": "live_galera_systemd_recovery.GaleraSystemdRecoveryLiveTest.test_04_mixed_outage_safe_flag_edit_and_bootstrap_over_ssh",
+              "outcome": "pass in 17.2 s"
+            }
+          ]
+        }
+      ],
+      "layout": [
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "view": "cluster-actions: Read members in Cluster actions (local/rel381/shots/release-shots.mjs, throwaway HOME; looked at every shot; 3 server read(s) the shot harness refuses with 400 because this scene does not stage them; no console errors, no page overflow)",
+          "looked_at": true,
+          "shots": [
+            {
+              "width": 1440,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/cluster-actions/cluster-actions-light-1440.png",
+              "sha256": "c77332f64cd81e5d166cae984253dff221d5322fe47b583a11adec87e0811179"
+            },
+            {
+              "width": 1440,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/cluster-actions/cluster-actions-dark-1440.png",
+              "sha256": "226bd3c57c2f387cb281d73713168bac7a59c0714ccd885daaa45898dfdabfbd"
+            },
+            {
+              "width": 720,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/cluster-actions/cluster-actions-light-720.png",
+              "sha256": "d7ea49cf702ff49a0c8a82c67b212a302e052e2065840c2763ebc2cab4733ecc"
+            },
+            {
+              "width": 720,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/cluster-actions/cluster-actions-dark-720.png",
+              "sha256": "35d3f6aeefd292d55794317ae47aef90108bf7ca5e9d96e6eb20bfc09c54844f"
+            }
+          ]
+        }
+      ],
+      "reviews": [
+        {
+          "reviewer": "3.8.1 release review gate: three independent reviewers (one at maximum effort) over the release candidate, then a security review by two independent reviewers over every change that crosses a trust boundary (cluster actions and MySQL Router, reviewed writes and their connection scope, Remote management sign-ins, Import CSV reviews, text rendered from servers). Every finding above Low was fixed with a test that fails without the fix, and each fix diff was re-reviewed by a different reviewer until only Low findings were left.",
+          "verdict": "ship-with-follow-ups",
+          "follow_ups": [
+            "Low follow-ups are tracked outside the repository."
+          ],
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407"
+        }
+      ]
+    },
+    {
+      "entry": "The Galera Recovery advisor is compact",
+      "section": "Improvements",
+      "needs": [
+        "tests",
+        "live",
+        "layout",
+        "reviews"
+      ],
+      "tests": [
+        {
+          "command": "./run-tests.sh --result-json (throwaway HOME, MYFLAMES_SECRET_BACKEND=vault); python3 -I scripts/check_python_receipts.py",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 14038,
+          "skipped": 31,
+          "outcome": "pass",
+          "result": "Ran 14038 tests in 313.989s, OK (skipped=31), clean tree; the receipt covers every module exactly once (log local/rel381/evidence/4181a53a/fullsuite.log)."
+        },
+        {
+          "command": "node scripts/run_workspace_suites.mjs --no-build --retries 0 --jobs 3 --receipt (throwaway HOME, vault backend, after npm run build)",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 195,
+          "skipped": 0,
+          "outcome": "pass",
+          "result": "195 workspace browser suites passed on the first attempt, 0 live-lab suites skipped (receipt local/rel381/evidence/4181a53a/browser-receipt.json)."
+        }
+      ],
+      "live": [
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "outcome": "pass",
+          "driver": "scripts/live-tests.sh all (throwaway HOME, vault backend; record local/rel381/evidence/4181a53a/live-evidence-all.json): Galera Recovery advisor on the Galera lab brought up with SSH sidecars (scripts/cluster-matrix.sh up galera --ssh --ssh-exec)",
+          "servers": [
+            "galera lab: 3 node(s), 11.8.10-MariaDB-ubu2404-log",
+            "ic lab: 4 node(s), 8.4.13, mysqlrouter",
+            "mysql_shell: mysqlsh Ver 8.4.10 for Linux on aarch64 - for MySQL 8.4.10 (MySQL Community Server (GPL))",
+            "proxysql: 3.0.11-797-g7c91137",
+            "pxc lab: 3 node(s), 8.4.11-12.1"
+          ],
+          "tools": [
+            "myflames backend in-process against the Docker labs"
+          ],
+          "checks": [
+            {
+              "action": "live_galera_recovery.GaleraRecoveryTest.test_01_bootstrap_after_isolation",
+              "outcome": "pass in 36.5 s"
+            },
+            {
+              "action": "live_galera_recovery.GaleraRecoveryTest.test_02_full_outage_recovery_advice",
+              "outcome": "pass in 37.2 s"
+            },
+            {
+              "action": "live_recovery_quit.RecoveryQuitLiveTest.test_01_clean_quit_marks_ssh_recovery_unknown_and_leaves_no_ssh",
+              "outcome": "pass in 24.2 s"
+            }
+          ]
+        }
+      ],
+      "layout": [
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "view": "recovery-advisor: compact Recovery advisor cards (local/rel381/shots/release-shots.mjs, throwaway HOME; looked at every shot; 2 server read(s) the shot harness refuses with 400 because this scene does not stage them; no console errors, no page overflow)",
+          "looked_at": true,
+          "shots": [
+            {
+              "width": 1440,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/recovery-advisor/recovery-advisor-light-1440.png",
+              "sha256": "c7a765752d64e9d8dbe06a97856d4e7f3e4446215501ac55fce58c2a889dcb23"
+            },
+            {
+              "width": 1440,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/recovery-advisor/recovery-advisor-dark-1440.png",
+              "sha256": "416de590db0ddb2f0d52b10076912898529d4812c83c06b23ad30abe46c54d5d"
+            },
+            {
+              "width": 720,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/recovery-advisor/recovery-advisor-light-720.png",
+              "sha256": "2a8f5aa37f350bf27e84833d79dcae0a2ead88a103bb0fa21b1d17e674076951"
+            },
+            {
+              "width": 720,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/recovery-advisor/recovery-advisor-dark-720.png",
+              "sha256": "d0d6f10ca9ccc9582a4589f2c67acfe1e49fa60cf5bf2227bf2623dfd68f5c49"
+            }
+          ]
+        },
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "view": "recovery-advisor-ready: Recovery advisor with a ready action (local/rel381/shots/release-shots.mjs, throwaway HOME; looked at every shot; 2 server read(s) the shot harness refuses with 400 because this scene does not stage them; no console errors, no page overflow)",
+          "looked_at": true,
+          "shots": [
+            {
+              "width": 1440,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/recovery-advisor-ready/recovery-advisor-ready-light-1440.png",
+              "sha256": "1d97d4c190356b678e46bc6ec617bad79dd02580766c85cd324f52f5bf745cca"
+            },
+            {
+              "width": 1440,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/recovery-advisor-ready/recovery-advisor-ready-dark-1440.png",
+              "sha256": "9203340e3a09f8c85a4b32969bc227b6f56dd0456a9c3f92299e63aa79457fcf"
+            },
+            {
+              "width": 720,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/recovery-advisor-ready/recovery-advisor-ready-light-720.png",
+              "sha256": "a77e7c129ab3155a918451b802bad2723b4249dfc6741696f4aa540ce630ff5f"
+            },
+            {
+              "width": 720,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/recovery-advisor-ready/recovery-advisor-ready-dark-720.png",
+              "sha256": "205acbed1481e647092dfdb36b559681c2c3827f18aa23181f3f2daf7f6c397e"
+            }
+          ]
+        }
+      ],
+      "reviews": [
+        {
+          "reviewer": "3.8.1 release review gate: three independent reviewers (one at maximum effort) over the release candidate, then a security review by two independent reviewers over every change that crosses a trust boundary (cluster actions and MySQL Router, reviewed writes and their connection scope, Remote management sign-ins, Import CSV reviews, text rendered from servers). Every finding above Low was fixed with a test that fails without the fix, and each fix diff was re-reviewed by a different reviewer until only Low findings were left.",
+          "verdict": "ship-with-follow-ups",
+          "follow_ups": [
+            "Low follow-ups are tracked outside the repository."
+          ],
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407"
+        }
+      ]
+    },
+    {
+      "entry": "After you switch connections, a view no longer shows the previous server's report",
+      "section": "Improvements",
+      "needs": [
+        "tests",
+        "layout",
+        "reviews"
+      ],
+      "tests": [
+        {
+          "command": "node scripts/run_workspace_suites.mjs --no-build --retries 0 --jobs 3 --receipt (throwaway HOME, vault backend, after npm run build)",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 195,
+          "skipped": 0,
+          "outcome": "pass",
+          "result": "195 workspace browser suites passed on the first attempt, 0 live-lab suites skipped (receipt local/rel381/evidence/4181a53a/browser-receipt.json)."
+        }
+      ],
+      "layout": [
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "view": "not-read: not read on the connection in use (local/rel381/shots/release-shots.mjs, throwaway HOME; looked at every shot; 2 server read(s) the shot harness refuses with 400 because this scene does not stage them; no console errors, no page overflow)",
+          "looked_at": true,
+          "shots": [
+            {
+              "width": 1440,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/not-read/not-read-light-1440.png",
+              "sha256": "137c20200135ff1fcabfcf2bcf45bfbfe7a069f293798b27ca488288c937c40a"
+            },
+            {
+              "width": 1440,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/not-read/not-read-dark-1440.png",
+              "sha256": "01b6ebcec8ef021650fe995deb45fd30a385beabc37f5d9e69da02319e44bbf6"
+            },
+            {
+              "width": 720,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/not-read/not-read-light-720.png",
+              "sha256": "26b73ffa2eb64163eb764083a4c1879f3f0574075214d27d9babf4b13dfba66c"
+            },
+            {
+              "width": 720,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/not-read/not-read-dark-720.png",
+              "sha256": "e20b834c9a20a0c116d41e921b56f4646559d1b228347824d2da1431965b34c3"
+            }
+          ]
+        }
+      ],
+      "reviews": [
+        {
+          "reviewer": "3.8.1 release review gate: three independent reviewers (one at maximum effort) over the release candidate, then a security review by two independent reviewers over every change that crosses a trust boundary (cluster actions and MySQL Router, reviewed writes and their connection scope, Remote management sign-ins, Import CSV reviews, text rendered from servers). Every finding above Low was fixed with a test that fails without the fix, and each fix diff was re-reviewed by a different reviewer until only Low findings were left.",
+          "verdict": "ship-with-follow-ups",
+          "follow_ups": [
+            "Low follow-ups are tracked outside the repository."
+          ],
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407"
+        }
+      ]
+    },
+    {
+      "entry": "Workload > Recordings shows whether a recording is running on the host in one line",
+      "section": "Improvements",
+      "needs": [
+        "tests",
+        "live",
+        "layout",
+        "reviews"
+      ],
+      "tests": [
+        {
+          "command": "node scripts/run_workspace_suites.mjs --no-build --retries 0 --jobs 3 --receipt (throwaway HOME, vault backend, after npm run build)",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 195,
+          "skipped": 0,
+          "outcome": "pass",
+          "result": "195 workspace browser suites passed on the first attempt, 0 live-lab suites skipped (receipt local/rel381/evidence/4181a53a/browser-receipt.json)."
+        }
+      ],
+      "live": [
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "outcome": "pass",
+          "driver": "g_restart_scenario.py on the galera-systemd lab (MariaDB 10.11 Galera with systemd and SSH, nodes 1-3; log local/rel381/evidence/4181a53a/live-g-restart.log): Recordings readiness on a lab node",
+          "servers": [
+            "galera-systemd lab: 3 MariaDB 10.11 Galera nodes in Docker with systemd and OpenSSH"
+          ],
+          "tools": [
+            "myflames workspace API in-process over SQL and SSH"
+          ],
+          "checks": [
+            {
+              "action": "E: readiness open=False answers 200, never a 500 200",
+              "outcome": "pass"
+            },
+            {
+              "action": "E: readiness open=True answers 200, never a 500 200",
+              "outcome": "pass"
+            },
+            {
+              "action": "E: open=true state is ready, or unavailable with the documented short reason ('unavailable', 'bpftrace and passwordless sudo must be ready before recording.')",
+              "outcome": "pass"
+            }
+          ]
+        }
+      ],
+      "layout": [
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "view": "recordings: Workload > Recordings status line (local/rel381/shots/release-shots.mjs, throwaway HOME; looked at every shot; 2 server read(s) the shot harness refuses with 400 because this scene does not stage them; no console errors, no page overflow)",
+          "looked_at": true,
+          "shots": [
+            {
+              "width": 1440,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/recordings/recordings-light-1440.png",
+              "sha256": "a62e8c5c32cffc984126b50de654e0743d728c8d747ca5663811674b95206931"
+            },
+            {
+              "width": 1440,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/recordings/recordings-dark-1440.png",
+              "sha256": "bbebc1145f585b36b6a1e18c3524689ce0c06c1cb3ad8e0de3b7d56fe1911211"
+            },
+            {
+              "width": 720,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/recordings/recordings-light-720.png",
+              "sha256": "686a75505dc389c5062fe6d78031a4da886aa36aa112961a615ad8f139d9af27"
+            },
+            {
+              "width": 720,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/recordings/recordings-dark-720.png",
+              "sha256": "53f3da732fd3105a3227faf7e4361600c6017570f1665d003bc393456c1ccea4"
+            }
+          ]
+        }
+      ],
+      "reviews": [
+        {
+          "reviewer": "3.8.1 release review gate: three independent reviewers (one at maximum effort) over the release candidate, then a security review by two independent reviewers over every change that crosses a trust boundary (cluster actions and MySQL Router, reviewed writes and their connection scope, Remote management sign-ins, Import CSV reviews, text rendered from servers). Every finding above Low was fixed with a test that fails without the fix, and each fix diff was re-reviewed by a different reviewer until only Low findings were left.",
+          "verdict": "ship-with-follow-ups",
+          "follow_ups": [
+            "Low follow-ups are tracked outside the repository."
+          ],
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407"
+        }
+      ]
+    },
+    {
+      "entry": "Refresh all shows a short count in the top bar",
+      "section": "Improvements",
+      "needs": [
+        "tests",
+        "layout",
+        "reviews"
+      ],
+      "tests": [
+        {
+          "command": "node scripts/run_workspace_suites.mjs --no-build --retries 0 --jobs 3 --receipt (throwaway HOME, vault backend, after npm run build)",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 195,
+          "skipped": 0,
+          "outcome": "pass",
+          "result": "195 workspace browser suites passed on the first attempt, 0 live-lab suites skipped (receipt local/rel381/evidence/4181a53a/browser-receipt.json)."
+        }
+      ],
+      "layout": [
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "view": "refresh-all: Refresh all count and its list (local/rel381/shots/release-shots.mjs, throwaway HOME; looked at every shot; 17 server read(s) the shot harness refuses with 400 because this scene does not stage them; no console errors, no page overflow)",
+          "looked_at": true,
+          "shots": [
+            {
+              "width": 1440,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/refresh-all/refresh-all-light-1440.png",
+              "sha256": "601876afe0307faadf7134767ed3d062e6149d661241863839df5d3372c88b97"
+            },
+            {
+              "width": 1440,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/refresh-all/refresh-all-dark-1440.png",
+              "sha256": "e92ad57ae325e33e02926268930b96c32b349d724dcdc4f4f1e6a3a5ac975036"
+            },
+            {
+              "width": 720,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/refresh-all/refresh-all-light-720.png",
+              "sha256": "00b75dac997b3ca08e2c10f1363d7d3d13789e1c160df6dcc448031dbd0756a0"
+            },
+            {
+              "width": 720,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/refresh-all/refresh-all-dark-720.png",
+              "sha256": "b61e87b4e4f17a8455973551eee587d93317a31236b5dcf47541c30cb84a0942"
+            }
+          ]
+        }
+      ],
+      "reviews": [
+        {
+          "reviewer": "3.8.1 release review gate: three independent reviewers (one at maximum effort) over the release candidate, then a security review by two independent reviewers over every change that crosses a trust boundary (cluster actions and MySQL Router, reviewed writes and their connection scope, Remote management sign-ins, Import CSV reviews, text rendered from servers). Every finding above Low was fixed with a test that fails without the fix, and each fix diff was re-reviewed by a different reviewer until only Low findings were left.",
+          "verdict": "ship-with-follow-ups",
+          "follow_ups": [
+            "Low follow-ups are tracked outside the repository."
+          ],
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407"
+        }
+      ]
+    },
+    {
+      "entry": "The In use bar in Home > Connections scrolls with the list",
+      "section": "Improvements",
+      "needs": [
+        "tests",
+        "layout",
+        "reviews"
+      ],
+      "tests": [
+        {
+          "command": "node scripts/run_workspace_suites.mjs --no-build --retries 0 --jobs 3 --receipt (throwaway HOME, vault backend, after npm run build)",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 195,
+          "skipped": 0,
+          "outcome": "pass",
+          "result": "195 workspace browser suites passed on the first attempt, 0 live-lab suites skipped (receipt local/rel381/evidence/4181a53a/browser-receipt.json)."
+        }
+      ],
+      "layout": [
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "view": "connections-list: the In use bar scrolls with the list (local/rel381/shots/release-shots.mjs, throwaway HOME; looked at every shot)",
+          "looked_at": true,
+          "shots": [
+            {
+              "width": 1440,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/connections-list/connections-list-light-1440.png",
+              "sha256": "0a7949ea4906631b2f6cd26333afd2e0871784f1ebdbc090273aa7fd2a203417"
+            },
+            {
+              "width": 1440,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/connections-list/connections-list-dark-1440.png",
+              "sha256": "9925658d033bb77b66ee9733d62d56ac36aee56e215617b126105f4262edf857"
+            },
+            {
+              "width": 720,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/connections-list/connections-list-light-720.png",
+              "sha256": "3cbc8c111c3534d182716e47d12007b86d65e9af6f748595dfa9fd72b8e19403"
+            },
+            {
+              "width": 720,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/connections-list/connections-list-dark-720.png",
+              "sha256": "a05fa70ebf4dab4772276bd83a46ab3f25767992255d2dfca47635a297a7ebea"
+            }
+          ]
+        }
+      ],
+      "reviews": [
+        {
+          "reviewer": "3.8.1 release review gate: three independent reviewers (one at maximum effort) over the release candidate, then a security review by two independent reviewers over every change that crosses a trust boundary (cluster actions and MySQL Router, reviewed writes and their connection scope, Remote management sign-ins, Import CSV reviews, text rendered from servers). Every finding above Low was fixed with a test that fails without the fix, and each fix diff was re-reviewed by a different reviewer until only Low findings were left.",
+          "verdict": "ship-with-follow-ups",
+          "follow_ups": [
+            "Low follow-ups are tracked outside the repository."
+          ],
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407"
+        }
+      ]
+    },
+    {
+      "entry": "Fixed an issue where Topology > Cluster still listed a stopped Galera or PXC node as read",
+      "section": "Bug fixes",
+      "needs": [
+        "tests",
+        "live",
+        "layout",
+        "reviews"
+      ],
+      "tests": [
+        {
+          "command": "./run-tests.sh --result-json (throwaway HOME, MYFLAMES_SECRET_BACKEND=vault); python3 -I scripts/check_python_receipts.py",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 14038,
+          "skipped": 31,
+          "outcome": "pass",
+          "result": "Ran 14038 tests in 313.989s, OK (skipped=31), clean tree; the receipt covers every module exactly once (log local/rel381/evidence/4181a53a/fullsuite.log)."
+        },
+        {
+          "command": "node scripts/run_workspace_suites.mjs --no-build --retries 0 --jobs 3 --receipt (throwaway HOME, vault backend, after npm run build)",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 195,
+          "skipped": 0,
+          "outcome": "pass",
+          "result": "195 workspace browser suites passed on the first attempt, 0 live-lab suites skipped (receipt local/rel381/evidence/4181a53a/browser-receipt.json)."
+        }
+      ],
+      "live": [
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "outcome": "pass",
+          "driver": "scripts/live-tests.sh galera-systemd (throwaway HOME, vault backend; record local/rel381/evidence/4181a53a/live-evidence-galera-systemd.json): stopped nodes, saved state and Start / Rejoin over SSH and systemd",
+          "servers": [
+            "Docker lab on the release Mac"
+          ],
+          "tools": [
+            "myflames backend in-process against the Docker labs"
+          ],
+          "checks": [
+            {
+              "action": "live_galera_systemd_recovery.GaleraSystemdRecoveryLiveTest.test_01_effective_config_and_run_mode_gates",
+              "outcome": "pass in 21.1 s"
+            },
+            {
+              "action": "live_galera_systemd_recovery.GaleraSystemdRecoveryLiveTest.test_02_full_crash_recover_and_restart_all_over_ssh",
+              "outcome": "pass in 17.5 s"
+            },
+            {
+              "action": "live_galera_systemd_recovery.GaleraSystemdRecoveryLiveTest.test_03_clean_shutdown_bootstrap_over_ssh",
+              "outcome": "pass in 15.5 s"
+            },
+            {
+              "action": "live_galera_systemd_recovery.GaleraSystemdRecoveryLiveTest.test_04_mixed_outage_safe_flag_edit_and_bootstrap_over_ssh",
+              "outcome": "pass in 17.2 s"
+            }
+          ]
+        },
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "outcome": "pass",
+          "driver": "scripts/live-tests.sh all (throwaway HOME, vault backend; record local/rel381/evidence/4181a53a/live-evidence-all.json): Topology Map, Members and not reached nodes on the PXC lab",
+          "servers": [
+            "galera lab: 3 node(s), 11.8.10-MariaDB-ubu2404-log",
+            "ic lab: 4 node(s), 8.4.13, mysqlrouter",
+            "mysql_shell: mysqlsh Ver 8.4.10 for Linux on aarch64 - for MySQL 8.4.10 (MySQL Community Server (GPL))",
+            "proxysql: 3.0.11-797-g7c91137",
+            "pxc lab: 3 node(s), 8.4.11-12.1"
+          ],
+          "tools": [
+            "myflames backend in-process against the Docker labs"
+          ],
+          "checks": [
+            {
+              "action": "live_topology_pxc.TopologyPxcTest.test_01_group_saved",
+              "outcome": "pass in 0.0 s"
+            },
+            {
+              "action": "live_topology_pxc.TopologyPxcTest.test_02_map_pxc_cluster",
+              "outcome": "pass in 1.2 s"
+            },
+            {
+              "action": "live_topology_pxc.TopologyPxcTest.test_03_members_all_synced",
+              "outcome": "pass in 0.6 s"
+            },
+            {
+              "action": "live_topology_pxc.TopologyPxcTest.test_04_parameters_accounts_plugins",
+              "outcome": "pass in 2.7 s"
+            },
+            {
+              "action": "live_topology_pxc.TopologyPxcTest.test_05_rolling_change_global_and_restore",
+              "outcome": "pass in 19.0 s"
+            }
+          ]
+        },
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "outcome": "pass",
+          "driver": "g_restart_scenario.py on the galera-systemd lab (MariaDB 10.11 Galera with systemd and SSH, nodes 1-3; log local/rel381/evidence/4181a53a/live-g-restart.log): a stopped node is not read",
+          "servers": [
+            "galera-systemd lab: 3 MariaDB 10.11 Galera nodes in Docker with systemd and OpenSSH"
+          ],
+          "tools": [
+            "myflames workspace API in-process over SQL and SSH"
+          ],
+          "checks": [
+            {
+              "action": "c: lab stop 3",
+              "outcome": "pass"
+            },
+            {
+              "action": "c: node 3 saved identity kept {'cluster_kind': 'galera', 'last_state': 'Synced', 'last_role': 'node'}",
+              "outcome": "pass"
+            },
+            {
+              "action": "c: topology Map/Members read marks node 3 not read (unreachable) [True, True, True]",
+              "outcome": "pass"
+            },
+            {
+              "action": "c: cluster/peers marks node 3 not read [True, True, True]",
+              "outcome": "pass"
+            },
+            {
+              "action": "c: cluster read marks node 3 not read in connection_group {'id': '74d594cbfca64decae63030059033533', 'name': 'gal-3', 'type': 'development', 'outcome': 'not_reached', 'message': 'This node is not in the component in the current cluster read; it may be down or still joining.'}",
+              "outcome": "pass"
+            },
+            {
+              "action": "c: cluster summary says mf-galera-sd-3 may be down",
+              "outcome": "pass"
+            },
+            {
+              "action": "c: saved identity keeps galera kind so Start / Rejoin is offered",
+              "outcome": "pass"
+            }
+          ]
+        }
+      ],
+      "layout": [
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "view": "topology-cluster-stopped: the topology bar shows not reached (local/rel381/shots/release-shots.mjs, throwaway HOME; looked at every shot)",
+          "looked_at": true,
+          "shots": [
+            {
+              "width": 1440,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/topology-cluster-stopped/topology-cluster-stopped-light-1440.png",
+              "sha256": "3bb4c901af4f90311273634f69ee81a36d54c1ebeb9dbdb9bbf199783bd37eab"
+            },
+            {
+              "width": 1440,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/topology-cluster-stopped/topology-cluster-stopped-dark-1440.png",
+              "sha256": "064aae53b2c4eed282d7622069f0421f9e2786b7272fef5cb8a97390f4a88c13"
+            },
+            {
+              "width": 720,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/topology-cluster-stopped/topology-cluster-stopped-light-720.png",
+              "sha256": "57421eafb5ea6f7851ee2d58ed5003367c999ef67df2a50e0336a44d0028d3de"
+            },
+            {
+              "width": 720,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/topology-cluster-stopped/topology-cluster-stopped-dark-720.png",
+              "sha256": "111af6b00f95b4b762168d86298655d7aeb5bd5a400b2a338bfb6c0f969b31ae"
+            }
+          ]
+        }
+      ],
+      "reviews": [
+        {
+          "reviewer": "3.8.1 release review gate: three independent reviewers (one at maximum effort) over the release candidate, then a security review by two independent reviewers over every change that crosses a trust boundary (cluster actions and MySQL Router, reviewed writes and their connection scope, Remote management sign-ins, Import CSV reviews, text rendered from servers). Every finding above Low was fixed with a test that fails without the fix, and each fix diff was re-reviewed by a different reviewer until only Low findings were left.",
+          "verdict": "ship-with-follow-ups",
+          "follow_ups": [
+            "Low follow-ups are tracked outside the repository."
+          ],
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407"
+        }
+      ]
+    },
+    {
+      "entry": "Fixed an issue where the header of Server > Health for a group connection",
+      "section": "Bug fixes",
+      "needs": [
+        "tests",
+        "layout",
+        "reviews"
+      ],
+      "tests": [
+        {
+          "command": "node scripts/run_workspace_suites.mjs --no-build --retries 0 --jobs 3 --receipt (throwaway HOME, vault backend, after npm run build)",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 195,
+          "skipped": 0,
+          "outcome": "pass",
+          "result": "195 workspace browser suites passed on the first attempt, 0 live-lab suites skipped (receipt local/rel381/evidence/4181a53a/browser-receipt.json)."
+        }
+      ],
+      "layout": [
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "view": "health-group: Health header for a group connection (local/rel381/shots/release-shots.mjs, throwaway HOME; looked at every shot; 2 server read(s) the shot harness refuses with 400 because this scene does not stage them and 2 Query editor privilege preview(s) answered 400 by the harness backend, whose seeded connections reach no server; no console errors, no page overflow)",
+          "looked_at": true,
+          "shots": [
+            {
+              "width": 1440,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/health-group/health-group-light-1440.png",
+              "sha256": "a57198fa9bcd89f71003b8be4479bbcb9a44c1b874466e4e90e2d23565cc2b5c"
+            },
+            {
+              "width": 1440,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/health-group/health-group-dark-1440.png",
+              "sha256": "64bec9300abc73906fd18061e865b498554b3795e49f0580a546e9e49353680a"
+            },
+            {
+              "width": 720,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/health-group/health-group-light-720.png",
+              "sha256": "f79ef12c7eb6f86ee87695894a7a27a1c11aa529db37325726c98c2fa8a633e1"
+            },
+            {
+              "width": 720,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/health-group/health-group-dark-720.png",
+              "sha256": "d30a7a825e006885c456ae2e82e71b35a03d1a783a59f57ab5305510b026e561"
+            }
+          ]
+        }
+      ],
+      "reviews": [
+        {
+          "reviewer": "3.8.1 release review gate: three independent reviewers (one at maximum effort) over the release candidate, then a security review by two independent reviewers over every change that crosses a trust boundary (cluster actions and MySQL Router, reviewed writes and their connection scope, Remote management sign-ins, Import CSV reviews, text rendered from servers). Every finding above Low was fixed with a test that fails without the fix, and each fix diff was re-reviewed by a different reviewer until only Low findings were left.",
+          "verdict": "ship-with-follow-ups",
+          "follow_ups": [
+            "Low follow-ups are tracked outside the repository."
+          ],
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407"
+        }
+      ]
+    },
+    {
+      "entry": "Fixed an issue where the Connection in use picker showed the topology or another member",
+      "section": "Bug fixes",
+      "needs": [
+        "tests",
+        "layout",
+        "reviews"
+      ],
+      "tests": [
+        {
+          "command": "node scripts/run_workspace_suites.mjs --no-build --retries 0 --jobs 3 --receipt (throwaway HOME, vault backend, after npm run build)",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 195,
+          "skipped": 0,
+          "outcome": "pass",
+          "result": "195 workspace browser suites passed on the first attempt, 0 live-lab suites skipped (receipt local/rel381/evidence/4181a53a/browser-receipt.json)."
+        }
+      ],
+      "layout": [
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "view": "picker: the picker names the server the place reads (local/rel381/shots/release-shots.mjs, throwaway HOME; looked at every shot; 6 server read(s) the shot harness refuses with 400 because this scene does not stage them; no console errors, no page overflow)",
+          "looked_at": true,
+          "shots": [
+            {
+              "width": 1440,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/picker/picker-light-1440.png",
+              "sha256": "38b43dd55c5529fb6ced02f92a0e94211f2754105554c92f9a9046f7e0d6ddee"
+            },
+            {
+              "width": 1440,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/picker/picker-dark-1440.png",
+              "sha256": "bbe80a52606fc1e4dc85e1f34b7e40fd6a23cbd65e77ea9aa5944dfa763d5054"
+            },
+            {
+              "width": 720,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/picker/picker-light-720.png",
+              "sha256": "cb2f26705b7940d4ee3b2670feff7bf95e7c18cb451269921ea2d092ba7f3c95"
+            },
+            {
+              "width": 720,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/picker/picker-dark-720.png",
+              "sha256": "cdbac8934c594430cdee408b933b81866abd330292f09fecc579788d43b36ea6"
+            }
+          ]
+        }
+      ],
+      "reviews": [
+        {
+          "reviewer": "3.8.1 release review gate: three independent reviewers (one at maximum effort) over the release candidate, then a security review by two independent reviewers over every change that crosses a trust boundary (cluster actions and MySQL Router, reviewed writes and their connection scope, Remote management sign-ins, Import CSV reviews, text rendered from servers). Every finding above Low was fixed with a test that fails without the fix, and each fix diff was re-reviewed by a different reviewer until only Low findings were left.",
+          "verdict": "ship-with-follow-ups",
+          "follow_ups": [
+            "Low follow-ups are tracked outside the repository."
+          ],
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407"
+        }
+      ]
+    },
+    {
+      "entry": "Fixed an issue where Compare servers and Parameters hid wsrepstartposition",
+      "section": "Bug fixes",
+      "needs": [
+        "tests",
+        "live",
+        "layout",
+        "reviews"
+      ],
+      "tests": [
+        {
+          "command": "./run-tests.sh --result-json (throwaway HOME, MYFLAMES_SECRET_BACKEND=vault); python3 -I scripts/check_python_receipts.py",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 14038,
+          "skipped": 31,
+          "outcome": "pass",
+          "result": "Ran 14038 tests in 313.989s, OK (skipped=31), clean tree; the receipt covers every module exactly once (log local/rel381/evidence/4181a53a/fullsuite.log)."
+        },
+        {
+          "command": "node scripts/run_workspace_suites.mjs --no-build --retries 0 --jobs 3 --receipt (throwaway HOME, vault backend, after npm run build)",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 195,
+          "skipped": 0,
+          "outcome": "pass",
+          "result": "195 workspace browser suites passed on the first attempt, 0 live-lab suites skipped (receipt local/rel381/evidence/4181a53a/browser-receipt.json)."
+        }
+      ],
+      "live": [
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "outcome": "pass",
+          "driver": "scripts/live-tests.sh all (throwaway HOME, vault backend; record local/rel381/evidence/4181a53a/live-evidence-all.json): Topology Map, Members, Cluster actions, Parameters and Compare servers on the Galera lab",
+          "servers": [
+            "galera lab: 3 node(s), 11.8.10-MariaDB-ubu2404-log",
+            "ic lab: 4 node(s), 8.4.13, mysqlrouter",
+            "mysql_shell: mysqlsh Ver 8.4.10 for Linux on aarch64 - for MySQL 8.4.10 (MySQL Community Server (GPL))",
+            "proxysql: 3.0.11-797-g7c91137",
+            "pxc lab: 3 node(s), 8.4.11-12.1"
+          ],
+          "tools": [
+            "myflames backend in-process against the Docker labs"
+          ],
+          "checks": [
+            {
+              "action": "live_topology_galera.TopologyGaleraTest.test_01_group_saved",
+              "outcome": "pass in 0.0 s"
+            },
+            {
+              "action": "live_topology_galera.TopologyGaleraTest.test_02_map_galera_cluster",
+              "outcome": "pass in 1.1 s"
+            },
+            {
+              "action": "live_topology_galera.TopologyGaleraTest.test_03_members_all_synced",
+              "outcome": "pass in 0.5 s"
+            },
+            {
+              "action": "live_topology_galera.TopologyGaleraTest.test_04_parameters_accounts_plugins",
+              "outcome": "pass in 2.1 s"
+            },
+            {
+              "action": "live_topology_galera.TopologyGaleraTest.test_05_rolling_change_global_and_restore",
+              "outcome": "pass in 20.1 s"
+            },
+            {
+              "action": "live_topology_galera.TopologyGaleraTest.test_06_config_positions_visible",
+              "outcome": "pass in 0.2 s"
+            },
+            {
+              "action": "live_topology_galera.TopologyGaleraTest.test_07_config_wsrep_sst_auth_redacted",
+              "outcome": "pass in 0.2 s"
+            },
+            {
+              "action": "live_topology_galera.TopologyGaleraTest.test_08_compare_servers_positions_and_secrets_hidden",
+              "outcome": "pass in 0.6 s"
+            },
+            {
+              "action": "live_topology_galera.TopologyGaleraTest.test_09_compare_servers_secret_equality_reported",
+              "outcome": "pass in 0.6 s"
+            }
+          ]
+        }
+      ],
+      "layout": [
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "view": "compare-positions: Compare servers shows replication positions (local/rel381/shots/release-shots.mjs, throwaway HOME; looked at every shot; 3 server read(s) the shot harness refuses with 400 because this scene does not stage them; no console errors, no page overflow)",
+          "looked_at": true,
+          "shots": [
+            {
+              "width": 1440,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/compare-positions/compare-positions-light-1440.png",
+              "sha256": "9c1d91dfbd3884663f936d3cae9530908e0de62d88c4b0d375af7586ef177fea"
+            },
+            {
+              "width": 1440,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/compare-positions/compare-positions-dark-1440.png",
+              "sha256": "e0ca81a0c2b73cc803f42aa2d9dca7e085f88eb1f053ea6bc9b649c805a807ff"
+            },
+            {
+              "width": 720,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/compare-positions/compare-positions-light-720.png",
+              "sha256": "a04f71da327119e47fa238a63c39cf4ccc72d063d2d424296a722804362b2905"
+            },
+            {
+              "width": 720,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/compare-positions/compare-positions-dark-720.png",
+              "sha256": "5d72744c0491cfec44dcc9b311989b1959a3bbe84ef3bb36a20dbaa697ff8091"
+            }
+          ]
+        }
+      ],
+      "reviews": [
+        {
+          "reviewer": "3.8.1 release review gate: three independent reviewers (one at maximum effort) over the release candidate, then a security review by two independent reviewers over every change that crosses a trust boundary (cluster actions and MySQL Router, reviewed writes and their connection scope, Remote management sign-ins, Import CSV reviews, text rendered from servers). Every finding above Low was fixed with a test that fails without the fix, and each fix diff was re-reviewed by a different reviewer until only Low findings were left.",
+          "verdict": "ship-with-follow-ups",
+          "follow_ups": [
+            "Low follow-ups are tracked outside the repository."
+          ],
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407"
+        }
+      ]
+    },
+    {
+      "entry": "Fixed an issue where Start / Rejoin",
+      "section": "Bug fixes",
+      "needs": [
+        "tests",
+        "live",
+        "reviews"
+      ],
+      "tests": [
+        {
+          "command": "./run-tests.sh --result-json (throwaway HOME, MYFLAMES_SECRET_BACKEND=vault); python3 -I scripts/check_python_receipts.py",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 14038,
+          "skipped": 31,
+          "outcome": "pass",
+          "result": "Ran 14038 tests in 313.989s, OK (skipped=31), clean tree; the receipt covers every module exactly once (log local/rel381/evidence/4181a53a/fullsuite.log)."
+        },
+        {
+          "command": "node scripts/run_workspace_suites.mjs --no-build --retries 0 --jobs 3 --receipt (throwaway HOME, vault backend, after npm run build)",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 195,
+          "skipped": 0,
+          "outcome": "pass",
+          "result": "195 workspace browser suites passed on the first attempt, 0 live-lab suites skipped (receipt local/rel381/evidence/4181a53a/browser-receipt.json)."
+        }
+      ],
+      "live": [
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "outcome": "pass",
+          "driver": "scripts/live-tests.sh galera-systemd (throwaway HOME, vault backend; record local/rel381/evidence/4181a53a/live-evidence-galera-systemd.json): stopped nodes, saved state and Start / Rejoin over SSH and systemd",
+          "servers": [
+            "Docker lab on the release Mac"
+          ],
+          "tools": [
+            "myflames backend in-process against the Docker labs"
+          ],
+          "checks": [
+            {
+              "action": "live_galera_systemd_recovery.GaleraSystemdRecoveryLiveTest.test_01_effective_config_and_run_mode_gates",
+              "outcome": "pass in 21.1 s"
+            },
+            {
+              "action": "live_galera_systemd_recovery.GaleraSystemdRecoveryLiveTest.test_02_full_crash_recover_and_restart_all_over_ssh",
+              "outcome": "pass in 17.5 s"
+            },
+            {
+              "action": "live_galera_systemd_recovery.GaleraSystemdRecoveryLiveTest.test_03_clean_shutdown_bootstrap_over_ssh",
+              "outcome": "pass in 15.5 s"
+            },
+            {
+              "action": "live_galera_systemd_recovery.GaleraSystemdRecoveryLiveTest.test_04_mixed_outage_safe_flag_edit_and_bootstrap_over_ssh",
+              "outcome": "pass in 17.2 s"
+            }
+          ]
+        },
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "outcome": "pass",
+          "driver": "scripts/live-tests.sh remote-clusters (throwaway HOME, vault backend; record local/rel381/evidence/4181a53a/live-evidence-remote-clusters.json): Remote management on Galera and InnoDB Cluster members",
+          "servers": [
+            "Docker lab on the release Mac"
+          ],
+          "tools": [
+            "myflames backend in-process against the Docker labs"
+          ],
+          "checks": [
+            {
+              "action": "live_remote_cluster_actions.RemoteGaleraActionsLiveTest.test_01_galera_rolling_restart",
+              "outcome": "pass in 27.7 s"
+            },
+            {
+              "action": "live_remote_cluster_actions.RemoteGaleraActionsLiveTest.test_02_galera_stop_quorum_refusal_and_rejoin",
+              "outcome": "pass in 22.9 s"
+            },
+            {
+              "action": "live_remote_cluster_actions.RemoteGaleraActionsLiveTest.test_03_galera_ordered_full_stop_bootstrap_and_safe_zero_refusal",
+              "outcome": "pass in 33.1 s"
+            },
+            {
+              "action": "live_remote_cluster_actions.RemoteICActionsLiveTest.test_01_ic_secondary_restart",
+              "outcome": "pass in 15.4 s"
+            },
+            {
+              "action": "live_remote_cluster_actions.RemoteICActionsLiveTest.test_02_ic_primary_restart_with_failover",
+              "outcome": "pass in 18.0 s"
+            },
+            {
+              "action": "live_remote_cluster_actions.RemoteICActionsLiveTest.test_03_ic_quorum_start_on_boot_and_nosudo_refusals",
+              "outcome": "pass in 15.7 s"
+            },
+            {
+              "action": "live_remote_cluster_lab.RemoteGaleraLabSmokeTest.test_01_all_nodes_sql_galera_systemd_and_sudo",
+              "outcome": "pass in 2.6 s"
+            },
+            {
+              "action": "live_remote_cluster_lab.RemoteGaleraLabSmokeTest.test_02_phase1_remote_management_check",
+              "outcome": "pass in 2.5 s"
+            },
+            {
+              "action": "live_remote_cluster_lab.RemoteICLabSmokeTest.test_01_all_nodes_sql_ic_systemd_sudo_and_mysqlsh",
+              "outcome": "pass in 3.2 s"
+            },
+            {
+              "action": "live_remote_cluster_lab.RemoteICLabSmokeTest.test_02_phase1_remote_management_check",
+              "outcome": "pass in 2.9 s"
+            }
+          ]
+        }
+      ],
+      "reviews": [
+        {
+          "reviewer": "3.8.1 release review gate: three independent reviewers (one at maximum effort) over the release candidate, then a security review by two independent reviewers over every change that crosses a trust boundary (cluster actions and MySQL Router, reviewed writes and their connection scope, Remote management sign-ins, Import CSV reviews, text rendered from servers). Every finding above Low was fixed with a test that fails without the fix, and each fix diff was re-reviewed by a different reviewer until only Low findings were left.",
+          "verdict": "ship-with-follow-ups",
+          "follow_ups": [
+            "Low follow-ups are tracked outside the repository."
+          ],
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407"
+        }
+      ]
+    },
+    {
+      "entry": "Fixed an issue where Workload > Recordings said",
+      "section": "Bug fixes",
+      "needs": [
+        "tests",
+        "layout",
+        "reviews"
+      ],
+      "tests": [
+        {
+          "command": "node scripts/run_workspace_suites.mjs --no-build --retries 0 --jobs 3 --receipt (throwaway HOME, vault backend, after npm run build)",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 195,
+          "skipped": 0,
+          "outcome": "pass",
+          "result": "195 workspace browser suites passed on the first attempt, 0 live-lab suites skipped (receipt local/rel381/evidence/4181a53a/browser-receipt.json)."
+        }
+      ],
+      "layout": [
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "view": "recordings: Recordings with a linked SSH connection (local/rel381/shots/release-shots.mjs, throwaway HOME; looked at every shot; 2 server read(s) the shot harness refuses with 400 because this scene does not stage them; no console errors, no page overflow)",
+          "looked_at": true,
+          "shots": [
+            {
+              "width": 1440,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/recordings/recordings-light-1440.png",
+              "sha256": "a62e8c5c32cffc984126b50de654e0743d728c8d747ca5663811674b95206931"
+            },
+            {
+              "width": 1440,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/recordings/recordings-dark-1440.png",
+              "sha256": "bbebc1145f585b36b6a1e18c3524689ce0c06c1cb3ad8e0de3b7d56fe1911211"
+            },
+            {
+              "width": 720,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/recordings/recordings-light-720.png",
+              "sha256": "686a75505dc389c5062fe6d78031a4da886aa36aa112961a615ad8f139d9af27"
+            },
+            {
+              "width": 720,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/recordings/recordings-dark-720.png",
+              "sha256": "53f3da732fd3105a3227faf7e4361600c6017570f1665d003bc393456c1ccea4"
+            }
+          ]
+        }
+      ],
+      "reviews": [
+        {
+          "reviewer": "3.8.1 release review gate: three independent reviewers (one at maximum effort) over the release candidate, then a security review by two independent reviewers over every change that crosses a trust boundary (cluster actions and MySQL Router, reviewed writes and their connection scope, Remote management sign-ins, Import CSV reviews, text rendered from servers). Every finding above Low was fixed with a test that fails without the fix, and each fix diff was re-reviewed by a different reviewer until only Low findings were left.",
+          "verdict": "ship-with-follow-ups",
+          "follow_ups": [
+            "Low follow-ups are tracked outside the repository."
+          ],
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407"
+        }
+      ]
+    },
+    {
+      "entry": "Fixed an issue where the ClusterSet sheets",
+      "section": "Bug fixes",
+      "needs": [
+        "tests",
+        "layout",
+        "reviews"
+      ],
+      "tests": [
+        {
+          "command": "./run-tests.sh --result-json (throwaway HOME, MYFLAMES_SECRET_BACKEND=vault); python3 -I scripts/check_python_receipts.py",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 14038,
+          "skipped": 31,
+          "outcome": "pass",
+          "result": "Ran 14038 tests in 313.989s, OK (skipped=31), clean tree; the receipt covers every module exactly once (log local/rel381/evidence/4181a53a/fullsuite.log)."
+        },
+        {
+          "command": "node scripts/run_workspace_suites.mjs --no-build --retries 0 --jobs 3 --receipt (throwaway HOME, vault backend, after npm run build)",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 195,
+          "skipped": 0,
+          "outcome": "pass",
+          "result": "195 workspace browser suites passed on the first attempt, 0 live-lab suites skipped (receipt local/rel381/evidence/4181a53a/browser-receipt.json)."
+        }
+      ],
+      "layout": [
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "view": "clusterset-sheet: ClusterSet review sheet in Python spelling (local/rel381/shots/release-shots.mjs, throwaway HOME; looked at every shot; 1 server read(s) the shot harness refuses with 400 because this scene does not stage them and 2 Query editor privilege preview(s) answered 400 by the harness backend, whose seeded connections reach no server; no console errors, no page overflow)",
+          "looked_at": true,
+          "shots": [
+            {
+              "width": 1440,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/clusterset-sheet/clusterset-sheet-light-1440.png",
+              "sha256": "3e7a3101bd93fc86b40e4cac4222c7df58fbd21d5e34c75f0452934e0b3a0aeb"
+            },
+            {
+              "width": 1440,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/clusterset-sheet/clusterset-sheet-dark-1440.png",
+              "sha256": "53f9d723afc5e95d11f1db4ba655b200841813a18370dd0db15405458059599b"
+            },
+            {
+              "width": 720,
+              "theme": "light",
+              "file": "local/rel381/shots/4181a53a/clusterset-sheet/clusterset-sheet-light-720.png",
+              "sha256": "8b81b0c72a805e7cbd6da018c2abe797d2f791b22888fcffc6d487b41fd4afd1"
+            },
+            {
+              "width": 720,
+              "theme": "dark",
+              "file": "local/rel381/shots/4181a53a/clusterset-sheet/clusterset-sheet-dark-720.png",
+              "sha256": "0d61a7a8af7fcfe262f7fbeafed892b4548f6eca46597ea9e749c584c228d3a3"
+            }
+          ]
+        }
+      ],
+      "reviews": [
+        {
+          "reviewer": "3.8.1 release review gate: three independent reviewers (one at maximum effort) over the release candidate, then a security review by two independent reviewers over every change that crosses a trust boundary (cluster actions and MySQL Router, reviewed writes and their connection scope, Remote management sign-ins, Import CSV reviews, text rendered from servers). Every finding above Low was fixed with a test that fails without the fix, and each fix diff was re-reviewed by a different reviewer until only Low findings were left.",
+          "verdict": "ship-with-follow-ups",
+          "follow_ups": [
+            "Low follow-ups are tracked outside the repository."
+          ],
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407"
+        }
+      ]
+    },
+    {
+      "entry": "Fixed an issue where Import CSV could stop an import",
+      "section": "Bug fixes",
+      "needs": [
+        "tests",
+        "reviews"
+      ],
+      "tests": [
+        {
+          "command": "./run-tests.sh --result-json (throwaway HOME, MYFLAMES_SECRET_BACKEND=vault); python3 -I scripts/check_python_receipts.py",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 14038,
+          "skipped": 31,
+          "outcome": "pass",
+          "result": "Ran 14038 tests in 313.989s, OK (skipped=31), clean tree; the receipt covers every module exactly once (log local/rel381/evidence/4181a53a/fullsuite.log)."
+        },
+        {
+          "command": "node scripts/run_workspace_suites.mjs --no-build --retries 0 --jobs 3 --receipt (throwaway HOME, vault backend, after npm run build)",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 195,
+          "skipped": 0,
+          "outcome": "pass",
+          "result": "195 workspace browser suites passed on the first attempt, 0 live-lab suites skipped (receipt local/rel381/evidence/4181a53a/browser-receipt.json)."
+        }
+      ],
+      "reviews": [
+        {
+          "reviewer": "3.8.1 release review gate: three independent reviewers (one at maximum effort) over the release candidate, then a security review by two independent reviewers over every change that crosses a trust boundary (cluster actions and MySQL Router, reviewed writes and their connection scope, Remote management sign-ins, Import CSV reviews, text rendered from servers). Every finding above Low was fixed with a test that fails without the fix, and each fix diff was re-reviewed by a different reviewer until only Low findings were left.",
+          "verdict": "ship-with-follow-ups",
+          "follow_ups": [
+            "Low follow-ups are tracked outside the repository."
+          ],
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407"
+        }
+      ]
+    },
+    {
+      "entry": "Fixed an issue where opening a related item in Home > Connections details lost keyboard focus",
+      "section": "Bug fixes",
+      "needs": [
+        "tests",
+        "reviews"
+      ],
+      "tests": [
+        {
+          "command": "./run-tests.sh --result-json (throwaway HOME, MYFLAMES_SECRET_BACKEND=vault); python3 -I scripts/check_python_receipts.py",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 14038,
+          "skipped": 31,
+          "outcome": "pass",
+          "result": "Ran 14038 tests in 313.989s, OK (skipped=31), clean tree; the receipt covers every module exactly once (log local/rel381/evidence/4181a53a/fullsuite.log)."
+        },
+        {
+          "command": "node scripts/run_workspace_suites.mjs --no-build --retries 0 --jobs 3 --receipt (throwaway HOME, vault backend, after npm run build)",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 195,
+          "skipped": 0,
+          "outcome": "pass",
+          "result": "195 workspace browser suites passed on the first attempt, 0 live-lab suites skipped (receipt local/rel381/evidence/4181a53a/browser-receipt.json)."
+        }
+      ],
+      "reviews": [
+        {
+          "reviewer": "Independent code review of the Connections inspector focus change by a reviewer from a different provider than its author: focus moves only from inside the inspector or the page body, every related-item call site, the narrow sheet layout, and the test steps that fail without the change.",
+          "verdict": "ship",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407"
+        }
+      ]
+    },
+    {
+      "entry": "Cluster action reviews refuse MySQL Router targets",
+      "section": "Security fixes",
+      "needs": [
+        "tests",
+        "live",
+        "reviews"
+      ],
+      "tests": [
+        {
+          "command": "./run-tests.sh --result-json (throwaway HOME, MYFLAMES_SECRET_BACKEND=vault); python3 -I scripts/check_python_receipts.py",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 14038,
+          "skipped": 31,
+          "outcome": "pass",
+          "result": "Ran 14038 tests in 313.989s, OK (skipped=31), clean tree; the receipt covers every module exactly once (log local/rel381/evidence/4181a53a/fullsuite.log)."
+        },
+        {
+          "command": "node scripts/run_workspace_suites.mjs --no-build --retries 0 --jobs 3 --receipt (throwaway HOME, vault backend, after npm run build)",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 195,
+          "skipped": 0,
+          "outcome": "pass",
+          "result": "195 workspace browser suites passed on the first attempt, 0 live-lab suites skipped (receipt local/rel381/evidence/4181a53a/browser-receipt.json)."
+        }
+      ],
+      "live": [
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "outcome": "pass",
+          "driver": "scripts/live-tests.sh all (throwaway HOME, vault backend; record local/rel381/evidence/4181a53a/live-evidence-all.json): cluster action reviews through MySQL Router and on members",
+          "servers": [
+            "galera lab: 3 node(s), 11.8.10-MariaDB-ubu2404-log",
+            "ic lab: 4 node(s), 8.4.13, mysqlrouter",
+            "mysql_shell: mysqlsh Ver 8.4.10 for Linux on aarch64 - for MySQL 8.4.10 (MySQL Community Server (GPL))",
+            "proxysql: 3.0.11-797-g7c91137",
+            "pxc lab: 3 node(s), 8.4.11-12.1"
+          ],
+          "tools": [
+            "myflames backend in-process against the Docker labs"
+          ],
+          "checks": [
+            {
+              "action": "live_ic_group_routing.GroupRoutingTest.test_01_group_saved",
+              "outcome": "pass in 0.0 s"
+            },
+            {
+              "action": "live_ic_group_routing.GroupRoutingTest.test_02_identities_recorded",
+              "outcome": "pass in 5.6 s"
+            },
+            {
+              "action": "live_ic_group_routing.GroupRoutingTest.test_03_stop_and_start_member_routes_through_its_own_connection",
+              "outcome": "pass in 13.7 s"
+            },
+            {
+              "action": "live_ic_group_routing.GroupRoutingTest.test_04_router_evidence_invalidates_identity_and_routes_primary_to_self",
+              "outcome": "pass in 1.3 s"
+            },
+            {
+              "action": "live_ic_group_routing.GroupRoutingTest.test_05_single_router_connection_refuses_member_action",
+              "outcome": "pass in 1.7 s"
+            },
+            {
+              "action": "live_ic_group_routing.GroupRoutingTest.test_06_single_secondary_stop_and_start_passes_guards",
+              "outcome": "pass in 12.6 s"
+            }
+          ]
+        },
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "outcome": "pass",
+          "driver": "scripts/live-tests.sh all (throwaway HOME, vault backend; record local/rel381/evidence/4181a53a/live-evidence-all.json): Topology, Parameters and Compare servers on the InnoDB Cluster lab",
+          "servers": [
+            "galera lab: 3 node(s), 11.8.10-MariaDB-ubu2404-log",
+            "ic lab: 4 node(s), 8.4.13, mysqlrouter",
+            "mysql_shell: mysqlsh Ver 8.4.10 for Linux on aarch64 - for MySQL 8.4.10 (MySQL Community Server (GPL))",
+            "proxysql: 3.0.11-797-g7c91137",
+            "pxc lab: 3 node(s), 8.4.11-12.1"
+          ],
+          "tools": [
+            "myflames backend in-process against the Docker labs"
+          ],
+          "checks": [
+            {
+              "action": "live_topology_ic.TopologyICTest.test_01_group_saved",
+              "outcome": "pass in 0.0 s"
+            },
+            {
+              "action": "live_topology_ic.TopologyICTest.test_02_map_cluster_and_router_alias",
+              "outcome": "pass in 1.8 s"
+            },
+            {
+              "action": "live_topology_ic.TopologyICTest.test_03_map_proxysql_routes",
+              "outcome": "pass in 1.3 s"
+            },
+            {
+              "action": "live_topology_ic.TopologyICTest.test_04_members",
+              "outcome": "pass in 0.7 s"
+            },
+            {
+              "action": "live_topology_ic.TopologyICTest.test_05_parameters_accounts_plugins",
+              "outcome": "pass in 2.8 s"
+            },
+            {
+              "action": "live_topology_ic.TopologyICTest.test_06_rolling_change_persist_and_restore",
+              "outcome": "pass in 28.5 s"
+            },
+            {
+              "action": "live_topology_ic.TopologyICTest.test_07_config_gtid_executed_visible",
+              "outcome": "pass in 0.2 s"
+            },
+            {
+              "action": "live_topology_ic.TopologyICTest.test_08_config_report_password_redacted",
+              "outcome": "pass in 0.2 s"
+            },
+            {
+              "action": "live_topology_ic.TopologyICTest.test_09_compare_servers_positions_and_secrets",
+              "outcome": "pass in 0.6 s"
+            }
+          ]
+        }
+      ],
+      "reviews": [
+        {
+          "reviewer": "3.8.1 release review gate: three independent reviewers (one at maximum effort) over the release candidate, then a security review by two independent reviewers over every change that crosses a trust boundary (cluster actions and MySQL Router, reviewed writes and their connection scope, Remote management sign-ins, Import CSV reviews, text rendered from servers). Every finding above Low was fixed with a test that fails without the fix, and each fix diff was re-reviewed by a different reviewer until only Low findings were left.",
+          "verdict": "ship-with-follow-ups",
+          "follow_ups": [
+            "Low follow-ups are tracked outside the repository."
+          ],
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407"
+        }
+      ]
+    },
+    {
+      "entry": "A change you confirm",
+      "section": "Security fixes",
+      "needs": [
+        "tests",
+        "live",
+        "reviews"
+      ],
+      "tests": [
+        {
+          "command": "./run-tests.sh --result-json (throwaway HOME, MYFLAMES_SECRET_BACKEND=vault); python3 -I scripts/check_python_receipts.py",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 14038,
+          "skipped": 31,
+          "outcome": "pass",
+          "result": "Ran 14038 tests in 313.989s, OK (skipped=31), clean tree; the receipt covers every module exactly once (log local/rel381/evidence/4181a53a/fullsuite.log)."
+        },
+        {
+          "command": "node scripts/run_workspace_suites.mjs --no-build --retries 0 --jobs 3 --receipt (throwaway HOME, vault backend, after npm run build)",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 195,
+          "skipped": 0,
+          "outcome": "pass",
+          "result": "195 workspace browser suites passed on the first attempt, 0 live-lab suites skipped (receipt local/rel381/evidence/4181a53a/browser-receipt.json)."
+        }
+      ],
+      "live": [
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "outcome": "pass",
+          "driver": "scripts/live-tests.sh all (throwaway HOME, vault backend; record local/rel381/evidence/4181a53a/live-evidence-all.json): reviewed writes and Kill on cluster members",
+          "servers": [
+            "galera lab: 3 node(s), 11.8.10-MariaDB-ubu2404-log",
+            "ic lab: 4 node(s), 8.4.13, mysqlrouter",
+            "mysql_shell: mysqlsh Ver 8.4.10 for Linux on aarch64 - for MySQL 8.4.10 (MySQL Community Server (GPL))",
+            "proxysql: 3.0.11-797-g7c91137",
+            "pxc lab: 3 node(s), 8.4.11-12.1"
+          ],
+          "tools": [
+            "myflames backend in-process against the Docker labs"
+          ],
+          "checks": [
+            {
+              "action": "live_kill.GaleraKillTest.test_01_kill_binds_node_uuid_and_peer_refuses",
+              "outcome": "pass in 1.3 s"
+            },
+            {
+              "action": "live_kill.GaleraKillTest.test_02_wsrep_off_sessions_kill_refused",
+              "outcome": "pass in 0.8 s"
+            },
+            {
+              "action": "setUpClass (live_kill.MariaDB123KillTest)",
+              "outcome": "skip in 0.0 s"
+            },
+            {
+              "action": "setUpClass (live_kill.MariaDB130KillTest)",
+              "outcome": "skip in 0.0 s"
+            },
+            {
+              "action": "live_kill.PxcKillTest.test_01_kill_binds_node_uuid_and_peer_refuses",
+              "outcome": "pass in 1.4 s"
+            },
+            {
+              "action": "live_writes.MariaDBWritesTest.test_01_users_and_roles",
+              "outcome": "pass in 2.0 s"
+            },
+            {
+              "action": "live_writes.MariaDBWritesTest.test_02_variable_global",
+              "outcome": "pass in 0.9 s"
+            },
+            {
+              "action": "live_writes.MariaDBWritesTest.test_03_editor_writes_and_stop",
+              "outcome": "pass in 2.2 s"
+            },
+            {
+              "action": "live_writes.MySQLWritesTest.test_01_users_and_roles",
+              "outcome": "pass in 2.1 s"
+            },
+            {
+              "action": "live_writes.MySQLWritesTest.test_02_variable_global",
+              "outcome": "pass in 0.8 s"
+            },
+            {
+              "action": "live_writes.MySQLWritesTest.test_03_editor_writes_and_stop",
+              "outcome": "pass in 2.2 s"
+            }
+          ]
+        }
+      ],
+      "reviews": [
+        {
+          "reviewer": "3.8.1 release review gate: three independent reviewers (one at maximum effort) over the release candidate, then a security review by two independent reviewers over every change that crosses a trust boundary (cluster actions and MySQL Router, reviewed writes and their connection scope, Remote management sign-ins, Import CSV reviews, text rendered from servers). Every finding above Low was fixed with a test that fails without the fix, and each fix diff was re-reviewed by a different reviewer until only Low findings were left.",
+          "verdict": "ship-with-follow-ups",
+          "follow_ups": [
+            "Low follow-ups are tracked outside the repository."
+          ],
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407"
+        }
+      ]
+    },
+    {
+      "entry": "Remote management sign-ins that you start",
+      "section": "Security fixes",
+      "needs": [
+        "tests",
+        "live",
+        "reviews"
+      ],
+      "tests": [
+        {
+          "command": "./run-tests.sh --result-json (throwaway HOME, MYFLAMES_SECRET_BACKEND=vault); python3 -I scripts/check_python_receipts.py",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 14038,
+          "skipped": 31,
+          "outcome": "pass",
+          "result": "Ran 14038 tests in 313.989s, OK (skipped=31), clean tree; the receipt covers every module exactly once (log local/rel381/evidence/4181a53a/fullsuite.log)."
+        },
+        {
+          "command": "node scripts/run_workspace_suites.mjs --no-build --retries 0 --jobs 3 --receipt (throwaway HOME, vault backend, after npm run build)",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 195,
+          "skipped": 0,
+          "outcome": "pass",
+          "result": "195 workspace browser suites passed on the first attempt, 0 live-lab suites skipped (receipt local/rel381/evidence/4181a53a/browser-receipt.json)."
+        },
+        {
+          "command": "cd apps/desktop && node --test test/*.test.cjs",
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "executed": 240,
+          "skipped": 1,
+          "outcome": "pass",
+          "result": "240 desktop shell tests pass, 0 fail (log local/rel381/evidence/4181a53a/desktop-tests.log)."
+        }
+      ],
+      "live": [
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "outcome": "pass",
+          "driver": "scripts/live-tests.sh all (throwaway HOME, vault backend; record local/rel381/evidence/4181a53a/live-evidence-all.json): Remote management reads and service actions over SSH",
+          "servers": [
+            "galera lab: 3 node(s), 11.8.10-MariaDB-ubu2404-log",
+            "ic lab: 4 node(s), 8.4.13, mysqlrouter",
+            "mysql_shell: mysqlsh Ver 8.4.10 for Linux on aarch64 - for MySQL 8.4.10 (MySQL Community Server (GPL))",
+            "proxysql: 3.0.11-797-g7c91137",
+            "pxc lab: 3 node(s), 8.4.11-12.1"
+          ],
+          "tools": [
+            "myflames backend in-process against the Docker labs"
+          ],
+          "checks": [
+            {
+              "action": "live_remote_service.RemoteServiceLiveTest.test_01_mysql80_remote_service",
+              "outcome": "pass in 4.1 s"
+            },
+            {
+              "action": "live_remote_service.RemoteServiceLiveTest.test_02_mariadb1011_remote_service",
+              "outcome": "pass in 4.3 s"
+            },
+            {
+              "action": "live_remote_service_actions.RemoteServiceActionsLiveTest.test_01_mysql80_restart_replay_stop_start_and_refusals",
+              "outcome": "pass in 16.2 s"
+            },
+            {
+              "action": "live_remote_service_actions.RemoteServiceActionsLiveTest.test_02_mariadb1011_warning_proof_refusal",
+              "outcome": "pass in 2.7 s"
+            },
+            {
+              "action": "live_remote_service_actions.RemoteServiceActionsLiveTest.test_03_failed_verification_does_not_record_last_proved",
+              "outcome": "pass in 3.1 s"
+            },
+            {
+              "action": "live_remote_service_actions.RemoteServiceActionsLiveTest.test_04_ssh_port_edit_clears_proof_and_refuses_actions",
+              "outcome": "pass in 2.2 s"
+            }
+          ]
+        },
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "outcome": "pass",
+          "driver": "scripts/live-tests.sh remote-clusters (throwaway HOME, vault backend; record local/rel381/evidence/4181a53a/live-evidence-remote-clusters.json): Remote management on Galera and InnoDB Cluster members",
+          "servers": [
+            "Docker lab on the release Mac"
+          ],
+          "tools": [
+            "myflames backend in-process against the Docker labs"
+          ],
+          "checks": [
+            {
+              "action": "live_remote_cluster_actions.RemoteGaleraActionsLiveTest.test_01_galera_rolling_restart",
+              "outcome": "pass in 27.7 s"
+            },
+            {
+              "action": "live_remote_cluster_actions.RemoteGaleraActionsLiveTest.test_02_galera_stop_quorum_refusal_and_rejoin",
+              "outcome": "pass in 22.9 s"
+            },
+            {
+              "action": "live_remote_cluster_actions.RemoteGaleraActionsLiveTest.test_03_galera_ordered_full_stop_bootstrap_and_safe_zero_refusal",
+              "outcome": "pass in 33.1 s"
+            },
+            {
+              "action": "live_remote_cluster_actions.RemoteICActionsLiveTest.test_01_ic_secondary_restart",
+              "outcome": "pass in 15.4 s"
+            },
+            {
+              "action": "live_remote_cluster_actions.RemoteICActionsLiveTest.test_02_ic_primary_restart_with_failover",
+              "outcome": "pass in 18.0 s"
+            },
+            {
+              "action": "live_remote_cluster_actions.RemoteICActionsLiveTest.test_03_ic_quorum_start_on_boot_and_nosudo_refusals",
+              "outcome": "pass in 15.7 s"
+            },
+            {
+              "action": "live_remote_cluster_lab.RemoteGaleraLabSmokeTest.test_01_all_nodes_sql_galera_systemd_and_sudo",
+              "outcome": "pass in 2.6 s"
+            },
+            {
+              "action": "live_remote_cluster_lab.RemoteGaleraLabSmokeTest.test_02_phase1_remote_management_check",
+              "outcome": "pass in 2.5 s"
+            },
+            {
+              "action": "live_remote_cluster_lab.RemoteICLabSmokeTest.test_01_all_nodes_sql_ic_systemd_sudo_and_mysqlsh",
+              "outcome": "pass in 3.2 s"
+            },
+            {
+              "action": "live_remote_cluster_lab.RemoteICLabSmokeTest.test_02_phase1_remote_management_check",
+              "outcome": "pass in 2.9 s"
+            }
+          ]
+        },
+        {
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407",
+          "outcome": "pass",
+          "driver": "g_restart_scenario.py on the galera-systemd lab (MariaDB 10.11 Galera with systemd and SSH, nodes 1-3; log local/rel381/evidence/4181a53a/live-g-restart.log): Recordings readiness over the linked SSH connection",
+          "servers": [
+            "galera-systemd lab: 3 MariaDB 10.11 Galera nodes in Docker with systemd and OpenSSH"
+          ],
+          "tools": [
+            "myflames workspace API in-process over SQL and SSH"
+          ],
+          "checks": [
+            {
+              "action": "E: readiness open=False answers 200, never a 500 200",
+              "outcome": "pass"
+            },
+            {
+              "action": "E: readiness open=True answers 200, never a 500 200",
+              "outcome": "pass"
+            },
+            {
+              "action": "E: open=true state is ready, or unavailable with the documented short reason ('unavailable', 'bpftrace and passwordless sudo must be ready before recording.')",
+              "outcome": "pass"
+            }
+          ]
+        }
+      ],
+      "reviews": [
+        {
+          "reviewer": "3.8.1 release review gate: three independent reviewers (one at maximum effort) over the release candidate, then a security review by two independent reviewers over every change that crosses a trust boundary (cluster actions and MySQL Router, reviewed writes and their connection scope, Remote management sign-ins, Import CSV reviews, text rendered from servers). Every finding above Low was fixed with a test that fails without the fix, and each fix diff was re-reviewed by a different reviewer until only Low findings were left.",
+          "verdict": "ship-with-follow-ups",
+          "follow_ups": [
+            "Low follow-ups are tracked outside the repository."
+          ],
+          "commit": "4181a53ab561a51b04f5b11c96c9f720ec7e7407"
+        }
+      ]
+    }
+  ]
+}
