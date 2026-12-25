@@ -256,6 +256,10 @@ class _DesktopBackend:
                 self.proc.wait(timeout=5)
 
 
+_NO_SSH_LAB = ("the galera lab was not brought up with --ssh and --ssh-exec "
+               "(scripts/cluster-matrix.sh up galera --ssh --ssh-exec)")
+
+
 class RecoveryQuitLiveTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -267,32 +271,62 @@ class RecoveryQuitLiveTest(unittest.TestCase):
         # /var/folders, a symlink to /private/var/folders, which
         # isolatedBackendHome would refuse as outside the folder.
         cls.data_dir = os.path.realpath(tempfile.mkdtemp(prefix="mf-k10-desktop-"))
+        try:
+            cls._prepare()
+        except BaseException:
+            # unittest skips tearDownClass when setUpClass raises (SkipTest too).
+            cls.tearDownClass()
+            raise
+
+    @classmethod
+    def _prepare(cls):
         os.chmod(cls.data_dir, 0o700)
         cls.backend_home = os.path.join(cls.data_dir, "backend-home")
         os.makedirs(cls.backend_home, mode=0o700, exist_ok=True)
         matrix("profiles", "--home", cls.backend_home, LAB)
+        # The lab copies its key pair into <home>/ssh, which here is inside
+        # the desktop data folder. The app refuses key files inside its own
+        # private folders (secret_store.check_public_path), as it would for a
+        # user's key, so the SSH connections are re-saved below with a copy
+        # of the key outside that folder.
+        lab_key = os.path.join(cls.backend_home, "ssh", "cluster-ssh-key")
+        if not os.path.isfile(lab_key):
+            raise unittest.SkipTest(_NO_SSH_LAB)
+        cls.key_dir = os.path.realpath(tempfile.mkdtemp(prefix="mf-k10-key-"))
+        os.chmod(cls.key_dir, 0o700)
+        cls.key_path = os.path.join(cls.key_dir, "cluster-ssh-key")
+        shutil.copyfile(lab_key, cls.key_path)
+        os.chmod(cls.key_path, 0o600)
 
         # Verify --ssh and --ssh-exec profiles were created by the lab.
-        backend = _DesktopBackend(cls.data_dir)
+        cls._check_and_rekey(_DesktopBackend(cls.data_dir))
+
+    @classmethod
+    def _check_and_rekey(cls, backend):
         backend.start()
         try:
             ssh_list = backend.api("/api/ssh/connections/list")["connections"]
             ssh_names = {entry["name"]: entry for entry in ssh_list}
             for name in NODES:
                 if ("cluster-%s-ssh" % name) not in ssh_names or ("cluster-%s-exec" % name) not in ssh_names:
-                    raise unittest.SkipTest(
-                        "the galera lab was not brought up with --ssh and --ssh-exec "
-                        "(scripts/cluster-matrix.sh up galera --ssh --ssh-exec)"
-                    )
+                    raise unittest.SkipTest(_NO_SSH_LAB)
             cls.sshd_names = ["cluster-%s-ssh" % n for n in NODES]
             cls.exec_name = "cluster-galera-1-exec"
+            for name in cls.sshd_names + ["cluster-%s-exec" % n for n in NODES]:
+                entry = ssh_names[name]
+                if entry.get("auth") != "key":
+                    continue
+                conn = {k: entry[k] for k in ("id", "name", "host", "port", "user", "auth", "remote_dir", "local_dir")}
+                conn["key_path"] = cls.key_path
+                backend.api("/api/ssh/connections/save", {"connection": conn})
         finally:
             backend.stop()
 
     @classmethod
     def tearDownClass(cls):
-        if getattr(cls, "data_dir", None) and os.path.isdir(cls.data_dir):
-            shutil.rmtree(cls.data_dir, ignore_errors=True)
+        for folder in (getattr(cls, "data_dir", None), getattr(cls, "key_dir", None)):
+            if folder and os.path.isdir(folder):
+                shutil.rmtree(folder, ignore_errors=True)
 
     def _conn_for(self, profile, group=None):
         fields = ("host", "port", "user", "ssl_mode", "ssl_ca", "type", "read_only")

@@ -91,11 +91,11 @@
     "connections-overview": {
       "app_version": "3.8.1",
       "file": "howto-connections-overview.gif",
-      "recorded_at": "2026-12-24T20:09:24Z",
+      "recorded_at": "2026-12-25T00:03:21Z",
       "sources": {
         "apps/workspace/src/ConnectionsGrid.tsx": "3f490d3f5dd34e0c8523eab562a125d5dd3b9ac250546ba51e1d1d99ce1b94e0",
         "apps/workspace/src/ConnectionsHub.tsx": "0aebcba29d02ca385da953121e3d1c1a43389b9cc7c9ed8f8bb4c1294cedc91f",
-        "apps/workspace/src/ConnectionsInspector.tsx": "2e830071ca9abfc004b993693edfa9b191594a496fb2a5af90154fa5856e9cf4",
+        "apps/workspace/src/ConnectionsInspector.tsx": "dbdd5a840d9a2ca00892f6774df6c3a2168088331c1e44b163239f7623765511",
         "apps/workspace/src/ConnectionsSections.tsx": "99b29350be031601847cef6613b9a40b5f3d111eb4bdf61427a012c38789310d",
         "apps/workspace/src/ConnectionsStack.tsx": "670d3cea4a6d2abb19c1fb911e3213d68391347ffc34f4572da6f964d1618096",
         "apps/workspace/src/ConnectionsTiles.tsx": "ce1426aa423808ad9bb70aa86e3aa711fea2c6a7eb37662454cf7064a3697cd4",
@@ -306,9 +306,9 @@
     "import-csv": {
       "app_version": "3.8.1",
       "file": "howto-import-csv.gif",
-      "recorded_at": "2026-12-24T19:47:20Z",
+      "recorded_at": "2026-12-25T00:01:59Z",
       "sources": {
-        "apps/workspace/src/ImportCsv.tsx": "18e46f2e3844eae3d449858663e15ec23bdc9b9785bf04e13b3b5a5ab62eba82",
+        "apps/workspace/src/ImportCsv.tsx": "6d85eaff46a06d3c0b08b9af017f7a93c9cc30d1423c4c574d0b0240003fdb9e",
         "apps/workspace/src/import-csv.css": "2e1e33503d3eef87ebb057a6364ad83d0823cbc350499bcb0277667eb24d07e8",
         "apps/workspace/src/importCsvApi.ts": "4841a8adf5a9d4e6feb69a5c8f374642698784f21f12bce052b79aa203ab1bb3"
       }
@@ -335,19 +335,19 @@
     "kill-blocking": {
       "app_version": "3.8.1",
       "file": "howto-kill-blocking.gif",
-      "recorded_at": "2026-12-24T19:48:21Z",
+      "recorded_at": "2026-12-25T00:02:13Z",
       "sources": {
-        "apps/workspace/src/Locks.tsx": "9e9f10dc54abe5ab57a1cbe4f1cadb8565d90d405ade4e5d08e8243daec94992",
+        "apps/workspace/src/Locks.tsx": "1d575a3c2ee14dce5166082dc61f240ec4c25c15be645fc6dc5a2bdb185ebb64",
         "apps/workspace/src/locks.css": "294ada0bb95eaff216e8f5a4098977c1b7db2447e2921736623ad48b7052455e"
       }
     },
     "kill-sessions": {
       "app_version": "3.8.1",
       "file": "howto-kill-sessions.gif",
-      "recorded_at": "2026-12-24T19:50:08Z",
+      "recorded_at": "2026-12-25T00:02:29Z",
       "sources": {
-        "apps/workspace/src/MassKillDialog.tsx": "92f3f0b2e1797b845cae11facb5be532f7e4455abbe0d0234b874bb2a028fd0f",
-        "apps/workspace/src/Sessions.tsx": "71430cd0d73de46921a63bc6269630c0a45536a20953768926fb3a32f74599bc",
+        "apps/workspace/src/MassKillDialog.tsx": "92d33f56f0301bd28661c24a572180b7b58dbbce636aa9c2a8d5f89079f80fbc",
+        "apps/workspace/src/Sessions.tsx": "8ad37586ab826cbf451bf026e5831f2b8471d9de7348afc3f87889df1371f2a2",
         "apps/workspace/src/sessions.css": "653b7695b6fa5be2a8587d455f8be7f8ffb947b89e901effd321ef2769ca9db7"
       }
     },
@@ -409,9 +409,9 @@
     "parameters-compare": {
       "app_version": "3.8.1",
       "file": "howto-parameters-compare.gif",
-      "recorded_at": "2026-12-24T19:51:17Z",
+      "recorded_at": "2026-12-25T00:02:48Z",
       "sources": {
-        "apps/workspace/src/Config.tsx": "d0e339d80abba7dde63fbaf404eed97c0a9de46e1e33e9ba99abe2e4457ff9e6",
+        "apps/workspace/src/Config.tsx": "34ccca53c8e9008ebd15e11ecb73a7d6938016d02efc5b00981405aa5506caa8",
         "apps/workspace/src/ServerCompare.tsx": "5292bd91204879984a6534eb7e799038bbeb7f655dc072ab5ce6db8081989e86",
         "apps/workspace/src/config.css": "323e1a9e31f71e27dacd1519b9a014052ca036eae03b181b648e90a705853c01",
         "apps/workspace/src/server-compare.css": "cccc56c8725cfddeeced16dcdda439b2ca527eafcdb25797bd1971958a2dbb18"
@@ -440,10 +440,10 @@
     "remote-management-link": {
       "app_version": "3.8.1",
       "file": "howto-remote-management-link.gif",
-      "recorded_at": "2026-12-24T20:10:53Z",
+      "recorded_at": "2026-12-25T00:03:38Z",
       "sources": {
         "apps/workspace/src/ConnectionFormSections.tsx": "9e17c33fcdf9b154c9ef78721d2c548913d712a30d2f5cfdd0533ee9ec083254",
-        "apps/workspace/src/ConnectionsInspector.tsx": "2e830071ca9abfc004b993693edfa9b191594a496fb2a5af90154fa5856e9cf4",
+        "apps/workspace/src/ConnectionsInspector.tsx": "dbdd5a840d9a2ca00892f6774df6c3a2168088331c1e44b163239f7623765511",
         "apps/workspace/src/RemoteSettings.tsx": "d55cdb1ae7c60762e883c4b8a18e76960f5025af3c4930f70337e476fca0369b",
         "apps/workspace/src/remoteApi.ts": "f6f7f18b675fab30b8bb8344d1ff3b390bd695ec2812f106640e2c5f2b8d4ac2"
       }
