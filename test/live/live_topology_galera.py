@@ -23,6 +23,7 @@ import uuid
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _lab import (Lab, check_lab, conn_for, make_home,  # noqa: E402
                   redact, require_live, save_group)
+from myflames.param_snapshot import _REPLICATION_POSITIONS  # noqa: E402
 
 GROUP = "GAL-topology-lab"
 PARAM = "max_connect_errors"
@@ -335,6 +336,112 @@ class TopologyGaleraTest(unittest.TestCase):
         self.assertEqual(after_down, {pid: original for pid in self.node_ids()},
                          "re-read %s was not restored to %d: %r" % (PARAM, original, after_down))
         self.__class__._needs_restore = False
+
+    def _config_items(self, profile):
+        self.assertTrue(self.lab.store.ui_preferences().get("hide_secret_parameter_values"),
+                        "expected hide_secret_parameter_values to default to True")
+        report = self.lab.api("/api/live/config", {"connection": conn_for(profile)})
+        self.assertIs(report.get("secrets_shown"), False)
+        return {item["name"]: item for item in (report.get("parameters") or {}).get("items") or ()}
+
+    def _assert_position_value(self, name, entry, require_non_empty=False):
+        self.assertFalse(entry.get("sensitive"), "%s unexpectedly marked sensitive" % name)
+        self.assertFalse(entry.get("redacted"), "%s unexpectedly marked redacted" % name)
+        val = entry.get("value")
+        self.assertNotEqual(val, "[redacted]", "%s value was redacted" % name)
+        if require_non_empty:
+            self.assertIsInstance(val, str, "%s value is not a string: %r" % (name, val))
+            self.assertTrue(val.strip(), "%s is empty" % name)
+        if isinstance(val, str) and val.strip():
+            self.assertIsNotNone(_REPLICATION_POSITIONS[name].fullmatch(val.strip()),
+                                 "unexpected %s format: %r" % (name, val))
+
+    def _compare_two_members(self):
+        self.assertTrue(self.lab.store.ui_preferences().get("hide_secret_parameter_values"),
+                        "expected hide_secret_parameter_values to default to True")
+        report = self.lab.api("/api/config/compare", {
+            "source": {"live": {"connection": conn_for(self.gl[0])}},
+            "target": {"profile": self.gl[1]["id"]},
+        })
+        self.assertEqual(report.get("schema_version"), "parameter-compare-1.0")
+        self.assertIs(report.get("complete"), True)
+        self.assertIs(report.get("secrets_shown"), False)
+        return report
+
+    def test_06_config_positions_visible(self):
+        items = self._config_items(self.gl[0])
+        self.assertIn("wsrep_start_position", items)
+        self._assert_position_value("wsrep_start_position", items["wsrep_start_position"],
+                                    require_non_empty=True)
+        for name in ("gtid_binlog_pos", "gtid_current_pos"):
+            self.assertIn(name, items)
+            self._assert_position_value(name, items[name], require_non_empty=False)
+
+    def test_07_config_wsrep_sst_auth_redacted(self):
+        items = self._config_items(self.gl[0])
+        sst = items.get("wsrep_sst_auth")
+        if sst is None or sst.get("value") in (None, ""):
+            self.skipTest("wsrep_sst_auth is empty or unset on the mf-galera lab")
+        self.assertIs(sst.get("sensitive"), True)
+        self.assertEqual(sst.get("value"), "[redacted]")
+        self.assertIn(sst.get("default"), (None, "[redacted]"))
+
+    def _assert_compared_secret_row(self, row):
+        self.assertIs(row.get("hidden"), True)
+        self.assertIsInstance(row.get("hidden_equal"), bool)
+        self.assertEqual(row.get("status"), "identical" if row["hidden_equal"] else "different")
+        self.assertEqual(row.get("status_text"),
+                         "Hidden \u00b7 same" if row["hidden_equal"] else "Hidden \u00b7 differs")
+        for side in ("source", "target"):
+            entry = row.get(side) or {}
+            self.assertIs(entry.get("sensitive"), True)
+            self.assertIs(entry.get("redacted"), True)
+            self.assertEqual(entry.get("value"), "[redacted]")
+            self.assertIn(entry.get("default"), (None, "[redacted]"))
+
+    def test_08_compare_servers_positions_and_secrets_hidden(self):
+        report = self._compare_two_members()
+        rows = {row["name"]: row for row in report.get("items") or ()}
+        for name in ("wsrep_start_position", "gtid_binlog_pos", "gtid_current_pos"):
+            self.assertIn(name, rows)
+            row = rows[name]
+            self.assertIn(row.get("status"), ("identical", "different"))
+            for side in ("source", "target"):
+                self.assertIsNotNone(row.get(side), "%s missing %s" % (name, side))
+                self._assert_position_value(name, row[side],
+                                            require_non_empty=(name == "wsrep_start_position"))
+
+        secret_rows = [
+            row for row in report.get("items") or ()
+            if (row.get("source") or {}).get("sensitive") or (row.get("target") or {}).get("sensitive")
+        ]
+        self.assertTrue(secret_rows, "no secret parameter rows returned by /api/config/compare")
+        for row in secret_rows:
+            self.assertIs(row.get("hidden"), True)
+            for side in ("source", "target"):
+                entry = row.get(side)
+                if entry is not None:
+                    self.assertIs(entry.get("sensitive"), True)
+                    self.assertIs(entry.get("redacted"), True)
+                    self.assertIn(entry.get("value"), (None, "[redacted]"))
+                    self.assertIn(entry.get("default"), (None, "[redacted]"))
+            if row.get("hidden_equal") is not None:
+                self._assert_compared_secret_row(row)
+            else:
+                self.assertEqual(row.get("status"), "not_compared")
+                self.assertEqual(row.get("status_text"), "Not compared")
+
+    def test_09_compare_servers_secret_equality_reported(self):
+        report = self._compare_two_members()
+        compared = [
+            row for row in report.get("items") or ()
+            if ((row.get("source") or {}).get("sensitive") or (row.get("target") or {}).get("sensitive"))
+            and row.get("hidden_equal") is not None
+        ]
+        if not compared:
+            self.skipTest("every secret parameter on mf-galera is NULL")
+        for row in compared:
+            self._assert_compared_secret_row(row)
 
 
 if __name__ == "__main__":

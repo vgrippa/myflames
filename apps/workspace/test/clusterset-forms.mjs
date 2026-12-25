@@ -296,7 +296,7 @@ try {
   await clickSetAction("Make drcluster the primary cluster…");
   await page.waitForSelector(formSelector, { visible: true });
   let promoteText = await page.$eval(formSelector, (d) => d.textContent);
-  assert.match(promoteText, /ClusterSet\.setPrimaryCluster/);
+  assert.match(promoteText, /ClusterSet\.set_primary_cluster/);
   assert.match(promoteText, /Invalidate lostcluster/);
   assert.doesNotMatch(promoteText, /Invalidate drcluster/, "the promotion target is never an invalidation candidate");
   await page.$eval(formSelector, (d) => [...d.querySelectorAll("label.checkbox")]
@@ -315,7 +315,7 @@ try {
   await clickSetAction("Fail over to drcluster…");
   await page.waitForSelector(formSelector, { visible: true });
   promoteText = await page.$eval(formSelector, (d) => d.textContent);
-  assert.match(promoteText, /ClusterSet\.forcePrimaryCluster/);
+  assert.match(promoteText, /ClusterSet\.force_primary_cluster/);
   assert.match(promoteText, /Invalidate lostcluster/);
   plansBefore = plans.length;
   await clickFormConfirm();

@@ -2541,9 +2541,10 @@ details[open]:not([class]) > summary:not([class]):not(:has(> svg))::before {
   z-index: 1000;
   display: flex;
   flex-direction: column;
-  min-width: 220px;
-  max-width: 380px;
+  min-width: min(220px, calc(100vw - 16px));
+  max-width: min(380px, calc(100vw - 16px));
   max-height: 80vh;
+  overflow-x: hidden;
   overflow-y: auto;
   padding: var(--space-1);
   background: var(--surface-raised);
@@ -2560,6 +2561,7 @@ details[open]:not([class]) > summary:not([class]):not(:has(> svg))::before {
   color: var(--ink-muted);
   text-transform: uppercase;
   letter-spacing: 0.5px;
+  overflow-wrap: anywhere;
 }
 /* A header of key facts (one short line each), not a section title. */
 .context-menu.has-facts .context-menu-header {
@@ -2592,6 +2594,7 @@ details[open]:not([class]) > summary:not([class]):not(:has(> svg))::before {
   text-align: left;
   padding: 6px 10px;
   min-height: 28px;
+  min-width: 0;
   border-radius: var(--radius-sm);
   font-size: var(--text-sm);
   color: var(--ink);
@@ -2599,6 +2602,12 @@ details[open]:not([class]) > summary:not([class]):not(:has(> svg))::before {
   cursor: pointer;
   width: 100%;
   box-sizing: border-box;
+}
+.context-menu [role="menuitem"] > span:not(.context-menu-icon):not(.context-menu-shortcut):not(.context-menu-text) {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 /* The highlighted item (pointer or keyboard) is a filled row with white
    words, like a macOS menu: the accent fill, or the danger fill for a
@@ -2634,9 +2643,11 @@ details[open]:not([class]) > summary:not([class]):not(:has(> svg))::before {
 .context-menu-text {
   display: flex;
   flex-direction: column;
+  flex: 1 1 auto;
   min-width: 0;
   max-width: 34ch;
   gap: 1px;
+  overflow-wrap: anywhere;
 }
 .context-menu-hint {
   font-size: var(--text-xs);
@@ -2665,6 +2676,7 @@ details[open]:not([class]) > summary:not([class]):not(:has(> svg))::before {
   flex: none;
 }
 .context-menu-shortcut {
+  flex: none;
   margin-left: auto;
   font-size: var(--text-xs);
   color: var(--ink-muted);

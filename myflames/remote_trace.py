@@ -676,28 +676,32 @@ def _cached_readiness(workspace, target, remote, conn, extra_secrets=()):
     """Reuse the proof and eBPF readiness from the last explicit check without
     calling galera_host.run. Rechecks PID from SQL and start time over SFTP."""
     cached = _readiness_proof(workspace, target)
+    _current(workspace, target)
     # With Performance Schema off the click proved the PID from the server's
     # pid file; a refresh never reads that server-chosen path again (see
     # _refresh_pid), and the /proc start time below still pins the process.
     pid = _refresh_pid(conn, cached['proof'])
+    _current(workspace, target)
     if pid is None or pid != cached['proof']['pid']:
         _refuse('Read host to check this host again.', 'needs_check')
     try:
         start_time = _start_time(remote, pid)
     except remote_actions.RemoteActionRefusal as exc:
         if exc.code == 'pid_unreadable':
+            _current(workspace, target)
             _refuse('Read host to check this host again.', 'needs_check')
         raise
     if start_time != cached['proof']['start_time']:
+        _current(workspace, target)
         _refuse('Read host to check this host again.', 'needs_check')
     raw_ready = _readiness_dict(target, cached['proof'], cached['ebpf'], cached['checked_at'])
     ready = _redact_value(raw_ready, extra_secrets)
     _restore_readiness_facts(ready, raw_ready, extra_secrets)
+    _current(workspace, target)
     return ready
 
 
 def readiness(payload, workspace):
-    from . import host_metrics
     _check(payload, 'readiness')
     open_new = payload.get('open', False)
     known = []
@@ -718,7 +722,7 @@ def readiness(payload, workspace):
         if secret:
             known.append(secret)
         session = (_plan_session(workspace, target) if open_new else
-                   host_metrics.session_for(workspace.store, target['profile_id']))
+                   _look_session(workspace, target))
         with session as remote:
             if remote is None:
                 return {'state': 'no_session', 'reason': 'The SSH session for this host is not open. myflames opens SSH only when you ask.',
@@ -777,7 +781,7 @@ def host(payload, workspace):
         _current(workspace, target)
         with _sql(workspace, target, secrets_out=known, extra_secrets=known) as conn:
             session = (_plan_session(workspace, target) if payload['open'] else
-                       host_metrics.session_for(workspace.store, target['profile_id']))
+                       _look_session(workspace, target))
             with session as remote:
                 if remote is None:
                     if payload['open']:
@@ -793,12 +797,13 @@ def host(payload, workspace):
                 pid, start_time, paths = ready['proof']['pid'], ready['proof']['start_time'], _paths(conn)
                 variables = _sql_variables(conn)
                 sql_first = health.take_sample(conn)
+                _current(workspace, target)
                 first = host_metrics.take_sample(remote, pid, paths=paths)
             remaining = interval - (time.time() - first['t'])
             if remaining > 0:
                 read_cancel.wait(remaining)
             read_cancel.check()
-            with host_metrics.session_for(workspace.store, target['profile_id']) as remote:
+            with _look_session(workspace, target) as remote:
                 if remote is None:
                     _refuse('The SSH session closed during the reading. Read host again.', 'no_session')
                 _current(workspace, target)
@@ -807,6 +812,7 @@ def host(payload, workspace):
                 # Bracket the SQL map with proc snapshots. Matching thread
                 # start times then exclude IDs reused around this read.
                 thread_snapshot = _thread_snapshot(conn, pid)
+                _current(workspace, target)
                 second = host_metrics.take_sample(remote, pid, paths=paths)
             sql_second = health.take_sample(conn)
         report = host_metrics.compare(first, second, threads=thread_snapshot['threads'],
@@ -885,6 +891,40 @@ def _plan_session(workspace, target):
             if remote is None:
                 _refuse('Link an SSH connection in Remote management.', 'no_link')
             yield remote
+    except sftp_api.SessionChanged as exc:
+        _refuse(str(exc), 'ssh_changed')
+
+
+@contextlib.contextmanager
+def _look_session(workspace, target):
+    """Lease only an already-open session still bound to this target."""
+    from . import host_metrics, sftp_api
+    refusals = []
+    checked = []
+
+    def check_current():
+        if checked:
+            return
+        checked.append(True)
+        try:
+            _current(workspace, target)
+        except remote_actions.RemoteActionRefusal as exc:
+            # Let the SFTP lease exit normally before reporting topology drift,
+            # so a still-open session is not torn down as a failed transport.
+            refusals.append(exc)
+
+    try:
+        _current(workspace, target)
+        with host_metrics.session_for(
+                workspace.store, target['profile_id'], open_new=False,
+                expected_ssh=target['ssh'], before_login=check_current,
+                host_key_alias=remote_service._host_key_alias(target['ssh'])) as remote:
+            if not checked:
+                check_current()
+            if not refusals:
+                yield remote
+        if refusals:
+            raise refusals[0]
     except sftp_api.SessionChanged as exc:
         _refuse(str(exc), 'ssh_changed')
 

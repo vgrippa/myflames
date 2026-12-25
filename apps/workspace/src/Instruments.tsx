@@ -24,6 +24,7 @@ import { useOpenRead } from "./viewOnScreen";
 import {
   // DataTable rowContextMenu copy helper replaces direct copyToClipboard.
   focusWithoutScroll,
+  isolateBidi,
   DataTable,
   Disclosure,
   EmptyState,
@@ -839,13 +840,13 @@ export function InstrumentsView({
                   onClick: () => reveal(`instrument:${row.name}`),
                 },
                 {
-                  label: `Filter by group (${report?.groups.find(g => g.key === row.group)?.label || row.group})`,
+                  label: `Filter by group (${isolateBidi(report?.groups.find(g => g.key === row.group)?.label || row.group)})`,
                   icon: "search",
                   onClick: () => { setGroup(row.group); setSearch(""); },
                 },
                 { divider: true as const },
                 {
-                  label: `Copy instrument name (${row.name})`,
+                  label: `Copy instrument name (${isolateBidi(row.name)})`,
                   icon: "copy",
                   onClick: () => void copy(row.name, "Copied instrument name"),
                 },
@@ -884,7 +885,7 @@ export function InstrumentsView({
                   onClick: () => reveal(c.id),
                 },
                 {
-                  label: `Copy consumer name (${c.name})`,
+                  label: `Copy consumer name (${isolateBidi(c.name)})`,
                   icon: "copy",
                   onClick: () => void copy(c.name, "Copied consumer name"),
                 },

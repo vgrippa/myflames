@@ -84,7 +84,7 @@ Every file in `myflames/`, `apps/workspace/src/`, `test/test_*.py`, and every `s
 
 - `core`: pure helpers (`review_tokens.py`, `server_info.py`, `secret_store.py`, `tls.py`); may import `core` only.
 - `platform`: shared backend (`dbops.py`, `connector.py`, `reviewed_writes.py`, `workspace_store.py`) and front-end `kit` (`kit.tsx`, `api.ts`, `style.css`); may import `core` and `platform`.
-- `feature`: domain modules (`accounts`, `audit`, `clusters`, `compare`, `config`, `connections`, `editor`, `extensions`, `files`, `health`, `import-csv`, `indexes`, `instruments`, `learn`, `lifecycle`, `locks`, `memory`, `plans`, `proxysql`, `readyset`, `remote`, `replication`, `report`, `schema`, `sessions`, `waits`, `workload`); may import `core`, `platform`, self, and acyclic `depends`.
+- `feature`: domain modules (`accounts`, `audit`, `clusters`, `compare`, `config`, `connections`, `editor`, `error-log`, `extensions`, `files`, `health`, `host`, `import-csv`, `indexes`, `innodb`, `instruments`, `io`, `learn`, `lifecycle`, `locks`, `plans`, `proxysql`, `readyset`, `remote`, `replication`, `report`, `schema`, `sessions`, `waits`, `workload`); may import `core`, `platform`, self, and acyclic `depends`.
 - `shell`: app entry points (`myflames/ui.py`, `backend.py`, `apps/workspace/src/main.tsx`, `Server.tsx`, `Sidebar.tsx`); may import anything.
 - `tooling`: build, test, and release scripts (`ci-tooling`, `release-tooling`); not import-checked.
 

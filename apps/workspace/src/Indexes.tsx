@@ -29,6 +29,7 @@ import { InstrumentsLink } from "./Instruments";
 import type { TableFocus } from "./Tables";
 import {
   SearchField,
+  isolateBidi,
   InfoPopover,
   EmptyState,
   FactStrip,
@@ -364,7 +365,7 @@ export function IndexesView({
           ]
         : []),
       {
-        label: `Copy index name (\`${index}\`)`,
+        label: `Copy index name (\`${isolateBidi(index)}\`)`,
         icon: "copy",
         disabled: !!indexNameReason,
         hint: indexNameReason,

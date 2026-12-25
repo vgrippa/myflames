@@ -328,16 +328,24 @@ try {
   // Open the Refresh all popover and verify the Host entry is a plain, non-error status.
   await page.click(".server-place .refresh-all-status");
   await page.waitForSelector('.popover .refresh-all-list li[data-view="host"]', { visible: true });
-  const hostEntry = await page.$eval('.popover .refresh-all-list li[data-view="host"]', (el) => ({
-    state: el.dataset.state || "",
-    pillClass: el.querySelector(".pill, [class*='pill']")?.className || "",
-    text: el.textContent?.trim() || "",
-  }));
+  const hostEntry = await page.$eval('.popover .refresh-all-list li[data-view="host"]', (el) => {
+    const popover = el.closest(".popover");
+    return {
+      state: el.dataset.state || "",
+      pillClass: el.querySelector(".pill, [class*='pill']")?.className || "",
+      text: el.textContent?.trim() || "",
+      errorBdi: el.querySelector(".hint bdi")?.textContent?.trim() || "",
+      popoverOverflowX: popover ? popover.scrollWidth > popover.clientWidth : false,
+    };
+  });
   assert.notEqual(hostEntry.state, "failed", "(c) Refresh all Host entry is not in failed state");
   assert.equal(hostEntry.state, "skipped", "(c) Refresh all Host entry is in skipped state");
   assert.doesNotMatch(hostEntry.pillClass, /tone-problem|problem/, "(c) Refresh all Host status pill is non-error");
   assert.match(hostEntry.text, /Not refreshed/, "(c) Refresh all Host pill uses existing non-error wording");
   assert.match(hostEntry.text, /SSH session closed\. Read host on Host to reopen it\./, "(c) Refresh all Host entry explains closed SSH session");
+  assert.equal(hostEntry.errorBdi, "SSH session closed. Read host on Host to reopen it.", "(c) Refresh all error text is isolated in bdi");
+  assert.equal(hostEntry.popoverOverflowX, false, "(c) Refresh all popover wraps long text without horizontal overflow");
+  assert.ok(await page.$('.popover .popover-title bdi'), "(c) Refresh all popover title isolates connection label in bdi");
   assert.match(hostEntry.text, /The previous report stays\./, "(c) Refresh all Host entry says the previous report stays");
   await page.keyboard.press("Escape");
   await page.waitForSelector(".popover .refresh-all-list", { hidden: true });

@@ -596,7 +596,7 @@ def _validate_clusterset_routing(routing):
     }
 
 
-def target_session_guard(identity):
+def target_session_guard(identity, *, reject_router=None):
     """One Python line, checking identity before any action call.
 
     ClassicSession.run_sql and ClassicResult.fetch_one are exposed in Shell's
@@ -606,8 +606,14 @@ def target_session_guard(identity):
     the global session's UUID has matched. AdminAPI opens separate sessions
     (modules/adminapi/mod_dba.cc:849-862).
     """
-    from .dbops import _TARGET_UUID
+    from .dbops import _TARGET_UUID, MYSQL_ROUTER_SESSION_CLAUSE
     identity = identity if isinstance(identity, dict) else {}
+    if reject_router is None:
+        # ClusterSet's canonical first-line validator rebuilds this guard
+        # from its private marker, including the reviewed Router requirement.
+        reject_router = identity.get("router_attributes_readable", False)
+    if not isinstance(reject_router, bool):
+        raise ValueError("The reviewed Router evidence is invalid. Nothing was sent. Refresh and review again.")
     uuid = identity.get("server_uuid")
     if not isinstance(uuid, str) or not _TARGET_UUID.fullmatch(uuid):
         raise ValueError("The reviewed server UUID is missing or invalid. Nothing was sent. Refresh and review again.")
@@ -617,6 +623,14 @@ def target_session_guard(identity):
         '(_myflames_row is not None and len(_myflames_row) > 0 and _myflames_row[0] == %s) or %s'
         % (py_literal(uuid), mismatch),
     ]
+    if reject_router:
+        # Keep the check in the global Shell write session and on physical
+        # line 1, before AdminAPI resolves an object or opens member sessions.
+        guard[0] = '_myflames_row = session.run_sql(%s).fetch_one()' % py_literal(
+            "SELECT @@global.server_uuid, " + MYSQL_ROUTER_SESSION_CLAUSE)
+        guard[1] = ('(_myflames_row is not None and len(_myflames_row) > 1 and '
+                    '_myflames_row[0] == %s and _myflames_row[1] == 0) or %s'
+                    % (py_literal(uuid), mismatch))
     adminapi = identity.get("adminapi")
     target = None
     if identity.get("target_instance") is not None:
@@ -715,6 +729,8 @@ def target_session_guard(identity):
                 'exec(compile(%s, "<myflames-guard>", "exec"))' % py_literal(_ROUTING_GUARD_CODE),
             ]
         bound = {"server_uuid": uuid, "adminapi": reviewed}
+        if reject_router:
+            bound["router_attributes_readable"] = True
         if target is not None:
             host, port = _split_address(target["address"])
             bound["target_instance"] = target

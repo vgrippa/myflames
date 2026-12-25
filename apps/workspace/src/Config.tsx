@@ -7,7 +7,7 @@ import { useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode 
 import { api, formatNumber, revokeReview, type ConfigCheck, type ConfigReport, type ConfigParameter, type Connection } from "./api";
 import { sqlLiteral } from "./sqlIdent";
 import { uptime } from "./Health";
-import { abortViewReads, connectionKey, connectionLabel, hasRevealedConfigSecrets, redactConfigReport, useConnectionReads, type Bound } from "./binding";
+import { abortViewReads, connectionIdentityKey, connectionKey, connectionLabel, hasRevealedConfigSecrets, redactConfigReport, scopeChangedText, useConnectionReads, useKeyScope, type Bound } from "./binding";
 import { useOpenRead } from "./viewOnScreen";
 import { PrivilegeConfirmLabel, privilegeResult, targetPrivilege, usePrivilege } from "./privileges";
 import { ConnectionTypeBand, useWritePolicy } from "./Connections";
@@ -37,6 +37,7 @@ import {
   ViewLayout,
   ViewStatus,
   loadClip,
+  isolateBidi,
   useInspector,
   useSince,
   writeFailure,
@@ -258,7 +259,7 @@ export function openSessionSql(plan: VariablePlan, onOpenSql?: (sql: string) => 
 /** The connection a Change sheet was opened for (Locks' killVia pattern). */
 type Via = { connection: Connection; key: string; label: string };
 type ChangeRequest = { name: string; mode: VariableMode | null; via: Via; draft?: string | null; exactMode?: boolean; sensitive?: boolean };
-type ChangeNote = { name: string; mode: VariableMode; status: string; message: string; type: VariableInfo["type"]; result: VariableChange | null; via?: Via };
+type ChangeNote = { name: string; mode: VariableMode; status: string; message: string; type: VariableInfo["type"]; result: VariableChange | null; via?: Via; sent?: boolean };
 
 const BYTE_NAMES = /(_size|_capacity|_ram|_packet|_buffer|_limit|_threshold|_max_table_size)$/i;
 function isByteParam(type: VariableInfo["type"], name?: string) {
@@ -484,6 +485,9 @@ function VariableSheet({
   onOpenSql?: (sql: string) => void;
 }) {
   const policy = useWritePolicy();
+  // Close only hides this mounted sheet, even while checking policy. A move
+  // (including A → B → A), a policy edit or unmount still invalidates the review.
+  const captureScope = useKeyScope(activeKey);
   const [info, setInfo] = useState<VariableInfo | null>(null);
   const [readError, setReadError] = useState("");
   const [mode, setMode] = useState<VariableMode | null>(null);
@@ -655,26 +659,37 @@ function VariableSheet({
       return;
     }
     if (!ready || noChange || !plan || !mode || stale || refused || sending.current || blocked || gate.disabledReason) return;
+    const live = captureScope();
     sending.current = true;
     setBusy(true);
     const base = { name, mode, type: info?.type ?? null, result: null };
+    const refuse = (message: string, status = "refused") => {
+      sending.current = false;
+      releaseTokens();
+      onDone({ ...base, status, message, sent: false });
+    };
     if (policy) {
       // The type and read-only flag as they are now: the sheet was opened under the old ones.
       try {
         const active = await policy.check(via.connection);
+        if (live.moved()) {
+          refuse(scopeChangedText(via.label));
+          return;
+        }
         if (connectionKey(active) !== via.key) {
           // Nothing was sent: the held token goes back as the sheet closes.
-          sending.current = false;
-          releaseTokens();
-          onDone({ ...base, status: "refused", message: "The connection's settings changed after this sheet opened, so nothing was sent. Check them and try again." });
+          refuse("The connection's settings changed after this sheet opened, so nothing was sent. Check them and try again.");
           return;
         }
       } catch (e) {
-        sending.current = false;
-        releaseTokens();
-        onDone({ ...base, status: "error", message: `Could not read the connection's settings, so nothing was sent: ${(e as Error).message}` });
+        if (live.moved()) refuse(scopeChangedText(via.label));
+        else refuse(`Could not read the connection's settings, so nothing was sent: ${(e as Error).message}`, "error");
         return;
       }
+    }
+    if (!live()) {
+      refuse(scopeChangedText(via.label));
+      return;
     }
     try {
       const isSensitive = !!(request.sensitive || info?.sensitive || plan.sensitive || plan.variable?.sensitive);
@@ -718,7 +733,7 @@ function VariableSheet({
     : "";
   const fieldHint = [baseHint, sendsHint].filter(Boolean).join(" · ");
 
-  // Keep the owner mounted while hidden: Close never cancels or repeats a send.
+  // Keep tracking scope while hidden: Close lets an unchanged review finish once.
   if (left) return null;
   return (
     <ConfirmSheet
@@ -967,7 +982,7 @@ function ChangeResultNote({ note, currentKey, onDismiss, noteRef }: { note: Chan
       <p>
         <strong>{alreadySet ? "Already set." : HEADLINE[note.status] || "Nothing was sent."}</strong> {plain ? `${note.name}, ${MODES[note.mode].label.toLowerCase()}.` : note.message}
       </p>
-      {note.via && note.via.key !== currentKey && <p className="hint">Sent on {note.via.label}, not the connection in use.</p>}
+      {note.via && connectionIdentityKey(note.via.key) !== connectionIdentityKey(currentKey) && <p className="hint">{note.sent === false ? "Reviewed on" : "Sent on"} {note.via.label}, not the connection in use.</p>}
       {rows.length > 0 && (
         <dl className="variable-facts">
           {rows.map(([label, before, after]) => (
@@ -1064,7 +1079,7 @@ function hasSetPersist(engine: string | null, version: string | null | undefined
   const major = Number(/^\s*(\d+)\./.exec(version || "")?.[1]);
   return !(major > 0 && major < 8);
 }
-type BatchResult = { name: string; status: string; message: string; result?: VariableChange; type?: VariableInfo["type"] };
+type BatchResult = { name: string; status: string; message: string; sent?: boolean; result?: VariableChange; type?: VariableInfo["type"] };
 type BatchPlans = { signature: string; plans: Record<string, VariablePlan>; errors: Record<string, string> };
 const BATCH_LIMIT = 25;
 
@@ -1095,19 +1110,24 @@ async function planParameterBatch(intents: ParameterIntent[], signal: AbortSigna
 async function applyParameterBatch(rows: StagedParameter[], intents: ParameterIntent[], via: Via,
   plans: Record<string, VariablePlan>, check: (() => Promise<Connection>) | undefined,
   currentKey: () => string, apply: (intent: ParameterIntent, plan: VariablePlan) => Promise<VariableChange>,
+  live?: ReturnType<ReturnType<typeof useKeyScope>>,
 ): Promise<BatchResult[]> {
-  const results: BatchResult[] = rows.map(r => ({ name: r.parameter.name, status: "not_sent", message: "Not sent because an earlier change stopped the batch." }));
+  const results: BatchResult[] = rows.map(r => ({ name: r.parameter.name, status: "not_sent", sent: false, message: "Not sent because an earlier change stopped the batch." }));
+  const moved = () => live ? live.moved() : connectionIdentityKey(currentKey()) !== connectionIdentityKey(via.key);
+  const unchanged = () => currentKey() === via.key && (!live || live());
+  const refuse = (message: string) => { results.forEach(r => { r.message = message; }); return results; };
   try {
-    if (check && connectionKey(await check()) !== via.key) throw new Error("The connection's settings changed after this sheet opened.");
-    if (currentKey() !== via.key) throw new Error("The connection in use changed.");
+    const active = check ? await check() : via.connection;
+    if (moved()) return refuse(scopeChangedText(via.label));
+    if (connectionKey(active) !== via.key) throw new Error("The connection's settings changed after this sheet opened.");
   } catch (e) {
-    results.forEach(r => { r.message = `Could not confirm the connection's settings; nothing was sent. ${(e as Error).message}`; });
-    return results;
+    return refuse(moved() ? scopeChangedText(via.label) : `Could not confirm the connection's settings; nothing was sent. ${(e as Error).message}`);
   }
+  if (!unchanged()) return refuse(scopeChangedText(via.label));
   for (let i = 0; i < intents.length; i++) {
     const intent = intents[i];
-    if (currentKey() !== via.key) {
-      results[i].message = "The connection in use changed; this change was not sent.";
+    if (!unchanged()) {
+      results[i].message = scopeChangedText(via.label);
       break;
     }
     try {
@@ -1165,6 +1185,8 @@ function ParameterBatchSheet({ request, activeKey, left, onLeave, onClose, onRem
   onRemove: (name: string) => void; onDone: (results: BatchResult[]) => void;
 }) {
   const policy = useWritePolicy();
+  // Close only hides this sheet; keep tracking moves through the whole batch.
+  const captureScope = useKeyScope(activeKey);
   const [rows, setRows] = useState(request.rows);
   const [persist, setPersist] = useState(true);
   const [answers, setAnswers] = useState<BatchPlans>({ signature: "", plans: {}, errors: {} });
@@ -1257,6 +1279,7 @@ function ParameterBatchSheet({ request, activeKey, left, onLeave, onClose, onRem
   }
   async function confirm() {
     if (!ready || sending.current || stale || blocked || gate.disabledReason) return;
+    const live = captureScope();
     sending.current = true; setBusy(true);
     const byName = new Map(rows.map(r => [r.parameter.name, r.parameter]));
     const results = await applyParameterBatch(rows, intents, request.via, plans, policy ? () => policy.check(request.via.connection) : undefined,
@@ -1268,6 +1291,7 @@ function ParameterBatchSheet({ request, activeKey, left, onLeave, onClose, onRem
           ...(isSensitive ? { sensitive: true } : {}),
         });
       },
+      live,
     );
     // A sent change consumed its plan's token; the tokens of the changes the
     // batch never reached go back.
@@ -1477,6 +1501,12 @@ function ConfigListView({ connection, disabled, onBack, selection, report: bound
   const actionsOff = disabled || loading || !!other || !!change || !!batch;
   const offTitle = other ? `From ${other}: refresh to load this server` : policy?.blocked || (connection.read_only ? "This connection is read-only." : disabled ? "Select an available connection." : "");
   const editOff = actionsOff || !!offTitle || !report;
+  // "Change this parameter…" in the inspector and "Edit parameter value…" in
+  // the row menu: one blocker and one reason for both.
+  const changeBlock = (p: ConfigParameter) => ({
+    off: actionsOff || !!offTitle || p.modifiable === "none",
+    why: offTitle || (p.modifiable === "none" ? unmodifiable(p, report?.engine ?? null) : "") || "",
+  });
 
   async function load(force = false) {
     if (disabled) return;
@@ -1608,8 +1638,8 @@ function ConfigListView({ connection, disabled, onBack, selection, report: bound
       actions: <div className="config-actions">
         <button type="button" className="button primary" disabled={editOff || !!reason} title={offTitle || reason || undefined} onClick={() => editParameter(p)}>Stage value for review</button>
         {resettable && <button type="button" className="button" disabled={editOff || !!reason} title={offTitle || reason || undefined} onClick={() => { setEditing(true); stage(p, "DEFAULT"); sharedInspector?.setOpen(false); setPreview(true); }}>Reset to default</button>}
-        <button type="button" className="button" data-change={p.name} disabled={actionsOff || !!offTitle || p.modifiable === "none"}
-          title={offTitle || (p.modifiable === "none" ? reason : undefined) || undefined} onClick={e => openChange(p.name, null, e.currentTarget, p.sensitive)}>Change this parameter…</button>
+        <button type="button" className="button" data-change={p.name} disabled={changeBlock(p).off}
+          title={changeBlock(p).why || undefined} onClick={e => openChange(p.name, null, e.currentTarget, p.sensitive)}>Change this parameter…</button>
         {p.persisted === true && <button type="button" className="button" data-reset={p.name} disabled={actionsOff || !!offTitle} title={offTitle || undefined} onClick={e => openChange(p.name, "reset_persist", e.currentTarget, p.sensitive)}>Reset persisted value…</button>}
         {onVersionHistory && <button type="button" className="button" data-action="version-history" title={`Every ${report.engine === "mariadb" ? "MariaDB" : "MySQL"} release where ${p.name} changed or was deprecated`}
           onClick={() => onVersionHistory(p.name, report.engine === "mariadb" ? "mariadb" : report.engine === "mysql" ? "mysql" : null)}>Version history</button>}
@@ -1672,12 +1702,12 @@ function ConfigListView({ connection, disabled, onBack, selection, report: bound
     status={<><ViewStatus loading={reads.loading} error={reads.error} errorCode={reads.errorCode}
       onStop={reads.loading ? reads.stop : undefined} onRetry={reads.error ? () => void load() : undefined} doneAt={reads.doneAt} />
       {change && changeLeft !== null && <div className="view-status variable-pending"><ActionStatus state={{ phase: "pending", startedAt: changeLeft,
-        message: `Waiting for the reply to the change to ${change.name}${change.via.key !== reads.key ? ` on ${change.via.label}` : ""}. Its outcome shows here.` }} /></div>}
+        message: `Waiting for the reply to the change to ${change.name}${connectionIdentityKey(change.via.key) !== connectionIdentityKey(reads.key) ? ` on ${change.via.label}` : ""}. Its outcome shows here.` }} /></div>}
       {batch && batchLeft !== null && <div className="view-status parameter-batch-pending"><ActionStatus state={{ phase: "pending", startedAt: batchLeft,
-        message: `Waiting for the replies to the parameter changes${batch.via.key !== reads.key ? ` on ${batch.via.label}` : ""}. Their outcomes show here.` }} /></div>}
+        message: `Waiting for the replies to the parameter changes${connectionIdentityKey(batch.via.key) !== connectionIdentityKey(reads.key) ? ` on ${batch.via.label}` : ""}. Their outcomes show here.` }} /></div>}
       {note && <ChangeResultNote note={note} currentKey={reads.key} noteRef={noteRef} onDismiss={() => setNote(null)} />}
       {batchResults.length > 0 && <div ref={resultsRef} tabIndex={-1} className="parameter-results variable-result" role="status">
-        {batchResultVia && batchResultVia.key !== reads.key && <p className="hint">Sent on {batchResultVia.label}, not the connection in use.</p>}
+        {batchResultVia && connectionIdentityKey(batchResultVia.key) !== connectionIdentityKey(reads.key) && <p className="hint">{batchResults.every(r => r.status === "not_sent") ? "Reviewed on" : "Sent on"} {batchResultVia.label}, not the connection in use.</p>}
         <strong>Parameter changes</strong><ul>{batchResults.map(r => <li key={r.name} data-result={r.name} data-status={r.status}><code>{r.name}</code>: {r.status === "changed" ? "Changed" : r.status === "not_sent" ? "Not sent" : r.status === "applied_unverified" ? "Applied; verification incomplete" : r.status === "unknown" ? "Outcome unknown" : "Not changed"}. {r.message}
           {r.result?.before && r.result.after && <span className="hint parameter-result-values">Global: {valueText(r.type ?? null, r.result.before.global)} → {valueText(r.type ?? null, r.result.after.global)}
             {r.result.mode !== "global" && <> · mysqld-auto.cnf: {persistedText(r.type ?? null, r.result.before.persisted_state, r.result.before.persisted)} → {persistedText(r.type ?? null, r.result.after.persisted_state, r.result.after.persisted)}</>}
@@ -1723,6 +1753,8 @@ function ConfigListView({ connection, disabled, onBack, selection, report: bound
           ...(p.modifiable !== "none" ? [{
             label: "Edit parameter value…",
             icon: "edit",
+            disabled: changeBlock(p).off,
+            hint: changeBlock(p).why || undefined,
             onClick: () => openChange(p.name, p.modifiable === "now" ? "global" : p.modifiable === "restart" ? "persist_only" : null, document.body, p.sensitive),
           }] : []),
           {
@@ -1737,15 +1769,12 @@ function ConfigListView({ connection, disabled, onBack, selection, report: bound
           }] : []),
           { divider: true as const },
           {
-            label: `Copy variable name (${p.name})`,
+            label: `Copy variable name (${isolateBidi(menuCopyPreview(p.name))})`,
+            title: copyMenuTitle(p.name),
             icon: "copy",
             onClick: () => void copy(p.name, "Copied variable name"),
           },
-          {
-            label: p.sensitive ? "Copy current value" : `Copy current value (${currentValueCopy()})`,
-            icon: "copy",
-            onClick: () => void copy(currentValueCopy(), "Copied current value"),
-          },
+          copyValueItem(!!p.sensitive, p.sensitive ? "" : currentValueCopy(), () => void copy(currentValueCopy(), "Copied current value")),
           ...(onOpenSql ? [{
             label: "Query in Editor (SHOW VARIABLES)",
             icon: "query",
@@ -1760,4 +1789,21 @@ function ConfigListView({ connection, disabled, onBack, selection, report: bound
       onLeave={at => { setBatchLeft(at); window.setTimeout(() => document.querySelector<HTMLElement>(".parameter-batch-pending .action-status")?.focus(), 0); }}
       onClose={() => setBatch(null)} onRemove={name => { if (batch.via.key === reads.currentKey()) discard(name); }} onDone={results => void batchDone(results)} />}
   </ViewLayout>;
+}
+
+/** Short single-line preview for variable names and non-sensitive values in row context-menu labels. */
+export function menuCopyPreview(value: string, max = 36): string {
+  const single = value.replace(/[\r\n\t]+/g, " ");
+  const chars = Array.from(single);
+  return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : single;
+}
+
+function copyMenuTitle(value: string): string | undefined {
+  return Array.from(value).length > 16 || /[\r\n\t]/.test(value) ? value : undefined;
+}
+
+function copyValueItem(sensitive: boolean, value: string, onClick: () => void) {
+  return sensitive
+    ? { label: "Copy current value", icon: "copy", onClick }
+    : { label: `Copy current value (${isolateBidi(menuCopyPreview(value))})`, title: copyMenuTitle(value), icon: "copy", onClick };
 }

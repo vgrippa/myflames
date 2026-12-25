@@ -60,7 +60,7 @@ def packet_response(sql, answer, prefix=None, variables=None, status=None):
         raise AssertionError('Missing private evidence marker.')
     body = packet[marker.end():-len(delimiter) - 1].strip()
     statements = [unit['text'].strip().rstrip(';') for unit in dbops.split_statements(body)]
-    attrs = len(statements) == 1 and 'FROM performance_schema.session_connect_attrs' in statements[0]
+    attrs = len(statements) == 1 and 'FROM performance_schema.session_account_connect_attrs' in statements[0]
     if len(statements) != 2 and not attrs:
         raise AssertionError('Expected a sample or the bound routing query.')
     names = re.findall(r"'([^']*)'", statements[0])
@@ -256,7 +256,7 @@ class GaleraPeerTests(unittest.TestCase):
         self.read()
         self.assertNotIn(self.active['id'], records)
         self.assertEqual(invalidated, [self.active['id']])
-        attrs = [sql for _, sql, _, _ in self.clients.calls if 'FROM performance_schema.session_connect_attrs' in sql]
+        attrs = [sql for _, sql, _, _ in self.clients.calls if 'FROM performance_schema.session_account_connect_attrs' in sql]
         self.assertEqual(len(attrs), 3)
 
     def test_g6_linked_galera_node_wins_over_earlier_alias(self):

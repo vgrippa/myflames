@@ -626,7 +626,8 @@
         "parameter-versions.mjs",
         "percona.mjs",
         "performance-regressions.mjs",
-        "review-revoke-unit.mjs"
+        "review-revoke-unit.mjs",
+        "reviewed-actions-unit.mjs"
       ]
     },
     "connections": {
@@ -1390,7 +1391,8 @@
         "locks.mjs",
         "release-rf3-regressions.mjs",
         "review-auth.mjs",
-        "review-read-hooks.mjs"
+        "review-read-hooks.mjs",
+        "reviewed-actions-unit.mjs"
       ]
     },
     "plans": {
@@ -1862,6 +1864,7 @@
         "redacted-sample-unit.mjs",
         "release-rf3-regressions.mjs",
         "review-read-hooks.mjs",
+        "reviewed-actions-unit.mjs",
         "sessions-blocking.mjs",
         "sessions-ddl-unit.mjs",
         "sessions.mjs",

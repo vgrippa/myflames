@@ -753,6 +753,18 @@ class TestSessionLease(unittest.TestCase):
             opener.assert_not_called()
         self.assertFalse(sftp._SESSIONS)
 
+    def test_passive_lease_refuses_a_replaced_expected_ssh_record(self):
+        expected = {'id': 'ssh-1', 'updated_at': 'old'}
+        current = {'id': 'ssh-1', 'updated_at': 'new'}
+        with mock.patch.object(sftp_api.ssh_connections, 'get', return_value=current), \
+                mock.patch.object(sftp_api.ssh_connections, 'open_session') as opener:
+            with self.assertRaisesRegex(sftp_api.SessionChanged, 'SSH connection changed'):
+                with hm.session_for(self.store, 'p1', open_new=False, expected_ssh=expected,
+                                    before_login=lambda: None, host_key_alias='example.test'):
+                    self.fail('A passive lease must not use a replaced SSH record.')
+            opener.assert_not_called()
+        self.assertFalse(sftp._SESSIONS)
+
     def test_caller_errors_still_propagate(self):
         with self.assertRaises(KeyError):
             with hm.session_for(self.store, 'p1'):

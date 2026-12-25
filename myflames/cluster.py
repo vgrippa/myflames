@@ -4588,13 +4588,13 @@ def _member_profiles(report, member, checks):
     The opened member's live identity can confirm its own stored endpoint.
     """
     field = "wsrep_node_uuid" if report.get("kind") in ("galera", "pxc") else "server_uuid"
-    uuid = member.get("uuid")
+    uuid = normalize_target_uuid(member.get("uuid"))
     if not isinstance(uuid, str) or not _UUID.fullmatch(uuid):
         return []
     current = checks.get("current_profile") or {}
     candidates = {p["id"]: p for p in checks.get("group_profiles") or () if isinstance(p, dict) and p.get("id")
                   and p.get("group") == checks.get("group_name")
-                  and (p.get("topology_identity") or {}).get(field) == uuid}
+                  and normalize_target_uuid((p.get("topology_identity") or {}).get(field)) == uuid}
     if (member.get("local") and current.get("group") == checks.get("group_name") and
             current.get("id") and target_server_identity(report).get(field) == uuid):
         candidates[current["id"]] = current
@@ -4645,14 +4645,16 @@ def _member_profile(report, member, checks):
 
 
 def _member_route_issue(report, member, checks):
-    """Explain ambiguity or missing credentials without promising extra probes."""
+    """Reason and fix, plus a store-owned profile ID for an explicit login hint."""
     candidates = _member_profiles(report, member, checks)
     if len(candidates) > 1:
-        names = sorted(p.get("name") or p["id"] for p in candidates)
+        candidates.sort(key=lambda p: (p.get("name") or p["id"], p["id"]))
+        names = [p.get("name") or p["id"] for p in candidates]
         return ("%s %s reach this member." %
                 (" and ".join(names), "both" if len(names) == 2 else "all"),
                 "A MySQL Router or ProxySQL connection reaches whichever server is primary. "
-                "Connect to %s to act on this member, or keep only one of them in the topology." % names[0])
+                "Connect to %s to act on this member, or keep only one of them in the topology." % names[0],
+                candidates[0]["id"])
     if not candidates:
         candidates = _member_address_profiles(report, member, checks)
         if len(candidates) > 1:
@@ -4964,7 +4966,7 @@ def _evaluate_action(report, aid, label, danger, description, scope, checks, mem
               "member_key": member.get("key") if member else None,
               "member_name": member.get("name") if member else None,
               "member_uuid": member.get("uuid") if member else None, "cluster_name": cluster_name,
-              "enabled": True, "why_not": None, "fix": None,
+              "enabled": True, "why_not": None, "fix": None, "fix_profile_id": None,
               "target": {"self": bool(target and target.get("local")),
                          "member_name": target.get("name") if target else (report.get("server") or {}).get("hostname")}}
     issue = target_issue
@@ -4977,6 +4979,10 @@ def _evaluate_action(report, aid, label, danger, description, scope, checks, mem
                                      format_endpoint(profile.get("host") or "127.0.0.1", profile.get("port") or 3306)))
         if target and profile is None:
             issue = _member_route_issue(report, target, checks)
+            # Navigation is store-owned identity evidence, never parsed from
+            # the reason or fix, which may contain a server-reported name.
+            if len(issue) > 2:
+                action["fix_profile_id"] = issue[2]
         if member_route and not member.get("local"):
             # The active member's grants and SSH transport say nothing about
             # another saved login. Read its grants only when planning there.
@@ -5537,7 +5543,7 @@ def _clusterset_entry(report, checks, base, name, label, description, cluster=No
               "danger": base not in ("check_clusterset", "set_routing_option"), "description": description,
               "member_key": None, "member_name": None, "member_uuid": None,
               "cluster_name": cluster.get("name") if cluster else None,
-              "enabled": True, "why_not": None, "fix": None,
+              "enabled": True, "why_not": None, "fix": None, "fix_profile_id": None,
               "target": {"self": bool(route.get("self")), "member_name": route.get("profile_name"),
                          "profile_id": route.get("profile_id"), "server_uuid": route.get("server_uuid")}}
     # _tool_issue normally checks the active connection's SSH transport.
@@ -5919,20 +5925,25 @@ def _connected_text(report, local):
                      where != local.get("name") else "")
 
 
+def normalize_target_uuid(value):
+    """Normalize node UUIDs before comparing or persisting route evidence."""
+    return value.strip().lower() if isinstance(value, str) else value
+
+
 def target_server_identity(report):
     """The node identity persisted as route evidence, without topology labels."""
     if report.get("kind") in ("galera", "pxc"):
         if getattr(report, "_galera_bound", False) is not True:
             return {"wsrep_node_uuid": None}
-        return {"wsrep_node_uuid": (report.get("galera") or {}).get("gcomm_uuid")}
-    return {"server_uuid": (report.get("server") or {}).get("server_uuid")}
+        return {"wsrep_node_uuid": normalize_target_uuid((report.get("galera") or {}).get("gcomm_uuid"))}
+    return {"server_uuid": normalize_target_uuid((report.get("server") or {}).get("server_uuid"))}
 
 
 def _check_member_target(report, member, target):
     """A Group member action must be local by identity, never by host:port."""
     own = next(iter(target_server_identity(report).values()), None)
     if (not member or not member.get("local") or not isinstance(own, str) or not _UUID.fullmatch(own)
-            or own != member.get("uuid")):
+            or own != normalize_target_uuid(member.get("uuid"))):
         from .topology_links import format_endpoint
         endpoint = target["endpoint"]
         server = "%s (%s)" % (target["profile_name"], format_endpoint(endpoint["host"], endpoint["port"]))
@@ -7177,6 +7188,10 @@ def execute_action(conn, reviewed, audit=None, typed=None, before_send=None, pro
         binding = target() if callable(target) else target
         plan = plan_action(report, reviewed["action"], reviewed.get("member_key"), checks, target=binding,
                            parameters=reviewed.get("parameters"))
+        if "router_attributes_readable" in expect:
+            # This requirement came from the token-bound review probe. A
+            # subsequent read must never downgrade the write-session guard.
+            plan["expect"]["router_attributes_readable"] = expect["router_attributes_readable"]
         state["before"] = _after(report, reviewed)
         state["before_report"], state["read_options"] = report, checks.get("read_options") or {}
         state["plan"], state["shell"] = plan, _shell(checks)

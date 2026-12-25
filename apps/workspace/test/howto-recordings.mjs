@@ -1760,9 +1760,8 @@ GUIDES.push(
     await useDev(h, rec);
     await h.view("top");
     const view = '.server-view[data-view="top"]';
-    await page.waitForSelector(`${view} tbody tr[data-row-key]`, { visible: true });
-    // The place read Top statements under the previous connection ("From …,
-    // refresh to load this server"): Explain top N stays off until a refresh.
+    // After the switch, Top statements says it was not read on the connection
+    // in use yet and shows no rows until its own read: refresh first.
     await refreshForConnection(h, "top");
     await page.waitForSelector(`${view} tbody tr[data-row-key]`, { visible: true });
     await rec.restart();
@@ -2505,16 +2504,26 @@ function g1NewGroupMocks() {
 GUIDE_MOCKS.set("topology-new-group", g1NewGroupMocks);
 
 /** Home, with its saved connections listed. */
+/** List shows one category at a time and remembers it: choose *kind* when its
+ * button is there (a category without entries other than Databases is hidden). */
+async function g1List(page, kind) {
+  const button = `[aria-label="Connection lists"] button[data-value="${kind}"]`;
+  if (await page.$(button) && await page.$eval(button, (b) => b.getAttribute("aria-pressed") !== "true"))
+    await page.click(button);
+}
 async function g1Home(h) {
   const { page } = h;
   if (!(await page.$('.main-nav button[data-place="home"].active')))
     await page.click('.main-nav button[data-place="home"]');
+  await page.waitForSelector('[aria-label="Connection lists"]', { visible: true });
+  await g1List(page, "databases");
   await page.waitForSelector('.server-view[data-view="connections"] tbody tr[data-row-key]', { visible: true });
 }
 /** Open mf-ic's group card on Home and wait for the Topology map. */
 async function g1OpenGroup(h) {
   const { page } = h;
   await g1Home(h);
+  await g1List(page, "topologies");
   await page.waitForSelector('button[aria-label="Open topology mf-ic"]', { visible: true });
   await page.click('button[aria-label="Open topology mf-ic"]');
   await page.waitForSelector('.topology-place .topology-map-node[data-node="p-ic-1"]', { visible: true });
@@ -2526,8 +2535,13 @@ GUIDES.push(
     await g1Home(h);
     await rec.restart();
     await rec.hold(3000);
-    await rec.caption("New topology…");
-    await clickText(page, '.group-connections-section[aria-label="Topologies"] .connections-area-head button', "New topology…");
+    // The first topology starts from Add > Topology… (List hides the empty
+    // Topologies category, and with it its New topology… button).
+    await rec.caption("Add > Topology…");
+    await clickText(page, ".connections-add button", "Add");
+    await page.waitForSelector('.popover[role="menu"][aria-label="Add"]', { visible: true });
+    await rec.hold(700);
+    await clickText(page, '.popover[role="menu"][aria-label="Add"] button[role="menuitem"]', "Topology…");
     await page.waitForSelector("dialog.group-editor-sheet[open]", { visible: true });
     await rec.hold(1600);
     await rec.caption("Topology name: mf-ic");
@@ -2543,6 +2557,12 @@ GUIDES.push(
     await rec.caption("Create topology");
     await page.click("dialog.group-editor-sheet .sheet-buttons button.primary");
     await page.waitForFunction(() => !document.querySelector("dialog.group-editor-sheet"));
+    // List shows one category at a time: the new topology is under Topologies.
+    const topologies = '[aria-label="Connection lists"] button[data-value="topologies"]';
+    await page.waitForSelector(topologies, { visible: true });
+    await rec.hold(900);
+    await rec.caption("Topologies");
+    await page.click(topologies);
     await page.waitForSelector('.group-connection-row[data-group="mf-ic"]', { visible: true });
     await rec.caption("");
     await rec.hold(4800);
@@ -4604,12 +4624,20 @@ GUIDES.push(
     await rec.restart();
     await rec.caption("Home > Connections: Grid");
     await rec.hold(3200);
-    await rec.caption("select the galera topology");
-    await page.click('.connections .cgrid [data-ckey="topology:galera"]');
+    // A click only selects; right click > Show details opens the inspector.
+    const details = async (sel) => {
+      await page.click(sel, { button: "right" });
+      await page.waitForSelector('.context-menu.has-facts[role="menu"]', { visible: true });
+      await rec.hold(1400);
+      await clickText(page, '.context-menu.has-facts[role="menu"] [role="menuitem"]', "Show details");
+      await page.waitForFunction(() => !document.querySelector('.context-menu.has-facts[role="menu"]'));
+    };
+    await rec.caption("right-click the galera topology > Show details");
+    await details('.connections .cgrid [data-ckey="topology:galera"]');
     await page.waitForSelector('[data-testid="conn-inspector-cluster-actions"]', { visible: true });
     await rec.hold(3200);
-    await rec.caption("select galera-2");
-    await page.click('.connections .cgrid [data-ckey="database:g4-2"]');
+    await rec.caption("galera-2 > Show details");
+    await details('.connections .cgrid [data-ckey="database:g4-2"]');
     await page.waitForSelector(".conn-inspector-actions", { visible: true });
     await rec.hold(3200);
     await rec.caption("Esc");
@@ -4626,8 +4654,16 @@ GUIDES.push(
     await rec.hold(2600);
     await rec.caption("List");
     await page.click('.connections-view-switch button[data-value="list"]');
+    await page.waitForSelector('[aria-label="Connection lists"]', { visible: true });
+    await rec.hold(1800);
+    // List shows one area at a time.
+    await rec.caption("Topologies");
+    await g1List(page, "topologies");
+    await rec.hold(2200);
+    await rec.caption("Databases");
+    await g1List(page, "databases");
     await page.waitForSelector("#connections-table", { visible: true });
-    await rec.hold(2600);
+    await rec.hold(2200);
     await rec.caption("Search connections: galera");
     await page.click('.connections-filter input[type="search"]');
     await page.keyboard.type("galera", { delay: 90 });
@@ -4641,12 +4677,13 @@ GUIDES.push(
     await g1Home(h);
     await rec.restart();
     await rec.hold(1200);
-    await rec.caption("select Dev MySQL");
-    await page.click('#connections-table tbody tr[data-row-key="p-dev"]');
-    await page.waitForSelector('.conn-inspector-actions button[data-action="edit-database"]', { visible: true });
+    // A click only selects; the right-click menu carries the actions.
+    await rec.caption("right-click Dev MySQL");
+    await page.click('#connections-table tbody tr[data-row-key="p-dev"]', { button: "right" });
+    await page.waitForSelector('.context-menu.has-facts[role="menu"]', { visible: true });
     await rec.hold(1400);
     await rec.caption("Edit…");
-    await page.click('.conn-inspector-actions button[data-action="edit-database"]');
+    await clickText(page, '.context-menu.has-facts[role="menu"] [role="menuitem"]', "Edit…");
     await page.waitForSelector(g10Remote, { visible: true });
     await rec.caption("Remote management");
     await page.evaluate((s) => document.querySelector(s)?.scrollIntoView({ block: "center" }), g10Remote);

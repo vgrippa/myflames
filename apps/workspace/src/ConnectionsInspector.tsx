@@ -13,6 +13,7 @@ import { Icon } from "./components";
 import {
   applyRemoteRevision,
   connectionsNavAction,
+  refKey,
   serverLinkActionRules,
   serverServiceActions,
   type ConnDatabase,
@@ -318,7 +319,7 @@ function InspectorHeading({
         <span className="conn-inspector-kind">{KIND_LABEL[kind]}</span>
         {inUse && <StatusPill tone="ok" label="In use" />}
       </div>
-      <h3 className="conn-inspector-name">{name}</h3>
+      <h3 className="conn-inspector-name" tabIndex={-1}>{name}</h3>
     </header>
   );
 }
@@ -1257,6 +1258,28 @@ export default function ConnectionsInspector({
   busy = false,
   actions,
 }: ConnectionsInspectorProps) {
+  const root = useRef<HTMLDivElement>(null);
+  const pendingFocus = useRef<string | null>(null);
+  const itemKey = refKey(item);
+  const relatedActions: InspectorActions = {
+    ...actions,
+    onSelect: (ref) => {
+      pendingFocus.current = refKey(ref);
+      actions.onSelect(ref);
+    },
+  };
+
+  useEffect(() => {
+    const target = pendingFocus.current;
+    pendingFocus.current = null;
+    if (target !== itemKey || !root.current) return;
+    // The related button may have unmounted, leaving focus on body. Respect
+    // focus moved outside the inspector before this item's effect runs.
+    const active = document.activeElement;
+    if (active !== document.body && !root.current.contains(active)) return;
+    root.current.querySelector<HTMLElement>(".conn-inspector-name")?.focus({ preventScroll: true });
+  }, [itemKey]);
+
   let body: ReactNode = null;
 
   if (item.kind === "database") {
@@ -1268,7 +1291,7 @@ export default function ConnectionsInspector({
         suggestion={suggestions.find((s) => s.profile_ids.includes(db.id))}
         isActive={activeProfileId === db.id}
         busy={busy}
-        actions={actions}
+        actions={relatedActions}
       />
     ) : (
       <>
@@ -1279,7 +1302,7 @@ export default function ConnectionsInspector({
   } else if (item.kind === "ssh") {
     const ssh = data.ssh.find((s) => s.id === item.id);
     body = ssh ? (
-      <SshInspector ssh={ssh} data={data} busy={busy} actions={actions} />
+      <SshInspector ssh={ssh} data={data} busy={busy} actions={relatedActions} />
     ) : (
       <>
         <InspectorHeading kind="ssh" name={item.id} />
@@ -1295,7 +1318,7 @@ export default function ConnectionsInspector({
         suggestion={suggestions.find((s) => s.profile_ids.includes(server.profile_id))}
         isActive={activeProfileId === server.profile_id}
         busy={busy}
-        actions={actions}
+        actions={relatedActions}
       />
     ) : (
       <>
@@ -1312,7 +1335,7 @@ export default function ConnectionsInspector({
         suggestion={suggestions.find((s) => topology.profile_ids.some((id) => s.profile_ids.includes(id)))}
         isActive={activeTopology === topology.name}
         busy={busy}
-        actions={actions}
+        actions={relatedActions}
       />
     ) : (
       <>
@@ -1323,7 +1346,7 @@ export default function ConnectionsInspector({
   }
 
   return (
-    <div className="connections-inspector" data-kind={item.kind}>
+    <div ref={root} className="connections-inspector" data-kind={item.kind}>
       {body}
     </div>
   );

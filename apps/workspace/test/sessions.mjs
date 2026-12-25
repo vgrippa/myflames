@@ -441,6 +441,8 @@ try {
   const running = await ctxItems();
   assert.deepEqual(running.map((i) => i.label).filter((l) => !/^Filter by/.test(l)),
     ["Show plan", "Open in Query editor", "Open in Locks", "Copy query", "Copy connection ID", "Kill query…", "Kill connection…", "Copy cell"]);
+  assert.deepEqual(running.map((i) => i.label).filter((l) => /^Filter by/.test(l)),
+    ["Filter by user \u2068root\u2069", "Filter by database \u2068mf\u2069", "Filter by host \u2068172.17.0.1\u2069", "Filter by command \u2068Query\u2069"]);
   assert.deepEqual(running.filter((i) => /^Kill/.test(i.label)).map((i) => [i.off, i.hint]), [[false, ""], [false, ""]], "both kills are offered for a running statement");
   assert.equal(await page.$$eval(`${ctx} [role=menuitem].is-danger`, (els) => els.length), 2, "Kill is drawn as destructive");
   await (await ctxItem("Kill query…")).asElement().click();

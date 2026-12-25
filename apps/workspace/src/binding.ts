@@ -289,6 +289,50 @@ export function sharedRead<R>(
 
 export type ConnectionReads = ReturnType<typeof useConnectionReads>;
 
+/** A connection key without its write policy, retaining the SSH target and
+ * group name. Policy edits rebind reviews but do not move to another connection. */
+export function connectionIdentityKey(key: string): string {
+  try {
+    const parts: unknown = JSON.parse(key);
+    if (!Array.isArray(parts)) return key;
+    const policyAt = Array.isArray(parts[6]) && parts[6][0] === "ssh" ? 7 : 6;
+    if ((parts[policyAt] !== "development" && parts[policyAt] !== "production") || typeof parts[policyAt + 1] !== "boolean") return key;
+    parts.splice(policyAt, 2);
+    return JSON.stringify(parts);
+  } catch {
+    return key;
+  }
+}
+
+/** A scope for an unsent write: capture it before an await, and the returned
+ * check is false once the key changed (including A → B → A, which comparing
+ * keys alone would miss) or the component unmounted. Its moved() check only
+ * tracks connection identity changes, so policy errors keep their own message
+ * after a policy edit or unmount. useOpsScope is this
+ * for a connection; a sheet bound to its reviewed connection passes the key
+ * of the connection in use. A move after the component unmounted is not seen
+ * by its own scope; use a mounted parent's scope to track that movement. */
+export function useKeyScope(key: string) {
+  const identity = connectionIdentityKey(key);
+  const scope = useRef({ key, identity, revision: 0, movement: 0, mounted: true });
+  if (scope.current.key !== key) scope.current = { key, identity, revision: scope.current.revision + 1,
+    movement: scope.current.movement + (scope.current.identity !== identity ? 1 : 0), mounted: true };
+  useEffect(() => {
+    scope.current.mounted = true;
+    return () => { scope.current.mounted = false; scope.current.revision += 1; };
+  }, []);
+  return () => {
+    const { revision, movement } = scope.current;
+    return Object.assign(
+      () => scope.current.mounted && scope.current.revision === revision && scope.current.key === key,
+      { moved: () => scope.current.movement !== movement },
+    );
+  };
+}
+/** The refusal an unsent write shows when its scope changed while it waited. */
+export const scopeChangedText = (label: string) =>
+  `Nothing was sent to ${label}: the connection or reviewed state changed before sending. Review the change again.`;
+
 /**
  * Reads of one view, bound to the connection in use.
  *

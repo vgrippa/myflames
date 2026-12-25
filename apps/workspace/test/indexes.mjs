@@ -537,7 +537,7 @@ try {
   // Copies built from these names are refused: the backslash in the index
   // name fails the paste-safety allowlist, so each copy stays visible but
   // aria-disabled with the reason, and clicking writes nothing.
-  for (const label of ["Copy index name (`i`'\\name`)", "Copy DROP INDEX SQL"]) {
+  for (const label of ["Copy index name (`\u2068i`'\\name\u2069`)", "Copy DROP INDEX SQL"]) {
     if (await page.$(".detail-back")) await page.click(".detail-back");
     await page.click(oddRow, { button: "right" });
     await page.waitForSelector(".context-menu [role=menuitem]");

@@ -2907,7 +2907,7 @@ class TestG6IdentityBoundary(GroupCase):
         scenario['variables'].update(performance_schema='ON', performance_schema_session_connect_attrs_size='512')
         class Routed(CF.ScenarioConn):
             def _answer(self, sql):
-                if 'FROM performance_schema.session_connect_attrs' in sql:
+                if 'FROM performance_schema.session_account_connect_attrs' in sql:
                     return CF.batch([[3, 1]])
                 return super()._answer(sql)
         identity = cg.begin_read(self.store, p)
@@ -2925,6 +2925,49 @@ class TestG6IdentityBoundary(GroupCase):
         self.assertTrue(identity.get('_topology_probe', {}).get('routed'))
         cg.finish_read(self.store, report, self.request(p), [p], p, identity)
         self.assertNotIn('topology_identity', self.store._profile(p['id']))
+
+
+class StrictRouterEvidenceTests(unittest.TestCase):
+    def variables(self):
+        return dict(version='8.4.11', version_comment='MySQL Community Server',
+                    server_uuid=CF.SERVER_UUIDS[0], performance_schema='ON',
+                    performance_schema_session_connect_attrs_size='512')
+
+    def test_router_probe_and_write_guard_need_no_table_select_grant(self):
+        queries = []
+
+        def run(sql, **kwargs):
+            queries.append(sql)
+            if 'FROM performance_schema.session_connect_attrs ' in sql:
+                raise ConnectorError('ERROR 1142: SELECT command denied')
+            self.assertIn('FROM performance_schema.session_account_connect_attrs ', sql)
+            self.assertIn('WHERE PROCESSLIST_ID = CONNECTION_ID()', sql)
+            return '4\t0\n'
+
+        probe = cg.routing_evidence(types.SimpleNamespace(run=run), self.variables(), strict_read=True)
+        self.assertIs(probe['routed'], False)
+        self.assertTrue(probe['router_attributes_readable'])
+        self.assertEqual(len(queries), 1)
+        guard = dbops.target_session_guard('mysql', {'server_uuid': CF.SERVER_UUIDS[0]}, reject_router=True)[0]
+        self.assertIn('FROM performance_schema.session_account_connect_attrs ', guard)
+        self.assertNotIn('FROM performance_schema.session_connect_attrs ', guard)
+
+    def test_strict_router_probe_refuses_missing_version_or_mysql_uuid(self):
+        complete = self.variables()
+        cases = [{}]
+        for key in ('version', 'server_uuid'):
+            for value in (None, ''):
+                cases.append(dict(complete, **{key: value}))
+            cases.append({k: v for k, v in complete.items() if k != key})
+        for values in cases:
+            with self.subTest(values=values):
+                # A previous connection cache must not fill an empty fresh read.
+                conn = types.SimpleNamespace(variables=complete)
+                reader = mock.Mock()
+                reader.rows.return_value = [['4', '0']]
+                with self.assertRaisesRegex(ConnectorError, '^Could not read MySQL Router evidence. Nothing was sent.$'):
+                    cg.routing_evidence(conn, values, reader=reader, strict_read=True)
+                reader.rows.assert_not_called()
 
 
 if __name__ == '__main__':

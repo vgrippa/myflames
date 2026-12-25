@@ -1839,6 +1839,10 @@ def session_for(store, profile_id, open_new=False, *, expected_ssh=None,
                     options = dict(expected_record=expected_ssh, before_login=before_login,
                                    host_key_alias=host_key_alias, pin_known_hosts=True)
                 session = stack.enter_context(sftp_api.cached_session(store, ssh_id, bool(open_new), **options))
+            except sftp_api.SessionChanged:
+                # A checked caller must report target drift instead of
+                # downgrading it to an ordinary missing passive session.
+                raise
             except ValueError:  # The linked SSH connection no longer exists.
                 if open_new:
                     raise

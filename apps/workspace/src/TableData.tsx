@@ -3,7 +3,7 @@ import { type Connection } from './api';
 import { connectionKey } from './binding';
 import { ConnectionTypeBand } from './Connections';
 import { copyFeedback, copyToClipboardResult } from './clipboard';
-import { ActionButton, ActionStatus, ConfirmSheet, ContextMenu, writeFailure, type TableContextAction } from './kit';
+import { ActionButton, ActionStatus, ConfirmSheet, ContextMenu, isolateBidi, writeFailure, type TableContextAction } from './kit';
 import { csvCell } from './reportTableExport';
 import { tsv } from './ResultsPane';
 import { tableData, type Cell, type Change, type TablePage, type TableReview, type TableOutcome } from './tableDataApi';
@@ -306,7 +306,7 @@ export function TableData({ connection, currentConnectionKey, schema, table, onC
         page?.columns.forEach((c, i) => { obj[c.name] = activeRowVals[i] ?? null; });
         void copyWithFeedback(JSON.stringify(obj, null, 2), "Row copied as JSON");
       } },
-      { label: `Copy column (${activeCol.name})`, icon: "copy", onClick: () => void copyWithFeedback(tsv(activeColVals.map(v => [v])), `Column ${activeCol.name} copied`) },
+      { label: `Copy column (${isolateBidi(activeCol.name)})`, icon: "copy", onClick: () => void copyWithFeedback(tsv(activeColVals.map(v => [v])), `Column ${activeCol.name} copied`) },
       { label: "Copy table with headers", icon: "copy", onClick: () => void copyWithFeedback(tableTsv, "Table copied (Excel TSV)") },
     );
   }
@@ -369,7 +369,7 @@ export function TableData({ connection, currentConnectionKey, schema, table, onC
       title={unknown ? "Close with an unknown outcome?" : "Discard staged changes?"} description={unknown ? "Changes may have committed. Closing discards only the local draft. Open the table afresh and inspect its rows before making new changes. Do not resend this batch." : "These changes have not been applied."} confirmLabel={unknown ? "Close and inspect separately" : "Discard and close"} onConfirm={() => { resetDrafts(); onClose(); }} onCancel={() => setDiscard(false)} />}
     {toast && <div className="table-copy-toast" role="status">{toast}</div>}
     {contextMenu && activeCol && <ContextMenu x={contextMenu.x} y={contextMenu.y} label="Cell actions"
-      header={activeCol.name} opener={contextMenu.opener} actions={cellActions} onClose={() => setContextMenu(null)} />}
+      header={<bdi>{activeCol.name}</bdi>} opener={contextMenu.opener} actions={cellActions} onClose={() => setContextMenu(null)} />}
 
   </section>;
 }

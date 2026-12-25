@@ -78,7 +78,10 @@ try {
   assert.equal(await suggestDumpFolder('', 'sales-2026-01-02', signal, [], 'C:\\Users\\dba\\Documents\\myflames dumps'),
     'C:\\Users\\dba\\Documents\\myflames dumps\\sales-2026-01-02');
   assert.ok(requests.every(r => r.route === 'files/local/list'), 'suggestions never create a directory or start a job');
-  const bindingUrl = moduleUrl('export const connectionKey = null;');
+  // Import the real key and scope exports. Folder tests do not mount the hook.
+  const bindingUrl = moduleUrl((await compile('binding.ts'))
+    .replace('"react"', JSON.stringify(pathToFileURL(require.resolve('react')).href))
+    .replace('"./api"', JSON.stringify(apiUrl)));
   const opsSource = (await compile('opsApi.ts'))
     .replace('"react"', JSON.stringify(pathToFileURL(require.resolve('react')).href))
     .replace('"./api"', JSON.stringify(apiUrl)).replace('"./binding"', JSON.stringify(bindingUrl));

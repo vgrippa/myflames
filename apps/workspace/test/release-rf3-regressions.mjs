@@ -39,6 +39,9 @@ const bindingConsts = run(['BLANK', 'AROUND'].map(name => binding.getText().matc
 const trimPasted = run(`(${named(binding, 'trimPasted')})`, { AROUND: bindingConsts.AROUND });
 const sshKey = run(`(${named(binding, 'sshKey')})`, { trimPasted });
 const connectionKey = run(`(${named(binding, 'connectionKey')})`, { trimPasted, sshKey });
+const connectionIdentityKey = run(`(${named(binding, 'connectionIdentityKey')})`, {});
+const scopeChangedText = run(binding.getText().match(/^export const scopeChangedText = [\s\S]*?;$/m)[0]
+  .replace(/^export /, '') + '\nscopeChangedText', {});
 const React = { Fragment: 'fragment', createElement: (type, props, ...children) => ({ type, props: { ...props, children } }) };
 function text(tree) {
   if (tree == null || typeof tree === 'boolean') return '';
@@ -65,8 +68,18 @@ function harness() {
     // A review the dialog gives up goes back to the server (api.ts revokeReview).
     revokeReview: token => { revoked.push(token); },
   };
+  // The real scope stays on this connection; unmount invalidates live(),
+  // while moved() remains false so a policy error retains its own message.
+  let scopeCleanup;
+  const useKeyScope = run(`(${named(binding, 'useKeyScope')})`, {
+    connectionIdentityKey, useRef: current => ({ current }),
+    useEffect: effect => { scopeCleanup = effect(); },
+  });
+  env.captureScope = useKeyScope(connectionKey(connection));
+  env.captureConnectionScope = env.captureScope;
+  env.scopeChangedText = scopeChangedText;
   // The component sets pendingRef.current = pending on every render.
-  env.pendingRef = { get current() { return env.pending; } };
+  env.pendingRef = { get current() { return env.pending; }, set current(value) { env.pending = value; } };
   env.waitingNote = run(`(${named(bulk, 'waitingNote')})`, {});
   const send = run(`(${named(bulk, 'sendBulk')})`, env);
   const leave = run(`(${named(bulk, 'leave')})`, env);
@@ -76,7 +89,7 @@ function harness() {
     n.arguments[0]?.getText().includes('openDialogs.push(own)'));
   const cleanup = run(`(${mount.arguments[0].getText()})()`, env);
   return { check, reply, notes, newerNotes, errors, sent, revoked, env, send, leave,
-    unmount() { closed++; cleanup(); },
+    unmount() { closed++; scopeCleanup(); cleanup(); },
     closed: () => closed, classified: () => classified,
     newer() { env.openDialogs.push(note => newerNotes.push(note)); },
   };
@@ -97,9 +110,46 @@ const killStateLine = run(`(${named(locks, 'killStateLine')})`, {
   killRollingBack, killHeld, number, list: run(`(${named(locks, 'list')})`, {}),
 });
 const killEvidence = run(`(${named(locks, 'killEvidence')})`, { killTransactionEvidence, clipStatement, number });
-const renderNote = note => run(`(${named(locks, 'KillResultNote')})`, {
-  React, killHeadline, killStateLine, killEvidence, killHeld, outcomeText,
-})({ note, currentKey: 'another connection', noteRef: {}, onDismiss() {}, onRefresh() {} });
+const renderNote = (note, currentKey = 'another connection') => run(`(${named(locks, 'KillResultNote')})`, {
+  React, killHeadline, killStateLine, killEvidence, killHeld, outcomeText, connectionIdentityKey,
+})({ note, currentKey, noteRef: {}, onDismiss() {}, onRefresh() {} });
+
+test('Kill result labels ignore policy changes on the connection in use', () => {
+  const connection = { host: 'original', port: 3306, user: 'app', type: 'development' };
+  const note = { status: 'refused', message: 'Nothing was sent.', outcome: [], sent: false, late: true,
+    on: { key: connectionKey(connection), label: 'Original' } };
+  for (const change of [{ type: 'production' }, { read_only: true }]) {
+    assert.doesNotMatch(text(renderNote(note, connectionKey({ ...connection, ...change }))), /Sent on|not the connection in use/);
+  }
+  assert.match(text(renderNote(note)), /Reviewed on Original, not the connection in use/);
+});
+
+test('parameter result labels use identity and say Reviewed on for unsent changes', () => {
+  const config = source('../src/Config.tsx');
+  const connection = { host: 'original', port: 3306, user: 'app', type: 'development' };
+  const via = { key: connectionKey(connection), label: 'Original' };
+  const renderChange = run(`(${named(config, 'ChangeResultNote')})`, {
+    React, connectionIdentityKey, HEADLINE: {}, MODES: {},
+  });
+  const note = { name: 'max_connections', mode: 'global', status: 'refused', message: 'Nothing was sent.',
+    result: null, via, sent: false };
+  for (const change of [{ type: 'production' }, { read_only: true }]) {
+    assert.doesNotMatch(text(renderChange({ note, currentKey: connectionKey({ ...connection, ...change }) })),
+      /Sent on|not the connection in use/);
+  }
+  assert.match(text(renderChange({ note, currentKey: connectionKey({ ...connection, host: 'other' }) })),
+    /Reviewed on Original, not the connection in use/);
+  const batchLabel = find(config, n => ts.isJsxExpression(n) && n.expression?.getText().startsWith('batchResultVia &&'));
+  assert.ok(batchLabel, 'the actual batch connection label');
+  const renderBatch = (currentKey, results) => run(`(${batchLabel.expression.getText()})`, {
+    React, connectionIdentityKey, batchResultVia: via, reads: { key: currentKey }, batchResults: results,
+  });
+  for (const change of [{ type: 'production' }, { read_only: true }])
+    assert.equal(renderBatch(connectionKey({ ...connection, ...change }), [{ status: 'not_sent' }]), false);
+  const otherKey = connectionKey({ ...connection, host: 'other' });
+  assert.match(text(renderBatch(otherKey, [{ status: 'not_sent' }])), /Reviewed on Original/);
+  assert.match(text(renderBatch(otherKey, [{ status: 'changed' }, { status: 'not_sent' }])), /Sent on Original/);
+});
 
 for (const departure of ['open', 'close', 'unmount']) for (const newer of departure === 'open' ? [false] : [false, true]) {
   const left = departure !== 'open';

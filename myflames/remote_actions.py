@@ -39,7 +39,15 @@ from . import (
     ssh_connections,
 )
 from .connector import ConnectorError, PartialReadError, terminal_text
-from .workspace_store import ENDPOINT_FIELDS, _endpoint_fingerprint, _remote_key, _same_endpoint, remote_unit
+from .workspace_store import (
+    ENDPOINT_FIELDS,
+    GALERA_NODE_DAMAGED,
+    GALERA_NODE_VALID,
+    _endpoint_fingerprint,
+    _remote_key,
+    _same_endpoint,
+    remote_unit,
+)
 
 PLAN_SCHEMA = 'remote-action-plan-1.0'
 RESULT_SCHEMA = 'remote-action-result-1.0'
@@ -1414,8 +1422,10 @@ def _galera_state_text(galera_status):
 
 
 def _refuse_saved_galera_peer(store, member):
-    if (isinstance(store.galera_node_effective(member['id']), dict)
-            or _identity_is_galera(_saved_identity(member))):
+    state, _record = store.galera_node_effective_state(member['id'])
+    if state == GALERA_NODE_DAMAGED or _saved_identity_damaged(member):
+        raise _galera_record_unreadable(member.get('name') or member['id'])
+    if (state == GALERA_NODE_VALID or _identity_is_galera(_saved_identity(member))):
         raise RemoteActionRefusal(
             'Topology member %s is saved as a Galera node but does not report wsrep_on=ON, so its Galera state '
             'cannot be confirmed. Nothing was run.' % (member.get('name') or member['id']),
@@ -1443,6 +1453,12 @@ def _read_galera_topology_peers(workspace, ctx, target_profile_id, consent_guard
         return peers, unverified, passwords
     target_uuid = galera_recovery._uuid(cluster_state_uuid)
     other_members = [m for m in ctx['members'] if m['id'] != target_profile_id]
+    # Inspect every saved record before opening any peer connection. A damaged
+    # record cannot be treated as absent, even if that member has no password.
+    for member in other_members:
+        state, _record = workspace.store.galera_node_effective_state(member['id'])
+        if state == GALERA_NODE_DAMAGED or _saved_identity_damaged(member):
+            raise _galera_record_unreadable(member.get('name') or member['id'])
     for member in other_members:
         consent_guard()
         if not member.get('remember_password'):
@@ -1511,6 +1527,9 @@ def _check_galera_quorum(action, verb, workspace, ctx, target_profile_id, galera
     """
     warnings = []
     extra_passwords = []
+    saved_state, _saved_node = workspace.store.galera_node_effective_state(target_profile_id)
+    if saved_state == GALERA_NODE_DAMAGED or _saved_identity_damaged(ctx.get('profile')):
+        raise _galera_record_unreadable()
     read_failed = tuple(read_failed or ())
     wsrep_on = _bool_var(galera_vars.get('wsrep_on'))
     raw_cluster_status = galera_status.get('wsrep_cluster_status')
@@ -1675,18 +1694,9 @@ def _check_galera_quorum(action, verb, workspace, ctx, target_profile_id, galera
             peer_weight_sum += pw
             peer_snapshot.append([peer['profile_id'], p_gcomm, pw])
 
-    for member in unverified_members:
-        # Saved evidence is a restriction only: it can make a member count as a
-        # peer that must be verified, never exempt one.
-        known_galera = (isinstance(workspace.store.galera_node_effective(member['id']), dict)
-                        or _identity_is_galera(_saved_identity(member)))
-        if known_galera or distinct_peers < cluster_size - 1:
-            raise RemoteActionRefusal(
-                'Cannot verify Galera peer %s because its database password is not saved.'
-                % (member.get('name') or member['id']),
-                code='galera_peer_unverified',
-                fix='Save passwords for all topology members so peer Synced state can be verified.',
-            )
+    # Saved evidence is a restriction only: it can make a member count as a
+    # peer that must be verified, never exempt one.
+    _check_unverified_galera_members(workspace.store, unverified_members, distinct_peers, cluster_size)
 
     if distinct_peers > cluster_size - 1:
         raise RemoteActionRefusal(
@@ -2075,6 +2085,55 @@ def _galera_use_rejoin(reason):
     )
 
 
+def _galera_record_unreadable(member_name=None):
+    if member_name:
+        subject = 'topology member %s' % member_name
+        unknown_clause = 'this stopped server belongs to a Galera cluster'
+    else:
+        subject = 'this member'
+        unknown_clause = 'it belongs to a Galera cluster'
+    return RemoteActionRefusal(
+        'The saved cluster state for %s cannot be read, so it is not known whether %s. '
+        'Refusing this action; run Read members in Topology > Cluster actions (or re-save Node access '
+        'in Recovery advisor) to clear it. Nothing was run.' % (subject, unknown_clause),
+        code='cluster_state_unreadable',
+        fix='Run Read members in Topology > Cluster actions (or re-save Node access in Recovery advisor) '
+            'to clear the unreadable saved cluster state, or use Start / Rejoin if this server is a Galera node.',
+    )
+
+
+def _check_unverified_galera_members(store, members, distinct_peers, cluster_size):
+    for member in members:
+        state, _record = store.galera_node_effective_state(member['id'])
+        if state == GALERA_NODE_DAMAGED or _saved_identity_damaged(member):
+            raise _galera_record_unreadable(member.get('name') or member['id'])
+        known_galera = state == GALERA_NODE_VALID or _identity_is_galera(_saved_identity(member))
+        if known_galera or distinct_peers < cluster_size - 1:
+            raise RemoteActionRefusal(
+                'Cannot verify Galera peer %s because its database password is not saved.'
+                % (member.get('name') or member['id']),
+                code='galera_peer_unverified',
+                fix='Save passwords for all topology members so peer Synced state can be verified.',
+            )
+
+
+def _saved_identity_damaged(profile):
+    if not isinstance(profile, dict) or 'topology_identity' not in profile:
+        return False
+    identity = profile.get('topology_identity')
+    if identity is None:
+        return False
+    if not isinstance(identity, dict):
+        return True
+    if identity.get('cluster_kind') is not None and not isinstance(identity.get('cluster_kind'), str):
+        return True
+    for field in ('wsrep_cluster_uuid', 'wsrep_node_uuid', 'gr_group_name'):
+        val = identity.get(field)
+        if val is not None and (not isinstance(val, str) or galera_recovery._uuid(val) is None):
+            return True
+    return False
+
+
 def _saved_identity(profile):
     identity = profile.get('topology_identity') if isinstance(profile, dict) else None
     return identity if isinstance(identity, dict) else {}
@@ -2121,11 +2180,15 @@ def _service_start_membership(store, ctx, profile_id, link, galera_node):
     every consented topology, exempted or not.
     """
     profile = ctx['profile']
+    if _saved_identity_damaged(profile):
+        raise _galera_record_unreadable()
     identity = _saved_identity(profile)
     endpoint_fp = link['bound']['endpoint_fingerprint']
-    raw_node = store.galera_node_get(profile_id)
+    raw_state, raw_node = store.galera_node_state(profile_id)
+    if raw_state == GALERA_NODE_DAMAGED:
+        raise _galera_record_unreadable()
     if isinstance(galera_node, dict) or (
-            isinstance(raw_node, dict)
+            raw_state == GALERA_NODE_VALID and isinstance(raw_node, dict)
             and (raw_node.get('bound') or {}).get('endpoint_fingerprint') == endpoint_fp):
         raise _galera_use_rejoin('saved Galera node record')
     if _identity_is_galera(identity):
@@ -2149,10 +2212,12 @@ def _service_start_membership(store, ctx, profile_id, link, galera_node):
 
     own_not_galera = _identity_is_not_galera(identity)
     for member in members:
-        if not (isinstance(store.galera_node_effective(member['id']), dict)
-                or _identity_is_galera(_saved_identity(member))):
-            continue
         member_name = member.get('name') or member['id']
+        member_state, _member_node = store.galera_node_effective_state(member['id'])
+        if member_state == GALERA_NODE_DAMAGED or _saved_identity_damaged(member):
+            raise _galera_record_unreadable(member_name)
+        if not (member_state == GALERA_NODE_VALID or _identity_is_galera(_saved_identity(member))):
+            continue
         if not own_not_galera:
             raise _galera_use_rejoin('saved Galera evidence on topology member %s' % member_name)
         if not ctx['consented_topology']:
@@ -2193,6 +2258,16 @@ def _preflight(workspace, connection, profile_id, action, cancel_event=None, che
 
     ctx = _resolve_target(store, connection, profile_id)
     decision, typed_guard = _policy_decision(ctx)
+
+    saved_state, _saved_node = store.galera_node_effective_state(profile_id)
+    if saved_state == GALERA_NODE_DAMAGED or _saved_identity_damaged(ctx.get('profile')):
+        raise _galera_record_unreadable()
+    for member in ctx.get('members') or ():
+        if member.get('id') == profile_id:
+            continue
+        member_state, _member_node = store.galera_node_effective_state(member['id'])
+        if member_state == GALERA_NODE_DAMAGED or _saved_identity_damaged(member):
+            raise _galera_record_unreadable(member.get('name') or member['id'])
 
     raw_link = store.remote_access_get(profile_id)
     if raw_link is None or not raw_link.get('ssh_connection_id'):
@@ -3534,7 +3609,10 @@ def run(payload, workspace):
             latest_link = store.remote_access_effective(profile_id)
             if remote_service._link_core(latest_link) != pre['link_core']:
                 raise RemoteActionRefusal('Remote management changed before spawn. Review again; nothing was run.', code='link_changed')
-            latest_gnode = store.galera_node_effective(profile_id)
+            latest_gnode_state, latest_gnode = store.galera_node_effective_state(profile_id)
+            if latest_gnode_state == GALERA_NODE_DAMAGED or (
+                    action == 'service_start' and store.galera_node_state(profile_id)[0] == GALERA_NODE_DAMAGED):
+                raise RemoteActionRefusal('Galera node configuration changed before spawn. Review again; nothing was run.', code='galera_node_changed')
             latest_gnode_rev = latest_gnode['revision'] if isinstance(latest_gnode, dict) else None
             if latest_gnode_rev != pre['details']['galera_node_revision']:
                 raise RemoteActionRefusal('Galera node configuration changed before spawn. Review again; nothing was run.', code='galera_node_changed')

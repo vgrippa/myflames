@@ -30,6 +30,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _lab import (Lab, LabError, check_lab, conn_for, make_home,  # noqa: E402
                   redact, require_live, save_group)
 from myflames.param_compare import IDENTITY_NAMES  # noqa: E402
+from myflames.param_snapshot import _REPLICATION_POSITIONS  # noqa: E402
 
 GROUP = "IC-topology-lab"
 PARAM = "max_connect_errors"
@@ -453,6 +454,73 @@ class TopologyICTest(unittest.TestCase):
         self.assertEqual(after_down, {pid: original for pid in self.direct_ids()},
                          "re-read %s was not restored to %d: %r" % (PARAM, original, after_down))
         self.__class__._needs_restore = False
+
+    def _config_items(self, profile):
+        self.assertTrue(self.lab.store.ui_preferences().get("hide_secret_parameter_values"),
+                        "expected hide_secret_parameter_values to default to True")
+        report = self.lab.api("/api/live/config", {"connection": conn_for(profile)})
+        self.assertIs(report.get("secrets_shown"), False)
+        return {item["name"]: item for item in (report.get("parameters") or {}).get("items") or ()}
+
+    def _assert_position_value(self, name, entry, require_non_empty=False):
+        self.assertFalse(entry.get("sensitive"), "%s unexpectedly marked sensitive" % name)
+        self.assertFalse(entry.get("redacted"), "%s unexpectedly marked redacted" % name)
+        val = entry.get("value")
+        self.assertNotEqual(val, "[redacted]", "%s value was redacted" % name)
+        if require_non_empty:
+            self.assertIsInstance(val, str, "%s value is not a string: %r" % (name, val))
+            self.assertTrue(val.strip(), "%s is empty" % name)
+        if isinstance(val, str) and val.strip():
+            self.assertIsNotNone(_REPLICATION_POSITIONS[name].fullmatch(val.strip()),
+                                 "unexpected %s format: %r" % (name, val))
+
+    def test_07_config_gtid_executed_visible(self):
+        items = self._config_items(self.ic[0])
+        self.assertIn("gtid_executed", items)
+        self._assert_position_value("gtid_executed", items["gtid_executed"], require_non_empty=True)
+
+    def test_08_config_report_password_redacted(self):
+        items = self._config_items(self.ic[0])
+        rp = items.get("report_password")
+        if rp is None or rp.get("value") in (None, ""):
+            self.skipTest("report_password is empty or unset on the mf-ic lab")
+        self.assertIs(rp.get("sensitive"), True)
+        self.assertEqual(rp.get("value"), "[redacted]")
+        self.assertIn(rp.get("default"), (None, "[redacted]"))
+
+    def test_09_compare_servers_positions_and_secrets(self):
+        self.assertTrue(self.lab.store.ui_preferences().get("hide_secret_parameter_values"),
+                        "expected hide_secret_parameter_values to default to True")
+        report = self.lab.api("/api/config/compare", {
+            "source": {"live": {"connection": conn_for(self.ic[0])}},
+            "target": {"profile": self.ic[1]["id"]},
+        })
+        self.assertEqual(report.get("schema_version"), "parameter-compare-1.0")
+        self.assertIs(report.get("complete"), True)
+        self.assertIs(report.get("secrets_shown"), False)
+
+        rows = {row["name"]: row for row in report.get("items") or ()}
+        self.assertIn("gtid_executed", rows)
+        gtid_row = rows["gtid_executed"]
+        self.assertTrue(gtid_row.get("identity"))
+        self.assertIn(gtid_row.get("status"), ("identical", "different"))
+        for side in ("source", "target"):
+            self.assertIsNotNone(gtid_row.get(side), "gtid_executed missing %s" % side)
+            self._assert_position_value("gtid_executed", gtid_row[side], require_non_empty=True)
+
+        self.assertIn("report_password", rows)
+        rp_row = rows["report_password"]
+        self.assertIs(rp_row.get("hidden"), True)
+        self.assertIsInstance(rp_row.get("hidden_equal"), bool)
+        self.assertEqual(rp_row.get("status"), "identical" if rp_row["hidden_equal"] else "different")
+        self.assertEqual(rp_row.get("status_text"),
+                         "Hidden \u00b7 same" if rp_row["hidden_equal"] else "Hidden \u00b7 differs")
+        for side in ("source", "target"):
+            entry = rp_row.get(side) or {}
+            self.assertIs(entry.get("sensitive"), True)
+            self.assertIs(entry.get("redacted"), True)
+            self.assertEqual(entry.get("value"), "[redacted]")
+            self.assertIn(entry.get("default"), (None, "[redacted]"))
 
 
 if __name__ == "__main__":

@@ -114,7 +114,7 @@ const result = (outcome, extra = {}) => ({
 });
 
 // ---- Mocked endpoints ---------------------------------------------------------------------
-const calls = { choose: 0, openPath: [], inspect: [], plan: [], apply: [], progress: 0, stop: [], declined: [], catalog: [] };
+const calls = { choose: 0, openPath: [], inspect: [], plan: [], apply: [], progress: 0, stop: [], declined: [], discard: [], catalog: [] };
 let planDelay = 0;
 let chooseMode = "file", inspectDelay = 0, inspectFail = false, applyMode = "done", pendingApply = null, progressRows = 0;
 function respondApply(status, body) {
@@ -150,6 +150,7 @@ const extra = {
     return ok(FILE);
   },
   "/api/import/csv/open-path": (body) => { calls.openPath.push(body); return body.path.endsWith(".csv") ? ok(FILE) : { status: 400, body: { error: "Not a regular file: /tmp." } }; },
+  "/api/import/csv/decline": (body) => { calls.discard.push(body); return ok({ discarded: true }); },
   "/api/import/csv/inspect": (body, request) => {
     calls.inspect.push(body);
     const reply = inspectFail ? { status: 400, body: { error: "Could not decode line 3 as UTF-16 LE." } } : ok(inspectReply(body));
@@ -656,9 +657,11 @@ try {
   // Cancel on the review also declines.
   await openFromTable();
   await toReview();
+  const cancelToken = `tok-${tokenSeq}`;
   await inSheet("Cancel");
   await page.waitForFunction((s) => !document.querySelector(`${s}[open]`), {}, sheet);
   assert.equal(calls.declined.length, 2, "Cancel on the review records a declined attempt");
+  assert.deepEqual(calls.discard.at(-1), { token: cancelToken }, "Cancel discards the reviewed plan token");
 
   // ---- Step 5: Import, progress, Done; Close leaves the result in the view.
   await openFromTable();
@@ -995,6 +998,37 @@ try {
   assert.match(item.text, /This connection is read-only\./);
   if (shotsDir) await page.screenshot({ path: `${shotsDir}/entry-schemas-read-only-1440x900-light.png` });
   await page.keyboard.press("Escape");
+  await chooseConnection(page, prod);
+
+  // A connection change during the policy check refuses and discards the review.
+  await openFromTable();
+  await toReview();
+  const scopeToken = `tok-${tokenSeq}`;
+  const appliesBeforeScopeChange = calls.apply.length;
+  const discardsBeforeScopeChange = calls.discard.length;
+  const declinesBeforeScopeChange = calls.declined.length;
+  let pendingPolicy = null;
+  extra["/api/profiles/list"] = (_body, request) => { pendingPolicy = request; return null; };
+  await inSheet("Import");
+  for (let i = 0; i < 100 && !pendingPolicy; i++) await pause(20);
+  assert.ok(pendingPolicy, "the write-policy read is pending");
+  assert.equal((await nextState("Cancel")).disabled, true, "Cancel stays disabled during the policy check");
+  // Programmatic clicks simulate a concurrent connection change while the
+  // modal keeps the background controls inert to pointer input.
+  await page.$eval(".window-toolbar .connection-pill", (e) => e.click());
+  await page.waitForSelector(".window-toolbar .picker-panel");
+  await page.$eval(`.window-toolbar .picker-choice[data-profile-id="${readOnly}"]`, (e) => e.click());
+  await waitText(`${sheet} .import-csv-banner`, /the connection in use changed/);
+  delete extra["/api/profiles/list"];
+  await pendingPolicy.continue();
+  await waitText(`${sheet} .import-csv-outcome`, /Nothing was sent.*connection or reviewed state changed/);
+  assert.equal(calls.apply.length, appliesBeforeScopeChange, "a changed scope sends no apply");
+  assert.equal(calls.discard.length, discardsBeforeScopeChange + 1);
+  assert.deepEqual(calls.discard.at(-1), { token: scopeToken }, "scope-change refusal discards the reviewed plan token");
+  assert.equal(calls.declined.length, declinesBeforeScopeChange + 1);
+  assert.equal(calls.declined.at(-1).reason, "policy_changed", "the refusal still records its audit reason");
+  await inSheet("Close");
+  await page.locator(".query-lab .import-csv-status button ::-p-text(Dismiss)").click();
   await chooseConnection(page, prod);
 
   // ---- Server > Tables: row menu and inspector action, pre-filled.

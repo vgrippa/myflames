@@ -506,6 +506,168 @@ class PlanTest(Base):
         self.assertNotIn('conn-secret', str(caught.exception))
 
 
+class DeclineTest(Base):
+    def test_declined_plan_cannot_apply_and_sends_nothing(self):
+        plan = self.plan(method='load_data')
+        imports = api.registry(self.ws)
+        record = imports.plan(plan['token'])
+        folder = record.internal['chunk_dir']
+        self.assertTrue(os.path.isdir(folder))
+        self.server.sent.clear()
+        opened = len(self.opened)
+        fill_password = mock.Mock(side_effect=AssertionError('decline must not fill a password'))
+        answer = api.response('/api/import/csv/decline', {'token': plan['token']}, self.ws, fill_password)
+        self.assertEqual(answer, {'discarded': True})
+        fill_password.assert_not_called()
+        self.assertNotIn(plan['token'], imports.plans)
+        self.assertFalse(os.path.exists(folder))
+        with self.assertRaises(ValueError):
+            imports.tokens.check(plan['token'], api.OPERATION, record.identity, record.details)
+        with self.assertRaisesRegex(ValueError, 'expired, changed or was already used'):
+            self.apply(plan)
+        self.assertEqual(self.server.sent, [])
+        self.assertEqual(len(self.opened), opened)
+        self.assertFalse(imports.claim(record), 'a stale reference cannot claim a discarded plan')
+        self.assertEqual(self.call('/api/import/csv/decline', {'token': plan['token']}), {'discarded': False})
+
+    def test_decline_leaves_claimed_plan_and_apply_in_progress_alone(self):
+        plan = self.plan(method='load_data')
+        imports = api.registry(self.ws)
+        record = imports.plan(plan['token'])
+        answers = []
+
+        def hook(sql, server, progress):
+            if not answers:
+                self.assertTrue(record.internal['claimed'])
+                self.assertTrue(record.internal['in_use'])
+                # This first preflight read is before token consumption.
+                answers.append(self.call('/api/import/csv/decline', {'token': plan['token']}))
+                self.assertIs(imports.plans[plan['token']], record)
+                imports.tokens.check(plan['token'], api.OPERATION, record.identity, record.details)
+                self.assertTrue(os.path.isdir(record.internal['chunk_dir']))
+            return None
+
+        self.server.hook = hook
+        result = self.apply(plan)
+        self.assertEqual(answers, [{'discarded': False}])
+        self.assertEqual((result['outcome'], result['rows']['committed']), ('done', 4))
+        self.assertEqual(len(self.server.table), 4)
+
+    def test_decline_bad_tokens_is_harmless(self):
+        for token in (None, 17, 'x' * 200, 'unknown', [], {}):
+            with self.subTest(token=token):
+                self.assertEqual(self.call('/api/import/csv/decline', {'token': token}), {'discarded': False})
+        self.assertEqual(self.call('/api/import/csv/decline', {}), {'discarded': False})
+        self.assertEqual(self.server.sent, [])
+        self.assertEqual(self.opened, [])
+
+    def test_decline_expired_token_cleans_plan_without_live_authority(self):
+        plan = self.plan(method='load_data')
+        imports = api.registry(self.ws)
+        folder = imports.plan(plan['token']).internal['chunk_dir']
+        with mock.patch.object(imports.tokens, 'clock', return_value=time.monotonic() + api.PLAN_TTL + 1):
+            self.assertEqual(self.call('/api/import/csv/decline', {'token': plan['token']}), {'discarded': False})
+        self.assertNotIn(plan['token'], imports.plans)
+        self.assertFalse(os.path.exists(folder))
+
+    def test_decline_between_token_check_and_claim_refuses_without_connecting(self):
+        plan = self.plan()
+        imports = api.registry(self.ws)
+        slot = imports.slot
+        opened = len(self.opened)
+        self.server.sent.clear()
+
+        def decline_before_claim():
+            slot()
+            self.assertEqual(self.call('/api/import/csv/decline', {'token': plan['token']}), {'discarded': True})
+
+        with mock.patch.object(imports, 'slot', side_effect=decline_before_claim):
+            with self.assertRaisesRegex(ValueError, 'Nothing more was sent'):
+                self.apply(plan)
+        self.assertEqual(imports.running, 0)
+        self.assertEqual(len(self.opened), opened)
+        self.assertEqual(self.server.sent, [])
+
+
+class PlanSlotTest(Base):
+    def plans_for(self, opened, count, **values):
+        return [self.plan(opened, **values) for _ in range(count)]
+
+    def test_eviction_skips_a_claimed_plan(self):
+        imports = api.registry(self.ws)
+        opened = self.open()
+        plans = self.plans_for(opened, api.PLAN_LIMIT, method='load_data')
+        first = imports.plan(plans[0]['token'])
+        folder = first.internal['chunk_dir']
+        self.assertTrue(imports.claim(first))
+        newest = self.plan(opened, method='load_data')
+        self.assertIs(imports.plans[plans[0]['token']], first)
+        self.assertTrue(os.path.isdir(folder))
+        self.assertNotIn(plans[1]['token'], imports.plans)
+        self.assertIn(newest['token'], imports.plans)
+        self.assertEqual(len(imports.plans), api.PLAN_LIMIT)
+
+    def test_all_claimed_refuses_the_new_plan(self):
+        imports = api.registry(self.ws)
+        opened = self.open()
+        plans = self.plans_for(opened, api.PLAN_LIMIT, method='load_data')
+        records = [imports.plan(plan['token']) for plan in plans]
+        for record in records:
+            self.assertTrue(imports.claim(record))
+        before = set(os.listdir(self.home.name))
+        with self.assertRaisesRegex(ValueError, 'Too many imports are being reviewed or applied. '
+                                                'Finish or cancel one, then check again.'):
+            self.plan(opened, method='load_data')
+        self.assertEqual(list(imports.plans), [plan['token'] for plan in plans])
+        for record in records:
+            self.assertTrue(os.path.isdir(record.internal['chunk_dir']))
+            imports.tokens.check(record.token, api.OPERATION, record.identity, record.details)
+        self.assertEqual(set(os.listdir(self.home.name)), before, 'no checked copy is left behind')
+
+    def test_preflight_refusal_leaves_the_token_revoked(self):
+        imports = api.registry(self.ws)
+        plan = self.plan()
+        record = imports.plan(plan['token'])
+        self.csv('id,name,bits\n1,Ann,1\n')
+        self.server.sent.clear()
+        with self.assertRaisesRegex(ValueError, 'changed after the review'):
+            self.apply(plan)
+        self.assertNotIn(plan['token'], imports.plans)
+        with self.assertRaises(ValueError):
+            imports.tokens.check(plan['token'], api.OPERATION, record.identity, record.details)
+
+    def test_evicted_claimed_plan_folder_goes_when_its_apply_ends(self):
+        imports = api.registry(self.ws)
+        plan = self.plan(method='load_data')
+        record = imports.plan(plan['token'])
+        folder = record.internal['chunk_dir']
+        seen = []
+
+        def hook(sql, server, progress):
+            if not seen:
+                # The plan leaves the registry (its time ran out) while the apply runs.
+                record.created -= api.PLAN_TTL + 1
+                with imports.lock:
+                    imports._prune()
+                seen.append(plan['token'] in imports.plans)
+                seen.append(os.path.isdir(folder))
+                # The apply then refuses before it consumes the token (a privilege is
+                # gone), so only the registry's cleanup can remove the folder.
+                denied = {'state': 'denied', 'allowed': False, 'missing': ['INSERT'],
+                          'reason': 'Needs INSERT; app@% does not have it.'}
+                patcher = mock.patch.object(api.privileges, 'can', return_value=denied)
+                patcher.start()
+                self.addCleanup(patcher.stop)
+            return None
+
+        self.server.hook = hook
+        with self.assertRaisesRegex(ValueError, 'Nothing was sent'):
+            self.apply(plan)
+        self.assertEqual(seen, [False, True])
+        self.assertEqual(self.server.writes(), [])
+        self.assertFalse(os.path.exists(folder))
+
+
 class ApplyTest(Base):
     def test_insert_all_or_nothing(self):
         plan = self.plan()
@@ -1115,6 +1277,25 @@ class HttpTest(Base):
         self.assertEqual(status, 400)
         self.assertIn('nothing was sent', body['error'])
         self.assertEqual(self.server.sent, [])
+
+    def test_decline_is_routed_without_write_or_connection_gates(self):
+        path = '/api/import/csv/decline'
+        self.assertIn(path, api.PATHS)
+        self.assertIn(path, ui._CSV_IMPORT_PATHS)
+        self.assertNotIn(path, api.WRITE_PATHS)
+        self.assertNotIn(path, ui._WRITE_PATHS)
+        self.assertNotIn(path, ui._CONNECTION_PATHS)
+        plan = self.plan()
+        self.server.sent.clear()
+        opened = len(self.opened)
+        status, answer = self.post(path, {'token': plan['token']})
+        self.assertEqual((status, answer), (200, {'discarded': True}))
+        status, answer = self.post('/api/import/csv/apply', {
+            'connection': self.connection, 'token': plan['token'], 'progress_id': 'apply-progress-0001'})
+        self.assertEqual(status, 400)
+        self.assertIn('nothing was sent', answer['error'])
+        self.assertEqual(self.server.sent, [])
+        self.assertEqual(len(self.opened), opened)
 
     def test_apply_over_http(self):
         status, opened = self.post('/api/import/csv/open-path', {'path': self.csv(

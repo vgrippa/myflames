@@ -36,7 +36,7 @@ import { Icon } from "./components";
 import { PrivilegeGate, PrivilegeConfirmLabel, targetPrivilege, useLoginUser, usePrivilege, usePrivileges } from "./privileges";
 import { InstrumentsLink } from "./Instruments";
 import { PriorityTable, CompactNumber, Duration, engineLabel } from "./PerfShared";
-import { connectionKey, connectionLabel, useConnectionReads, type Bound } from "./binding";
+import { connectionIdentityKey, connectionKey, connectionLabel, scopeChangedText, useConnectionReads, useKeyScope, type Bound } from "./binding";
 import { ConnectionTypeBand, useWritePolicy, type WritePolicy } from "./Connections";
 import { copyFeedback, copyToClipboardResult } from "./clipboard";
 import { clientCommandNote } from "./sqlPasteSafety";
@@ -693,26 +693,34 @@ function BlockingList({ report, id }: { report: LocksReport; id: number }) {
 
 /** Send one confirmed KILL with the session's fingerprint (locks.kill_session),
  * to the connection the dialog was confirmed for. Nothing is sent when the
- * connection in use (*active*) is no longer that one. */
-export async function sendKill(active: Connection, target: KillTarget, mode: "connection" | "query", policy?: WritePolicy | null, reviewToken = ""): Promise<Omit<KillNote, "outcome">> {
+ * connection in use (*active*) is no longer that one, or when *live* (the
+ * caller's scope, captured at confirm) says it changed while the policy
+ * check waited; a refusal here gives the unused review token back. */
+export async function sendKill(active: Connection, target: KillTarget, mode: "connection" | "query", policy?: WritePolicy | null, reviewToken = "", live: (() => boolean) & { moved?: () => boolean } = () => true): Promise<Omit<KillNote, "outcome">> {
   // Every answer names the connection the dialog was confirmed for, so a note
   // shown after a switch says which server it is about (KillResultNote).
   const on = target.via ? { key: target.via.key, label: target.via.label } : undefined;
+  const refuse = (note: Omit<KillNote, "outcome">) => { revokeReview(reviewToken); return { ...note, sent: false }; };
+  const stale = () => refuse({ status: "refused", refresh: true, on, message: scopeChangedText(target.via?.label || connectionLabel(active)) });
+  const moved = () => live.moved ? live.moved() : !live();
   if (policy) {
     // The type and read-only flag as they are now (another tab or the CLI
     // may have changed them): the dialog was confirmed under the old ones.
     try {
       active = await policy.check(active);
     } catch (e) {
-      return {
+      if (moved()) return stale();
+      return refuse({
         status: "error",
         message: `Could not read the connection's settings, so nothing was sent: ${(e as Error).message}`,
         on,
-      };
+      });
     }
   }
+  // Identity movement wins over policy refusals, including a switch back.
+  if (moved()) return stale();
   if (!target.via || connectionKey(active) !== target.via.key)
-    return {
+    return refuse({
       status: "refused",
       refresh: true,
       on,
@@ -720,12 +728,14 @@ export async function sendKill(active: Connection, target: KillTarget, mode: "co
         target.via && connectionKey({ ...active, type: undefined, read_only: undefined }) === connectionKey({ ...target.via.connection, type: undefined, read_only: undefined })
           ? "The connection's type or read-only setting changed after this dialog opened, so nothing was sent. Check it and try again."
           : "The connection in use changed after this dialog opened, so nothing was sent. Refresh to load this server.",
-    };
+    });
+  // An unmounted owner refuses; closing a sheet whose owner stays mounted keeps it live.
+  if (!live()) return stale();
   try {
     if (!target.server_identity || !("server_uuid" in target.server_identity
       ? target.server_identity.server_uuid
       : target.server_identity.server_id && target.server_identity.hostname && target.server_identity.version))
-      return { status: "refused", message: "The report has no server identity, so nothing was sent. Refresh to load this server.", refresh: true, on };
+      return refuse({ status: "refused", message: "The report has no server identity, so nothing was sent. Refresh to load this server.", refresh: true, on });
     const result = await killLockSession(target.via.connection, target.connection_id, mode, {
       user: target.user,
       host: target.host,
@@ -1047,7 +1057,7 @@ export function KillResultNote({ note, onDismiss, noteRef, onRefresh, currentKey
 }) {
   const known = currentKey !== undefined;
   // Another connection is in use: its Refresh would read that one, not this.
-  const differs = !!note.on && known && note.on.key !== currentKey;
+  const differs = !!note.on && known && connectionIdentityKey(note.on.key) !== connectionIdentityKey(currentKey);
   const named = differs || (!known && !!note.on && !!note.late) ? note.on!.label : "";
   const done = note.status === "killed" || note.status === "ok" || note.status === "pending";
   const stateLine = killStateLine(note);
@@ -1380,6 +1390,8 @@ export function LocksView({
   const [killing, setKilling] = useState(false);
   // The Kill sheet was closed while its KILL had no reply yet: the view says so.
   const [killLeft, setKillLeft] = useState<{ id: number; startedAt: number; key: string; label: string } | null>(null);
+  // Close hides the sheet; movement or unmount still refuses an unsent KILL.
+  const captureScope = useKeyScope(reads.key);
   const killSentAt = useRef(0);
   const [killNote, setKillNoteState] = useState<KillNote | null>(null);
   // Update synchronously so an in-flight answer observes Dismiss or replacement.
@@ -1478,7 +1490,8 @@ export function LocksView({
     const kinds = new Map((report.ddl_waits || []).map((d) => [d.connection_id, d.kind] as const));
     setKilling(true);
     killSentAt.current = Date.now();
-    const sent = await sendKill(connection, target, mode, policy, reviewToken);
+    const live = captureScope();
+    const sent = await sendKill(connection, target, mode, policy, reviewToken, live);
     if (!killMounted.current) return;
     // Re-read and infer the outcome only while the connection in use is still
     // the one the Kill was confirmed for (checked now, after the await); a
@@ -2150,7 +2163,7 @@ export function LocksView({
         onRetry={reads.error ? () => void load() : undefined} doneAt={reads.doneAt} />
         {/* A KILL whose sheet was closed, and its answer, name their connection once another is in use. */}
         {killLeft && <div className="view-status"><ActionStatus state={{ phase: "pending", startedAt: killLeft.startedAt,
-          message: `Waiting for the reply to the KILL of connection ${killLeft.id}${killLeft.key !== reads.key ? ` on ${killLeft.label}` : ""}. Its outcome shows here.` }} /></div>}
+          message: `Waiting for the reply to the KILL of connection ${killLeft.id}${connectionIdentityKey(killLeft.key) !== connectionIdentityKey(reads.key) ? ` on ${killLeft.label}` : ""}. Its outcome shows here.` }} /></div>}
         {killNote && <KillResultNote note={killNote} noteRef={killNoteRef} currentKey={reads.key} onDismiss={() => { cancelKillFollow(); setKillNote(null); }} onRefresh={() => void loadRef.current(true)} />}</>}
     >
       <div ref={root} onContextMenu={onRowContextMenu} onKeyDown={onRowMenuKey}>

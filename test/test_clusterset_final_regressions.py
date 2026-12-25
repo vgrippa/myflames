@@ -99,15 +99,28 @@ class PostActionShutdownTests(fixtures.EndpointHarness):
                 self.assertTrue(result["verification"]["missing"])
 
     def test_shutdown_during_verification_stops_the_next_client_login(self):
+        from _reviewed_replay import evidence_body, evidence_output
         groups = ToolGroups()
         self.conn._tool_groups = groups
         plan = self.plan()
         logins = []
+        original_run = self.conn.run
 
         def login(sql, **kwargs):
-            logins.append(sql)
-            groups.close_spawning()
-            return F.batch([[self.report["server"]["server_uuid"]]])
+            logins.append((bool(self.sent), sql))
+            body, marker = evidence_body(sql)
+            values = {"version": "8.4.0", "server_uuid": self.report["server"]["server_uuid"],
+                      "performance_schema": "ON", "performance_schema_session_connect_attrs_size": "512"}
+            if "SHOW GLOBAL VARIABLES" in body:
+                output = F.batch(list(values.items()))
+                return evidence_output(output, marker, values) if marker else output
+            if "FROM performance_schema.session_account_connect_attrs" in body:
+                output = F.batch([[1, 0]])
+                return evidence_output(output, marker, values) if marker else output
+            if self.sent and sql == cluster.CLUSTER_TAG + "SELECT @@server_uuid":
+                groups.close_spawning()
+                return F.batch([[self.report["server"]["server_uuid"]]])
+            return original_run(sql, **kwargs)
 
         def observe(source, *args):
             source.run(cluster.CLUSTER_TAG + "SELECT @@server_uuid")
@@ -117,7 +130,12 @@ class PostActionShutdownTests(fixtures.EndpointHarness):
         with mock.patch.object(self.conn, "run", side_effect=login), \
                 mock.patch.object(verify, "verify", side_effect=observe):
             result = self.apply(plan)
-        self.assertEqual(len(logins), 1, logins)
+        before_execution = [sql for sent, sql in logins if not sent]
+        after_execution = [sql for sent, sql in logins if sent]
+        self.assertTrue(any("SHOW GLOBAL VARIABLES" in sql for sql in before_execution), logins)
+        self.assertTrue(any("FROM performance_schema.session_account_connect_attrs" in sql
+                            for sql in before_execution), logins)
+        self.assertEqual(after_execution, [cluster.CLUSTER_TAG + "SELECT @@server_uuid"], logins)
         self.assertEqual(result["status"], "unknown", result)
         self.assertEqual(result["outcome_class"], "unknown or partial")
         self.assertIn("dba.get_cluster_set().status()", result["message"])

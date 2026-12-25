@@ -210,16 +210,18 @@ function clusterReport(connection) {
       : m.local ? null : "Stop Group Replication runs on the server it stops.";
     m.actions = [
       { ...clone(stopTemplate), member_key: m.key, member_name: m.name, member_uuid: m.uuid,
-        enabled: !reason, why_not: reason, fix: reason, target },
+        enabled: !reason, why_not: reason, fix: reason, fix_profile_id: null, target },
       { ...clone(startTemplate), member_key: m.key, member_name: m.name, member_uuid: m.uuid,
         enabled: false, why_not: grouped && !routed ? missing : "This member is not OFFLINE.",
-        fix: grouped && !routed ? missing : "Stop Group Replication on this member before starting it again.", target },
+        fix: grouped && !routed ? missing : "Stop Group Replication on this member before starting it again.",
+        fix_profile_id: null, target },
     ];
     if (ambiguousRoutes && i === 1) for (const action of m.actions) {
       action.enabled = false;
       action.target = { ...target, profile_id: null };
       action.why_not = "db-2 and another saved connection both reach this member.";
       action.fix = "Connect to db-2 to act on this member, or keep only one of them in the topology.";
+      action.fix_profile_id = profile.id;
     }
     // A reason that names a saved connection outside the group: no Use link.
     if (ambiguousRoutes && i === 2) for (const action of m.actions) {
@@ -227,6 +229,7 @@ function clusterReport(connection) {
       action.target = { ...target, profile_id: null };
       action.why_not = "db-3 and another saved connection both reach this member.";
       action.fix = "Connect to solo-db to act on this member, or keep only one of them in the topology.";
+      action.fix_profile_id = "p-solo";
     }
   });
   const local = report.members.find((m) => m.local);
@@ -1429,7 +1432,8 @@ try {
   await openCluster(page);
   assert.equal(await page.$('.server-view[data-view="cluster"] .other-connection'), null, "the shared Cluster report is current");
 
-  // An ambiguous action reason names its saved route, regardless of address.
+  // An ambiguous action offers the saved route the backend identified
+  // (fix_profile_id), regardless of address or the reason's text.
   ambiguousRoutes = true;
   await h.refresh();
   await h.select(`${clusterView} .cluster-card[data-row-key="${db2Key}"]`);
@@ -1438,7 +1442,7 @@ try {
   await page.waitForSelector(".view-inspector .cluster-action-why:popover-open .cluster-use-node", { visible: true });
   const useText = await page.$$eval('.view-inspector .cluster-action-why:popover-open .cluster-use-node', (buttons) => buttons.map((b) => b.textContent.trim()));
   assert.ok(useText.length > 0);
-  assert.ok(useText.every((text) => text === "Use db-2"), "action links name the route from the reason, never solo-db's matching address");
+  assert.ok(useText.every((text) => text === "Use db-2"), `action links name the saved route the backend identified by its ID, never solo-db's matching address: ${JSON.stringify(useText)}`);
   // A reason naming a saved connection outside the group offers no Use link;
   // Edit group… stays, the route being the group's to fix.
   await h.select(`${clusterView} .cluster-card[data-row-key="${db3Key}"]`);

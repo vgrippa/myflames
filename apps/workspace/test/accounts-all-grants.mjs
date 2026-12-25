@@ -89,7 +89,12 @@ try {
  const {page}=h;
  const click=async text=>{const handle=await page.evaluateHandle(text=>[...document.querySelectorAll("button")].find(b=>b.textContent.trim()===text&&b.getClientRects().length),text);assert.ok(handle.asElement(),text);await handle.asElement().click();await handle.dispose();};
  const reset=async()=>{requests=[];await page.reload();await page.waitForSelector(".accounts-view tbody tr[data-row-key]");await page.click(".accounts-view tbody tr[data-row-key]");await page.waitForSelector(".account-matrix");};
- const review=async()=>{await page.locator("button ::-p-text(Review changes)").click();await page.waitForSelector(".account-review[open]",{timeout:30000});assert.ok(requests.length);};
+ // The /api/accounts/plan mock spawns one Python planner per selected scope and
+ // answers synchronously, so a review costs (scopes x spawn time), which grows
+ // several-fold when parallel suites saturate the CPU. 150 s covers about ten
+ // times the idle cost and is safe: a hung review still fails inside the 300 s suite timeout (workspace-suites.json).
+ const REVIEW_MS=150000;
+ const review=async()=>{await page.locator("button ::-p-text(Review changes)").setTimeout(REVIEW_MS).click();await page.waitForSelector(".account-review[open]",{timeout:REVIEW_MS});assert.ok(requests.length);};
  let checkboxes=0, reviews=0;
  // Each server, user/role and direction covers the complete captured catalog
  // at every legal scope, including each supported routine object kind.

@@ -229,7 +229,7 @@ class FakeProbeConn(object):
             return xml_rows(self.cfg.get("channels", []))
         if "SHOW REPLICAS" in upper or "SHOW SLAVE HOSTS" in upper:
             return xml_rows(self.cfg.get("replicas", []))
-        if "SESSION_CONNECT_ATTRS" in upper:
+        if "SESSION_CONNECT_ATTRS" in upper or "SESSION_ACCOUNT_CONNECT_ATTRS" in upper:
             rows = self.cfg.get("connect_attrs", [])
             if 'COALESCE(SUM' in s:
                 rows = [[max(1, row[0]), row[0]] if len(row) == 1 else row for row in rows]
@@ -2362,7 +2362,7 @@ class TestProbeRefresh(unittest.TestCase):
             def _answer(self, sql, extra_flags=None, timeout=None):
                 # Keep the original slow-query schedule; the new routing
                 # attribute check is instantaneous in this synthetic clock.
-                if self.cfg.get('slow') and 'FROM performance_schema.session_connect_attrs' not in sql:
+                if self.cfg.get('slow') and 'FROM performance_schema.session_account_connect_attrs' not in sql:
                     clock[0] += min(0.4, timeout)
                 return super(SlowPeer, self)._answer(sql, extra_flags, timeout)
 
@@ -2452,7 +2452,7 @@ class TestG6RoutingEvidence(unittest.TestCase):
                 probe = topology_links._probe_connection(conn, {'id': 'p', 'host': 'db', 'port': 3306}, identity_only=True)
                 self.assertIsNone(probe['routed'])
                 if 'connect_attrs' not in config:
-                    self.assertFalse(any('FROM performance_schema.session_connect_attrs' in sql for sql, _, _ in conn.calls))
+                    self.assertFalse(any('FROM performance_schema.session_account_connect_attrs' in sql for sql, _, _ in conn.calls))
 
     def test_g6_nonempty_attributes_without_router_marker_are_direct(self):
         conn = FakeProbeConn('database', connect_attrs=[[3, 0]])
@@ -2460,7 +2460,7 @@ class TestG6RoutingEvidence(unittest.TestCase):
         self.assertIs(probe['routed'], False)
 
     def test_g6_bound_readyset_comment_refuses_mysql_attribute_read(self):
-        # _probe_connection runs session_connect_attrs on Readyset after initial detection.
+        # _probe_connection runs session_account_connect_attrs on Readyset after initial detection.
         class Changed(FakeProbeConn):
             def _answer(self, sql, extra_flags=None, timeout=None):
                 if sql.strip() == 'SELECT @@version_comment':
@@ -2469,7 +2469,7 @@ class TestG6RoutingEvidence(unittest.TestCase):
         conn = Changed('database', version_comment='Readyset', connect_attrs=[[3, 0]])
         with self.assertRaises(ConnectorError):
             topology_links._probe_connection(conn, {'id': 'p', 'host': 'db', 'port': 3306}, identity_only=True)
-        self.assertFalse(any('FROM performance_schema.session_connect_attrs' in sql for sql, _, _ in conn.calls))
+        self.assertFalse(any('FROM performance_schema.session_account_connect_attrs' in sql for sql, _, _ in conn.calls))
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ import { useConnectionReads, type Bound } from "./binding";
 import {
   Checkbox,
   closePopovers,
+  isolateBidi,
   EmptyState,
   FactStrip,
   Fields,
@@ -405,7 +406,7 @@ export function TablesView({
       },
       { divider: true as const },
       {
-        label: `Copy table name (${qTable})`,
+        label: `Copy table name (${isolateBidi(qTable)})`,
         icon: "copy",
         disabled: !!nameReason,
         hint: nameReason,

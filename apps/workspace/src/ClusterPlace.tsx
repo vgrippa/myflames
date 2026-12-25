@@ -51,7 +51,7 @@ import {
   type ClusterReport, type ClusterRouter, type ClusterSetCluster, type ClusterSetMember, type ClusterWindowRate, type ClusterWindowReport,
 } from "./clusterApi";
 import {
-  clusterMemberMenu, clusterRouterMenu, ClusterMark, ClusterTopology, GLOSSARY, instanceProfile, matchingProfile, namedGroupProfile, memberAddress, memberEngine,
+  clusterMemberMenu, clusterRouterMenu, ClusterMark, ClusterTopology, GLOSSARY, instanceProfile, fixProfile, memberAddress, memberEngine,
   memberEngineFull, memberFlow, memberKey, peerEngine, peerEngineFull, peerFlow, peerTone, routerKey, type LocalMarker,
 } from "./ClusterTopology";
 import { ClusterSetMap } from "./ClusterSetMap";
@@ -455,10 +455,10 @@ function ActionGroup({ list, label, blocked, readBlocked = blocked, planning, bu
         const editGroup = !a.enabled && a.scope === "member" && a.target?.profile_id === null && groupName && onEditGroup
           ? () => onEditGroup(groupName) : undefined;
         const member = !a.target?.self ? report.members.find((m) => m.key === a.member_key) : undefined;
-        // Group hints name a consenting saved login. A single connection can
-        // suggest switching to any saved login at the member's address.
+        // Display text may contain server names; only a store-owned ID can
+        // select the login offered by a disabled action.
         const use = !a.enabled && member && onSwitchConnection
-          ? groupName ? namedGroupProfile(a.fix || "", groupName, profiles) : matchingProfile(member, profiles)
+          ? fixProfile(a.fix_profile_id, groupName, profiles)
           : undefined;
         return {
           note,
@@ -965,9 +965,8 @@ function ClusterView({ connection, disabled, report: incomingBound, onReport, fa
   // disabled, and the way to read it (never a new connection).
   const metadataBlock = "This cluster was not read, so no change is offered: only the ClusterSet metadata is shown.";
   const metadataMembers = zoomKind === "metadata" && zoomCluster ? zoomCluster.members || [] : [];
-  const groupProfiles = connection.group_name ? profiles?.filter((p) => (p.group || "").trim() === connection.group_name) : profiles;
   const metadataUse = zoomKind === "metadata" && !stale && onSwitchConnection
-    ? metadataMembers.map((m) => instanceProfile(m, groupProfiles)).find((p): p is Profile => !!p)
+    ? metadataMembers.map((m) => instanceProfile(m, profiles, connection.group_name)).find((p): p is Profile => !!p)
     : undefined;
   const metadataFix = zoomKind === "metadata" && zoom ? (
     metadataUse && onSwitchConnection ? (

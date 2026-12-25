@@ -136,6 +136,9 @@ const resolveChoice = (engine, path) => {
 let serverKnown = true;
 let readFails = false;
 let readDelay = 0;
+// Optional one-shot gate holding a read_server: true answer until released.
+let holdRead = false;
+let releaseRead = null;
 // A plain (no read_server) answer held back, to close the dialog while it is on its way.
 let plainDelay = 0;
 const READ_ERROR = "ERROR 2003 (HY000): Can't connect to MySQL server on '127.0.0.1:3306' (10061)";
@@ -220,7 +223,22 @@ const shellReply = (kind, request, answer) => {
 const SHELL_33 = 51990703; // 33% of 157547585: "52 MB of 158 MB"
 
 const h = await open("/api/live/health", "client-tools", {
-  "/api/client/tools": (body) => toolsAnswer(!!body.connection, body),
+  "/api/client/tools": (body, request) => {
+    const answer = toolsAnswer(!!body.connection, body);
+    if (holdRead && body.read_server === true) {
+      holdRead = false;
+      releaseRead = () => {
+        releaseRead = null;
+        return request.respond({
+          status: answer.status,
+          contentType: "application/json",
+          body: JSON.stringify(answer.body),
+        }).catch(() => {});
+      };
+      return null;
+    }
+    return answer;
+  },
   "/api/client/shell/status": (_body, request) => shellReply("status", request, shellStatusAnswer()),
   "/api/client/shell/install": (_body, request) => {
     if (!shellActive(shellState.job) && !shellState.job?.cleaning) {
@@ -791,15 +809,19 @@ try {
   shellNext = shellJob("downloading");
   await h.button("Try again", `${shellSection} `);
   await page.waitForSelector(`${shellSection} progress`);
-  readDelay = 800;
+  holdRead = true;
+  releaseRead = null;
   const toolsBefore = toolsCalls().length;
   await page.click(`${dialog} [data-read-again]`);
-  for (let i = 0; i < 100 && toolsCalls().length === toolsBefore; i++) await pause(25);
+  for (let i = 0; i < 100 && !releaseRead; i++) await pause(25);
+  assert.ok(releaseRead, "the Read again is held in flight");
+  assert.equal(toolsCalls().length, toolsBefore + 1);
   assert.equal(toolsCalls().at(-1).read_server, true, "the Read again is in flight");
   shellState.job = { ...shellState.job, state: "done" };
   await page.waitForFunction(() => /MySQL Shell 9\.7\.0 is ready\./.test(document.querySelector("[data-shell-section]")?.textContent || ""));
   await pause(300);
   assert.equal(toolsCalls().length, toolsBefore + 1, "the re-read waits for the read in flight");
+  await releaseRead();
   for (let i = 0; i < 100 && toolsCalls().length === toolsBefore + 1; i++) await pause(50);
   assert.equal(toolsCalls().length, toolsBefore + 2, "a finished install re-reads the client tools, once");
   assert.equal(toolsCalls().at(-1).refresh, true, "the re-read re-probes");
@@ -808,7 +830,8 @@ try {
   assert.ok(await page.$(`${dialog} [aria-label^="Used for"]`), "the page keeps the server's answer");
   // The read's focus handling waited for the re-read and then applied.
   await page.waitForFunction(() => document.activeElement?.matches('dialog.client-tools-dialog [aria-label^="Used for"]'));
-  readDelay = 0;
+  holdRead = false;
+  releaseRead = null;
   await shootShell("shell-done");
   await closeDialog();
 

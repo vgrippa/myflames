@@ -293,6 +293,62 @@ class TestWorkspaceStore(unittest.TestCase):
         self.store.record_topology_identity('db', {'server_uuid': 'aaaaaaaa-0000-4000-8000-000000000004'}, expected=profile)
         self.assertEqual(self.store._profile('db')['topology_identity']['server_uuid'], 'aaaaaaaa-0000-4000-8000-000000000004')
 
+    def test_review_identity_conflict_rolls_back_profile_observation_and_clock(self):
+        target = self.store.save('profile', dict(name='target', host='target', user='u', group='G'), 'target')
+        peer = self.store.save('profile', dict(name='peer', host='peer', user='u', group='G'), 'peer')
+        own_uuid = 'aaaaaaaa-0000-4000-8000-000000000001'
+        claimed_uuid = 'bbbbbbbb-0000-4000-8000-000000000002'
+
+        def snapshot():
+            with contextlib.closing(self.store._connect()) as conn:
+                return tuple(conn.iterdump())
+
+        for field in ('server_uuid', 'wsrep_node_uuid'):
+            for saved_uuid in (claimed_uuid, claimed_uuid.upper(), ' ' + claimed_uuid.upper() + ' '):
+                for reserve in (False, True):
+                    with self.subTest(field=field, saved_uuid=saved_uuid, reserve=reserve):
+                        self.store.record_topology_identity(target['id'], {field: own_uuid})
+                        # Older saved claims need not already be canonical.
+                        with contextlib.closing(self.store._connect()) as conn, conn:
+                            kind, value = self.store._record(conn, peer['id'])
+                            value['topology_identity'] = {field: saved_uuid}
+                            conn.execute('UPDATE records SET payload=? WHERE id=?',
+                                         (json.dumps(value), peer['id']))
+                        observation = self.store.begin_topology_observation() if reserve else None
+                        before = snapshot()
+                        with self.assertRaisesRegex(workspace_store.TopologyIdentityConflict,
+                                                    '^peer already identifies this server'):
+                            self.store.record_topology_identity(target['id'], {field: claimed_uuid.upper()},
+                                expected=target, observation=observation, refuse_conflicts=True)
+                        self.assertEqual(snapshot(), before)
+
+    def test_review_identity_allows_own_claim_and_claims_outside_its_group(self):
+        own_uuid = 'aaaaaaaa-0000-4000-8000-000000000001'
+        for target_group, peer_group in (('G', 'H'), ('G', ''), ('', '')):
+            with self.subTest(target_group=target_group, peer_group=peer_group):
+                target = self.store.save('profile', dict(name='target', host='target', user='u',
+                                                       group=target_group), 'target')
+                peer = self.store.save('profile', dict(name='peer', host='peer', user='u',
+                                                     group=peer_group), 'peer')
+                for field in ('server_uuid', 'wsrep_node_uuid'):
+                    self.store.record_topology_identity(peer['id'], {field: own_uuid})
+                    self.store.record_topology_identity(target['id'], {field: own_uuid})
+                    self.store.record_topology_identity(target['id'], {field: own_uuid.upper(), 'last_role': 'node'},
+                                                       expected=target, refuse_conflicts=True)
+                    identity = self.store.get('profile', target['id'])['topology_identity']
+                    self.assertEqual(identity[field], own_uuid)
+                    self.assertEqual(identity['last_role'], 'node')
+
+    def test_status_identity_observations_keep_existing_duplicate_claim_policy(self):
+        identity = {'server_uuid': 'aaaaaaaa-0000-4000-8000-000000000001',
+                    'wsrep_node_uuid': 'bbbbbbbb-0000-4000-8000-000000000002'}
+        for pid in ('one', 'two'):
+            profile = self.store.save('profile', dict(name=pid, host=pid, user='u', group='G'), pid)
+            self.store.record_topology_identity(pid, identity, expected=profile)
+        for pid in ('one', 'two'):
+            saved = self.store.get('profile', pid)['topology_identity']
+            self.assertEqual({field: saved[field] for field in identity}, identity)
+
     def test_topology_observation_rejects_tokens_from_another_store(self):
         self.store.save('profile', {'name': 'db', 'host': 'db.example', 'user': 'monitor'}, 'db')
         other = WorkspaceStore(self.path.parent / 'other.sqlite3')
@@ -1739,6 +1795,83 @@ class TestGaleraNodeStore(unittest.TestCase):
         final = self.store.galera_node_get('p1')
         self.assertEqual(final['revision'], first['revision'] + count)
         self.assertEqual(final, next(value for value in saved if value['revision'] == final['revision']))
+
+    def test_galera_node_state_distinguishes_absent_damaged_and_valid(self):
+        # 1. Absent (before store creation, and with a profile that has no node record).
+        self.assertEqual(self.store.galera_node_state('p1'), ('absent', None))
+        self.assertEqual(self.store.galera_node_effective_state('p1'), ('absent', None))
+        self.assertFalse(self.path.exists())
+        self.profile()
+        self.assertEqual(self.store.galera_node_state('p1'), ('absent', None))
+        self.assertEqual(self.store.galera_node_effective_state('p1'), ('absent', None))
+
+        # 2. Valid record (both current and stale bindings remain distinguishable from damaged).
+        saved = self.store.galera_node_save('p1', self.value())
+        self.assertEqual(self.store.galera_node_state('p1'), ('valid', saved))
+        self.assertEqual(self.store.galera_node_effective_state('p1'), ('valid', saved))
+        self.profile(host='moved.example')
+        self.assertEqual(self.store.galera_node_state('p1'), ('valid', saved))
+        self.assertEqual(self.store.galera_node_effective_state('p1'), ('stale', None))
+        self.assertIsNone(self.store.galera_node_effective('p1'))
+        self.profile()
+        self.assertEqual(self.store.galera_node_effective_state('p1'), ('valid', saved))
+
+        # 3. Damaged persisted payloads (corrupt JSON, truncated JSON, wrong types, missing keys, wrong kind).
+        key = workspace_store._galera_key('p1')
+        valid_json = json.dumps(saved)
+        damaged_payloads = [
+            ('corrupt_json', '{not-json'),
+            ('truncated_json', valid_json[:len(valid_json) // 2]),
+            ('wrong_type_list', '[1, 2, 3]'),
+            ('wrong_type_int', '42'),
+            ('wrong_type_string', '"galera"'),
+            ('missing_all_keys', '{}'),
+            ('missing_revision', json.dumps({k: v for k, v in saved.items() if k != 'revision'})),
+            ('missing_bound', json.dumps({k: v for k, v in saved.items() if k != 'bound'})),
+            ('wrong_field_sudo', json.dumps(dict(saved, sudo='yes'))),
+            ('wrong_field_revision', json.dumps(dict(saved, revision='1'))),
+            ('wrong_profile_id', json.dumps(dict(saved, profile_id='other'))),
+        ]
+        for label, payload in damaged_payloads:
+            with self.subTest(case=label):
+                with contextlib.closing(sqlite3.connect(str(self.path))) as conn, conn:
+                    conn.execute('UPDATE records SET kind=?, payload=? WHERE id=?',
+                                 (workspace_store.GALERA_NODE_KIND, payload, key))
+                self.assertEqual(self.store.galera_node_state('p1'), ('damaged', None))
+                self.assertEqual(self.store.galera_node_effective_state('p1'), ('damaged', None))
+                self.assertIsNone(self.store.galera_node_get('p1'))
+                self.assertIsNone(self.store.galera_node_effective('p1'))
+
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn, conn:
+            conn.execute('UPDATE records SET kind=?, payload=? WHERE id=?',
+                         ('profile', valid_json, key))
+        self.assertEqual(self.store.galera_node_state('p1'), ('damaged', None))
+        self.assertEqual(self.store.galera_node_effective_state('p1'), ('damaged', None))
+
+        # 4. Truncated SQLite database file on disk also reports damaged rather than absent.
+        raw_db = self.path.read_bytes()
+        for cut in (16, 100, len(raw_db) // 2):
+            with self.subTest(truncated_bytes=cut):
+                trunc_path = Path(self.temp.name) / ('trunc_%d.sqlite3' % cut)
+                trunc_path.write_bytes(raw_db[:cut])
+                trunc_store = WorkspaceStore(trunc_path)
+                self.assertEqual(trunc_store.galera_node_state('p1'), ('damaged', None))
+                self.assertEqual(trunc_store.galera_node_effective_state('p1'), ('damaged', None))
+                self.assertIsNone(trunc_store.galera_node_get('p1'))
+
+        # 5. Re-saving or deleting cleanly recovers from a damaged row without regressing revision.
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn, conn:
+            conn.execute('UPDATE records SET kind=?, payload=? WHERE id=?',
+                         (workspace_store.GALERA_NODE_KIND, '{not-json', key))
+        recovered = self.store.galera_node_save('p1', self.value())
+        self.assertGreater(recovered['revision'], saved['revision'])
+        self.assertEqual(self.store.galera_node_state('p1'), ('valid', recovered))
+        with contextlib.closing(sqlite3.connect(str(self.path))) as conn, conn:
+            conn.execute('UPDATE records SET payload=? WHERE id=?', ('{not-json', key))
+        deleted = self.store.galera_node_delete('p1')
+        self.assertTrue(deleted['deleted'])
+        self.assertGreater(deleted['revision'], recovered['revision'])
+        self.assertEqual(self.store.galera_node_state('p1'), ('absent', None))
 
     def test_galera_host_command_preference_is_explicit_strict_and_persistent(self):
         self.assertEqual(self.store.ui_preferences()['galera_host_commands'], 'show')

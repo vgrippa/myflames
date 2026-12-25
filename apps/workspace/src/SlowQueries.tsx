@@ -34,6 +34,7 @@ import {
   NumberField,
   ActionButton,
   ActionStatus,
+  isolateBidi,
   useSince,
   EmptyState,
   Fields,
@@ -1303,7 +1304,7 @@ export function TopStatementsView({
                 ...(r.schema
                   ? [
                       {
-                        label: `Filter by schema "${r.schema}"`,
+                        label: `Filter by schema "${isolateBidi(r.schema)}"`,
                         icon: "database",
                         onClick: () => {
                           close();
@@ -1321,7 +1322,7 @@ export function TopStatementsView({
                 ...(r.digest
                   ? [
                       {
-                        label: `Copy digest hash (${r.digest.slice(0, 12)}…)`,
+                        label: `Copy digest hash (${isolateBidi(r.digest.slice(0, 12))}…)`,
                         icon: "copy",
                         onClick: () => void copy(r.digest || "", "Digest hash copied"),
                       },

@@ -74,6 +74,13 @@ _TOPOLOGY_START_ORDER = itertools.count(1)
 _TOPOLOGY_CLOCK_SETTING = 'topology.observation_clock'
 
 
+class TopologyIdentityConflict(ValueError):
+    """A review cannot publish a node already claimed by a saved group member."""
+    def __init__(self, profile_id, name=None):
+        super().__init__('%s already identifies this server. Nothing was sent. Review the action there.'
+                         % (name or profile_id))
+
+
 class _TopologyObservation(object):
     """Private start-order evidence, never a field in a server report.
 
@@ -92,7 +99,8 @@ class _TopologyObservation(object):
 
 
 def _topology_probe_observation(profile):
-    return _TopologyObservation(previous=dict(profile.get('topology_identity') or {}))
+    raw = profile.get('topology_identity') if isinstance(profile, dict) else None
+    return _TopologyObservation(previous=dict(raw) if isinstance(raw, dict) else {})
 
 
 # Session restore: one autosaved workspace snapshot (see validate_session_state).
@@ -186,6 +194,20 @@ def _valid_ui_preference(key, value):
 
 
 GALERA_NODE_KIND = 'galera_node'
+GALERA_NODE_ABSENT = 'absent'
+GALERA_NODE_DAMAGED = 'damaged'
+GALERA_NODE_STALE = 'stale'
+GALERA_NODE_VALID = 'valid'
+
+
+def _is_corrupt_sqlite_error(exc):
+    """True when SQLite failed because storage is unreadable or corrupt, not busy/locked."""
+    if not isinstance(exc, sqlite3.DatabaseError):
+        return False
+    if not isinstance(exc, sqlite3.OperationalError):
+        return True
+    msg = str(exc).lower()
+    return any(term in msg for term in ('malformed', 'not a database', 'corrupt'))
 _GALERA_INSTALL_IDENTITY_FIELDS = ('engine', 'product', 'version')
 _GALERA_INSTALL_FIELDS = ('kind', 'unit', 'os_user', 'datadir', 'state_dir', 'config') + _GALERA_INSTALL_IDENTITY_FIELDS
 _GALERA_CONFIG_BOOLEANS = ('wsrep_new_cluster', 'pc.ignore_sb', 'pc.ignore_quorum', 'pc.recovery',
@@ -1949,11 +1971,13 @@ class WorkspaceStore:
         return self.record_topology_identity(profile_id, identity, **kwargs)
 
     def record_topology_identity(self, profile_id, identity, expected=None, observation=None,
-                                 active=None, require_password=False):
+                                 active=None, require_password=False, refuse_conflicts=False):
         """Record evidence from the opened connection without touching other fields.
 
         An endpoint edit or a newer observation invalidates the evidence. The
         profile timestamp stays unchanged: this is not a credential edit.
+        Reviews opt into refusing another group member's node UUID claim in
+        this write transaction. Ordinary status observations keep their policy.
         """
         from .connection_groups import CLUSTER_IDENTITY_FIELDS, IDENTITY_FIELDS, LAST_STATES, LAST_ROLES, _uuid
         import unicodedata
@@ -1993,9 +2017,10 @@ class WorkspaceStore:
             return
         if observation is None:
             observation = identity.get('_topology_observation')
-        if observation is None:
+        if observation is None and not refuse_conflicts:
             observation = self.begin_topology_observation()
-        if not isinstance(observation, _TopologyObservation) or observation.epoch != _TOPOLOGY_EPOCH:
+        if observation is not None and (not isinstance(observation, _TopologyObservation) or
+                                        observation.epoch != _TOPOLOGY_EPOCH):
             return
         now = _now()
         conn = self._transaction()
@@ -2016,7 +2041,12 @@ class WorkspaceStore:
             if (kind == 'profile' and active_ok and
                     (expected is None or unchanged(expected, value)) and
                     (not require_password or value.get('remember_password'))):
-                previous = dict(value.get('topology_identity') or {})
+                if observation is None:
+                    # A refused review must also roll back its fallback clock
+                    # reservation, not only the profile and observation rows.
+                    observation = self._issue_topology_observation(conn)
+                raw_previous = value.get('topology_identity')
+                previous = dict(raw_previous) if isinstance(raw_previous, dict) else {}
                 row = conn.execute('SELECT sequence, epoch, started FROM topology_observations WHERE profile_id=?',
                                    (profile_id,)).fetchone()
                 recorded = dict(zip(('sequence', 'epoch', 'started'), row)) if row else {}
@@ -2098,6 +2128,25 @@ class WorkspaceStore:
                 if identity.get('_invalidate_backend'):
                     value.pop('topology_identity', None)
                 else:
+                    if refuse_conflicts and value.get('group'):
+                        # BEGIN IMMEDIATE holds the write lock from this saved
+                        # claim check through publication. Match route UUID
+                        # normalization (strip + lower), including legacy rows.
+                        def node_uuid(identity, field):
+                            raw = identity.get(field) if isinstance(identity, dict) else None
+                            return raw.strip().lower() if isinstance(raw, str) else None
+
+                        for other_id, payload in conn.execute(
+                                "SELECT id, payload FROM records WHERE kind='profile'").fetchall():
+                            if other_id == profile_id:
+                                continue
+                            other = json.loads(payload)
+                            if other.get('group') != value['group']:
+                                continue
+                            if any(node_uuid(merged, field) and node_uuid(merged, field) ==
+                                   node_uuid(other.get('topology_identity'), field)
+                                   for field in ('server_uuid', 'wsrep_node_uuid')):
+                                raise TopologyIdentityConflict(other_id, other.get('name'))
                     value['topology_identity'] = merged
                 conn.execute('UPDATE records SET payload=? WHERE id=? AND kind=?',
                              (json.dumps(value, allow_nan=False), profile_id, 'profile'))
@@ -2567,28 +2616,59 @@ class WorkspaceStore:
 
     # -- Galera node access --------------------------------------------------
 
-    def galera_node_get(self, profile_id):
-        """Saved node access, including stale bindings; no login or secret read.
+    def galera_node_state(self, profile_id):
+        """Saved node access state: ``('absent', None)``, ``('damaged', None)``, or ``('valid', record)``.
 
-        Use galera_node_effective for current access. Reads never create the
-        store, and malformed persisted records are treated as absent.
+        Distinguishes missing persisted Galera records from unreadable JSON,
+        wrong types, missing required keys, mismatched record kind, and corrupt
+        SQLite storage. Reads never create the store.
         """
         key = _galera_key(profile_id)
         if not self.path.exists():
-            return None
-        with closing(self._connect()) as conn:
-            return self._galera_node_read(conn, key, profile_id)
+            return GALERA_NODE_ABSENT, None
+        try:
+            with closing(self._connect()) as conn:
+                return self._galera_node_read_state(conn, key, profile_id)
+        except sqlite3.DatabaseError as exc:
+            if _is_corrupt_sqlite_error(exc):
+                return GALERA_NODE_DAMAGED, None
+            raise
+
+    def galera_node_get(self, profile_id):
+        """Saved node access, including stale bindings; no login or secret read.
+
+        Use galera_node_effective for current access, or galera_node_state to
+        distinguish damaged records from absent ones. Reads never create the
+        store, and damaged persisted records return None here.
+        """
+        state, record = self.galera_node_state(profile_id)
+        return record if state == GALERA_NODE_VALID else None
+
+    @staticmethod
+    def _galera_node_read_state(conn, key, profile_id):
+        try:
+            row = conn.execute('SELECT kind, payload FROM records WHERE id=?',
+                               (key,)).fetchone()
+        except sqlite3.DatabaseError as exc:
+            if _is_corrupt_sqlite_error(exc):
+                return GALERA_NODE_DAMAGED, None
+            raise
+        if row is None:
+            return GALERA_NODE_ABSENT, None
+        if row[0] != GALERA_NODE_KIND:
+            return GALERA_NODE_DAMAGED, None
+        payload = row[1]
+        if not isinstance(payload, (str, bytes, bytearray)):
+            return GALERA_NODE_DAMAGED, None
+        try:
+            return GALERA_NODE_VALID, _galera_stored(profile_id, json.loads(payload))
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
+            return GALERA_NODE_DAMAGED, None
 
     @staticmethod
     def _galera_node_read(conn, key, profile_id):
-        row = conn.execute('SELECT payload FROM records WHERE id=? AND kind=?',
-                           (key, GALERA_NODE_KIND)).fetchone()
-        if row is None:
-            return None
-        try:
-            return _galera_stored(profile_id, json.loads(row[0]))
-        except (ValueError, TypeError, KeyError):
-            return None
+        state, record = WorkspaceStore._galera_node_read_state(conn, key, profile_id)
+        return record if state == GALERA_NODE_VALID else None
 
     @staticmethod
     def _galera_profile_bound(profile):
@@ -2597,28 +2677,47 @@ class WorkspaceStore:
         return _galera_bound({'endpoint_fingerprint': _endpoint_fingerprint(profile),
                               'group': profile.get('group'), 'group_generation': profile.get('group_generation')})
 
-    def galera_node_effective(self, profile_id):
-        """Access only while endpoint, group and generation still match.
+    def galera_node_effective_state(self, profile_id):
+        """Current node access state: ``('absent'|'damaged'|'stale'|'valid', record_or_None)``.
 
         Both records are read in one SQLite snapshot. This is not permission
         to log in later: callers recheck group consent immediately at login.
         """
         key = _galera_key(profile_id)
         if not self.path.exists():
-            return None
-        with closing(self._connect()) as conn, conn:
-            conn.execute('BEGIN')
-            record = self._galera_node_read(conn, key, profile_id)
-            if record is None:
-                return None
-            kind, profile = self._record(conn, profile_id)
-            if kind != 'profile':
-                return None
-            try:
-                current = self._galera_profile_bound(profile)
-            except (ValueError, TypeError):
-                return None
-            return record if record['bound'] == current else None
+            return GALERA_NODE_ABSENT, None
+        try:
+            with closing(self._connect()) as conn, conn:
+                conn.execute('BEGIN')
+                state, record = self._galera_node_read_state(conn, key, profile_id)
+                if state != GALERA_NODE_VALID:
+                    return state, None
+                try:
+                    kind, profile = self._record(conn, profile_id)
+                except (ValueError, TypeError):
+                    return GALERA_NODE_DAMAGED, None
+                if kind != 'profile':
+                    return GALERA_NODE_STALE, None
+                try:
+                    current = self._galera_profile_bound(profile)
+                except (ValueError, TypeError):
+                    return GALERA_NODE_STALE, None
+                if record['bound'] == current:
+                    return GALERA_NODE_VALID, record
+                return GALERA_NODE_STALE, None
+        except sqlite3.DatabaseError as exc:
+            if _is_corrupt_sqlite_error(exc):
+                return GALERA_NODE_DAMAGED, None
+            raise
+
+    def galera_node_effective(self, profile_id):
+        """Access only while endpoint, group and generation still match.
+
+        Both records are read in one SQLite snapshot. This is not permission
+        to log in later: callers recheck group consent immediately at login.
+        """
+        state, record = self.galera_node_effective_state(profile_id)
+        return record if state == GALERA_NODE_VALID else None
 
     @staticmethod
     def _galera_revision(conn, key, previous=None):
@@ -2666,16 +2765,28 @@ class WorkspaceStore:
             bound = self._galera_profile_bound(profile)
             if 'bound' in value and value['bound'] != bound:
                 raise ValueError('This node access belongs to an earlier endpoint or topology; link it again.')
-            old_kind, previous = self._record(conn, key)
+            row = conn.execute('SELECT kind, payload FROM records WHERE id=?', (key,)).fetchone()
+            old_kind = row[0] if row else None
             if old_kind not in (None, GALERA_NODE_KIND):
                 raise ValueError('Record type does not match.')
+            previous = None
+            if row is not None and isinstance(row[1], (str, bytes, bytearray)):
+                try:
+                    decoded = json.loads(row[1])
+                    if isinstance(decoded, dict):
+                        previous = decoded
+                except (ValueError, TypeError, RecursionError):
+                    previous = None
             if not clear_stale and isinstance(previous, dict):
                 prev_bound = previous.get('bound')
                 if isinstance(prev_bound, dict) and 'stale_reason' in prev_bound:
                     if prev_bound.get('stale_reason') == 'ssh_target_changed':
                         raise ValueError("The SSH connection's host or port changed. Link it again.")
                     raise ValueError('This node access is stale; link it again from Node access.')
-            revision = self._galera_revision(conn, key, previous)
+            rev_prev = (previous if isinstance(previous, dict)
+                        and type(previous.get('revision')) is int and previous['revision'] >= 1
+                        else None)
+            revision = self._galera_revision(conn, key, rev_prev)
             if 'revision' in value and value['revision'] != revision:
                 raise ValueError('Node access changed; read it again before saving.')
             shared = self._remote_access_read(conn, profile_id)
@@ -2707,10 +2818,19 @@ class WorkspaceStore:
 
     def _remove_galera_node(self, conn, key):
         """Remove node access inside the caller's transaction and retire its revision."""
-        kind, previous = self._record(conn, key)
+        row = conn.execute('SELECT kind, payload FROM records WHERE id=?', (key,)).fetchone()
+        kind = row[0] if row else None
         if kind not in (None, GALERA_NODE_KIND):
             raise ValueError('Record type does not match.')
         if kind == GALERA_NODE_KIND:
+            previous = None
+            if isinstance(row[1], (str, bytes, bytearray)):
+                try:
+                    decoded = json.loads(row[1])
+                    if isinstance(decoded, dict):
+                        previous = decoded
+                except (ValueError, TypeError, RecursionError):
+                    previous = None
             revision = self._cascade_revision(conn, key, previous)
             conn.execute('DELETE FROM records WHERE id=? AND kind=?', (key, GALERA_NODE_KIND))
             conn.execute('INSERT OR REPLACE INTO settings VALUES (?, ?)', (key + '.revision', str(revision)))

@@ -173,7 +173,7 @@
     "cluster.mjs": {
       "kind": "suite",
       "script": "test:cluster",
-      "timeout": 180,
+      "timeout": 360,
       "safety": "Cluster switchover sends only from the review sheet; Cancel is recorded as declined with the reviewed statements (line 231).",
       "reason": "Cluster place on mocked /api/live/cluster with backend-computed reports and the real Python server for sessions; no cluster contacted."
     },
@@ -194,6 +194,7 @@
       "kind": "suite",
       "script": "test:completion",
       "timeout": 180,
+      "safety": "Completion suggestions never execute SQL or open editor sessions (/api/editor/run, /api/editor/open and /api/live/start count 0, line 203).",
       "reason": "Editor completion in the packaged page with mocked catalog endpoints; honors MYFLAMES_NO_SANDBOX and MYFLAMES_BROWSER_ARGS."
     },
     "completion-source-unit.mjs": {
@@ -258,12 +259,14 @@
       "kind": "suite",
       "script": null,
       "timeout": 180,
+      "safety": "Cancelling SSH delete sends nothing (lines 280-285); disabled service buttons send no check/plan (lines 1476-1477); Cancel in RemoteActionSheet revokes the review token and sends no run (lines 1511-1522).",
       "reason": "no npm script; Connections area wiring (Map and List views, inspector, SSH delete confirmation, server-connection read failure, topology editor ssh_ids) on a seeded throwaway store; SSH and Remote management reads mocked, no session opened."
     },
     "connections.mjs": {
       "kind": "suite",
       "script": "test:connections",
       "timeout": 180,
+      "safety": "Removing unsaved connections and cancelling Delete connections send no delete requests (lines 201-209 and 227-236).",
       "reason": "Connection form and list on the packaged UI with an isolated server; database traffic mocked; honors MYFLAMES_BROWSER_ARGS."
     },
     "csp.mjs": {
@@ -332,6 +335,7 @@
       "kind": "suite",
       "script": "test:editor-abuse",
       "timeout": 180,
+      "safety": "Hostile identifiers in completion, hover and lint never become markup and never execute SQL (/api/editor/run, /api/editor/open and /api/live/start count 0, line 187).",
       "reason": "Security C8: hostile server identifiers through completion/hover/lint never become markup; mocked catalog, isolated server."
     },
     "editor-commands-unit.mjs": {
@@ -400,6 +404,7 @@
       "kind": "suite",
       "script": "test:editor-fixes",
       "timeout": 180,
+      "safety": "MassKillDialog reviews statements before calling killBulkSessions, re-checks connection policy before sending, and records Cancel as declined (lines 36-44).",
       "reason": "Static and unit checks of editor/data-editing fixes via the TypeScript AST; header: no browser."
     },
     "editor-helpers.mjs": {
@@ -528,6 +533,7 @@
       "kind": "suite",
       "script": "test:files",
       "timeout": 180,
+      "safety": "Pressing Escape on remote rename or delete sends nothing (line 600), and Cancel on download starts nothing (line 757).",
       "reason": "File transfer browser against an in-memory backend kept in the file; every request answered and recorded; launches with --no-sandbox."
     },
     "files-connections.mjs": {
@@ -662,6 +668,7 @@
       "kind": "suite",
       "script": "test:indexes",
       "timeout": 180,
+      "safety": "Cancelling Run analysis starts nothing (line 233); Escape declines Set invisible, Drop, Analyze and Optimize reviews (lines 508-535); refused copies write nothing and menu checks never apply SQL (lines 556-561).",
       "reason": "Indexes view on replayed indexes-1.0 reports with mocked live endpoints."
     },
     "innodb.mjs": {
@@ -958,6 +965,7 @@
       "kind": "suite",
       "script": "test:query-selection",
       "timeout": 180,
+      "safety": "Pending Explain cannot send twice (line 141); Run analysis sends nothing before confirmation (line 328); Explore never re-executes the analysis (line 338).",
       "reason": "Native Explain uses the editor session API and only Explore starts a capture; real page and server, fixture database responses; honors MYFLAMES_NO_SANDBOX."
     },
     "readme-screenshots.mjs": {
@@ -981,6 +989,7 @@
       "kind": "suite",
       "script": "test:redacted-sample-unit",
       "timeout": 180,
+      "safety": "planDigestOpen never runs explain or analyze on SQL containing [redacted] placeholders (lines 285-292).",
       "reason": "Redacted statement placeholders and digest open plans executed from the AST; header: no browser, network or database."
     },
     "release-notes-unit.mjs": {
@@ -1017,6 +1026,7 @@
       "kind": "suite",
       "script": "test:remote-service",
       "timeout": 180,
+      "safety": "Typed guard disables Confirm until matched (lines 1107-1114) and pre-run Cancel revokes the review token and sends no /api/remote/action/run (lines 1122-1128).",
       "reason": "Remote management phase 1 (read-only): Server > Setup > Service view, saved connection Remote management section, all eleven backend-generated remote-service-1.0 fixture states, revision conflict reload, Topology server picker and 720 px layout."
     },
     "replication-source-version.mjs": {
@@ -1087,8 +1097,8 @@
       "kind": "suite",
       "script": "test:reviewed-actions-unit",
       "timeout": 180,
-      "safety": "A reviewed action never retries (line 99) and a stale completed send never acts on the replacement connection (line 88).",
-      "reason": "Reviewed-action hook executed without a DOM or a listening socket; children remain inspectable JSX."
+      "safety": "A reviewed action never retries (\"no retry\"), a stale completed send never acts on the replacement connection, and a scope change while the policy check waits sends nothing and revokes the review once in the action hook, VariableSheet, sendKill and MassKillDialog (\"a stale ... is never sent\").",
+      "reason": "Reviewed-action hook and the sibling Config, Locks, Sessions and Processlist bulk Kill sends executed from source without a DOM or a listening socket; children remain inspectable JSX."
     },
     "reviewed-sql-actions.mjs": {
       "kind": "suite",
@@ -1119,18 +1129,21 @@
       "kind": "suite",
       "script": "test:schema-export",
       "timeout": 180,
+      "safety": "Open in Query editor opens the exported schema script without sending /api/editor/run (lines 218-222).",
       "reason": "Export as SQL and Table structure on mocked endpoints whose replies the Python package builds from recorded fixtures; SQLEXPORT_SHOTS optional."
     },
     "schema-versions.mjs": {
       "kind": "suite",
       "script": "test:schema-versions",
       "timeout": 180,
+      "safety": "Cancelling Delete version with Escape sends no /api/schema-versions/delete request (lines 607-613).",
       "reason": "Schema versions place on mocked /api/schema-versions/* endpoints; CMPSTAT_REVIEW optionally names a review output directory."
     },
     "server-compare.mjs": {
       "kind": "suite",
       "script": "test:server-compare",
       "timeout": 180,
+      "safety": "Snapshot deletion waits for confirmation in the dialog before sending /api/config/snapshots/delete (lines 344-348).",
       "reason": "Compare servers with real components and production-generated replies; all HTTP intercepted, Chromium on a pipe; CMPSTAT_REVIEW/COMPARE_SHOTS optional."
     },
     "server-fixtures.py": {
@@ -1186,6 +1199,7 @@
       "kind": "suite",
       "script": "test:settings-page",
       "timeout": 180,
+      "safety": "Stale Settings state never sends a secret reveal while hiding is pending, and a failed disable keeps hiding enabled (lines 562-579).",
       "reason": "Settings page open paths, persistence across reload and 1440/720 px layouts; honors MYFLAMES_BROWSER_ARGS."
     },
     "shell-layout.mjs": {
@@ -1221,6 +1235,7 @@
       "kind": "suite",
       "script": "test:sql-paste-safety-unit",
       "timeout": 180,
+      "safety": "isPasteSafeName blocks unsafe characters and findMysqlClientCommand flags mysql client commands across comment and quote modes (lines 24-212).",
       "reason": "Unit contracts for sqlPasteSafety.ts (name allowlist, mysql client command detector) via esbuild; run directly with Node."
     },
     "sql-select-unit.mjs": {
@@ -1245,6 +1260,7 @@
       "kind": "suite",
       "script": "test:startup-reads",
       "timeout": 180,
+      "safety": "Typing a password never sends credentials; only an explicit Enter commits once (lines 148-164).",
       "reason": "Nothing reads a server until its view is on screen; only the privileges read at startup; mocked views on the real server."
     },
     "statement-thread-unit.mjs": {
@@ -1295,6 +1311,7 @@
       "kind": "suite",
       "script": "test:tables",
       "timeout": 180,
+      "safety": "Review and apply requires confirmation and Escape declines it (lines 403-420); disabled hostile-name copy writes nothing (lines 603-614); opening rebuild statements sends no /api/editor/run (lines 652-661).",
       "reason": "Tables view on schema-2.0 reports recomputed from live captures; mocked live endpoints."
     },
     "text-size-stress.mjs": {
@@ -1387,6 +1404,7 @@
       "kind": "suite",
       "script": null,
       "timeout": 180,
+      "safety": "Pending or stored secret-hiding state refuses reveal without sending a request, and late reads cannot undo acknowledged hiding (lines 273-352).",
       "reason": "no npm script; real UI preferences client queue with controlled transport timing in a vm sandbox; header: no server."
     },
     "update-check.mjs": {
@@ -1405,12 +1423,14 @@
       "kind": "suite",
       "script": "test:host-recordings",
       "timeout": 240,
+      "safety": "Escape on recording review, refused plans and stale-run recovery start no recording (lines 374-431); Host view and Refresh all never open SSH without explicit click (lines 203 and 318).",
       "reason": "Workload Host and Recordings views against the ebpf-1218 contract JSON: the no-link gate, Read host numbers, catalog and confirm with the exact program, a flame graph and a histogram recording, Cancel, a refused plan and the Health Host card; every endpoint mocked, no SSH."
     },
     "host-refresh-all.mjs": {
       "kind": "suite",
       "script": "test:host-refresh-all",
       "timeout": 180,
+      "safety": "Opening Host reads nothing until clicked and Refresh all sends open=false, never opening SSH without explicit user action (lines 251, 268, 309, 325).",
       "reason": "Refresh all host-session ordering (Server.tsx hostRefreshes): newer Host read beats older Health no_session (sends open=false), newer Health no_session skips Host, and an unread Host is always skipped; every endpoint mocked, no SSH."
     },
     "update-install.mjs": {

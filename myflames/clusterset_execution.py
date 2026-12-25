@@ -14,7 +14,7 @@ from .connector import ConnectorError
 
 
 SHELL_OUTPUT_LIMIT = 1024 * 1024
-# Four UUID-bound SQL logins verify a spare before the separate Shell
+# UUID-bound SQL logins verify a spare before the separate Shell
 # configuration check. This on-demand read does not share the display's
 # five-second route-search budget.
 CANDIDATE_READ_TIMEOUT = 120.0
@@ -195,6 +195,7 @@ def read_candidate(conn, report, action, checks):
     """Read only the selected, consenting spare, during review and pre-send."""
     from . import cluster as c
     from .cluster_shell import ShellWriter
+    from .connection_groups import routing_evidence
     from .shell_guard import SHELL_CLUSTERSET_MIN_VERSION, _ADDRESS, target_session_guard
     groups = getattr(conn, "_tool_groups", None)
     if groups is not None and groups.closed:
@@ -246,10 +247,15 @@ def read_candidate(conn, report, action, checks):
         variables = c.show_variables(reader, (
             "server_uuid", "version", "version_comment", "report_host", "hostname", "port", "report_port",
             "group_replication_group_name", "super_read_only", "gtid_mode", "enforce_gtid_consistency",
-            "log_bin", "log_replica_updates", "binlog_format", "server_id"))
+            "log_bin", "log_replica_updates", "binlog_format", "server_id",
+            "performance_schema", "performance_schema_session_connect_attrs_size"))
         uuid = variables.get("server_uuid")
         if uuid != expected_uuid:
             raise ValueError("The standalone saved connection's server UUID changed. Refresh before review.")
+        probe = routing_evidence(target, variables, reader=reader, strict_read=True)
+        if probe.get("routed") is True:
+            raise ValueError("This connection goes through MySQL Router. Nothing was sent. "
+                             "Review node actions on a saved connection to the node itself.")
         address = c.join_address(binding["endpoint"]["host"], binding["endpoint"]["port"] or 3306)
         # Shell's canonical address also feeds metadata and GR configuration
         # (mysql-shell instance.cc:96-112; dba/create_cluster.cc:379-417).

@@ -157,15 +157,18 @@ def mark_probe_aliases(probes, profiles, linked=()):
                 probe['duplicate_of'] = first['profile_id']
 
 
-def routing_evidence(conn, variables=None, reader=None):
+def routing_evidence(conn, variables=None, reader=None, strict_read=False):
     """Read this bound MySQL session's Router evidence once, never probe a peer.
 
     Empty or disabled attribute storage is unknown, not proof of a direct route.
+    strict_read requires version and MySQL identity before checking attributes,
+    and refuses an attempted attribute query that fails.
     """
     from .perf_common import Reader, _number
     from .server_info import product_identity, is_readyset_comment
     from .connector import ConnectorError
-    values = dict(variables or getattr(conn, 'variables', None) or {})
+    # An explicitly empty fresh read must not fall back to cached identity.
+    values = dict((getattr(conn, 'variables', None) if variables is None else variables) or {})
     if (is_readyset_comment(values.get('version_comment') or '') or
             is_readyset_comment((getattr(conn, 'variables', None) or {}).get('version_comment') or '')):
         raise ConnectorError('The member identity changed during the read.')
@@ -173,33 +176,50 @@ def routing_evidence(conn, variables=None, reader=None):
     result = dict(hostname=values.get('hostname'), report_host=values.get('report_host'),
                   port=_number(values.get('port')), server_uuid=_uuid(values.get('server_uuid')),
                   routed=None)
-    if identity['engine'] != 'mysql' or identity['product'] in ('Readyset', 'ProxySQL Admin') or not values.get('server_uuid'):
+    if strict_read and not values.get('version'):
+        raise ConnectorError('Could not read MySQL Router evidence. Nothing was sent.')
+    if identity['engine'] != 'mysql' or identity['product'] in ('Readyset', 'ProxySQL Admin'):
+        return result
+    if not values.get('server_uuid'):
+        if strict_read:
+            raise ConnectorError('Could not read MySQL Router evidence. Nothing was sent.')
         return result
     reader = reader or Reader(conn, "/*myflames:topology*/ ")
     try:
         if str(values.get('performance_schema')).upper() not in ('ON', '1') or _number(values.get('performance_schema_session_connect_attrs_size')) in (None, 0):
             return result
         rows = reader.rows("SELECT COUNT(*), COALESCE(SUM(ATTR_NAME IN ('_client_ip','_client_socket')),0) "
-                           "FROM performance_schema.session_connect_attrs WHERE PROCESSLIST_ID = CONNECTION_ID()",
+                           "FROM performance_schema.session_account_connect_attrs WHERE PROCESSLIST_ID = CONNECTION_ID()",
                            timeout=2)
+        valid_counts = False
         if rows and len(rows[0]) >= 2:
             total, routers = _number(rows[0][0]), _number(rows[0][1])
-            if (isinstance(total, int) and total > 0 and
+            if (isinstance(total, int) and total >= 0 and
                     isinstance(routers, int) and 0 <= routers <= total):
-                result['routed'] = routers > 0
+                valid_counts = True
+                # Readability is separate from a direct-route observation:
+                # even an empty session must retain the write-session check.
+                result['router_attributes_readable'] = True
+                if total:
+                    result['routed'] = routers > 0
+        if strict_read and not valid_counts:
+            raise ConnectorError('Incomplete MySQL Router evidence.')
     except ConnectorError:
-        pass
+        if strict_read:
+            raise ConnectorError('Could not read MySQL Router evidence. Nothing was sent.') from None
     return result
 
 
 def publish_identity(store, profile, probe, *, profiles=(), probes=(), identity=None,
-                     observation=None, active=None, require_password=False):
+                     observation=None, active=None, require_password=False, refuse_conflicts=False):
     """The sole publication gate for a successful bound observation.
 
     Cached peers participate in election, never publication. No query or login
     occurs here. Storage rechecks both consent snapshots atomically. Return
     whether node identity reached storage; required reads also verify the row.
+    Reviews may request atomic conflict refusal, which propagates to their UI.
     """
+    from .workspace_store import TopologyIdentityConflict
     if (not probe or probe.get('available') is False or
             probe.get('outcome', 'read') not in ('read', 'skipped_active', 'duplicate_of') or
             observation is None or observation is False):
@@ -210,6 +230,8 @@ def publish_identity(store, profile, probe, *, profiles=(), probes=(), identity=
     mark_probe_aliases(candidates, profiles, linked=linked_node_profiles(store))
     kwargs = dict(expected=profile, observation=observation, active=active,
                   require_password=require_password)
+    if refuse_conflicts:
+        kwargs['refuse_conflicts'] = True
     try:
         if probe.get('routed') is True:
             store.invalidate_topology_identity(profile['id'], **kwargs)
@@ -222,6 +244,9 @@ def publish_identity(store, profile, probe, *, profiles=(), probes=(), identity=
             if candidate:
                 store.record_topology_identity(profile['id'], candidate, **kwargs)
                 return True
+    except TopologyIdentityConflict:
+        if refuse_conflicts:
+            raise
     except Exception:
         # Optional stored evidence must never fail the user's status read.
         pass

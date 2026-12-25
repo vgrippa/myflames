@@ -39,7 +39,7 @@ import {
 import { MAC } from "./platform";
 import { copyFeedback, copyToClipboardResult } from "./clipboard";
 import { formulaGuard } from "./reportTableExport";
-import { ACTION_ELAPSED_AFTER_MS, ActionButton, ActionStatus, ContextMenu, DataTable, IconButton, Popover, StatusPill, closePopovers, sortRows,
+import { ACTION_ELAPSED_AFTER_MS, ActionButton, ActionStatus, ContextMenu, DataTable, IconButton, Popover, StatusPill, closePopovers, isolateBidi, sortRows,
   useElapsed, useFocusScope, useSince, type Column, type SortState, type Tone } from "./kit";
 import "./result-grid.css";
 
@@ -573,7 +573,7 @@ function ResultGrid({ result, filteredRows, isFiltered, onAddChip, label, onCopi
           onClose={() => setMenu(null)}
           actions={[
             { label: "Show row", icon: "view", shortcut: MAC ? "Return" : "Enter", onClick: () => showRow(menu.row) },
-            { label: `Select column (${name(menu.col)})`, icon: "columns", onClick: () => selectColumn(menu.col, false) },
+            { label: `Select column (${isolateBidi(name(menu.col))})`, icon: "columns", onClick: () => selectColumn(menu.col, false) },
             {
               label: "Show only this value",
               onClick: () => {
@@ -592,10 +592,10 @@ function ResultGrid({ result, filteredRows, isFiltered, onAddChip, label, onCopi
             ...(cells > 1
               ? [{ label: `Copy selection (${count(cells)} cells)`, icon: "copy", shortcut: COPY_KEYS, onClick: () => void copySelection() }]
               : []),
-            { label: `Copy value (${name(menu.col)})`, icon: "copy", onClick: () => void copy(result.rows[menu.row][menu.col] ?? "", `Value of ${name(menu.col)} copied.`) },
+            { label: `Copy value (${isolateBidi(name(menu.col))})`, icon: "copy", onClick: () => void copy(result.rows[menu.row][menu.col] ?? "", `Value of ${name(menu.col)} copied.`) },
             { label: "Copy row", onClick: () => void copy(tsv([visibleValues(result.rows[menu.row])]), "Row copied as tab-separated text.") },
             {
-              label: `Copy column (${name(menu.col)})`,
+              label: `Copy column (${isolateBidi(name(menu.col))})`,
               onClick: () =>
                 void copy(
                   tsv(sorted.map((r) => [r.v[menu.col]])),

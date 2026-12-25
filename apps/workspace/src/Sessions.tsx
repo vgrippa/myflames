@@ -10,7 +10,7 @@ import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { useOpenRead } from "./viewOnScreen";
 import { api, number, sessionHistory, type SessionHistory, type Connection, type Session, type SessionBreakdown, type SessionFlag, type SessionsReport } from "./api";
 import type { ServerKind } from "./session";
-import { connectionKey, useConnectionReads, type Bound } from "./binding";
+import { connectionIdentityKey, connectionKey, useConnectionReads, useKeyScope, type Bound } from "./binding";
 import { PriorityTable, Duration, engineLabel, ms } from "./PerfShared";
 import { isRedactedSql, REDACTED_SQL_NOTICE } from "./placeholders";
 import type { SqlOpenOptions } from "./statementThread";
@@ -23,6 +23,7 @@ import {
   ActionStatus,
   AutoRefresh,
   closePopovers,
+  isolateBidi,
   NumberField,
   Popover,
   Disclosure,
@@ -321,6 +322,8 @@ export function SessionsView({
   }
   const reads = useConnectionReads(connection);
   const policy = useWritePolicy();
+  // A Kill whose policy check waits is refused if the member changes meanwhile.
+  const captureScope = useKeyScope(reads.key);
   const report = bound?.report ?? null;
   // A report read from another connection stays on screen, greyed, and none
   // of its actions run until it is refreshed on the connection in use.
@@ -402,7 +405,8 @@ export function SessionsView({
     const waiting = target.waiting ?? [];
     setKilling(true);
     killSentAt.current = Date.now();
-    const sent = await sendKill(connection, target, mode, policy, reviewToken);
+    const live = captureScope();
+    const sent = await sendKill(connection, target, mode, policy, reviewToken, live);
     if (!killMounted.current) return;
     setTarget(null);
     setKillLeft(null);
@@ -901,7 +905,7 @@ export function SessionsView({
         onStop={reads.loading ? reads.stop : undefined}
         onRetry={reads.error ? () => void load(scope === "active") : undefined} doneAt={reads.doneAt} />
         {killLeft && <div className="view-status"><ActionStatus state={{ phase: "pending", startedAt: killLeft.startedAt,
-          message: `Waiting for the reply to the KILL of connection ${killLeft.id}${killLeft.key !== reads.key ? ` on ${killLeft.label}` : ""}. Its outcome shows here.` }} /></div>}
+          message: `Waiting for the reply to the KILL of connection ${killLeft.id}${connectionIdentityKey(killLeft.key) !== connectionIdentityKey(reads.key) ? ` on ${killLeft.label}` : ""}. Its outcome shows here.` }} /></div>}
         {note && <KillResultNote note={note} currentKey={reads.key} noteRef={noteRef} onDismiss={() => { cancelKillFollow(); setNote(null); }} onRefresh={() => void loadRef.current(undefined, true)} />}</>}
     >
       <div ref={root}>
@@ -934,6 +938,7 @@ export function SessionsView({
             sessions={report.sessions}
             connection={connection}
             serverIdentity={report.server_identity}
+            captureConnectionScope={captureScope}
             onClose={() => setMassKillOpen(false)}
             onSuccess={(n) => {
               cancelKillFollow();
@@ -1108,10 +1113,10 @@ export function SessionsView({
                     ...(isLocked(v) || v.trx
                       ? [{ label: "Open in Locks", icon: "lock", onClick: () => { close(); onOpenView("locks"); } }]
                       : []),
-                    ...(v.user ? [{ label: `Filter by user ${v.user}`, icon: "users", onClick: () => { close(); setSearch(v.user || ""); } }] : []),
-                    ...(v.db ? [{ label: `Filter by database ${v.db}`, icon: "database", onClick: () => { close(); setSearch(v.db || ""); } }] : []),
-                    ...(v.client_host ? [{ label: `Filter by host ${v.client_host}`, icon: "globe", onClick: () => { close(); setSearch(v.client_host || ""); } }] : []),
-                    ...(v.command ? [{ label: `Filter by command ${v.command}`, icon: "run", onClick: () => { close(); setSearch(v.command || ""); } }] : []),
+                    ...(v.user ? [{ label: `Filter by user ${isolateBidi(v.user)}`, icon: "users", onClick: () => { close(); setSearch(v.user || ""); } }] : []),
+                    ...(v.db ? [{ label: `Filter by database ${isolateBidi(v.db)}`, icon: "database", onClick: () => { close(); setSearch(v.db || ""); } }] : []),
+                    ...(v.client_host ? [{ label: `Filter by host ${isolateBidi(v.client_host)}`, icon: "globe", onClick: () => { close(); setSearch(v.client_host || ""); } }] : []),
+                    ...(v.command ? [{ label: `Filter by command ${isolateBidi(v.command)}`, icon: "run", onClick: () => { close(); setSearch(v.command || ""); } }] : []),
                     { divider: true as const },
                     ...(statement
                       ? [{ label: "Copy query", icon: "copy", onClick: () => void copy(statement, "Query copied") }]

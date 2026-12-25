@@ -16,7 +16,7 @@ import {
   type Session,
 } from "./api";
 import { killStatusWord, killVia, Sql, type KillNote } from "./Locks";
-import { connectionKey } from "./binding";
+import { connectionKey, scopeChangedText, useKeyScope } from "./binding";
 import { ConnectionTypeBand, useWritePolicy } from "./Connections";
 import { Icon } from "./components";
 import { Duration } from "./PerfShared";
@@ -86,18 +86,23 @@ export function MassKillDialog({
   sessions,
   connection,
   serverIdentity,
+  captureConnectionScope,
   onClose,
   onSuccess,
 }: {
   sessions: Session[];
   connection: Connection;
   serverIdentity?: KillServerIdentity;
+  captureConnectionScope: ReturnType<typeof useKeyScope>;
   onClose: () => void;
   onSuccess: (note: KillNote) => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
   const policy = useWritePolicy();
+  // Sessions closes this dialog when the connection in use changes; a send
+  // whose policy check is still waiting must not reach the old one then.
+  const captureScope = useKeyScope(connectionKey(connection));
 
   // Filters inspired by pt-kill
   const [mode, setMode] = useState<"connection" | "query">("query");
@@ -459,6 +464,7 @@ export function MassKillDialog({
 
   function declineBulk() {
     const p = pending;
+    pendingRef.current = null;
     setPending(null);
     if (!p) return;
     void recordDeclined(
@@ -496,10 +502,25 @@ export function MassKillDialog({
     };
     setBulkInFlight({ label: p.label, count: p.review.statements.length });
     let attempted = false;
+    const live = captureScope();
+    // Processlist stays mounted after Close, so it also sees a later move.
+    const connectionScope = captureConnectionScope();
+    /** The connection in use changed or the dialog closed while the check
+     * waited: nothing was sent, and the review's token goes back once. */
+    const refuseStale = (stale: boolean) => {
+      if (!stale) return false;
+      pendingRef.current = null;
+      setPending(null);
+      revokeReview(p.review.review_token);
+      deliver({ status: "refused", message: scopeChangedText(p.label), outcome: [], on, sent: false });
+      return true;
+    };
     try {
       // Re-read the type and read-only flag: they may have changed since the review.
       const active = policy ? await policy.check(connection) : connection;
+      if (refuseStale(connectionScope.moved())) return;
       if (connectionKey(active) !== connectionKey(connection)) {
+        pendingRef.current = null;
         setPending(null);
         // Nothing was sent, so the review's token goes back.
         revokeReview(p.review.review_token);
@@ -508,15 +529,19 @@ export function MassKillDialog({
         else setError(message);
         return;
       }
+      if (refuseStale(!live() || left.current)) return;
       // Only failures after this boundary can describe an uncertain write.
       attempted = true;
       const res = await killBulkSessions(connection, p.targets, p.review.review_token);
+      pendingRef.current = null;
       setPending(null);
       // Ended at least one: "Done."; none, with an error: "Could not end it.";
       // none, refused or gone before sending: "Nothing was sent."
       const status = res.killed > 0 ? "killed" : res.errors > 0 ? "error" : res.denied > 0 ? "denied" : "refused";
       deliver({ status, message: res.message, outcome: [], on });
     } catch (e) {
+      if (!attempted && refuseStale(connectionScope.moved())) return;
+      pendingRef.current = null;
       setPending(null);
       if (!attempted) {
         // Nothing was sent, so the review's token goes back.

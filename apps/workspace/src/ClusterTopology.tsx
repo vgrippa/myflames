@@ -75,26 +75,78 @@ export function memberFlow(report: ClusterReport, m: ClusterMember): string {
   return `Queue ${count(mt.transactions_in_queue)} · applier ${count(mt.applier_queue)}`;
 }
 
-/** A saved connection whose host and port match a non-connected member. On a
- * Group connection (*groupName*) only the group's own members are suggested:
- * another saved connection at the same address is outside the group's consent. */
-export function matchingProfile(m: ClusterMember, profiles?: Profile[], groupName?: string): Profile | undefined {
-  if (m.local || !m.host || !profiles?.length) return undefined;
-  const host = m.host.trim().toLowerCase();
-  const port = m.port || 3306;
-  const candidates = groupName ? profiles.filter((p) => (p.group || "").trim() === groupName) : profiles;
-  return candidates.find((p) => p.host.trim().toLowerCase() === host && p.port === port);
+/** Canonical direct address, excluding hosts whose meaning depends on where
+ * they are reached. URL also normalizes expanded IPv6 and numeric IPv4 forms. */
+function suggestionHost(value: string): string {
+  const raw = value.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  if (!raw || /[\\\s/@?#%]/.test(raw)) return "";
+  let host: string;
+  try {
+    host = new URL(`http://${raw.includes(":") ? `[${raw}]` : raw}`).hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  } catch { return ""; }
+  if (host === "localhost" || host.endsWith(".localhost")) return "";
+  let firstOctet: number;
+  if (host.includes(":")) {
+    // URL has canonicalized IPv6 to hex. Expand it once to recognize the
+    // compatible, mapped and translated IPv4 prefixes regardless of spelling.
+    const [start, end] = host.split("::");
+    const left = start ? start.split(":").map((word) => parseInt(word, 16)) : [];
+    const right = end ? end.split(":").map((word) => parseInt(word, 16)) : [];
+    const words = end === undefined ? left : [...left, ...Array(8 - left.length - right.length).fill(0), ...right];
+    const compatible = words.slice(0, 6).every((word) => word === 0);
+    const mapped = words.slice(0, 5).every((word) => word === 0) && words[5] === 0xffff;
+    const translated = words.slice(0, 4).every((word) => word === 0) && words[4] === 0xffff && words[5] === 0;
+    if (!compatible && !mapped && !translated) return host;
+    firstOctet = words[6] >> 8;
+  } else firstOctet = /^\d+\.\d+\.\d+\.\d+$/.test(host) ? Number(host.split(".")[0]) : NaN;
+  // Also covers :: and ::1 through their IPv4-compatible representation.
+  return firstOctet === 0 || firstOctet === 127 ? "" : host;
 }
 
-/** Menus and tables share the same topology-scoped navigation gate. */
+function profileIdentity(value: unknown): string | undefined {
+  return typeof value === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value)
+    ? value.toLowerCase() : undefined;
+}
+
+function memberProfile(uuid: string | null, host: string | null, port: number,
+  profiles?: Profile[], groupName?: string,
+  identityFields: ("server_uuid" | "wsrep_node_uuid")[] = ["server_uuid", "wsrep_node_uuid"]): Profile | undefined {
+  if (!profiles?.length) return undefined;
+  // An open topology limits navigation to its members. On a single
+  // connection, the same identity and safe-address rules apply to all saved profiles.
+  const candidates = groupName ? profiles.filter((p) => (p.group || "").trim() === groupName) : profiles;
+  const identity = profileIdentity(uuid);
+  const identities = (p: Profile) => identityFields.map((field) => profileIdentity(p.topology_identity?.[field]));
+  const verified = identity ? candidates.filter((p) =>
+    identities(p).includes(identity)) : [];
+  if (verified.length) return verified.length === 1 ? verified[0] : undefined;
+  const address = suggestionHost(host || "");
+  if (!address) return undefined;
+  const matches = candidates.filter((p) => !p.ssh_host && suggestionHost(p.host) === address && p.port === port &&
+    // An address cannot replace any recorded node identity, even when the
+    // member omitted its UUID or reported an invalid one.
+    !p.topology_identity?.server_uuid && !p.topology_identity?.wsrep_node_uuid);
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+/** Prefer one verified identity within the current scope; an address is only a
+ * fallback for a unique direct, non-local saved endpoint without recorded identity. */
+export function matchingProfile(m: ClusterMember, profiles?: Profile[], groupName?: string): Profile | undefined {
+  return m.local ? undefined : memberProfile(m.uuid, m.host, m.port || 3306, profiles, groupName);
+}
+
+/** Menus and tables share the same saved-connection navigation gate. */
 export function clusterMemberMenu(m: ClusterMember, profiles: Profile[] | undefined, groupName: string | undefined,
   current: boolean, onSwitchConnection?: (id: string) => void, onClusterActions?: () => void,
   copy: (text: string) => unknown = copyToClipboardResult): TableContextAction[] {
-  const match = current && groupName ? matchingProfile(m, profiles, groupName) : undefined;
+  const match = current ? matchingProfile(m, profiles, groupName) : undefined;
   const reason = !current ? "Refresh the connection in use first." : m.local ? "This connection is already in use."
-    : !groupName ? "This connection is not in a topology." : !match ? "No saved connection matches in this topology." : !onSwitchConnection ? "Connection switching is unavailable." : "";
+    : !match ? (groupName ? "No saved connection matches in this topology." : "No saved connection matches safely.") : !onSwitchConnection ? "Connection switching is unavailable." : "";
+  const name = Array.from((match?.name || "").replace(/[\r\n\t]+/g, " "));
+  const preview = name.length > 36 ? `${name.slice(0, 35).join("")}…` : name.join("");
   return [
-    { label: "Use saved connection", disabled: !!reason, hint: reason || undefined,
+    { label: match ? `Use \u2068${preview}\u2069` : "Use saved connection",
+      title: match ? `Use \u2068${match.name}\u2069` : undefined, disabled: !!reason, hint: reason || undefined,
       onClick: () => { if (!reason && match) onSwitchConnection?.(match.id); } },
     { label: "Cluster actions…", disabled: !current || !onClusterActions,
       hint: !current ? "Refresh the connection in use first." : !onClusterActions ? "Cluster actions require a topology." : undefined,
@@ -113,14 +165,10 @@ export function clusterRouterMenu(r: ClusterRouter, copy: (text: string) => unkn
   ];
 }
 
-/** On a Group connection, an action's reason names the saved login to use.
- * Addresses can belong to routers or several profiles, so they cannot choose
- * that Group action's link. */
-export function namedGroupProfile(reason: string, groupName?: string, profiles?: Profile[]): Profile | undefined {
-  if (!groupName) return undefined;
-  const named = profiles?.filter((p) => (p.group || "").trim() === groupName &&
-    reason.includes(`Connect to ${p.name} to `)) || [];
-  return named.length === 1 ? named[0] : undefined;
+/** Resolve the backend's store-owned hint by exact ID and current consent. */
+export function fixProfile(profileId: string | null | undefined, groupName?: string, profiles?: Profile[]): Profile | undefined {
+  if (!profileId || !groupName) return undefined;
+  return profiles?.find((p) => p.id === profileId && (p.group || "").trim() === groupName);
 }
 
 /** The engine and version a card or row names: the member's own (Group
@@ -224,13 +272,15 @@ function groupLine(report: ClusterReport): { text: string; broken: boolean } {
 }
 
 /** A saved connection for an instance of another cluster (host:port). */
-export function instanceProfile(inst: ClusterSetInstance, profiles?: Profile[]): Profile | undefined {
-  if (!inst.address || !profiles?.length) return undefined;
-  const match = /^\[?([^\]]+?)\]?(?::(\d+))?$/.exec(inst.address.trim());
-  if (!match) return undefined;
-  const host = match[1].toLowerCase();
-  const port = match[2] ? Number(match[2]) : 3306;
-  return profiles.find((p) => p.host.trim().toLowerCase() === host && p.port === port);
+export function instanceProfile(inst: ClusterSetInstance, profiles?: Profile[], groupName?: string): Profile | undefined {
+  if (!inst.address) return memberProfile(inst.server_uuid, null, 3306, profiles, groupName, ["server_uuid"]);
+  const match = /^(?:\[([^\]]+)\]|([^:]+))(?::(\d+))?$/.exec(inst.address.trim());
+  // A malformed address cannot erase a known identity, but cannot choose an
+  // endpoint either. Unbracketed IPv6 is not interpreted as host:port.
+  if (!match) return memberProfile(inst.server_uuid, null, 3306, profiles, groupName, ["server_uuid"]);
+  const host = match[1] || match[2];
+  const port = match[3] ? Number(match[3]) : 3306;
+  return memberProfile(inst.server_uuid, host, port, profiles, groupName, ["server_uuid"]);
 }
 
 /** What the arrow to a replica cluster says and how it is drawn. */
@@ -360,7 +410,7 @@ export function ClusterTopology({ report, selection, marker = { word: "This conn
       if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) openMenu(event);
     }} data-motion={current ? "on" : "off"} className="cluster-topology" aria-label={`${kindLabel(report)} topology`}>
       {menu && menuActions.length > 0 && <ContextMenu {...menu} label="Cluster item actions" actions={menuActions}
-        header={<strong>{menuMember ? menuMember.name : menuRouter?.name || menuRouter?.address}</strong>} className="has-facts"
+        header={<strong><bdi>{menuMember ? menuMember.name : menuRouter?.name || menuRouter?.address}</bdi></strong>} className="has-facts"
         onClose={() => setMenu(null)} />}
       <UpstreamTopologyTiers
         tiers={report.topology_tiers}

@@ -428,6 +428,26 @@ const clickText = async (selector, text) => {
 };
 const topoTab = (label) => clickText(".topology-place .segmented", label);
 const sections = () => topologyCalls.map((c) => c.section);
+const refreshTopology = async (section, label) => {
+  const before = topologyCalls.length;
+  const response = page.waitForResponse(
+    (res) => new URL(res.url()).pathname === "/api/live/topology" && res.request().method() === "POST",
+    { timeout: 15000 },
+  );
+  await h.refresh();
+  await waitFor(() => topologyCalls.length === before + 1, `${label}: Refresh sent one read`);
+  assert.equal(topologyCalls.at(-1).section, section, `${label}: Refresh read ${section}`);
+  const res = await response;
+  await res.text().catch(() => {});
+  await page.waitForFunction(() => {
+    const place = document.querySelector(".topology-place");
+    const refreshBtn = place?.querySelector("[data-action=refresh]");
+    return !!place && !place.querySelector(".spinner") && refreshBtn?.getAttribute("aria-busy") !== "true";
+  }, { timeout: 15000 }).catch((error) => {
+    throw new Error(`${label}: Refresh did not settle in the UI: ${error.message}`, { cause: error });
+  });
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => resolve())));
+};
 
 try {
   await page.reload({ waitUntil: "networkidle0" });
@@ -503,6 +523,8 @@ try {
   const menuCard = '.topology-map-node[data-node="p-topo-1"]';
   await page.click(menuCard, { button: "right" });
   await page.waitForSelector('.context-menu[role="menu"]', { visible: true });
+  assert.equal(await page.$$eval('.context-menu .context-menu-header bdi', els => els.length), 2,
+    "topology map context menu header isolates node label and address in bdi");
   const mapMenuLabels = await page.$$eval('.context-menu [role="menuitem"]', els => els.map(e => e.textContent.trim()));
   assert.ok(mapMenuLabels.includes("Open in Server") && mapMenuLabels.includes("Inspect details") && mapMenuLabels.includes("Copy host:port"));
   await page.evaluate(() => [...document.querySelectorAll('.context-menu [role="menuitem"]')].find(e => e.textContent.trim() === "Copy host:port").click());
@@ -665,6 +687,14 @@ try {
     { timeout: 5000 });
   topologyDelay = 0;
   await waitFor(() => sections().includes("accounts"), "the Accounts tab read when shown");
+  await page.waitForSelector(".topology-place .drift-table tbody tr", { visible: true });
+  await page.click(".topology-place .drift-table tbody tr", { button: "right" });
+  await page.waitForSelector('.context-menu[role="menu"]', { visible: true });
+  const accountMenuLabels = await page.$$eval('.context-menu[role="menu"] [role="menuitem"]', (els) => els.map((e) => e.textContent.trim()));
+  assert.ok(accountMenuLabels.includes("Open in Users and roles on \u2068db-1\u2069"));
+  assert.ok(accountMenuLabels.includes("Open in Users and roles on \u2068db-2\u2069"));
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector('.context-menu[role="menu"]'));
   await h.select(".topology-place .drift-table tbody tr");
   const accountInspector = await h.inspector();
   assert.match(accountInspector, /Grants differ: UPDATE on shop\.\* is missing\./, "the inspector shows the differences");
@@ -911,10 +941,23 @@ try {
   const denseMembers = (mapData) => mapData.nodes.map((node) => member({
     profile_id: node.profile_id, profile_name: node.label, host: node.host, role: node.role, state: node.state }));
   for (const hostgroups of [2, 10, 300]) {
+    const expectedEdges = Math.min(hostgroups * 2, 600);
     reports.map.map = denseMap(hostgroups);
     reports.map.members = denseMembers(reports.map.map);
     await h.refresh();
-    await page.waitForSelector(nodeButton("be-b2"), { visible: true, timeout: 15000 });
+    await page.waitForFunction(
+      (nodeSel, edgeSel, count) => {
+        const node = document.querySelector(nodeSel);
+        return !!node && node.getClientRects().length > 0 && getComputedStyle(node).visibility !== "hidden"
+          && document.querySelectorAll(edgeSel).length === count;
+      },
+      { timeout: 15000 },
+      nodeButton("be-b2"),
+      `${diagram} svg .topology-map-edge`,
+      expectedEdges,
+    ).catch((error) => {
+      throw new Error(`denseMap(${hostgroups}) did not draw ${expectedEdges} edges: ${error.message}`, { cause: error });
+    });
     await page.setViewport({ width: 1440, height: 900 });
     await assertLabelsClear(1440);
     await page.setViewport({ width: 720, height: 520 });
@@ -1114,6 +1157,15 @@ try {
   await h.refresh();
   await waitFor(() => sections().filter((s) => s === "members").length === membersReadsBefore + 2,
     "the members fixture was restored");
+  await page.waitForFunction(
+    () => {
+      const row = document.querySelector('.topology-place tr[data-row-key="p-topo-1"]');
+      return !!row && !row.textContent.includes("On (read_only)");
+    },
+    { timeout: 10000 },
+  ).catch((error) => {
+    throw new Error(`Members restore refresh still shows the read-only fixture on p-topo-1: ${error.message}`, { cause: error });
+  });
   await topoTab("Map");
   await page.waitForSelector(nodeButton("p-topo-5"), { visible: true });
 
@@ -1276,6 +1328,13 @@ try {
   assert.equal(action.captions, 0, "no caption text under the disabled button");
   reports.parameters.effective_safety = { type: "production", read_only: true };
   await h.refresh();
+  await page.waitForFunction(
+    (sel) => document.querySelector(sel)?.getAttribute("data-why-reason") === "This topology is Read-only.",
+    { timeout: 10000 },
+    changeButton,
+  ).catch((error) => {
+    throw new Error(`Parameters Read-only refresh did not apply to the inspector: ${error.message}`, { cause: error });
+  });
   await h.select('.topology-place tr[data-row-key="max_connections"]');
   action = await changeAction();
   assert.equal(action.disabled, false, "a Read-only block keeps the button focusable");
@@ -1303,6 +1362,16 @@ try {
   const beforeUnlockRefresh = topologyCalls.length;
   await h.refresh();
   await waitFor(() => topologyCalls.length === beforeUnlockRefresh + 1, "Parameters Refresh sent one read");
+  await page.waitForFunction(
+    (sel) => {
+      const button = document.querySelector(sel);
+      return !!button && button.getAttribute("aria-disabled") !== "true" && !button.getAttribute("data-why-reason");
+    },
+    { timeout: 10000 },
+    changeButton,
+  ).catch((error) => {
+    throw new Error(`Parameters unlock refresh did not clear Read-only on max_connections: ${error.message}`, { cause: error });
+  });
   await h.idle(".topology-place");
 
   // --- The rolling change sheet: value, mode and members, one review, apply
@@ -1494,11 +1563,17 @@ try {
   // option-file line, not "Persisted: NULL → NULL".
   reports.parameters.members = members.map((m) => (m.profile_id === "p-topo-2"
     ? { ...m, engine: "mariadb", product: "MariaDB", version: "11.4.5" } : m));
-  await h.refresh();
+  await refreshTopology("parameters", "Parameters MariaDB fixture");
   await h.select('.topology-place tr[data-row-key="max_connections"]');
   await page.evaluate(() => [...document.querySelectorAll(".view-inspector button")]
     .find((b) => b.textContent.trim() === "Change on every member…").click());
   await page.waitForSelector(sheetSel, { visible: true });
+  await page.waitForFunction(
+    () => document.querySelector("dialog.rolling-change-sheet")?.textContent.includes("MariaDB members have no SET PERSIST"),
+    { timeout: 10000 },
+  ).catch((error) => {
+    throw new Error(`Rolling change sheet did not show the refreshed MariaDB member note: ${error.message}`, { cause: error });
+  });
   rollingPlanQueue.push(rollingPlan([
     rollingMember({
       profile_id: "p-topo-2", profile_name: "db-2", host: "10.0.0.12",
@@ -1535,7 +1610,7 @@ try {
   await page.click(`${sheetSel} .dialog-heading [aria-label="Close"]`);
   await page.waitForFunction(() => !document.querySelector("dialog.rolling-change-sheet"));
   reports.parameters.members = members;
-  await h.refresh();
+  await refreshTopology("parameters", "Parameters MySQL members restored");
 
   // --- The run outlives the sheet: switching the group keeps the banner in
   // the Topology place, and Show reopens the sheet with Stop still available.
@@ -1543,6 +1618,8 @@ try {
   await page.evaluate(() => [...document.querySelectorAll(".view-inspector button")]
     .find((b) => b.textContent.trim() === "Change on every member…").click());
   await page.waitForSelector(sheetSel, { visible: true });
+  assert.doesNotMatch(await sheetText(), /MariaDB members have no SET PERSIST/,
+    "restoring MySQL members clears the MariaDB note");
   await sheetClick("Review");
   await page.waitForSelector(`${sheetSel} .rolling-review-list li`, { visible: true });
   await page.type(`${sheetSel} .rolling-typed input`, "mf-topo");

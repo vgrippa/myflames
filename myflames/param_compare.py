@@ -346,7 +346,7 @@ def compare_many(snapshots, role_settings=None, active_clusters=None):
             oversized = isinstance(raw, str) and len(raw) > MAX_VALUE_CHARS
             item_sensitive = name in sensitive_names
             value = (None if oversized else '[redacted]' if item_sensitive else
-                     _redact_parameter_value(raw))
+                     _redact_parameter_value(raw, name))
             json.dumps(value, allow_nan=False)
             extra = {'sensitive': True, 'values': None} if item_sensitive else {}
             if item_sensitive and 'default' in item and item['default'] is not None:

@@ -321,9 +321,12 @@ def session_guard(plan):
     from .dbops import session_guard_for_statements, target_session_guard
     expect = plan.get("expect") or {}
     identity = expect.get("server_identity") or expect.get("server")
+    reject_router = expect.get("router_attributes_readable", False)
+    if not isinstance(reject_router, bool):
+        raise ValueError("The reviewed Router evidence is invalid. Nothing was sent. Refresh and review again.")
     if plan.get("via") == "mysqlsh":
         from .shell_guard import target_session_guard as shell_guard
-        return shell_guard(identity)
+        return shell_guard(identity, reject_router=reject_router)
     if expect.get("engine") not in (
             "mysql", "percona", "percona_server", "pxc", "mariadb"):
         return []
@@ -331,7 +334,7 @@ def session_guard(plan):
         identity = dict(identity or {})
         identity.setdefault("wsrep_gcomm_uuid", None)
     return session_guard_for_statements(
-        target_session_guard(expect["engine"], identity), plan.get("statements") or ())
+        target_session_guard(expect["engine"], identity, reject_router=reject_router), plan.get("statements") or ())
 
 
 def check_reviewed(plan, single_line=False):

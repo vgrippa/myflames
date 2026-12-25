@@ -958,8 +958,13 @@ try {
     "Tuning empty state offers an enabled Run full analysis button",
   );
   assert.equal(await page.$(`${view} .other-connection-reason`), null, "wired load handler needs no unavailable explanation");
+  // Hidden, the report is not exported either: Export is off with the view's reason.
+  const hiddenExport = await page.$eval(`${view} .report-export button.button`, (e) => ({ disabled: e.disabled, title: e.getAttribute("title") || "" }));
+  assert.equal(hiddenExport.disabled, true, "a hidden full analysis is not exported");
+  assert.match(hiddenExport.title, /^Not read on Staging \(dev@db\.staging:3307\) yet\.$/, "Export gives the view's reason");
   await revealOther();
   assert.match(await text(`${view} .other-connection`), /From Local MySQL \(127\.0\.0\.1:3306\)\. Run full analysis to load this server\./);
+  assert.equal(await page.$eval(`${view} .report-export button.button`, (e) => e.disabled), false, "the revealed full analysis can be exported");
   await page.click("#tuning-tab-scorecard");
   await revealOther();
   await page.waitForSelector("#tuning-panel-scorecard .tuning-score");

@@ -43,6 +43,11 @@ try {
  await openGrid();
  assert.equal(await page.$eval('input[aria-label="id for first"]',e=>e.value),'9007199254740993');
  assert.equal(await page.$eval('input[aria-label="payload for first"]',e=>e.value),'00FF');
+ await page.click('input[aria-label="name for first"]',{button:'right'});
+ await page.waitForSelector('.context-menu[role="menu"]');
+ assert.ok((await page.$$eval('.context-menu[role="menu"] [role="menuitem"]',els=>els.map(e=>e.textContent.trim()))).includes('Copy column (\u2068name\u2069)'));
+ await page.keyboard.press('Escape');
+ await page.waitForFunction(()=>!document.querySelector('.context-menu[role="menu"]'));
  await page.locator('input[aria-label="name for first"]').fill('Bob');
  await openConnectionPicker(page);
  const original=await page.$eval('.window-toolbar .picker-choice[aria-current="true"]',e=>e.dataset.profileId);

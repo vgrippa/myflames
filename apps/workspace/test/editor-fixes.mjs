@@ -156,19 +156,24 @@ for (const cellText of ['', 'value']) {
 }
 // Table editing keeps its own mutation actions above the standard copies.
 // Execute the production action builder for existing, inserted and read-only rows.
+const isolateBidiNode = findNode(kitTree, node => ts.isFunctionDeclaration(node) && node.name?.text === 'isolateBidi');
+const isolateBidiJs = ts.transpileModule(`(${isolateBidiNode.getText(kitTree).replace(/^export\s+/, '')})`, { compilerOptions: { target: ts.ScriptTarget.ES2020 } }).outputText.trim().replace(/;$/, '');
+const isolateBidi = new Function(`return ${isolateBidiJs}`)();
 const cellBuilder = td.slice(td.indexOf('  const cellActions:'), td.indexOf('\n  return <section className="table-data-panel"'));
 const cellJs = ts.transpileModule(cellBuilder + '\nreturn cellActions;', { compilerOptions: { target: ts.ScriptTarget.ES2020 } }).outputText;
 function cellLabels(overrides = {}) {
   const environment = { contextMenu: { rowId: 'one', inserted: false }, activeCol: { name: 'name', nullable: true }, editable: true,
     activeDeleted: false, activeVal: { kind: 'text', value: 'one' }, drafts: { one: { values: { name: { kind: 'text', value: 'two' } } } },
+    isolateBidi,
     ...overrides };
   return new Function(...Object.keys(environment), cellJs)(...Object.values(environment)).map(action => action.label || '|');
 }
-const copyLabels = ['Copy cell value', 'Copy row (Excel TSV)', 'Copy row as CSV', 'Copy row as JSON', 'Copy column (name)', 'Copy table with headers'];
+const copyLabels = ['Copy cell value', 'Copy row (Excel TSV)', 'Copy row as CSV', 'Copy row as JSON', 'Copy column (\u2068name\u2069)', 'Copy table with headers'];
 assert.deepEqual(cellLabels(), ['Set to NULL', 'Revert change', 'Delete row', '|', ...copyLabels]);
 assert.deepEqual(cellLabels({ contextMenu: { rowId: 'one', inserted: true } }), ['Set to NULL', 'Set to Default', 'Remove row', '|', ...copyLabels]);
 assert.deepEqual(cellLabels({ activeDeleted: true }), ['Undo delete', '|', ...copyLabels]);
 assert.deepEqual(cellLabels({ editable: false }), copyLabels);
+assert.deepEqual(cellLabels({ editable: false, activeCol: { name: 'col\u2069\u202Eevil', nullable: true } }).at(-2), 'Copy column (\u2068colevil\u2069)');
 assert.deepEqual(cellLabels({ activeCol: null }), []);
 assert.ok(td.includes('<ContextMenu') && !td.includes('menuH ='), 'table editing uses the same measured menu');
 assert.ok(!src('kit.tsx').includes('rowCells'), 'unused eager row copy work is gone');
