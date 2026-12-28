@@ -52,6 +52,7 @@ MYSQL_LAB_SHOW = (
     'ActiveState=active\n'
     'SubState=running\n'
     'FragmentPath=/usr/lib/systemd/system/mysql.service\n'
+    'ActiveEnterTimestamp=@1796587165\n'
     '\n'
     'MainPID=0\n'
     'ExecMainStartTimestamp=\n'
@@ -276,14 +277,15 @@ class RemoteServiceUnitTests(unittest.TestCase):
         self.assertEqual([item['unit'] for item in services],
                          ['mysqld.service', 'mysql.service', 'mariadb.service'])
         expected_iso = datetime.datetime.fromtimestamp(1796587163, datetime.timezone.utc).isoformat()
+        active_iso = datetime.datetime.fromtimestamp(1796587165, datetime.timezone.utc).isoformat()
         self.assertEqual(services[0], {
             'unit': 'mysqld.service', 'load_state': 'not-found', 'active_state': 'inactive',
-            'sub_state': 'dead', 'main_pid': 0, 'started_at': None, 'restarts': 0,
+            'sub_state': 'dead', 'main_pid': 0, 'started_at': None, 'active_at': None, 'restarts': 0,
             'fragment_path': None, 'timeout_stop_s': 90.0, 'timeout_start_s': 90.0,
         })
         self.assertEqual(services[1], {
             'unit': 'mysql.service', 'load_state': 'loaded', 'active_state': 'active',
-            'sub_state': 'running', 'main_pid': 104, 'started_at': expected_iso, 'restarts': 2,
+            'sub_state': 'running', 'main_pid': 104, 'started_at': expected_iso, 'active_at': active_iso, 'restarts': 2,
             'fragment_path': '/usr/lib/systemd/system/mysql.service',
             'timeout_stop_s': None, 'timeout_start_s': 600.0,
         })
@@ -377,6 +379,92 @@ class RemoteServiceUnitTests(unittest.TestCase):
         self.assertIsNone(remote_service.choose_unit(None, [mysql, mariadb], 999))
         # Zero active candidates with no PID match -> None.
         self.assertIsNone(remote_service.choose_unit(None, [inactive], None))
+
+    # Three MariaDB 11.8.10 Galera nodes booted together (lab, 2026-12-28). The unit runs
+    # galera_recovery in the main process before it execs mariadbd (MDEV-40629), so SQL
+    # starts 15 to 23 s after ExecMainStartTimestamp. gal1 and gal3 even share a PID.
+    GALERA_BOOT = {
+        # node: (PID, ExecMainStart, SQL start, ActiveEnter), seconds after 19:41:00 UTC.
+        'gal1': (666, 10, 25, 47),
+        'gal2': (663, 16, 39, 78),
+        'gal3': (666, 21, 39, 105),
+    }
+
+    def _booted(self, node, base=1798486860):
+        pid, started, sql_started, active = self.GALERA_BOOT[node]
+        iso = lambda second: datetime.datetime.fromtimestamp(base + second, datetime.timezone.utc).isoformat()
+        sql = {'answered': True, 'now': str(base + 1775), 'uptime': str(1775 - sql_started),
+               'hostname': 'lx-' + node, 'pid_file': '/run/mysqld/mysqld.pid'}
+        service = {'active_state': 'active', 'main_pid': pid, 'started_at': iso(started), 'active_at': iso(active)}
+        return sql, service, pid, 'lx-' + node, iso
+
+    def test_proof_accepts_sql_started_while_the_unit_was_starting(self):
+        for node, delay in (('gal1', 15), ('gal2', 23), ('gal3', 18)):
+            for source in ('performance_schema', 'pid_file'):
+                with self.subTest(node=node, source=source):
+                    sql, service, pid, host, _ = self._booted(node)
+                    proof = remote_service.prove(sql, service, pid, host, pid_source=source)
+                    self.assertEqual(proof['status'], 'proved')
+                    self.assertEqual([c['ok'] for c in proof['checks']], [True, True, True])
+                    self.assertEqual(proof['checks'][1]['detail'],
+                                     'SQL started %d seconds after the service process, '
+                                     'before the service became active.' % delay)
+
+    def test_proof_start_window_never_joins_two_servers(self):
+        # The SSH link of gal1 with the SQL connection of gal3: same PID, and gal3's SQL
+        # started inside gal1's window. Only the hostname tells them apart.
+        sql, _, pid, sql_host, _ = self._booted('gal3')
+        _, service, main_pid, ssh_host, iso = self._booted('gal1')
+        self.assertEqual(pid, main_pid)
+        self.assertEqual(remote_service.prove(sql, service, pid, sql_host,
+                                              pid_source='performance_schema')['status'], 'proved')
+        for host in (ssh_host, None, ''):
+            for source in ('performance_schema', 'pid_file'):
+                with self.subTest(host=host, source=source):
+                    proof = remote_service.prove(sql, service, pid, host, pid_source=source)
+                    self.assertEqual(proof['status'], 'failed')
+                    self.assertIs(proof['checks'][1]['ok'], False)
+        # The same first label in another domain, or with no domain to compare, is not the same host.
+        for sql_name, ssh_name in (('db.prod.example', 'db.stage.example'), ('db1.other.example', 'db1'),
+                                   ('db1', 'db1.other.example')):
+            for source in ('performance_schema', 'pid_file'):
+                with self.subTest(sql=sql_name, ssh=ssh_name, source=source):
+                    proof = remote_service.prove(dict(sql, hostname=sql_name), service, pid, ssh_name, pid_source=source)
+                    self.assertEqual(proof['status'], 'failed')
+        # Case and a trailing dot do not make another name.
+        self.assertEqual(remote_service.prove(dict(sql, hostname='DB1.prod.example'), service, pid, 'db1.prod.example.\n',
+                                              pid_source='performance_schema')['status'], 'proved')
+        # A default hostname names no particular host.
+        for name in ('localhost', 'localhost.localdomain', 'LOCALHOST'):
+            with self.subTest(hostname=name):
+                proof = remote_service.prove(dict(sql, hostname=name), service, pid, name,
+                                             pid_source='performance_schema')
+                self.assertEqual(proof['status'], 'failed')
+
+    def test_proof_start_window_is_bounded(self):
+        sql, service, pid, host, iso = self._booted('gal2')
+        uptime_for = lambda second: str(1775 - second)
+        cases = (
+            ('active in the same second', {'uptime': uptime_for(78)}, {}, pid, 'proved'),
+            ('SQL started after the unit was active', {'uptime': uptime_for(79)}, {}, pid, 'failed'),
+            ('SQL started before the service', {'uptime': uptime_for(5)}, {}, pid, 'failed'),
+            ('active time unread', {}, {'active_at': None}, pid, 'failed'),
+            ('active time of an earlier start', {}, {'active_at': iso(-600)}, pid, 'failed'),
+            ('unit still starting', {}, {'active_state': 'activating'}, pid, 'failed'),
+            ('unit state unread', {}, {'active_state': None}, pid, 'failed'),
+            ('another process', {}, {}, pid + 1, 'failed'),
+            ('PID unread', {}, {}, None, 'failed'),
+            ('no main process', {}, {'main_pid': 0}, pid, 'failed'),
+        )
+        for label, sql_change, service_change, sql_pid, expected in cases:
+            with self.subTest(label):
+                proof = remote_service.prove(dict(sql, **sql_change), dict(service, **service_change), sql_pid, host,
+                                             pid_source='performance_schema')
+                self.assertEqual(proof['status'], expected)
+        without = dict(service)
+        del without['active_at']
+        self.assertEqual(remote_service.prove(sql, without, pid, host,
+                                              pid_source='performance_schema')['status'], 'failed')
 
     def test_proof_matrix_every_cell(self):
         started = datetime.datetime.fromtimestamp(1700000000, datetime.timezone.utc).isoformat()

@@ -17091,7 +17091,7 @@ Workspace UI: `apps/workspace/src/ServiceView.tsx`,
   every `galera_host.run` call so a stopped read always raises
   `read_cancel.CancelledRead` and never becomes `ssh_error` or starts another
   login.
-  1. Service status: `["systemctl", "show", "--property=Id,LoadState,ActiveState,SubState,MainPID,ExecMainStartTimestamp,FragmentPath,NRestarts,TimeoutStopUSec,TimeoutStartUSec", "--timestamp=unix", "--", <saved_unit | mysqld.service mysql.service mariadb.service>]`. If an older systemd rejects `--timestamp=unix`, one retry omits `--timestamp=unix` and parses explicit-offset (including two-digit signed offsets such as `-03` and `+04`, normalized to four digits) or UTC/GMT text timestamps; unknown letter timezone abbreviations remain unknown. Output is parsed in systemd's own property order with blank lines separating blocks; units are deduplicated by canonical `Id` (validated with `remote_unit`; inconsistent duplicate blocks yield no evidence), and the canonical `Id` is used everywhere (report `unit`, `units`, `service`, sudo check and `sudoers_line`).
+  1. Service status: `["systemctl", "show", "--property=Id,LoadState,ActiveState,SubState,MainPID,ExecMainStartTimestamp,ActiveEnterTimestamp,FragmentPath,NRestarts,TimeoutStopUSec,TimeoutStartUSec", "--timestamp=unix", "--", <saved_unit | mysqld.service mysql.service mariadb.service>]`. If an older systemd rejects `--timestamp=unix`, one retry omits `--timestamp=unix` and parses explicit-offset (including two-digit signed offsets such as `-03` and `+04`, normalized to four digits) or UTC/GMT text timestamps; unknown letter timezone abbreviations remain unknown. Output is parsed in systemd's own property order with blank lines separating blocks; units are deduplicated by canonical `Id` (validated with `remote_unit`; inconsistent duplicate blocks yield no evidence), and the canonical `Id` is used everywhere (report `unit`, `units`, `service`, sudo check and `sudoers_line`).
   2. Sudo permission listing (only when a unit is selected and the SSH user is not named `ALL` in any case; `read_service` checks `SERVICE_VERBS = ('restart', 'start', 'stop')`, or `('start', 'stop')` for `mysql@bootstrap.service`, running Step 2 at most once across verbs and short-circuiting on missing `sudo`; `remote_service.check_sudo` / `check_sudo_verb` / `sudo_check_argv` parameterize `restart`, `start`, `stop`, `restart_all` for Galera `start --no-block`, and `galera_new_cluster`):
      - Step 1: `["sudo", "-n", "-l", "-l", "--", "systemctl", "<verb>", <canonical_unit>]` for `restart`, `start`, or `stop`, `["sudo", "-n", "-l", "-l", "--", "systemctl", "start", "--no-block", <canonical_unit>]` for `restart_all`, or `["sudo", "-n", "-l", "-l", "--", "galera_new_cluster"]` (no `--` before the unit because sudoers matches arguments verbatim; lists permission without executing the action).
      - Step 2 (older sudo that exits 0 printing only the resolved command path): `["sudo", "-n", "-l", "-l"]`.
@@ -17132,7 +17132,18 @@ Workspace UI: `apps/workspace/src/ServiceView.tsx`,
   `ExecMainStartTimestamp` within 10 s of SQL `UNIX_TIMESTAMP() - Uptime`), and
   `hostname` (`/etc/hostname` vs SQL `@@hostname`, first label,
   case-insensitive). `proof.status` follows the revision 3 matrix:
-  - `proved`: `pid` matches `MainPID`, `start_time` is within 10 s, the unit is
+  - Startup window: `start_time` also passes when SQL started more than 10 s after
+    `ExecMainStartTimestamp` and no later than `ActiveEnterTimestamp`
+    (`service.active_at`). Since MDEV-40629 (MariaDB 10.6.28, 10.11.19, 11.4.13,
+    11.8.9, 12.3.3, 13.0.2 and 13.1.1; from 12.3 in the unit's `galera.conf` drop-in)
+    `mariadb.service` runs `galera_recovery` in the main process
+    and then execs `mariadbd` under the same PID, so the recovery time separates the
+    two clocks. Nodes booted together can share a PID and overlap in that window, so
+    this path also requires the PID to match, the unit to be `active`, and
+    the full `/etc/hostname` to equal `@@hostname` (case-insensitive, trailing dot
+    ignored, not only the first label) with a label other than `localhost`, for both
+    PID sources; anything else stays `failed`.
+  - `proved`: `pid` matches `MainPID`, `start_time` passes (within 10 s or in the startup window), the unit is
     not contradicted as inactive, `hostname` does not differ, and when `pid`
     came from `pid_file`, `hostname` matches (`performance_schema` keeps
     allowing unavailable `hostname`).
@@ -17145,7 +17156,7 @@ Workspace UI: `apps/workspace/src/ServiceView.tsx`,
     (`/`-prefixed, no `..`, `[A-Za-z0-9_./-]`) and is at most 255 characters;
     otherwise it says `the pid file`).
   - `failed`: `pid` differs (including `MainPID=0`), `start_time` differs by
-    more than 10 s, `hostname` differs while `pid` is unavailable, or the
+    more than 10 s outside the startup window, `hostname` differs while `pid` is unavailable, or the
     unit's `active_state` is not `active` while SQL answers.
   - `unknown`: all remaining combinations (including `pid_file` with
     unavailable `hostname`, matching `pid` with unknown `start_time`, or
@@ -17265,7 +17276,7 @@ Linux database-host metrics and reviewed `bpftrace` recordings live under **Work
 
 - **Requirements**:
   - A saved database connection with a saved Remote management link (`workspace_store.remote_access_effective`) pointing to a saved Linux SSH connection.
-  - Same-server proof (`remote_service.prove` returning `proof.status == "proved"`, comparing SQL `performance_schema.threads` `thread/sql/main` or `@@pid_file`, `systemctl show` `MainPID` and `ExecMainStartTimestamp` within 10 s of `UNIX_TIMESTAMP() - Uptime`, and `/etc/hostname` vs `@@hostname` when PID comes from `pid_file`) plus readable `/proc/<pid>/stat` start time.
+  - Same-server proof (`remote_service.prove` returning `proof.status == "proved"`, comparing SQL `performance_schema.threads` `thread/sql/main` or `@@pid_file`, `systemctl show` `MainPID` and `ExecMainStartTimestamp` within 10 s of `UNIX_TIMESTAMP() - Uptime` (or the startup window above), and `/etc/hostname` vs `@@hostname` when PID comes from `pid_file`) plus readable `/proc/<pid>/stat` start time.
   - **Tier A (Host)**: SFTP access only over the linked SSH session; requires neither `bpftrace` nor `sudo` and installs or changes nothing on the host.
   - **Tier B (eBPF recordings)**: requires `bpftrace` 0.14.0 or newer (`ebpf_catalog.MIN_BPFTRACE_VERSION = (0, 14)`) at one of `host_metrics.BPFTRACE_PATHS` (`/usr/bin/bpftrace`, `/usr/sbin/bpftrace`, `/usr/local/bin/bpftrace`, `/usr/local/sbin/bpftrace`), and either passwordless `sudo -n` for `<path> -f json -` (`sudoers_line`, with `<ssh user>` when the SSH user is invalid or `ALL`: `<user> ALL=(root) NOPASSWD: <path> -f json -` on every version; `/usr/bin/env` is never granted in `sudoers`) or a `root` SSH login (`ebpf.root_login == true`, shown as root-equivalent / full root rights, running without `sudo`). Older `bpftrace` releases run `/usr/bin/env BPFTRACE_MAP_KEYS_MAX=16384 [BPFTRACE_CACHE_USER_SYMBOLS=1 below 0.19]` before `sudo -n --` (or directly on a root login) because there is no `config` block before 0.20 to raise `BPFTRACE_MAP_KEYS_MAX` above 4096 (avoiding `-EEXIST` stack-map collisions) and `BPFTRACE_CACHE_USER_SYMBOLS` defaults to 0 under ASLR before 0.19 (avoiding multi-minute exit-time symbol resolution on the single traced `mysqld` PID). Below 0.20 under `sudo`, readiness checks `sudo -n -l` (parsing only the `Runas and Command-specific defaults` section) for `Defaults!<path> env_keep += "BPFTRACE_MAP_KEYS_MAX BPFTRACE_CACHE_USER_SYMBOLS"` (or `BPFTRACE_MAP_KEYS_MAX` on 0.19), reports `sudo.env_keep` (`present`, `missing`, `unknown`, or `not_needed`) and shows `sudo.defaults_line` whenever needed and not `present`; `remote_trace.plan` refuses stack recordings (`cpu_profile`, `off_cpu`) unless `env_keep == "present"` (the catalog already marks them `enabled: false` with a `why_not` naming the Defaults line when `env_keep` is `missing` or `unknown`) and attaches a `note` to other recordings until the line is added. When the `bpftrace` version is unknown, readiness skips the `sudo` check (`status: "unknown"`, `sudoers_line: null`, `defaults_line: null`). Kernel BTF (`/sys/kernel/btf/vmlinux`) is required for entries with `"btf"` in `needs` (`fsync_by_file`, `slow_fs_ops`) and for every entry that reads tracepoint `args` (all entries except `cpu_profile`) on `bpftrace` 0.25+. When `bpftrace` is missing, `host_metrics.readiness` returns `install_command` (`sudo apt install bpftrace` on `ubuntu`/`debian`; `sudo dnf install bpftrace` on `fedora`/`rocky`/`rhel`/`almalinux`/`centos`) and never installs packages.
 
