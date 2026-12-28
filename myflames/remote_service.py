@@ -280,6 +280,10 @@ def _hostname_label(value):
     return first or None
 
 
+def _full_hostname(value):
+    return value.strip().rstrip('.').casefold()
+
+
 def prove(sql, service, pid, host_hostname, pid_source=None, ssh_user=None):
     service = service or {}
     if type(pid) is not int or pid <= 0:
@@ -300,9 +304,10 @@ def prove(sql, service, pid, host_hostname, pid_source=None, ssh_user=None):
     # mariadbd under the same PID, so SQL starts later than ExecMainStartTimestamp
     # by the recovery time, but never after the unit became active. Nodes booted
     # together can share a PID and overlap in that window, so only this path also
-    # needs a matching hostname that names one host.
+    # needs the full hostname to match (db.prod is not db.stage) and to name one host.
     startup_delay = None
-    if time_ok is False and pid_ok is True and hostname_ok is True and ssh_host != 'localhost' and active_state == 'active':
+    if (time_ok is False and pid_ok is True and active_state == 'active' and ssh_host != 'localhost'
+            and hostname_ok is True and _full_hostname(sql.get('hostname')) == _full_hostname(host_hostname)):
         active_at = _epoch(service.get('active_at'))
         if active_at is not None and started < now - uptime <= active_at:
             startup_delay = now - uptime - started

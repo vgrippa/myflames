@@ -802,7 +802,7 @@ class Phase3HappyPathsTests(ClusterActionsHarness):
         """A node whose unit ran galera_recovery for 15 s before mariadbd (MDEV-40629)."""
         info = self.nodes[self.host_to_pid[host]]
         self.host_show[host] = _show_block(pid=os_pid, started='@%d' % started, active_at='@%d' % (started + 37))
-        self.host_sql[host] = _galera_sql_state(sql_host or host, os_pid, info['gcomm'],
+        self.host_sql[host] = _galera_sql_state(sql_host or info['short_host'], os_pid, info['gcomm'],
                                                 now=str(started + 100), uptime='85')
         self.host_sftp[host]['/run/mysqld/mysqld.pid'] = ('%d\n' % os_pid).encode('utf-8')
 
@@ -828,10 +828,12 @@ class Phase3HappyPathsTests(ClusterActionsHarness):
         for info in self.nodes.values():
             self._slow_recovery(info['host'], info['os_pid'])
         # n1's SQL connection reaches another node that has the same PID and started in the same window.
-        self._slow_recovery('db1.example', self.nodes['n1']['os_pid'], sql_host='db3.example')
-        with self.assertRaises(remote_actions.RemoteActionRefusal) as caught:
-            remote_cluster_actions.plan(self._plan_payload('galera_rolling_restart', pid='n1'), self.workspace)
-        self.assertEqual(caught.exception.code, 'proof_failed')
+        for sql_host in ('db3', 'db1.other.example'):
+            with self.subTest(sql_host=sql_host):
+                self._slow_recovery('db1.example', self.nodes['n1']['os_pid'], sql_host=sql_host)
+                with self.assertRaises(remote_actions.RemoteActionRefusal) as caught:
+                    remote_cluster_actions.plan(self._plan_payload('galera_rolling_restart', pid='n1'), self.workspace)
+                self.assertEqual(caught.exception.code, 'proof_failed')
         self.assertEqual(self.write_cmds, [])
 
     def test_galera_rolling_restart_stops_at_first_failed_node(self):

@@ -17139,8 +17139,9 @@ Workspace UI: `apps/workspace/src/ServiceView.tsx`,
     and then execs `mariadbd` under the same PID, so the recovery time separates the
     two clocks. Nodes booted together can share a PID and overlap in that window, so
     this path also requires the PID to match, the unit to be `active`, and
-    `/etc/hostname` to match `@@hostname` with a label other than `localhost`, for
-    both PID sources; anything else stays `failed`.
+    the full `/etc/hostname` to equal `@@hostname` (case-insensitive, trailing dot
+    ignored, not only the first label) with a label other than `localhost`, for both
+    PID sources; anything else stays `failed`.
   - `proved`: `pid` matches `MainPID`, `start_time` is within 10 s, the unit is
     not contradicted as inactive, `hostname` does not differ, and when `pid`
     came from `pid_file`, `hostname` matches (`performance_schema` keeps

@@ -424,6 +424,16 @@ class RemoteServiceUnitTests(unittest.TestCase):
                     proof = remote_service.prove(sql, service, pid, host, pid_source=source)
                     self.assertEqual(proof['status'], 'failed')
                     self.assertIs(proof['checks'][1]['ok'], False)
+        # The same first label in another domain, or with no domain to compare, is not the same host.
+        for sql_name, ssh_name in (('db.prod.example', 'db.stage.example'), ('db1.other.example', 'db1'),
+                                   ('db1', 'db1.other.example')):
+            for source in ('performance_schema', 'pid_file'):
+                with self.subTest(sql=sql_name, ssh=ssh_name, source=source):
+                    proof = remote_service.prove(dict(sql, hostname=sql_name), service, pid, ssh_name, pid_source=source)
+                    self.assertEqual(proof['status'], 'failed')
+        # Case and a trailing dot do not make another name.
+        self.assertEqual(remote_service.prove(dict(sql, hostname='DB1.prod.example'), service, pid, 'db1.prod.example.\n',
+                                              pid_source='performance_schema')['status'], 'proved')
         # A default hostname names no particular host.
         for name in ('localhost', 'localhost.localdomain', 'LOCALHOST'):
             with self.subTest(hostname=name):
