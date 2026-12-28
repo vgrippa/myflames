@@ -242,6 +242,13 @@
           ],
           "format": "date-time"
         },
+        "active_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
         "restarts": {
           "type": [
             "integer",

@@ -237,6 +237,7 @@ def parse_show(text, units, hide=()):
         result.append({'unit': unit, 'load_state': state('LoadState'), 'active_state': state('ActiveState'),
                        'sub_state': state('SubState'), 'main_pid': _integer(facts.get('MainPID')),
                        'started_at': _iso(_epoch(facts.get('ExecMainStartTimestamp'))),
+                       'active_at': _iso(_epoch(facts.get('ActiveEnterTimestamp'))),
                        'restarts': _integer(facts.get('NRestarts')), 'fragment_path': facts.get('FragmentPath') or None,
                        'timeout_stop_s': _duration(facts.get('TimeoutStopUSec')),
                        'timeout_start_s': _duration(facts.get('TimeoutStartUSec'))})
@@ -295,6 +296,17 @@ def prove(sql, service, pid, host_hostname, pid_source=None, ssh_user=None):
     sql_host, ssh_host = _hostname_label(sql.get('hostname')), _hostname_label(host_hostname)
     hostname_ok = sql_host == ssh_host if sql_host is not None and ssh_host is not None else None
     active_state = service.get('active_state')
+    # MariaDB's unit can run galera_recovery in the main process before it execs
+    # mariadbd under the same PID, so SQL starts later than ExecMainStartTimestamp
+    # by the recovery time, but never after the unit became active. Nodes booted
+    # together can share a PID and overlap in that window, so only this path also
+    # needs a matching hostname that names one host.
+    startup_delay = None
+    if time_ok is False and pid_ok is True and hostname_ok is True and ssh_host != 'localhost' and active_state == 'active':
+        active_at = _epoch(service.get('active_at'))
+        if active_at is not None and started < now - uptime <= active_at:
+            startup_delay = now - uptime - started
+            time_ok = True
     not_active = bool(sql.get('answered')) and active_state is not None and active_state != 'active'
 
     if pid_ok is False or time_ok is False or (pid_ok is None and hostname_ok is False) or not_active:
@@ -335,6 +347,8 @@ def prove(sql, service, pid, host_hostname, pid_source=None, ssh_user=None):
     return {'status': status, 'detail': detail, 'checks': [
         {'id': 'pid', 'ok': pid_ok, 'detail': pid_detail},
         {'id': 'start_time', 'ok': time_ok, 'detail':
+         'SQL started %d seconds after the service process, before the service became active.' % startup_delay
+         if startup_delay is not None else
          'Service start is within 10 seconds of SQL time minus Uptime.' if time_ok is True else
          'Service start differs by more than 10 seconds from SQL time minus Uptime.' if time_ok is False else
          'The service start time or SQL time and Uptime are unknown.'},

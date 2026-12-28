@@ -49,6 +49,7 @@ export type RemoteServiceDetails = {
   sub_state: string | null;
   main_pid: number | null;
   started_at: string | null;
+  active_at?: string | null;
   restarts: number | null;
   fragment_path: string | null;
   timeout_stop_s: number | null;

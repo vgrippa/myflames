@@ -150,7 +150,7 @@ def _trace_command(args):
 # These properties are also the complete read protocol. No caller can add a
 # shell fragment, another systemctl verb, or a sudo execution in read mode.
 SERVICE_PROPERTIES = ('Id,LoadState,ActiveState,SubState,MainPID,ExecMainStartTimestamp,'
-                      'FragmentPath,NRestarts,TimeoutStopUSec,TimeoutStartUSec')
+                      'ActiveEnterTimestamp,FragmentPath,NRestarts,TimeoutStopUSec,TimeoutStartUSec')
 SERVICE_CANDIDATES = ('mysqld.service', 'mysql.service', 'mariadb.service')
 REMOTE_ACTION_VERBS = ('restart', 'stop', 'start')
 BOOTSTRAP_UNIT = 'mysql@bootstrap.service'
