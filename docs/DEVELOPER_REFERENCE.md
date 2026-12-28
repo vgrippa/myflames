@@ -17135,14 +17135,15 @@ Workspace UI: `apps/workspace/src/ServiceView.tsx`,
   - Startup window: `start_time` also passes when SQL started more than 10 s after
     `ExecMainStartTimestamp` and no later than `ActiveEnterTimestamp`
     (`service.active_at`). Since MDEV-40629 (MariaDB 10.6.28, 10.11.19, 11.4.13,
-    11.8.9 and 12.3.3) `mariadb.service` runs `galera_recovery` in the main process
+    11.8.9, 12.3.3, 13.0.2 and 13.1.1; from 12.3 in the unit's `galera.conf` drop-in)
+    `mariadb.service` runs `galera_recovery` in the main process
     and then execs `mariadbd` under the same PID, so the recovery time separates the
     two clocks. Nodes booted together can share a PID and overlap in that window, so
     this path also requires the PID to match, the unit to be `active`, and
     the full `/etc/hostname` to equal `@@hostname` (case-insensitive, trailing dot
     ignored, not only the first label) with a label other than `localhost`, for both
     PID sources; anything else stays `failed`.
-  - `proved`: `pid` matches `MainPID`, `start_time` is within 10 s, the unit is
+  - `proved`: `pid` matches `MainPID`, `start_time` passes (within 10 s or in the startup window), the unit is
     not contradicted as inactive, `hostname` does not differ, and when `pid`
     came from `pid_file`, `hostname` matches (`performance_schema` keeps
     allowing unavailable `hostname`).
@@ -17155,7 +17156,7 @@ Workspace UI: `apps/workspace/src/ServiceView.tsx`,
     (`/`-prefixed, no `..`, `[A-Za-z0-9_./-]`) and is at most 255 characters;
     otherwise it says `the pid file`).
   - `failed`: `pid` differs (including `MainPID=0`), `start_time` differs by
-    more than 10 s, `hostname` differs while `pid` is unavailable, or the
+    more than 10 s outside the startup window, `hostname` differs while `pid` is unavailable, or the
     unit's `active_state` is not `active` while SQL answers.
   - `unknown`: all remaining combinations (including `pid_file` with
     unavailable `hostname`, matching `pid` with unknown `start_time`, or
