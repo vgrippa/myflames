@@ -15,6 +15,7 @@ import math
 import os
 import re
 import secrets
+import sqlite3
 import threading
 import time
 
@@ -1218,8 +1219,9 @@ def run(payload, workspace):
             key = secrets.token_hex(16)
             job = {'pre': pre, 'event': threading.Event(), 'stop_event': threading.Event(),
                    'wake': threading.Event(), 'starter_wake': threading.Event(),
+                   'context_wake': threading.Event(), 'first_os_done': threading.Event(),
                    'spawn_lock': threading.Lock(), 'signal_lock': threading.Lock(),
-                   'io_lock': threading.Lock(), 'spawned': False, 'full_proved': False,
+                   'spawned': False, 'full_proved_at': None, 'context_worker': None,
                    'closing': False, 'runners': [], 'timer': None, 'starter': None,
                    'first_spawn': None, 'clock_started': None, 'known': [], 'secret': None,
                    'stop_tried_at': None,
@@ -1262,10 +1264,44 @@ def run(payload, workspace):
 
 def _context_sample(conn):
     from . import discover, waits
+    started = time.monotonic()
     reader = waits.Reader(conn, waits.WAITS_TAG)
     server = waits.preflight(reader)
     return {'top': discover.top_report(conn, limit=200, server_context=False, with_identity=True),
-            'waits': waits._take(reader)(time.monotonic), 'server': server}
+            'waits': waits._take(reader)(time.monotonic), 'server': server, 't': started}
+
+
+def _collect_context(job, conn, starter_done, finishing):
+    """Read two SQL snapshots without occupying the sampling or spawn lanes."""
+    value = {'state': 'unavailable', 'reason': 'SQL context could not be sampled.'}
+    baseline_ready = False
+    try:
+        # Stop may abandon a partial baseline only between statements. The
+        # connector invokes this thread-local guard before each client login;
+        # only shutdown cancels a statement already in flight.
+        with read_cancel.scope(job['event'], guard=lambda: read_cancel.check(job['stop_event'])):
+            read_cancel.check(job['stop_event'])
+            first = _context_sample(conn)
+            read_cancel.check(job['stop_event'])
+        baseline_ready = True
+        while not job['stop_event'].is_set() and not finishing.is_set():
+            job['context_wake'].clear()
+            read_cancel.check(job['event'])
+            with _LOCK:
+                ended = starter_done.is_set() and all(r['exited'].is_set() for r in job['runners'])
+            if ended or job['stop_event'].is_set():
+                break
+            job['context_wake'].wait(.05)
+        if job['spawned']:
+            with read_cancel.scope(job['event']):
+                second = _context_sample(conn)
+                value = _context_compare(first, second, max(.001, second['t'] - first['t']))
+    except (Exception, read_cancel.CancelledRead):
+        if not baseline_ready and job['stop_event'].is_set() and not job['event'].is_set():
+            value['reason'] = 'Collection stopped before the first SQL context sample completed.'
+    finally:
+        with _LOCK:
+            job['public']['context'] = _redact_value(value, job['known'])
 
 
 def _context_compare(first, second, duration):
@@ -1329,7 +1365,7 @@ def _prepare_collection_spawn(audit, already_spawned):
 
 
 def _arm_limit(workspace, job):
-    # Caller holds _LOCK. Timer never uses the SQL/SFTP lock.
+    # Caller holds _LOCK.
     if job['clock_started'] is not None:
         return
     job['clock_started'] = time.monotonic()
@@ -1401,8 +1437,8 @@ def _send_stop_signal(workspace, job, timeout_s=STOP_TIMEOUT_S, repeat=False):
 def _request_stop(workspace, job, ended_by='user', timeout_s=STOP_TIMEOUT_S):
     """Stop only sampling and future spawns. SSH readers keep their results.
 
-    Lock order: io_lock (SQL/SFTP) -> spawn_lock -> SQLite claim -> _LOCK.
-    Stop never takes io_lock. No caller holds _LOCK while taking spawn_lock,
+    Lock order: spawn_lock -> SQLite claim -> _LOCK.
+    No caller holds _LOCK while taking spawn_lock,
     joining a worker, or performing network I/O. The spawn gate spans only
     the final local checks, SQLite lease, Popen and on_spawn, never a host read.
     """
@@ -1415,6 +1451,7 @@ def _request_stop(workspace, job, ended_by='user', timeout_s=STOP_TIMEOUT_S):
                 return
             job['stop_event'].set()
             job['starter_wake'].set()
+            job['context_wake'].set()
             job['wake'].set()
             public['state'] = 'stopping'
             if public['ended_by'] is None:
@@ -1473,37 +1510,42 @@ def _check_process(workspace, job, remote, conn, full=False, cancel=None):
     _current(workspace, target)
 
 
-def _run_item(workspace, job, runner, audit, remote, conn, context):
+def _run_item(workspace, job, runner, audit, remote, conn):
     from . import ebpf_catalog
     details, target = job['pre']['details'], job['pre']['target']
     item, public = runner['details'], runner['public']
     claim, gate, timer = None, False, None
 
     def release_claim():
+        # Never raises: a kept gate or an unset event would leave this
+        # collection active, and its host busy, until myflames is restarted.
         nonlocal claim, gate
-        if claim is not None:
+        held, claim = claim, None
+        if held is not None:
             try:
-                if claim.in_transaction:
-                    claim.execute('ROLLBACK')
+                if held.in_transaction:
+                    held.execute('ROLLBACK')
+            except sqlite3.Error:
+                pass  # close() discards an open transaction.
             finally:
-                claim.close()
-                claim = None
+                try:
+                    held.close()
+                except sqlite3.Error:
+                    pass
         if gate:
             gate = False
             job['spawn_lock'].release()
 
     def before_spawn():
         nonlocal claim, gate
-        with job['io_lock'], read_cancel.scope(job['stop_event']):
-            if not job['spawned'] and 'first' not in context:
-                try:
-                    context['first'] = _context_sample(conn)
-                except (ValueError, ConnectorError):
-                    context['first'] = None
-            need_full = not job['full_proved']
-            _check_process(workspace, job, remote, conn, full=need_full)
-            if need_full:
-                job['full_proved'] = True
+        with read_cancel.scope(job['stop_event']):
+            proved_at = job['full_proved_at']
+            if proved_at is None:
+                _refuse('The database process proof did not complete; this recording was not started.')
+            part = job['public']['os']
+            if (job['spawned'] or time.monotonic() - proved_at > 2
+                    or (part is not None and part['state'] == 'failed')):
+                _check_process(workspace, job, remote, conn)
             job['spawn_lock'].acquire()
             gate = True
             if job['stop_event'].is_set():
@@ -1516,11 +1558,31 @@ def _run_item(workspace, job, runner, audit, remote, conn, context):
             if job['first_spawn'] is not None and time.monotonic() - job['first_spawn'] > SPAWN_WINDOW_S:
                 _refuse('This recording did not start within the 30-second spawn window.', 'spawn_window')
 
+    def read_threads():
+        try:
+            with read_cancel.scope(job['event']):
+                runner['threads'] = _thread_snapshot(conn, details['pid'])
+        except read_cancel.CancelledRead:
+            pass  # Shutdown cancels optional SQL, not a confirmed result.
+
     def resolving():
         with _LOCK:
             if public['state'] == 'running':
                 public['state'] = 'resolving'
         job['wake'].set()
+        # bpftrace can resolve symbols for seconds after the window. The
+        # threads it saw may end, and their IDs be reused, meanwhile.
+        if not job['event'].is_set():
+            read_threads()
+
+    def settle_timer():
+        # Its SQL read must end before this connection closes.
+        if timer is not None:
+            timer.cancel()
+            try:
+                timer.join()
+            except RuntimeError:
+                pass
 
     def spawned():
         nonlocal timer
@@ -1562,6 +1624,7 @@ def _run_item(workspace, job, runner, audit, remote, conn, context):
         runner['confirmed'] = (type(code) is int and code >= 0 and code != 255
                                and result.get('outcome') in ('ok', 'error') and not result.get('truncated'))
         runner['exited'].set()
+        job['context_wake'].set()
         job['wake'].set()
         with _LOCK:
             if runner['spawned']:
@@ -1571,13 +1634,10 @@ def _run_item(workspace, job, runner, audit, remote, conn, context):
             raise ValueError('Recording output exceeded the %d MiB limit. Choose a shorter collection limit.' % (OUTPUT_CAP >> 20))
         if not runner['spawned'] or not runner['confirmed']:
             raise ValueError(result.get('reason') or 'The recording exit could not be confirmed; its timer will end it.')
-        thread_snapshot = {'threads': {}, 'note': None}
-        if result.get('outcome') == 'ok' and not job['event'].is_set():
-            try:
-                with job['io_lock'], read_cancel.scope(job['event']):
-                    thread_snapshot = _thread_snapshot(conn, details['pid'])
-            except read_cancel.CancelledRead:
-                pass  # Shutdown cancels optional SQL, not a confirmed result.
+        settle_timer()
+        if runner['threads'] is None and result.get('outcome') == 'ok' and not job['event'].is_set():
+            read_threads()  # Stopped early: the window ended just now.
+        thread_snapshot = runner['threads'] or {'threads': {}, 'note': None}
         parsed = ebpf_catalog.parse(item['catalog_id'], raw, details['version'], threads=thread_snapshot['threads'],
                                     arch=details.get('arch'), hide=job['known'])
         del raw
@@ -1600,14 +1660,13 @@ def _run_item(workspace, job, runner, audit, remote, conn, context):
                           message=_redact_text('Stopped before this recording started.' if cancelled else str(exc), job['known']))
     finally:
         release_claim()
-        if timer is not None:
-            timer.cancel()
-            timer.join()
+        settle_timer()
         with _LOCK:
             public['ended_at'] = _iso()
         runner['exited'].set()
         runner['ready'].set()
         runner['done'].set()
+        job['context_wake'].set()
         job['starter_wake'].set()
         job['wake'].set()
 
@@ -1631,27 +1690,29 @@ def _sample_os(workspace, job, remote, conn, samples):
     first_sample = 'first' not in samples
     step = min(details['interval_s'], 2) if first_sample else details['interval_s']
     try:
-        with job['io_lock']:
-            with read_cancel.scope(job['stop_event']):
+        with read_cancel.scope(job['stop_event']):
+            # The coordinator checked before starting any helper thread.
+            if not first_sample:
                 _check_process(workspace, job, remote, conn)
-                if 'paths' not in samples:
-                    samples['paths'] = _paths(conn)
-                current = host_metrics.take_sample(remote, details['pid'], paths=samples['paths'], sections=details['os'])
-            with read_cancel.scope(job['event']):
-                _check_process(workspace, job, remote, conn, cancel=job['event'])
-            previous = samples.get('last')
-            first = samples.get('first', current)
-            samples.setdefault('first', current)
-            samples['last'] = current
-            samples['count'] = samples.get('count', 0) + 1
-            if first_sample:
-                try:
-                    with read_cancel.scope(job['stop_event']):
-                        samples['variables'] = _sql_variables(conn)
-                        samples['sql_first'] = health.take_sample(conn)
-                except (Exception, read_cancel.CancelledRead):
-                    samples.pop('variables', None)
-                    samples.pop('sql_first', None)
+            if 'paths' not in samples:
+                samples['paths'] = _paths(conn)
+            current = host_metrics.take_sample(remote, details['pid'], paths=samples['paths'], sections=details['os'])
+        with read_cancel.scope(job['event']):
+            _check_process(workspace, job, remote, conn, cancel=job['event'])
+        previous = samples.get('last')
+        first = samples.get('first', current)
+        samples.setdefault('first', current)
+        samples['last'] = current
+        samples['count'] = samples.get('count', 0) + 1
+        if first_sample:
+            job['first_os_done'].set()
+            try:
+                with read_cancel.scope(job['stop_event']):
+                    samples['variables'] = _sql_variables(conn)
+                    samples['sql_first'] = health.take_sample(conn)
+            except (Exception, read_cancel.CancelledRead):
+                samples.pop('variables', None)
+                samples.pop('sql_first', None)
         point = host_metrics.series_point(host_metrics.compare(previous, current), first['t']) if previous else None
         _mark_started(workspace, job)
         with _LOCK:
@@ -1685,7 +1746,7 @@ def _finish_os(workspace, job, remote, conn, samples):
     if samples.get('count') == 1 and not samples.get('restarted') and not job['event'].is_set():
         details = job['pre']['details']
         try:
-            with job['io_lock'], read_cancel.scope(job['event']):
+            with read_cancel.scope(job['event']):
                 _check_process(workspace, job, remote, conn, cancel=job['event'])
                 current = host_metrics.take_sample(remote, details['pid'], paths=samples['paths'], sections=details['os'])
                 _check_process(workspace, job, remote, conn, cancel=job['event'])
@@ -1707,7 +1768,7 @@ def _finish_os(workspace, job, remote, conn, samples):
         sql = None
         if not samples.get('restarted') and 'variables' in samples and 'sql_first' in samples:
             try:
-                with job['io_lock'], read_cancel.scope(job['event']):
+                with read_cancel.scope(job['event']):
                     second = health.take_sample(conn)
                 sql = {'variables': samples['variables'], 'status': second['status'],
                        'status_rates': _status_rates(samples['sql_first'], second)}
@@ -1727,7 +1788,7 @@ def _finish_os(workspace, job, remote, conn, samples):
 
 def _execute(workspace, job, audit):
     target, details = job['pre']['target'], job['pre']['details']
-    samples, context = {}, {}
+    samples = {}
     try:
         job['known'] = _collection_secrets(workspace, target)
         _verify_material(job)
@@ -1748,24 +1809,40 @@ def _execute(workspace, job, audit):
                     host_key_alias=remote_service._host_key_alias(target['ssh']), pin_known_hosts=True,
                     packet_timeout=2, **ssh_connections.session_spec(target['ssh'])))
                 conn = stack.enter_context(_sql(workspace, target, secrets_out=job['known'], extra_secrets=job['known']))
-            starter = None
+            # Warm the SQL connection on the coordinator before sharing it.
+            # Each query owns its client process/options; SFTP locks itself.
+            with read_cancel.scope(job['stop_event']):
+                _check_process(workspace, job, remote, conn)
+            starter = context_worker = None
             starter_done = threading.Event()
+            finishing = threading.Event()
             try:
                 next_sample = time.monotonic()
-                if job['public']['os'] is not None and not job['stop_event'].is_set():
-                    next_sample = _sample_os(workspace, job, remote, conn, samples)
+                if job['public']['os'] is None:
+                    job['first_os_done'].set()
                 if details['recordings'] and not job['stop_event'].is_set():
+                    context_thread = threading.Thread(target=_collect_context,
+                        args=(job, conn, starter_done, finishing), name='collection-context', daemon=True)
+                    context_thread.start()
+                    context_worker = context_thread
+                    job['context_worker'] = context_worker
                     def start_recordings():
                         try:
+                            with read_cancel.scope(job['stop_event']):
+                                _check_process(workspace, job, remote, conn, full=True)
+                            job['full_proved_at'] = time.monotonic()
+                            while not job['first_os_done'].wait(.05):
+                                if job['stop_event'].is_set() or job['event'].is_set():
+                                    return
                             for details_item, public_item in zip(details['recordings'], job['public']['items']):
                                 with _LOCK:
                                     if job['stop_event'].is_set() or job['event'].is_set():
                                         break
                                     runner = {'details': details_item, 'public': public_item, 'spawned': False, 'confirmed': False,
                                               'ready': threading.Event(), 'exited': threading.Event(), 'done': threading.Event(),
-                                              'started': None, 'ends_at': None}
+                                              'started': None, 'ends_at': None, 'threads': None}
                                     job['runners'].append(runner)
-                                thread = threading.Thread(target=_run_item, args=(workspace, job, runner, audit, remote, conn, context),
+                                thread = threading.Thread(target=_run_item, args=(workspace, job, runner, audit, remote, conn),
                                                           name='collection-' + details_item['catalog_id'], daemon=True)
                                 try:
                                     thread.start()
@@ -1788,8 +1865,17 @@ def _execute(workspace, job, audit):
                                     job['starter_wake'].wait(.05)
                                 if job['stop_event'].is_set() or job['event'].is_set():
                                     break
+                        except (Exception, read_cancel.CancelledRead) as exc:
+                            with _LOCK:
+                                cancelled = job['stop_event'].is_set()
+                                for item in job['public']['items']:
+                                    if item['state'] == 'planned':
+                                        item.update(state='cancelled' if cancelled else 'failed', ended_at=_iso(),
+                                            message=_redact_text('Stopped before this recording started.'
+                                                                 if cancelled else str(exc), job['known']))
                         finally:
                             starter_done.set()
+                            job['context_wake'].set()
                             job['wake'].set()
                     starter_thread = threading.Thread(target=start_recordings, name='collection-starter', daemon=True)
                     starter_thread.start()
@@ -1798,6 +1884,13 @@ def _execute(workspace, job, audit):
                         job['starter'] = starter
                 else:
                     starter_done.set()
+                if job['public']['os'] is not None:
+                    try:
+                        if not job['stop_event'].is_set():
+                            next_sample = _sample_os(workspace, job, remote, conn, samples)
+                    finally:
+                        # Also release the spawn gate if the OS part failed.
+                        job['first_os_done'].set()
                 repeats = 0
                 while True:
                     job['wake'].clear()
@@ -1830,9 +1923,13 @@ def _execute(workspace, job, audit):
                         wait_s = min(wait_s, max(.01, next_repeat - now))
                     job['wake'].wait(wait_s)
             finally:
-                # Join the starter first so no new runner starts after this point.
+                # Release helper waits even when setup/sampling raised.
+                job['first_os_done'].set()
                 if starter is not None:
                     starter.join()
+                starter_done.set()
+                finishing.set()
+                job['context_wake'].set()
                 # No SQL or SFTP context closes while a recording uses it.
                 with _LOCK:
                     runners = tuple(job['runners'])
@@ -1846,18 +1943,11 @@ def _execute(workspace, job, audit):
                         good = bool(samples.get('first')) or any(item['has_result'] for item in job['public']['items'])
                         os_failed = job['public']['os'] is not None and job['public']['os']['state'] == 'failed'
                         job['public']['ended_by'] = 'finished' if good and not os_failed else 'error'
-                _finish_os(workspace, job, remote, conn, samples)
-                if details['recordings']:
-                    value = {'state': 'unavailable', 'reason': 'SQL context could not be sampled.'}
-                    if context.get('first') is not None and job['spawned'] and not job['event'].is_set():
-                        try:
-                            duration = max(.001, time.monotonic() - job['first_spawn'])
-                            with read_cancel.scope(job['event']):
-                                value = _context_compare(context['first'], _context_sample(conn), duration)
-                        except (ValueError, ConnectorError, read_cancel.CancelledRead):
-                            pass
-                    with _LOCK:
-                        job['public']['context'] = _redact_value(value, job['known'])
+                try:
+                    _finish_os(workspace, job, remote, conn, samples)
+                finally:
+                    if context_worker is not None:
+                        context_worker.join()
     except (Exception, read_cancel.CancelledRead) as exc:
         with _LOCK:
             cancelled = job['stop_event'].is_set()

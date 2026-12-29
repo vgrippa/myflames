@@ -113,6 +113,11 @@ class CollectHarness(TraceHarness):
         worker = self.job(started)['worker']
         worker.join(5)
         self.assertFalse(worker.is_alive(), 'collection worker must finish')
+        job = self.job(started)
+        helpers = [job.get('starter'), job.get('context_worker'), job.get('timer')]
+        helpers.extend(r.get('worker') for r in job['runners'])
+        self.assertTrue(all(t is None or not t.is_alive() for t in helpers), 'collection helpers must finish')
+        self.assertFalse(job['pre']['programs'])
         return self.get(started)
 
     def transport(self, argv, ssh, secret, timeout, **kwargs):
@@ -203,6 +208,19 @@ class CollectionTests(CollectHarness):
         self.assertEqual(len(self.stop_commands), 1)
         self.assertEqual(galera_host._command(self.stop_commands[0][0], trace_stop=True), review['stop_command'])
         self.assertEqual(self.context_reader.call_count, 1)  # Unavailable baseline is not retried per recording.
+
+    def test_audit_row_exists_before_first_program_starts(self):
+        before_spawn = []
+        def observe(index, args):
+            rows = list(self.store.audit_records())
+            before_spawn.append(rows)
+        self.before_trace = observe
+        view = self.finish(self.start())
+        self.assertEqual(view['state'], 'done')
+        self.assertEqual(len(before_spawn), 1)
+        self.assertEqual(len(before_spawn[0]), 1)
+        self.assertEqual(before_spawn[0][0]['status'], 'pending')
+        self.assertIsNone(before_spawn[0][0]['target']['spawned_at'])
 
     def test_natural_completion_and_compile_failure_keep_other_results(self):
         self.trace_result = lambda index: ({'exit_code': 2, 'outcome': 'error', 'output': 'compile error', 'reason': 'compile failed'}
@@ -721,12 +739,12 @@ class CollectionTests(CollectHarness):
         self.assertEqual(list(self.store.audit_records())[0]['status'], 'refused')
 
     def test_one_context_for_all_recordings(self):
-        self.context_reader.side_effect = None
-        self.context_reader.return_value = {'snapshot': True}
+        self.context_reader.side_effect = [{'snapshot': True, 't': 10}, {'snapshot': True, 't': 14.5}]
         with mock.patch.object(remote_trace, '_context_compare', return_value={'top': {'statements': []}}) as compare:
             view = self.finish(self.start(self.planned(ids=('cpu_profile', 'off_cpu', 'fsync_by_file'))))
         self.assertEqual(self.context_reader.call_count, 2)
         compare.assert_called_once()
+        self.assertEqual(compare.call_args.args[2], 4.5)
         self.assertEqual(view['context'], {'top': {'statements': []}})
 
     def test_os_save_load_and_dynamic_point_names_are_redacted(self):
@@ -1156,6 +1174,310 @@ class CollectionTests(CollectHarness):
         self.assertLess(events.index('host_sample_1'), events.index('sql_vars'))
         self.assertLess(events.index('host_sample_1'), events.index('health_sample'))
 
+    def test_slow_context_delays_neither_first_spawn_nor_os_points(self):
+        context_entered, release_context = threading.Event(), threading.Event()
+        connections = []
+        original = remote_trace._check_process
+        def check(workspace, job, remote, conn, **kwargs):
+            result = original(workspace, job, remote, conn, **kwargs)
+            if not connections:
+                self.assertEqual(threading.current_thread().name, 'host-collection')
+                connections.append(conn)
+            return result
+        def slow_context(conn):
+            self.assertTrue(connections, 'SQL warm-up must finish before context starts')
+            self.assertIs(conn, connections[0])
+            context_entered.set()
+            self.assertTrue(release_context.wait(5))
+            return {'t': 10}
+        self.context_reader.side_effect = slow_context
+        self.trace_release.clear()
+        with mock.patch.object(remote_trace, '_check_process', side_effect=check), self.quick_samples():
+            started = self.start(self.planned(sections=('cpu',)))
+            try:
+                self.assertTrue(context_entered.wait(5))
+                self.assertTrue(self.spawned.wait(5))
+                self.wait_for(lambda: self.get(started)['os']['next'] >= 2)
+                self.assertFalse(release_context.is_set())
+                self.assertNotIn('io_lock', self.job(started))
+                self.stop(started)
+            finally:
+                release_context.set()
+                view = self.finish(started)
+        self.assertEqual(view['state'], 'done')
+        self.assertEqual(self.context_reader.call_count, 1)
+        self.assertEqual(view['context']['state'], 'unavailable')
+        self.assertIn('before the first SQL context sample completed', view['context']['reason'])
+
+    def test_proof_overlaps_first_os_sample_and_spawn_waits_for_sample(self):
+        warm, in_proof, in_os = threading.Event(), threading.Event(), threading.Event()
+        release_proof, release_os = threading.Event(), threading.Event()
+        checks, connections = [], []
+        original = remote_trace._check_process
+        def check(workspace, job, remote, conn, full=False, cancel=None):
+            checks.append((threading.current_thread().name, full))
+            connections.append(conn)
+            if full:
+                self.assertTrue(warm.is_set())
+                in_proof.set()
+                self.assertTrue(release_proof.wait(5))
+            original(workspace, job, remote, conn, full=full, cancel=cancel)
+            if not full:
+                warm.set()
+        def sample(number):
+            if number == 1:
+                self.assertTrue(warm.is_set())
+                in_os.set()
+                self.assertTrue(release_os.wait(5))
+        self.sample_hook = sample
+        self.trace_release.clear()
+        with mock.patch.object(remote_trace, '_check_process', side_effect=check):
+            started = self.start(self.planned(sections=('cpu',)))
+            try:
+                self.assertTrue(in_proof.wait(5))
+                self.assertTrue(in_os.wait(5))
+                self.assertFalse(self.trace_commands)
+                release_proof.set()
+                self.wait_for(lambda: self.job(started)['full_proved_at'] is not None)
+                self.assertFalse(self.trace_commands)
+                release_os.set()
+                self.assertTrue(self.spawned.wait(5))
+                # Initial light check replaces only the first leading check.
+                self.assertEqual(checks[:3], [('host-collection', False),
+                                              ('collection-starter', True), ('host-collection', False)])
+                self.assertTrue(all(conn is connections[0] for conn in connections))
+                self.stop(started)
+            finally:
+                release_proof.set()
+                release_os.set()
+                self.trace_release.set()
+                self.finish(started)
+        self.assertEqual(sum(full for _, full in checks), 1)
+
+    def test_slow_os_sample_does_not_delay_second_spawn(self):
+        in_os, release_os = threading.Event(), threading.Event()
+        def sample(number):
+            if number == 2:
+                in_os.set()
+                self.assertTrue(release_os.wait(5))
+        def before(index, args):
+            if index == 1:
+                self.assertTrue(in_os.wait(5))
+        self.sample_hook, self.before_trace = sample, before
+        self.trace_release.clear()
+        with self.quick_samples():
+            started = self.start(self.planned(ids=('cpu_profile', 'off_cpu'), sections=('cpu',)))
+            try:
+                self.assertTrue(in_os.wait(5))
+                self.wait_for(lambda: len(self.trace_commands) == 2)
+                self.assertFalse(release_os.is_set())
+                self.stop(started)
+            finally:
+                release_os.set()
+                self.trace_release.set()
+                view = self.finish(started)
+        self.assertEqual([item['state'] for item in view['items']], ['done', 'done'])
+
+    def test_failed_full_proof_refuses_all_recordings_but_os_keeps_sampling(self):
+        original = remote_trace._check_process
+        def check(*args, **kwargs):
+            if kwargs.get('full'):
+                raise ValueError('Full proof unavailable ssh-secret-value-99')
+            return original(*args, **kwargs)
+        with mock.patch.object(remote_trace, '_check_process', side_effect=check), self.quick_samples():
+            started = self.start(self.planned(ids=('cpu_profile', 'off_cpu'), sections=('cpu',)))
+            self.wait_for(lambda: self.get(started)['os']['next'] >= 2)
+            self.stop(started)
+            view = self.finish(started)
+        self.assertEqual([item['state'] for item in view['items']], ['failed', 'failed'])
+        self.assertTrue(all('Full proof unavailable' in item['message'] for item in view['items']))
+        self.assertNotIn('ssh-secret-value-99', json.dumps(view))
+        self.assertFalse(self.trace_commands)
+        self.assertEqual(view['os']['state'], 'done')
+        self.assertEqual(list(self.store.audit_records())[0]['status'], 'refused')
+
+    def test_changed_full_proof_refuses_every_recording(self):
+        review = self.planned(ids=('cpu_profile', 'off_cpu'))
+        with mock.patch.object(remote_trace, '_same_proof', return_value=False) as same:
+            view = self.finish(self.start(review))
+        same.assert_called_once()
+        self.assertFalse(self.trace_commands)
+        self.assertEqual([item['state'] for item in view['items']], ['failed', 'failed'])
+        self.assertTrue(all('identity changed' in item['message'] for item in view['items']))
+
+    def test_old_full_proof_rechecks_changed_process_before_first_spawn(self):
+        jobs = []
+        original = remote_trace._check_process
+        def check(workspace, job, *args, **kwargs):
+            if not jobs:
+                jobs.append(job)
+            return original(workspace, job, *args, **kwargs)
+        def change(index, args):
+            # Age only the proof, without sleeping or changing the spawn clock.
+            jobs[0]['full_proved_at'] -= 3
+            self.default_sql['main_pid'] = [['999']]
+        self.before_trace = change
+        with mock.patch.object(remote_trace, '_check_process', side_effect=check) as checks:
+            view = self.finish(self.start())
+        self.assertFalse(self.trace_commands)
+        self.assertEqual(view['items'][0]['state'], 'failed')
+        self.assertIn('identity changed', view['items'][0]['message'])
+        self.assertEqual([bool(c.kwargs.get('full')) for c in checks.call_args_list], [False, True, False])
+
+    def test_first_os_trailing_check_refuses_restart_after_fresh_proof(self):
+        proved = threading.Event()
+        original = remote_trace._check_process
+        def check(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if kwargs.get('full'):
+                proved.set()
+            return result
+        def sample(number):
+            self.assertTrue(proved.wait(5))
+            self.proc_start += 1
+        self.sample_hook = sample
+        with mock.patch.object(remote_trace, '_check_process', side_effect=check):
+            view = self.finish(self.start(self.planned(sections=('cpu',))))
+        self.assertFalse(self.trace_commands)
+        self.assertEqual(view['os']['state'], 'failed')
+        self.assertEqual(view['items'][0]['state'], 'failed')
+        self.assertIn('identity changed', view['items'][0]['message'])
+        self.assertEqual(self.sample_calls, 1)
+
+    def test_stop_during_context_baseline_waits_only_for_inflight_statement(self):
+        inflight, release_statement, baseline_left = threading.Event(), threading.Event(), threading.Event()
+        attempts, scopes = [], []
+        def context(conn):
+            scopes.append(read_cancel.current())
+            try:
+                read_cancel.current_guard()()
+                attempts.append('first statement')
+                inflight.set()
+                self.assertTrue(release_statement.wait(5))
+                # An ordinary Stop does not cancel the statement in flight.
+                read_cancel.check()
+                read_cancel.current_guard()()
+                attempts.append('second statement')
+                return {'t': 10}
+            finally:
+                baseline_left.set()
+        self.context_reader.side_effect = context
+        self.trace_release.clear()
+        started = self.start()
+        try:
+            self.assertTrue(inflight.wait(5))
+            self.assertTrue(self.spawned.wait(5))
+            self.stop(started)
+            self.assertFalse(baseline_left.is_set())
+            self.assertFalse(self.job(started)['event'].is_set())
+        finally:
+            release_statement.set()
+            view = self.finish(started)
+        self.assertTrue(baseline_left.is_set())
+        self.assertEqual(attempts, ['first statement'])
+        self.assertEqual(scopes, [self.job(started)['event']])
+        self.assertEqual(view['context']['state'], 'unavailable')
+        self.assertIn('before the first SQL context sample completed', view['context']['reason'])
+
+    def test_second_context_starts_on_stop_before_recording_exit(self):
+        baseline, second = threading.Event(), threading.Event()
+        scopes = []
+        execute = remote_trace._execute
+        def observe_baseline(workspace, job, audit):
+            wait = job['context_wake'].wait
+            def wait_after_baseline(timeout):
+                # This wait starts after the whole baseline, including its
+                # final cancellation check, has completed.
+                baseline.set()
+                return wait(timeout)
+            job['context_wake'].wait = wait_after_baseline
+            execute(workspace, job, audit)
+        def context(conn):
+            scopes.append((read_cancel.current(), read_cancel.current_guard()))
+            if len(scopes) == 1:
+                return {'t': 10}
+            second.set()
+            return {'t': 17}
+        self.context_reader.side_effect = context
+        self.trace_release.clear()
+        self.stop_hook = lambda *args: {'exit_code': 1, 'outcome': 'error'}
+        with mock.patch.object(remote_trace, '_context_compare', return_value={'top': {}}) as compare, \
+                mock.patch.object(remote_trace, '_execute', side_effect=observe_baseline):
+            started = self.start()
+            try:
+                self.assertTrue(self.spawned.wait(5))
+                self.assertTrue(baseline.wait(5))
+                self.stop(started)
+                self.assertTrue(second.wait(5))
+                self.assertFalse(self.job(started)['runners'][0]['exited'].is_set())
+            finally:
+                self.trace_release.set()
+                view = self.finish(started)
+        self.assertEqual(view['context'], {'top': {}})
+        self.assertEqual(compare.call_args.args[2], 7)
+        self.assertEqual(scopes[1], (self.job(started)['event'], None))
+
+    def test_shutdown_cancels_context_and_joins_it_before_sql_closes(self):
+        inflight, context_left, sql_closed = threading.Event(), threading.Event(), threading.Event()
+        original = remote_trace._sql
+        @contextlib.contextmanager
+        def sql(*args, **kwargs):
+            with original(*args, **kwargs) as conn:
+                try:
+                    yield conn
+                finally:
+                    self.assertTrue(context_left.is_set())
+                    sql_closed.set()
+        def context(conn):
+            inflight.set()
+            try:
+                while not read_cancel.current().wait(.05):
+                    pass
+                read_cancel.check()
+            finally:
+                context_left.set()
+        review = self.planned()
+        self.context_reader.side_effect = context
+        self.trace_release.clear()
+        with mock.patch.object(remote_trace, '_sql', side_effect=sql):
+            started = self.start(review)
+            self.assertTrue(inflight.wait(5))
+            remote_trace.shutdown(self.workspace)
+            view = self.finish(started)
+        self.assertTrue(sql_closed.is_set())
+        self.assertEqual(view['context']['state'], 'unavailable')
+
+    def test_os_only_starts_no_context_helper(self):
+        started = self.start(self.planned(ids=(), sections=('cpu',)))
+        self.wait_for(lambda: self.get(started)['os']['state'] == 'sampling')
+        self.stop(started)
+        view = self.finish(started)
+        self.context_reader.assert_not_called()
+        self.assertIsNone(self.job(started)['context_worker'])
+        self.assertIsNone(view['context'])
+
+    def test_natural_end_context_overlaps_result_parsing(self):
+        parsing, release_parse, second = threading.Event(), threading.Event(), threading.Event()
+        def context(conn):
+            if self.context_reader.call_count == 2:
+                second.set()
+            return {'t': self.context_reader.call_count * 4}
+        def parse(*args, **kwargs):
+            parsing.set()
+            self.assertTrue(release_parse.wait(5))
+            return {'kind': 'stacks', 'stacks': []}
+        self.context_reader.side_effect, self.catalog.parse.side_effect = context, parse
+        with mock.patch.object(remote_trace, '_context_compare', return_value={'top': {}}):
+            started = self.start()
+            try:
+                self.assertTrue(parsing.wait(5))
+                self.assertTrue(second.wait(5))
+                self.assertFalse(self.job(started)['runners'][0]['done'].is_set())
+            finally:
+                release_parse.set()
+                view = self.finish(started)
+        self.assertEqual(view['context'], {'top': {}})
+
     def test_sql_baseline_failure_keeps_os_series_without_sql_checks(self):
         from myflames.connector import ConnectorError
         for target_obj, attr in ((remote_trace, '_sql_variables'), (health, 'take_sample')):
@@ -1195,8 +1517,8 @@ class CollectionTests(CollectHarness):
         self.assertEqual(view['os']['state'], 'done')
         self.assertGreaterEqual(len(view['os']['points']), 2)
 
-    def test_one_full_proof_and_n_minus_one_light_checks_and_os_only_light_check(self):
-        # 1. Three recordings: 1 full proof before spawn 1, 2 light checks before spawns 2 and 3.
+    def test_initial_light_check_then_one_full_proof_and_later_light_checks(self):
+        # 1. Warm-up light check, one full proof, then light checks before spawns 2 and 3.
         calls = []
         orig_check = remote_trace._check_process
         def spy_check(*args, **kwargs):
@@ -1205,7 +1527,7 @@ class CollectionTests(CollectHarness):
         with mock.patch.object(remote_trace, '_check_process', side_effect=spy_check):
             view = self.finish(self.start(self.planned(ids=('cpu_profile', 'off_cpu', 'fsync_by_file'))))
         self.assertEqual(view['state'], 'done')
-        self.assertEqual(calls, [True, False, False])
+        self.assertEqual(calls, [False, True, False, False])
 
         # 2. OS-only uses light check only (no full proof).
         calls.clear()
@@ -1244,7 +1566,7 @@ class CollectionTests(CollectHarness):
         self.before_trace = change
         with mock.patch.object(remote_trace, '_check_process', side_effect=spy_check):
             view = self.finish(self.start(self.planned(ids=('cpu_profile', 'off_cpu'))))
-        self.assertEqual(calls, [True, False])
+        self.assertEqual(calls, [False, True, False])
         self.assertEqual(len(self.trace_commands), 1)
         self.assertEqual([item['state'] for item in view['items']], ['done', 'failed'])
         self.assertIn('identity', view['items'][1]['message'])
