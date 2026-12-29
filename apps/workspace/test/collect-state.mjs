@@ -325,6 +325,9 @@ assert.deepEqual([both.state, both.saved, both.os.points.length, both.os.report,
 const second = mergeCollection(existingView, { ...baseCol, seq: 22, context: null, os: { ...osPart, points: [p2], next: 3 } }, 2);
 assert.deepEqual(mergeCollection(second, { ...baseCol, seq: 21, context: null, os: { ...osPart, points: [], next: 2 } }, 2), second);
 assert.equal(mergeCollection(undefined, { ...baseCol, seq: 1, context: null, os: null }).os, null);
+// Points after some this view does not hold are not moved to the start: the next read begins at 0.
+const cut = mergeCollection(undefined, { ...baseCol, seq: 9, context: null, os: { ...osPart, points: [p2], next: 3 } }, 2);
+assert.deepEqual([cut.os.points, collectionCursor(cut)], [[], 0]);
 
 // ---- 10. First read failure never advances the local cursor ------------------
 const summaryOnly = mergeCollection(undefined, listed({ ...existingView, os: { ...osPart, next: 99 } }, 10));

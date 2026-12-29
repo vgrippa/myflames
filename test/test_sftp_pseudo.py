@@ -1,8 +1,11 @@
 """Pipe transport tests for pseudo-file reads and OpenSSH statvfs."""
 import stat
 import struct
+import threading
+import time
+from unittest import mock
 
-from myflames import sftp
+from myflames import read_cancel, sftp
 from test_sftp import Isolated, number, string
 
 
@@ -23,6 +26,54 @@ class TestPseudoFiles(Isolated):
         self.assertEqual(session.read_pseudo(self.PATH), b'abcdef')
         self.assertEqual([k for k, _ in server.calls], [7, 3, 8, 5, 5, 5, 5, 4])
         self.assertEqual(server.handles, {})
+
+    def cancelled_on(self, stalled, read):
+        """Seconds a cancelled read still takes when the link goes silent at request *stalled*."""
+        cancel = threading.Event()
+
+        def silent(server, kind, rid, packet):
+            if cancel.is_set():
+                return True
+            if kind == stalled:
+                threading.Timer(.05, cancel.set).start()
+                cancel.wait(5)
+                return True
+            return False
+
+        session, _server = self.session(files={self.PATH: b'abcdef'}, request_hook=silent)
+        session.packet_timeout = 30
+        with mock.patch.object(sftp, 'CANCEL_CLEANUP_S', .2), read_cancel.scope(cancel):
+            begun = time.monotonic()
+            with self.assertRaises(read_cancel.CancelledRead):
+                read(session)
+        self.assertTrue(session._closed.is_set(), 'a session that owes replies is never used again')
+        self.assertEqual(session.packet_timeout, 30)
+        return time.monotonic() - begun
+
+    def test_stop_never_waits_for_a_link_that_went_silent(self):
+        for stalled in (7, 3, 8, 5):
+            with self.subTest(stalled=stalled, read='many'):
+                self.assertLess(self.cancelled_on(stalled, lambda session: session.read_pseudo_many([self.PATH])), 3)
+        for stalled in (8, 5):
+            with self.subTest(stalled=stalled, read='one'):
+                self.assertLess(self.cancelled_on(stalled, lambda session: session.read_pseudo(self.PATH)), 3)
+
+    def test_stop_never_waits_for_a_request_that_cannot_be_sent(self):
+        session, _server = self.session(files={self.PATH: b'abcdef'})
+        session.packet_timeout, cancel, held = 30, threading.Event(), []
+
+        def hold(item):  # The writer never gets it: a full pipe.
+            held.append(item)
+            threading.Timer(.05, cancel.set).start()
+
+        with mock.patch.object(session._outgoing, 'put', hold), mock.patch.object(sftp, 'CANCEL_CLEANUP_S', .2), \
+                read_cancel.scope(cancel):
+            begun = time.monotonic()
+            with self.assertRaises((read_cancel.CancelledRead, sftp.SftpError)):
+                session.read_pseudo_many([self.PATH])
+            self.assertLess(time.monotonic() - begun, 3)
+        self.assertEqual(len(held), 1)
+        self.assertTrue(session._closed.is_set())
 
     def test_limit_is_inclusive_and_checked_with_one_byte_probe(self):
         for data, limit, expected in ((b'abc', 3, b'abc'), (b'', 0, b''), (b'abcd', 3, None), (b'a', 0, None)):

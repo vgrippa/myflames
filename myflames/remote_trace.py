@@ -22,7 +22,7 @@ import time
 
 from . import (dbops, galera_host, read_cancel, remote_actions, remote_service, review_tokens,
                secret_store, sftp, ssh_connections)
-from .connector import ConnectorError
+from .connector import ConnectorError, terminal_text
 
 OPERATION = 'remote_trace'
 OUTPUT_CAP = galera_host.TRACE_OUTPUT_CAP
@@ -49,6 +49,8 @@ FIELDS['/api/remote/trace/result'] = frozenset(('collection_id', 'catalog_id'))
 PATHS = tuple(FIELDS)
 OPTIONAL_FIELDS = {'/api/remote/trace/readiness': frozenset(('open',))}
 _LOCK = threading.RLock()
+# Taken after _LOCK, never before it: Windows cannot delete a file that is being read.
+_FILE_LOCK = threading.Lock()
 # Across workspaces in this process as well as across profiles on one host.
 _BUSY = {}
 _CONNECTION_BUSY = {}
@@ -1140,11 +1142,11 @@ def plan(payload, workspace):
 _ANSWERS = itertools.count(int(time.time() * 1000))
 
 
-def _view(job, after=0, summary=False):
+def _view(job, after=0, summary=False, seq=None):
     # A running collection's caller holds _LOCK, so a higher seq is a later state.
     public = job['public']
     view = copy.deepcopy({key: value for key, value in public.items() if key not in ('items', 'os')})
-    view['seq'] = next(_ANSWERS)
+    view['seq'] = next(_ANSWERS) if seq is None else seq
     view['items'] = [copy.deepcopy({key: value for key, value in item.items() if key != 'result'})
                      for item in public['items']]
     part = public['os']
@@ -2148,9 +2150,11 @@ def list_collections(payload, workspace):
     target = _target(workspace, payload['connection'])
     with _LOCK:
         jobs = _registry(workspace)['jobs']
-        in_memory, seq = set(jobs), next(_ANSWERS)
+        in_memory = set(jobs)
         summaries = [_view(job, summary=True) for job in jobs.values()
                      if job['pre']['target']['identity'] == target['identity']]
+        # The files are read later, but this list never outranks one made after it.
+        files_seq, seq = next(_ANSWERS), next(_ANSWERS)
     # Files are read without the lock: a running collection keeps going.
     folder = workspace.store.path.parent / 'recordings'
     if folder.exists():
@@ -2169,7 +2173,7 @@ def list_collections(payload, workspace):
             except (ValueError, OSError):
                 continue  # One damaged file never hides the others.
             if saved is not None and saved['pre']['target']['identity'] == target['identity']:
-                summaries.append(_view(saved, summary=True))
+                summaries.append(_view(saved, summary=True, seq=files_seq))
                 kept += 1
                 if kept >= MAX_RESULTS:
                     break
@@ -2212,12 +2216,13 @@ def _read_saved(workspace, key):
     if not folder.exists():
         return None
     path = _save_path(workspace, key)
-    try:
-        fd, _ = secret_store._open_private_file(path, os.O_RDONLY)
-    except FileNotFoundError:
-        return None
-    with os.fdopen(fd, 'rb') as stream:
-        data = stream.read(OUTPUT_CAP + 1)
+    with _FILE_LOCK:
+        try:
+            fd, _ = secret_store._open_private_file(path, os.O_RDONLY)
+        except FileNotFoundError:
+            return None
+        with os.fdopen(fd, 'rb') as stream:
+            data = stream.read(OUTPUT_CAP + 1)
     if len(data) > OUTPUT_CAP:
         raise ValueError('The saved collection exceeds the %d MiB limit.' % (OUTPUT_CAP >> 20))
     try:
@@ -2237,13 +2242,15 @@ def _read_saved(workspace, key):
         public.update(state='done', ended_by='finished', created_at=value['created_at'], saved=True)
         public['items'] = [{'catalog_id': value['catalog_id'], 'options': None, 'seconds': None, 'state': 'done',
                             'started_at': None, 'ended_at': None, 'message': None, 'has_result': True,
-                            'result': _safe_result(value['result'], None)}]
+                            'result': _safe_names(_safe_result(value['result'], None))}]
     elif (set(value) == {'format', 'collection', 'profile_id', 'connection_identity', 'host_key_fingerprint'}
           and value.get('format') == 'collection-1.0'):
         public = _safe_result(value['collection'], None)
         _validate_saved_public(public, key)
         if public['os'] is not None:
             public['os']['points'] = [_safe_point(point, None) for point in public['os']['points']]
+        for item in public['items']:
+            item['result'] = _safe_names(item['result'])
         public['saved'] = True
     else:
         raise ValueError('The saved collection has an invalid format.')
@@ -2251,6 +2258,13 @@ def _read_saved(workspace, key):
         raise ValueError('The saved collection identity is invalid.')
     return {'pre': {'target': {'identity': value['connection_identity'], 'profile_id': value['profile_id'],
                                'trust': {'fingerprint': value['host_key_fingerprint']}}}, 'public': public}
+
+
+def _safe_names(value):
+    """Names inside a kept result: the view shows some of them as column titles."""
+    if isinstance(value, dict):
+        return {terminal_text(name): _safe_names(item) for name, item in value.items()}
+    return [_safe_names(item) for item in value] if isinstance(value, list) else value
 
 
 def _saved_word(value):
@@ -2353,9 +2367,10 @@ def delete(payload, workspace):
         key = job['public']['collection_id']
         if job['public']['saved']:
             path = _save_path(workspace, key)
-            fd, _ = secret_store._open_private_file(path, os.O_RDONLY)
-            os.close(fd)
-            path.unlink()
+            with _FILE_LOCK:
+                fd, _ = secret_store._open_private_file(path, os.O_RDONLY)
+                os.close(fd)
+                path.unlink()
         _registry(workspace)['jobs'].pop(key, None)
         return {'collection_id': key, 'deleted': True}
 
@@ -2371,6 +2386,8 @@ def shutdown(workspace):
         for job in jobs:
             if 'closing' in job:
                 job['closing'] = True
+                if job['public']['state'] not in TERMINAL and job['public']['ended_by'] is None:
+                    job['public']['ended_by'] = 'closed'  # Before its worker can see the stop.
     # First no collection may start another recording; then each host gets its
     # Stop, one after the other.
     for job in jobs:

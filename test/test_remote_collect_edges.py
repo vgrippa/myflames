@@ -74,11 +74,82 @@ class SavedFileEdgeTests(CollectHarness):
         self.workspace.remote_traces['jobs'].pop(started['collection_id'])
         reopened = self.get(started)
         last = remote_trace.list_collections(payload, self.workspace)
-        numbers = [answer['seq'] for answer in (first, started, running, listing, listing['collections'][0], stopping,
-                                                finished, kept, again, reopened, last, last['collections'][0])]
+        numbers = [answer['seq'] for answer in (first, started, running, listing['collections'][0], listing, stopping,
+                                                finished, kept, again, reopened, last['collections'][0], last)]
         self.assertEqual(numbers, sorted(set(numbers)))
         path = remote_trace._save_path(self.workspace, started['collection_id'])
         self.assertNotIn('seq', json.loads(path.read_text())['collection'])
+
+    def test_a_slow_list_never_outranks_a_newer_one(self):
+        key, value = self.kept()
+        payload, real, newer = {'connection': self._conn_dict()}, remote_trace._read_saved, []
+
+        def slow(workspace, name):
+            saved = real(workspace, name)
+            if not newer:
+                newer.append(None)  # The newer list reads the files itself.
+                newer[0] = remote_trace.list_collections(payload, self.workspace)
+            return saved
+
+        self.workspace.remote_traces['jobs'].clear()
+        with mock.patch.object(remote_trace, '_read_saved', side_effect=slow):
+            older = remote_trace.list_collections(payload, self.workspace)
+        self.assertEqual([c['collection_id'] for c in older['collections']], [key])
+        self.assertLess(older['collections'][0]['seq'], newer[0]['seq'])
+
+    def test_closing_the_app_is_named_as_the_end_before_a_worker_can_see_it(self):
+        started = self.start(self.planned(ids=(), sections=('cpu',), interval_s=10))
+        self.wait_for(lambda: self.get(started)['os']['state'] == 'sampling')
+        real = remote_trace._request_stop
+
+        def late(*args, **kwargs):
+            self.job(started)['worker'].join(5)  # The worker ends first.
+            return real(*args, **kwargs)
+
+        with mock.patch.object(remote_trace, '_request_stop', side_effect=late):
+            remote_trace.shutdown(self.workspace)
+        self.assertEqual(self.job(started)['public']['ended_by'], 'closed')
+
+    def test_deleting_waits_for_a_list_that_reads_the_file(self):
+        # Windows refuses to delete a file another thread has open.
+        key, _value = self.kept()
+        self.workspace.remote_traces['jobs'].clear()
+        opened, go, real = threading.Event(), threading.Event(), os.fdopen
+
+        def fdopen(fd, *args, **kwargs):
+            if args == ('rb',) and threading.current_thread() is reader:
+                opened.set()
+                go.wait(5)
+            return real(fd, *args, **kwargs)
+
+        reader = threading.Thread(target=remote_trace._read_saved, args=(self.workspace, key))
+        with mock.patch.object(remote_trace.os, 'fdopen', side_effect=fdopen):
+            reader.start()
+            self.assertTrue(opened.wait(5))
+            unlinked = []
+            with mock.patch.object(remote_trace, '_job', return_value={'public': {'state': 'done', 'collection_id': key, 'saved': True}}), \
+                    mock.patch.object(type(self.workspace.store.path), 'unlink', autospec=True, side_effect=lambda path: unlinked.append(go.is_set())):
+                eraser = threading.Thread(target=remote_trace.delete, args=({'collection_id': key}, self.workspace))
+                eraser.start()
+                eraser.join(.2)
+                self.assertTrue(eraser.is_alive())
+                go.set()
+                eraser.join(5)
+            reader.join(5)
+        self.assertEqual(unlinked, [True])
+
+    def test_names_inside_a_kept_result_are_made_safe(self):
+        key, value = self.kept()
+        result = {'kind': 'events', 'dropped': 0, 'events': [{'at_s': 1, 'fields': {'bad\x1b[31m\u202ename': 'x'}}]}
+        value['collection']['items'][0]['result'] = result
+        self.write(key, value, 4000000000)
+        old = '%032x' % 9
+        self.write(old, dict(self.saved_recording(old, 'other'), result=result), 4000000000)
+        for name in (key, old):
+            fields = remote_trace._read_saved(self.workspace, name)['public']['items'][0]['result']['events'][0]['fields']
+            self.assertNotIn('\x1b', ''.join(fields))
+            self.assertNotIn('\u202e', ''.join(fields))
+            self.assertEqual(list(fields.values()), ['x'])
 
     def test_start_is_numbered_before_its_worker_can_be_read(self):
         planned, seen, real = self.planned(), [], threading.Thread.start
@@ -362,7 +433,7 @@ class StopEdgeTests(CollectHarness):
     def test_closing_blocks_every_collection_before_the_first_stop_is_sent(self):
         def job():
             return dict({name: threading.Event() for name in ('stop_event', 'starter_wake', 'context_wake', 'wake', 'event')},
-                        closing=False, worker=None)
+                        closing=False, worker=None, public={'state': 'collecting', 'ended_by': None})
         jobs = {'a': job(), 'b': job()}
         seen = []
         workspace = types.SimpleNamespace(remote_traces={'closed': False, 'plans': {}, 'jobs': jobs})
@@ -373,6 +444,7 @@ class StopEdgeTests(CollectHarness):
         with mock.patch.object(remote_trace, '_request_stop', side_effect=request):
             remote_trace.shutdown(workspace)
         self.assertEqual(seen, [[True, True], [True, True]])
+        self.assertEqual([j['public']['ended_by'] for j in jobs.values()], ['closed', 'closed'])
 
 
 class HostNumberTests(unittest.TestCase):

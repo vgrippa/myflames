@@ -539,7 +539,9 @@ export function mergeSeriesPoints(
   after: number,
   nextHint?: number,
 ): { points: SeriesPoint[]; next: number } {
-  const safeAfter = Math.max(0, Math.min(after, existing.length));
+  // Points after some this view does not hold: the next read asks from the start.
+  if (after > existing.length) return { points: [...existing], next: Math.max(existing.length, nextHint ?? 0) };
+  const safeAfter = Math.max(0, after);
   if (!incoming || incoming.length === 0) {
     const next = Math.max(existing.length, nextHint ?? 0);
     return { points: [...existing], next };
