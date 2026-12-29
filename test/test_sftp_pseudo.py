@@ -51,12 +51,49 @@ class TestPseudoFiles(Isolated):
         return time.monotonic() - begun
 
     def test_stop_never_waits_for_a_link_that_went_silent(self):
-        for stalled in (7, 3, 8, 5):
+        for stalled in (7, 3, 8, 5, 4):
             with self.subTest(stalled=stalled, read='many'):
                 self.assertLess(self.cancelled_on(stalled, lambda session: session.read_pseudo_many([self.PATH])), 3)
-        for stalled in (8, 5):
+        for stalled in (8, 5, 4):  # 4: Stop comes when the read is already closing its file.
             with self.subTest(stalled=stalled, read='one'):
                 self.assertLess(self.cancelled_on(stalled, lambda session: session.read_pseudo(self.PATH)), 3)
+
+    def test_replies_that_trickle_in_after_a_stop_share_one_limit(self):
+        cancel, answered = threading.Event(), []
+
+        def slow(server, kind, rid, packet):
+            if kind in (5, 4):
+                threading.Timer(.05, cancel.set).start()
+                cancel.wait(5)
+                time.sleep(.15)
+                answered.append(kind)
+                server.status(rid, 1 if kind == 5 else 0)
+                return True
+            return False
+
+        session, _server = self.session(files={self.PATH: b'abcdef'}, request_hook=slow)
+        session.packet_timeout = 30
+        with mock.patch.object(sftp, 'CANCEL_CLEANUP_S', .2), read_cancel.scope(cancel):
+            with self.assertRaises(read_cancel.CancelledRead):
+                session.read_pseudo(self.PATH)
+        self.assertTrue(session._closed.is_set())
+
+    def test_a_stop_answered_in_time_keeps_the_session(self):
+        cancel = threading.Event()
+
+        def stop(server, kind, rid, packet):
+            if kind == 5:
+                cancel.set()
+            return False
+
+        for read in (lambda s: s.read_pseudo(self.PATH), lambda s: s.read_pseudo_many([self.PATH])):
+            cancel.clear()
+            session, server = self.session(files={self.PATH: b'abcdef'}, request_hook=stop)
+            with read_cancel.scope(cancel), self.assertRaises(read_cancel.CancelledRead):
+                read(session)
+            self.assertFalse(session._closed.is_set())
+            self.assertEqual((server.handles, session._waiting, session._pending), ({}, set(), {}))
+            self.assertEqual(session.read_pseudo(self.PATH), b'abcdef')
 
     def test_stop_never_waits_for_a_request_that_cannot_be_sent(self):
         session, _server = self.session(files={self.PATH: b'abcdef'})

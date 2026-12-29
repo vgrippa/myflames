@@ -16,6 +16,7 @@ askpass helper uses /bin/sh, including in the packaged app.
 """
 import atexit
 import collections
+import contextlib
 import os
 import posixpath
 import queue
@@ -47,8 +48,8 @@ SAFE_CHUNK = 32 * 1024
 PIPELINE = 8
 PSEUDO_WINDOW = 64
 PACKET_TIMEOUT = 30.0
-# How long a cancelled call may still wait for the replies it is owed. A link
-# that stays silent longer has stalled, and its session is closed.
+# How long a cancelled call may still wait, in all, for the replies it is owed.
+# After that the link counts as stalled and its session is closed.
 CANCEL_CLEANUP_S = 2.0
 # One packet timeout bounds each READ; a trickling peer (one byte per READ)
 # must not stretch a small evidence read beyond one shared deadline.
@@ -690,6 +691,8 @@ class SftpSession(object):
         if auth == 'key':
             secret_store.check_public_path(os.path.realpath(key_path))
         self.packet_timeout = packet_timeout
+        self._owed = None  # The cancel of a call that is only cleaning up.
+        self._cancelled = (None, 0)
         self._before_login = before_login
         self.lock = threading.RLock()
         self._close_lock = threading.Lock()
@@ -888,17 +891,35 @@ class SftpSession(object):
         self.close()
         raise SftpError('SSH file transfer timed out waiting for an SFTP packet; SSH was stopped.')
 
+    def _cancel_deadline(self, cancel):
+        # One limit for every wait of the cancelled call, from the first that saw it.
+        if self._cancelled[0] is not cancel:
+            self._cancelled = (cancel, time.monotonic() + CANCEL_CLEANUP_S)
+        return self._cancelled[1]
+
+    @contextlib.contextmanager
+    def _cleaning_up(self):
+        # Clean-up finishes what the call sent, so a cancel shortens it and never interrupts it.
+        self._owed = read_cancel.current()
+        try:
+            with read_cancel.scope(None):
+                yield
+        finally:
+            self._owed = None
+
     def _send_packet(self, packet):
         if self._closed.is_set():
             raise SftpError('The SFTP session is closed.')
         done, result = threading.Event(), []
         self._outgoing.put((_u32(len(packet)) + packet, done, result))
         cancel, deadline = read_cancel.current(), time.monotonic() + self.packet_timeout
+        if cancel is None:
+            cancel = self._owed
         while not done.wait(max(0, min(0.05 if cancel is not None else self.packet_timeout, deadline - time.monotonic()))):
             if cancel is not None and cancel.is_set():
                 # Half a packet cannot be taken back: it ends soon, or the session does.
-                cancel, deadline = None, min(deadline, time.monotonic() + CANCEL_CLEANUP_S)
-            elif time.monotonic() >= deadline:
+                deadline = min(deadline, self._cancel_deadline(cancel))
+            if time.monotonic() >= deadline:
                 self._timeout()
         if result:
             error = self._failure()
@@ -907,7 +928,7 @@ class SftpSession(object):
 
     def _packet(self, timeout=None):
         total = self.packet_timeout if timeout is None else max(0, timeout)
-        if read_cancel.current() is None:
+        if read_cancel.current() is None and self._owed is None:
             try:
                 packet = self._incoming.get(timeout=total)
             except queue.Empty:
@@ -916,6 +937,8 @@ class SftpSession(object):
             deadline = time.monotonic() + total
             while True:
                 read_cancel.check()
+                if self._owed is not None and self._owed.is_set():
+                    deadline = min(deadline, self._cancel_deadline(self._owed))
                 remaining = deadline - time.monotonic()
                 slice_wait = min(0.05, max(0, remaining))
                 try:
@@ -981,11 +1004,8 @@ class SftpSession(object):
         # not leave replies to poison the next operation on a cached session.
         if self._closed.is_set():
             return
-        cancel, packet_timeout = read_cancel.current(), self.packet_timeout
-        if cancel is not None and cancel.is_set():
-            self.packet_timeout = min(packet_timeout, CANCEL_CLEANUP_S)
         try:
-            with read_cancel.scope(None):
+            with self._cleaning_up():
                 for rid in list(self._waiting):
                     try:
                         self._response(rid, self._pending.get(rid, (STATUS,))[0])
@@ -993,8 +1013,9 @@ class SftpSession(object):
                         if self._closed.is_set():
                             return
                 self._request(CLOSE, _string(handle))
-        finally:
-            self.packet_timeout = packet_timeout
+        except SftpError:
+            read_cancel.check()  # A Stop that cut this wait short is a cancel, not a timeout.
+            raise
 
     def stat(self, path, follow_symlinks=True):
         with self.lock:
@@ -1169,11 +1190,10 @@ class SftpSession(object):
                 # phase. Drain it without cancellation checks and retain the
                 # returned handles. Never let cleanup replace the root cause.
                 self.packet_timeout = packet_timeout
-                cleanup_deadline = time.monotonic() + (min(packet_timeout, CANCEL_CLEANUP_S)
-                                                       if isinstance(exc, read_cancel.CancelledRead) else packet_timeout)
+                cleanup_deadline = time.monotonic() + packet_timeout
                 if not self._closed.is_set():
                     try:
-                        with read_cancel.scope(None):
+                        with self._cleaning_up():
                             receive(cleanup=True)
                             phase(CLOSE, [s for s in states if s['handle'] is not None], cleanup=True)
                         if self._waiting or self._pending:
