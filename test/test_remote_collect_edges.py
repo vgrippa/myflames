@@ -144,10 +144,16 @@ class StartEdgeTests(CollectHarness):
         plan, held, real = self.planned(), [], remote_trace._current
 
         def current(*args):
-            free = remote_trace._LOCK.acquire(blocking=False)
-            if free:
-                remote_trace._LOCK.release()
-            held.append(not free)
+            # Another thread asks: the owner of a reentrant lock can always take it again.
+            def probe():
+                free = remote_trace._LOCK.acquire(timeout=.2)
+                if free:
+                    remote_trace._LOCK.release()
+                held.append(not free)
+
+            other = threading.Thread(target=probe)
+            other.start()
+            other.join(5)
             return real(*args)
 
         caller = threading.current_thread()
