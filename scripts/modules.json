@@ -1118,6 +1118,7 @@
         "test/test_remote_trace.py",
         "test/test_remote_collect.py",
         "test/test_remote_collect_edges.py",
+        "test/test_remote_trace_catalog_fixture.py",
         "test/test_remote_trace_join.py",
         "test/test_remote_trace_env.py",
         "test/test_remote_trace_secfix.py",
