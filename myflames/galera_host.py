@@ -147,6 +147,34 @@ def _trace_command(args):
     return head in _TRACE_ENV_PREFIXES
 
 
+_TRACE_STOP_MIN = 1 << 30
+_TRACE_STOP_MAX = (1 << 31) - 1
+_TRACE_STOP_NUMBER_RE = re.compile(r'[1-9][0-9]{9}\Z')
+
+
+def _validate_trace_stop_number(number):
+    if isinstance(number, bool) or not isinstance(number, int):
+        raise ValueError('Trace stop number must be an integer.')
+    if number < _TRACE_STOP_MIN or number > _TRACE_STOP_MAX:
+        raise ValueError('Trace stop number must be between %d and %d.'
+                         % (_TRACE_STOP_MIN, _TRACE_STOP_MAX))
+    return int(number)
+
+
+def STOP_ARGV(number):
+    """Return the exact argv tuple to signal early stop for ``number``."""
+    return ('kill', '-0', str(_validate_trace_stop_number(number)))
+
+
+def _trace_stop_command(args):
+    if len(args) != 3 or args[0] != 'kill' or args[1] != '-0':
+        return False
+    if _TRACE_STOP_NUMBER_RE.fullmatch(args[2]) is None:
+        return False
+    num = int(args[2])
+    return _TRACE_STOP_MIN <= num <= _TRACE_STOP_MAX
+
+
 # These properties are also the complete read protocol. No caller can add a
 # shell fragment, another systemctl verb, or a sudo execution in read mode.
 SERVICE_PROPERTIES = ('Id,LoadState,ActiveState,SubState,MainPID,ExecMainStartTimestamp,'
@@ -180,7 +208,7 @@ def _validate_service_action(tail):
                      'commands are allowed.')
 
 
-def _command(argv, read_only=False, remote_action=False, trace=False):
+def _command(argv, read_only=False, remote_action=False, trace=False, trace_stop=False):
     # Copy before validation: a caller mutating its list cannot change what
     # was validated while SSH options or credentials are being prepared.
     if not isinstance(argv, (list, tuple)) or not argv:
@@ -195,12 +223,19 @@ def _command(argv, read_only=False, remote_action=False, trace=False):
         raise ValueError('The remote action flag must be a boolean.')
     if type(trace) is not bool:
         raise ValueError('The trace flag must be a boolean.')
-    if sum((read_only, remote_action, trace)) > 1:
-        raise ValueError('Host read, remote action and trace modes are exclusive.')
+    if type(trace_stop) is not bool:
+        raise ValueError('The trace stop flag must be a boolean.')
+    if sum((read_only, remote_action, trace, trace_stop)) > 1:
+        raise ValueError('Host read, remote action, trace and trace stop modes are exclusive.')
     if trace:
         if not _trace_command(args):
             raise ValueError('Only an allowlisted bpftrace -f json - with optional fixed /usr/bin/env '
                              'prefix before optional sudo -n -- is allowed.')
+        return ' '.join(args)
+    if trace_stop:
+        if not _trace_stop_command(args):
+            raise ValueError('Only kill -0 with a stop number in %d..%d is allowed in trace stop mode.'
+                             % (_TRACE_STOP_MIN, _TRACE_STOP_MAX))
         return ' '.join(args)
     if read_only:
         from .workspace_store import remote_unit
@@ -333,7 +368,8 @@ def _safe_output(data, secret, incomplete=False):
 
 def run(argv, ssh_record, secret, timeout_s, cancel=None, cap=_DEFAULT_CAP,
         host_key_alias=None, on_spawn=None, read_only=False, before_login=None,
-        remote_action=False, trace=False, stdin_bytes=None, parse_only=False):
+        remote_action=False, trace=False, stdin_bytes=None, parse_only=False,
+        trace_stop=False):
     """Run once and return exit_code, output, truncated, outcome and reason.
 
     ``ssh_record`` comes from ssh_connections.get and includes its private
@@ -350,7 +386,8 @@ def run(argv, ssh_record, secret, timeout_s, cancel=None, cap=_DEFAULT_CAP,
     is capped at the same budget in characters (each control character
     expands to its six-character escape), so the result never exceeds it.
     """
-    command = _command(argv, read_only=read_only, remote_action=remote_action, trace=trace)
+    command = _command(argv, read_only=read_only, remote_action=remote_action,
+                       trace=trace, trace_stop=trace_stop)
     if type(parse_only) is not bool:
         raise ValueError('The parse-only flag must be a boolean.')
     if parse_only and not trace:
