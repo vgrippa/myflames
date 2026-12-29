@@ -113,7 +113,7 @@ class ReadinessFactsTests(TraceHarness):
             self.assertTrue(any(entry['enabled'] for entry in ready['catalog']))
             plan = self.planned()
             stored = self.workspace.remote_traces['plans'][plan['token']]['details']
-            self.assertEqual(stored['argv'], galera_host.trace_argv(PATH, version='0.21.0', sudo=True))
+            self.assertEqual(stored['recordings'][0]['argv'], galera_host.trace_argv(PATH, version='0.21.0', sudo=True))
 
     def test_public_readiness_keeps_the_validated_version(self):
         # The API wrapper redacts the session password again; it must not undo the restore.

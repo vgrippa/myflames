@@ -57,7 +57,7 @@ def _expected_stop_probe(version, stop_number, cleanup_lines):
     ver = ebpf_catalog.parse_version(version)
     arg_prefix = "args->" if ver[:2] < (0, 20) else "args."
     probe_lines = [
-        "tracepoint:syscalls:sys_enter_kill /%spid == %d && %ssig == 0/ {"
+        "tracepoint:syscalls:sys_enter_kill /kptr(%spid) == %d && kptr(%ssig) == 0/ {"
         % (arg_prefix, stop_number, arg_prefix)
     ]
     probe_lines.extend(cleanup_lines)

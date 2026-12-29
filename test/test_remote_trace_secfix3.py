@@ -184,7 +184,7 @@ class RemoteTraceSecfix3Tests(TraceHarness):
         self.spawn_change = slow_preparation
         result = self.finish(self.start())
         self.assertEqual(result['state'], 'failed')
-        self.assertIn('preparation lease expired', result['message'])
+        self.assertIn('preparation lease expired', result['items'][0]['message'])
         self.assertEqual(self.trace_commands, [])
         self.assertEqual(self.row(result['audit_id'])['status'], 'refused')
         self.assertFalse(list(remote_actions._pending_rows('p1', self.ssh['id'], 'mysql.service', self.workspace)))
@@ -218,20 +218,24 @@ class RemoteTraceSecfix3Tests(TraceHarness):
         self.trace_handler = lambda kw: sent.append(kw)
         result = self.finish(self.start())
         self.assertEqual(result['state'], 'failed')
-        self.assertIn('lease expired', result['message'])
+        self.assertIn('lease expired', result['items'][0]['message'])
         self.assertEqual(sent, [])
 
-    def test_q2_cancel_blocks_service_restart_in_another_process_until_expiry(self):
-        self.trace_handler = lambda kw: (kw['cancel'].wait(5) and None) or {
-            'outcome': 'unknown', 'reason': 'cancelled', 'output': ''}
+    def test_q2_failed_stop_keeps_durable_claim_against_service_restart_until_expiry(self):
+        def block(kwargs):
+            while not self.remote_stop.is_set():
+                if kwargs['cancel'].wait(.01):
+                    return {'exit_code': None, 'outcome': 'unknown', 'reason': 'local cleanup', 'output': ''}
+            return {'exit_code': 0, 'outcome': 'ok', 'output': '{}'}
+        self.trace_handler = block
+        self.stop_response = {'exit_code': 255, 'outcome': 'unknown', 'output': '', 'reason': 'SSH lost.'}
         started = self.start()
         self.assertTrue(self.spawned.wait(2))
-        cancelled = remote_trace.cancel({'recording_id': started['recording_id']}, self.workspace)
-        self.finish(started)
-        self.assertEqual(cancelled['state'], 'cancelled')
-        self.assertIsNotNone(cancelled['busy_until'])
-        row = self.row(cancelled['audit_id'])
-        self.assertEqual(row['status'], 'unknown')
+        stopped = remote_trace.stop({'collection_id': started['collection_id']}, self.workspace)
+        self.assertEqual(stopped['stop']['signal'], 'failed')
+        self.assertTrue(self.workspace.remote_traces['jobs'][started['collection_id']]['worker'].is_alive())
+        row = self.row(stopped['audit_id'])
+        self.assertEqual(row['status'], 'pending')
         remote_trace._BUSY.clear()  # A restarted app has no in-memory cooldown.
         ws2 = types.SimpleNamespace(store=WorkspaceStore(self.store.path))
         with self.assertRaises(remote_actions.RemoteActionRefusal) as caught:
@@ -244,14 +248,15 @@ class RemoteTraceSecfix3Tests(TraceHarness):
         self.assertEqual(self.process_claims([
             ('p1', self.ssh['id'], remote_trace.OPERATION),
         ]), [('refused', 'busy')])
-        self.age(row['id'], 300, spawned_age=81)
+        lease = row['target']['kill_budget_s'] + cluster_recovery.PENDING_MARGIN
+        self.age(row['id'], 300, spawned_age=lease + 1)
         self.assertEqual(self.process_claims([
             ('p1', self.ssh['id'], remote_actions.OPERATION),
         ])[0][0], 'claimed')
 
     def test_q2_uncertain_ends_keep_claim_confirmed_exit_releases_immediately(self):
         for result, live in (({'outcome': 'unknown', 'output': ''}, True),
-                             ({'outcome': 'error', 'output': ''}, True),
+                             ({'outcome': 'error', 'output': ''}, False),
                              ({'outcome': 'unknown', 'output': 'partial', 'truncated': True}, True),
                              ({'outcome': 'ok', 'output': '{}'}, False),
                              ({'outcome': 'error', 'output': 'compile failed'}, False)):
@@ -262,7 +267,9 @@ class RemoteTraceSecfix3Tests(TraceHarness):
                 self.assertEqual(bool(rows), live)
                 if live:
                     self.assertEqual(self.row(ended['audit_id'])['status'], 'unknown')
-                    self.age(ended['audit_id'], 300, spawned_age=81)
+                    row = self.row(ended['audit_id'])
+                    lease = row['target']['kill_budget_s'] + cluster_recovery.PENDING_MARGIN
+                    self.age(ended['audit_id'], 300, spawned_age=lease + 1)
                 remote_trace._BUSY.clear()
 
     def test_q2_cancel_racing_confirmed_exit_releases_claim(self):
@@ -271,8 +278,8 @@ class RemoteTraceSecfix3Tests(TraceHarness):
             return {'outcome': 'ok', 'output': '{}'}
         self.trace_handler = ended
         result = self.finish(self.start())
-        self.assertEqual(result['state'], 'cancelled')
-        self.assertEqual(self.row(result['audit_id'])['status'], 'error')
+        self.assertEqual(result['state'], 'done')
+        self.assertEqual(self.row(result['audit_id'])['status'], 'ok')
         self.assertFalse(list(remote_actions._pending_rows('p1', self.ssh['id'], 'mysql.service', self.workspace)))
         self.assertFalse(remote_trace._BUSY)
 

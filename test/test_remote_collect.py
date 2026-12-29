@@ -787,13 +787,13 @@ class CollectionTests(CollectHarness):
         self.assertEqual(list(self.store.audit_records())[0]['status'], 'refused')
 
     def test_one_context_for_all_recordings(self):
-        self.context_reader.side_effect = [{'snapshot': True, 't': 10}, {'snapshot': True, 't': 14.5}]
+        self.context_reader.side_effect = [{'snapshot': True, 't': 10, 'at': 'first'}, {'snapshot': True, 't': 14.5, 'at': 'second'}]
         with mock.patch.object(remote_trace, '_context_compare', return_value={'top': {'statements': []}}) as compare:
             view = self.finish(self.start(self.planned(ids=('cpu_profile', 'off_cpu', 'fsync_by_file'))))
         self.assertEqual(self.context_reader.call_count, 2)
         compare.assert_called_once()
         self.assertEqual(compare.call_args.args[2], 4.5)
-        self.assertEqual(view['context'], {'top': {'statements': []}})
+        self.assertEqual(view['context'], {'top': {'statements': []}, 'started_at': 'first', 'ended_at': 'second'})
 
     def test_os_save_load_and_dynamic_point_names_are_redacted(self):
         def compare(first, second, **unused):
@@ -1286,7 +1286,7 @@ class CollectionTests(CollectHarness):
                 self.assertTrue(in_os.wait(5))
                 self.assertFalse(self.trace_commands)
                 release_proof.set()
-                self.wait_for(lambda: self.job(started)['full_proved_at'] is not None)
+                self.wait_for(lambda: self.job(started)['full_proved'])
                 self.assertFalse(self.trace_commands)
                 release_os.set()
                 self.assertTrue(self.spawned.wait(5))
@@ -1353,19 +1353,11 @@ class CollectionTests(CollectHarness):
         self.assertEqual([item['state'] for item in view['items']], ['failed', 'failed'])
         self.assertTrue(all('identity changed' in item['message'] for item in view['items']))
 
-    def test_old_full_proof_rechecks_changed_process_before_first_spawn(self):
-        jobs = []
-        original = remote_trace._check_process
-        def check(workspace, job, *args, **kwargs):
-            if not jobs:
-                jobs.append(job)
-            return original(workspace, job, *args, **kwargs)
+    def test_process_changed_right_after_the_full_proof_refuses_the_first_spawn(self):
         def change(index, args):
-            # Age only the proof, without sleeping or changing the spawn clock.
-            jobs[0]['full_proved_at'] -= 3
             self.default_sql['main_pid'] = [['999']]
         self.before_trace = change
-        with mock.patch.object(remote_trace, '_check_process', side_effect=check) as checks:
+        with mock.patch.object(remote_trace, '_check_process', side_effect=remote_trace._check_process) as checks:
             view = self.finish(self.start())
         self.assertFalse(self.trace_commands)
         self.assertEqual(view['items'][0]['state'], 'failed')
@@ -1443,9 +1435,9 @@ class CollectionTests(CollectHarness):
         def context(conn):
             scopes.append((read_cancel.current(), read_cancel.current_guard()))
             if len(scopes) == 1:
-                return {'t': 10}
+                return {'t': 10, 'at': '2026-01-01T00:00:10+00:00'}
             second.set()
-            return {'t': 17}
+            return {'t': 17, 'at': '2026-01-01T00:00:17+00:00'}
         self.context_reader.side_effect = context
         self.trace_release.clear()
         self.stop_hook = lambda *args: {'exit_code': 1, 'outcome': 'error'}
@@ -1461,7 +1453,9 @@ class CollectionTests(CollectHarness):
             finally:
                 self.trace_release.set()
                 view = self.finish(started)
-        self.assertEqual(view['context'], {'top': {}})
+        # The view names this window, not the collection's: recordings can end long before it.
+        self.assertEqual(view['context'], {'top': {}, 'started_at': '2026-01-01T00:00:10+00:00',
+                                           'ended_at': '2026-01-01T00:00:17+00:00'})
         self.assertEqual(compare.call_args.args[2], 7)
         self.assertEqual(scopes[1], (self.job(started)['event'], None))
 
@@ -1509,7 +1503,7 @@ class CollectionTests(CollectHarness):
         def context(conn):
             if self.context_reader.call_count == 2:
                 second.set()
-            return {'t': self.context_reader.call_count * 4}
+            return {'t': self.context_reader.call_count * 4, 'at': 'sample %d' % self.context_reader.call_count}
         def parse(*args, **kwargs):
             parsing.set()
             self.assertTrue(release_parse.wait(5))
@@ -1524,7 +1518,7 @@ class CollectionTests(CollectHarness):
             finally:
                 release_parse.set()
                 view = self.finish(started)
-        self.assertEqual(view['context'], {'top': {}})
+        self.assertEqual(view['context'], {'top': {}, 'started_at': 'sample 1', 'ended_at': 'sample 2'})
 
     def test_sql_baseline_failure_keeps_os_series_without_sql_checks(self):
         from myflames.connector import ConnectorError
@@ -1566,7 +1560,7 @@ class CollectionTests(CollectHarness):
         self.assertGreaterEqual(len(view['os']['points']), 2)
 
     def test_initial_light_check_then_one_full_proof_and_later_light_checks(self):
-        # 1. Warm-up light check, one full proof, then light checks before spawns 2 and 3.
+        # 1. Warm-up light check, one full proof, then a light check before every spawn.
         calls = []
         orig_check = remote_trace._check_process
         def spy_check(*args, **kwargs):
@@ -1575,7 +1569,7 @@ class CollectionTests(CollectHarness):
         with mock.patch.object(remote_trace, '_check_process', side_effect=spy_check):
             view = self.finish(self.start(self.planned(ids=('cpu_profile', 'off_cpu', 'fsync_by_file'))))
         self.assertEqual(view['state'], 'done')
-        self.assertEqual(calls, [False, True, False, False])
+        self.assertEqual(calls, [False, True, False, False, False])
 
         # 2. OS-only uses light check only (no full proof).
         calls.clear()
@@ -1614,7 +1608,7 @@ class CollectionTests(CollectHarness):
         self.before_trace = change
         with mock.patch.object(remote_trace, '_check_process', side_effect=spy_check):
             view = self.finish(self.start(self.planned(ids=('cpu_profile', 'off_cpu'))))
-        self.assertEqual(calls, [False, True, False])
+        self.assertEqual(calls, [False, True, False, False])
         self.assertEqual(len(self.trace_commands), 1)
         self.assertEqual([item['state'] for item in view['items']], ['done', 'failed'])
         self.assertIn('identity', view['items'][1]['message'])

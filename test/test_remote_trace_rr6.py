@@ -63,7 +63,7 @@ class EscapedSpellingRecordingTests(TraceHarness):
                + '\nWARNING: value pass\\"word was quoted\n')
         done = self._run_real(_galera_style_result(raw, 'ssh-rr6-secret', outcome='ok'))
         self.assertEqual(done['state'], 'done', done)
-        saved = remote_trace.save({'recording_id': done['recording_id']}, self.workspace)
+        saved = remote_trace.save({'collection_id': done['collection_id']}, self.workspace)
         for blob in (done, saved, self.store.audit_records()):
             for text in _strings(blob):
                 self.assertNotIn('pass\\"word', text)
@@ -271,7 +271,7 @@ class RR8EscapedControlRecordingTests(TraceHarness):
                + '\nWARNING: value Rr8Head\\nRr8Tail was quoted\n')
         done = self._run_real(_galera_style_result(raw, 'ssh-rr8-secret', outcome='ok'))
         self.assertEqual(done['state'], 'done', done)
-        saved = remote_trace.save({'recording_id': done['recording_id']}, self.workspace)
+        saved = remote_trace.save({'collection_id': done['collection_id']}, self.workspace)
         failed = self._run_real(_galera_style_result(
             'ERROR: failed Rr8Head\\nRr8Tail\n', 'ssh-rr8-secret', outcome='error', exit_code=1,
             reason='The host command exited with status 1.'))
@@ -318,7 +318,7 @@ class RR9EscapedSpellingRecordingTests(TraceHarness):
                + '\nWARNING: value %s was quoted\n' % spelled)
         done = self._run_real(_galera_style_result(raw, 'ssh-rr9-secret', outcome='ok'))
         self.assertEqual(done['state'], 'done', done)
-        saved = remote_trace.save({'recording_id': done['recording_id']}, self.workspace)
+        saved = remote_trace.save({'collection_id': done['collection_id']}, self.workspace)
         failed = self._run_real(_galera_style_result(
             'ERROR: failed %s\n' % spelled, 'ssh-rr9-secret', outcome='error', exit_code=1,
             reason='The host command exited with status 1.'))

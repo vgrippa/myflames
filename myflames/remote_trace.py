@@ -1004,9 +1004,11 @@ def _recording_plan(entry, selection, ready, stop_number):
     from . import ebpf_catalog
     if entry is None or entry.get('enabled') is not True:
         sudo = (ready.get('ebpf') or {}).get('sudo') or {}
+        # Only a stack recording under sudo needs the env_keep line.
+        needs_line = (entry or {}).get('kind') == 'stacks' and not (ready.get('ssh') or {}).get('root')
         raise remote_actions.RemoteActionRefusal(
             (entry or {}).get('why_not') or 'This recording is unavailable.', code='unavailable',
-            sudoers_line=sudo.get('defaults_line') if (entry or {}).get('kind') == 'stacks' else None)
+            sudoers_line=sudo.get('defaults_line') if needs_line else None)
     version = ready['ebpf']['bpftrace']['version']
     path = ready['ebpf']['bpftrace']['path']
     env_names, note = galera_host.trace_env_names(version), None
@@ -1216,7 +1218,7 @@ def run(payload, workspace):
                    'wake': threading.Event(), 'starter_wake': threading.Event(),
                    'context_wake': threading.Event(), 'first_os_done': threading.Event(),
                    'spawn_lock': threading.Lock(), 'signal_lock': threading.Lock(),
-                   'spawned': False, 'full_proved_at': None, 'context_worker': None,
+                   'spawned': False, 'full_proved': False, 'context_worker': None,
                    'closing': False, 'runners': [], 'timer': None, 'starter': None,
                    'first_spawn': None, 'clock_started': None, 'known': [], 'secret': None,
                    'stop_tried_at': None,
@@ -1259,11 +1261,11 @@ def run(payload, workspace):
 
 def _context_sample(conn):
     from . import discover, waits
-    started = time.monotonic()
+    started, at = time.monotonic(), _iso()
     reader = waits.Reader(conn, waits.WAITS_TAG)
     server = waits.preflight(reader)
     return {'top': discover.top_report(conn, limit=200, server_context=False, with_identity=True),
-            'waits': waits._take(reader)(time.monotonic), 'server': server, 't': started}
+            'waits': waits._take(reader)(time.monotonic), 'server': server, 't': started, 'at': at}
 
 
 def _collect_context(job, conn, starter_done, finishing):
@@ -1290,7 +1292,9 @@ def _collect_context(job, conn, starter_done, finishing):
         if job['spawned']:
             with read_cancel.scope(job['event']):
                 second = _context_sample(conn)
-                value = _context_compare(first, second, max(.001, second['t'] - first['t']))
+                value = dict(_context_compare(first, second, max(.001, second['t'] - first['t'])),
+                             # The recordings can end long before the collection does.
+                             started_at=first.get('at'), ended_at=second.get('at'))
     except (Exception, read_cancel.CancelledRead):
         if not baseline_ready and job['stop_event'].is_set() and not job['event'].is_set():
             value['reason'] = 'Collection stopped before the first SQL context sample completed.'
@@ -1534,13 +1538,11 @@ def _run_item(workspace, job, runner, audit, remote, conn):
     def before_spawn():
         nonlocal claim, gate
         with read_cancel.scope(job['stop_event']):
-            proved_at = job['full_proved_at']
-            if proved_at is None:
+            if not job['full_proved']:
                 _refuse('The database process proof did not complete; this recording was not started.')
-            part = job['public']['os']
-            if (job['spawned'] or time.monotonic() - proved_at > 2
-                    or (part is not None and part['state'] == 'failed')):
-                _check_process(workspace, job, remote, conn)
+            # The program filters by PID: check it, and its start time, right
+            # before every spawn, the first one included.
+            _check_process(workspace, job, remote, conn)
             job['spawn_lock'].acquire()
             gate = True
             if job['stop_event'].is_set():
@@ -1629,6 +1631,8 @@ def _run_item(workspace, job, runner, audit, remote, conn):
             raise ValueError('Recording output exceeded the %d MiB limit. Choose a shorter collection limit.' % (OUTPUT_CAP >> 20))
         if not runner['spawned'] or not runner['confirmed']:
             raise ValueError(result.get('reason') or 'The recording exit could not be confirmed; its timer will end it.')
+        if result.get('outcome') != 'ok' and not raw.strip():
+            raise ValueError(result.get('reason') or 'Recording failed.')
         settle_timer()
         if runner['threads'] is None and result.get('outcome') == 'ok' and not job['event'].is_set():
             read_threads()  # Stopped early: the window ended just now.
@@ -1825,7 +1829,7 @@ def _execute(workspace, job, audit):
                         try:
                             with read_cancel.scope(job['stop_event']):
                                 _check_process(workspace, job, remote, conn, full=True)
-                            job['full_proved_at'] = time.monotonic()
+                            job['full_proved'] = True
                             while not job['first_os_done'].wait(.05):
                                 if job['stop_event'].is_set() or job['event'].is_set():
                                     return

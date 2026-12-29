@@ -138,9 +138,9 @@ class EnvPrefixPlanTests(TraceHarness):
                     }
                     expected = prefix + tail if is_root else prefix + ['sudo', '-n', '--'] + tail
                     plan = self.planned()
-                    self.assertEqual(plan['command'], ' '.join(expected))
+                    self.assertEqual(plan['recordings'][0]['command'], ' '.join(expected))
                     stored = self.workspace.remote_traces['plans'][plan['token']]
-                    self.assertEqual(stored['details']['argv'], expected)
+                    self.assertEqual(stored['details']['recordings'][0]['argv'], expected)
                     result = self.finish(self.start(plan))
                     self.assertEqual(result['state'], 'done', result)
                     self.assertEqual(self.trace_commands[0][0], expected)
@@ -155,7 +155,7 @@ class EnvPrefixPlanTests(TraceHarness):
         plan = self.planned()
         stored = self.workspace.remote_traces['plans'][plan['token']]
         # Tampering with the reviewed argv breaks token verification before spawn.
-        stored['details']['argv'] = ['sudo', '-n', '--', '/usr/bin/bpftrace', '-f', 'json', '-']
+        stored['details']['recordings'][0]['argv'] = ['sudo', '-n', '--', '/usr/bin/bpftrace', '-f', 'json', '-']
         with self.assertRaises(ValueError):
             self.start(plan)
         self.assertEqual(self.trace_commands, [])

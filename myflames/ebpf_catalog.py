@@ -927,7 +927,9 @@ def _finish_program(
     if stop_number is not None:
         a = syn.args
         out.append(
-            "tracepoint:syscalls:sys_enter_kill /%spid == %d && %ssig == 0/ {"
+            # kptr(): 0.26 warns about the address space of a bare argument
+            # ("Addrspace mismatch"), and warnings become notes of the result.
+            "tracepoint:syscalls:sys_enter_kill /kptr(%spid) == %d && kptr(%ssig) == 0/ {"
             % (a, stop_number, a)
         )
         out.extend(cleanup)
