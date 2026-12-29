@@ -1,4 +1,4 @@
-// Pure helpers for the Recordings view: a stacks result folded into
+// Pure helpers for the recordings of OS and eBPF: a stacks result folded into
 // chart-data (the flame graph in charts/flamegraph.ts draws it), a histogram
 // series as display bins (the shape latencyHistogram.ts summarizes), and
 // small text helpers. No React and no runtime imports, so node tests run it.

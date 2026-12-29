@@ -429,14 +429,14 @@ class RemoteTraceSecfix2Tests(TraceHarness):
         with mock.patch.object(health, 'health_report', return_value={'schema_version': 'health-1.0'}):
             h_res = ui._health_host_response(conn, {'connection': self._conn_dict(), 'interval': 5}, self.workspace)
         self.assertEqual(h_res['host']['state'], 'no_session')
-        self.assertIn('Read host', h_res['host']['reason'])
+        self.assertIn('Start a collection in Workload > OS and eBPF', h_res['host']['reason'])
         self.assertEqual(self.sftp_reads, [])
         self.metrics.take_sample.assert_not_called()
         self.session_opener.assert_not_called()
 
         r_res = ui._report_host(conn, self._conn_dict(), self.workspace)
         self.assertEqual(r_res['state'], 'no_session')
-        self.assertIn('Read host', r_res['reason'])
+        self.assertIn('Start a collection in Workload > OS and eBPF', r_res['reason'])
         self.assertEqual(self.sftp_reads, [])
         self.metrics.take_sample.assert_not_called()
         self.session_opener.assert_not_called()
@@ -470,13 +470,13 @@ class RemoteTraceSecfix2Tests(TraceHarness):
                 with mock.patch.object(health, 'health_report', return_value={'schema_version': 'health-1.0'}):
                     h_res = ui._health_host_response(conn, {'connection': self._conn_dict(), 'interval': 5}, self.workspace)
                 self.assertEqual(h_res['host']['state'], 'no_session')
-                self.assertIn('Read host again', h_res['host']['reason'])
+                self.assertIn('Start a collection in Workload > OS and eBPF', h_res['host']['reason'])
                 self.assertEqual(self.sftp_reads, [])
                 self.metrics.take_sample.assert_not_called()
 
                 r_res = ui._report_host(conn, self._conn_dict(), self.workspace)
                 self.assertEqual(r_res['state'], 'no_session')
-                self.assertIn('Read host again', r_res['reason'])
+                self.assertIn('Start a collection in Workload > OS and eBPF', r_res['reason'])
                 self.assertEqual(self.sftp_reads, [])
                 self.metrics.take_sample.assert_not_called()
 

@@ -70,7 +70,7 @@ class UiHostSecfixTests(TraceHarness):
             status, body, _wait = self.read_host(open_session=False)
         self.assertEqual(status, 400, body)
         self.assertEqual(body.get('code'), 'needs_check')
-        self.assertEqual(body.get('error'), 'Read host to check this host again.')
+        self.assertEqual(body.get('error'), 'Start a collection in Workload > OS and eBPF to check this host again.')
 
         # After an explicit open=True read, open=False succeeds without calling galera_host.run.
         self.metrics.take_sample.side_effect = [{'t': 10}, {'t': 15}]

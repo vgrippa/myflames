@@ -2044,7 +2044,7 @@ def session_for(store, profile_id, open_new=False, *, expected_ssh=None,
     With ``open_new`` false (every automatic caller: Health, Refresh all, the
     report) a session is never opened: only one a user click already opened
     and that is still alive is yielded. ``open_new`` is true only for the
-    user's own click (Read host, Record, explicit readiness). Checked callers
+    user's own click (Start, Check this host). Checked callers
     supply the SSH snapshot and a guard binding link, consent and host keys.
     Sign-in failures propagate; only a missing link yields None on an opener.
     """

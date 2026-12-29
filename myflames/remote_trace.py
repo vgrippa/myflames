@@ -688,7 +688,7 @@ def _readiness_proof(workspace, target):
             or not isinstance(cached.get('ebpf'), dict)
             or not isinstance(cached.get('checked_at'), str)
             or not cached['checked_at']):
-        _refuse('Read host to check this host again.', 'needs_check')
+        _refuse('Start a collection in Workload > OS and eBPF to check this host again.', 'needs_check')
     return cached
 
 
@@ -703,17 +703,17 @@ def _cached_readiness(workspace, target, remote, conn, extra_secrets=()):
     pid = _refresh_pid(conn, cached['proof'])
     _current(workspace, target)
     if pid is None or pid != cached['proof']['pid']:
-        _refuse('Read host to check this host again.', 'needs_check')
+        _refuse('Start a collection in Workload > OS and eBPF to check this host again.', 'needs_check')
     try:
         start_time = _start_time(remote, pid)
     except remote_actions.RemoteActionRefusal as exc:
         if exc.code == 'pid_unreadable':
             _current(workspace, target)
-            _refuse('Read host to check this host again.', 'needs_check')
+            _refuse('Start a collection in Workload > OS and eBPF to check this host again.', 'needs_check')
         raise
     if start_time != cached['proof']['start_time']:
         _current(workspace, target)
-        _refuse('Read host to check this host again.', 'needs_check')
+        _refuse('Start a collection in Workload > OS and eBPF to check this host again.', 'needs_check')
     raw_ready = _readiness_dict(target, cached['proof'], cached['ebpf'], cached['checked_at'])
     ready = _redact_value(raw_ready, extra_secrets)
     _restore_readiness_facts(ready, raw_ready, extra_secrets)
@@ -777,7 +777,7 @@ def readiness(payload, workspace):
 def host(payload, workspace):
     """Read the host over one window (Tier A: no bpftrace, no sudo).
 
-    ``open`` is true only for the user's Read host click, which may sign in;
+    ``open`` is true only for a user's own click, which may sign in;
     Refresh all sends false and uses only the cached SFTP session and cached
     proof/readiness from the last explicit read, never calling galera_host.run.
     """
@@ -806,7 +806,7 @@ def host(payload, workspace):
                 if remote is None:
                     if payload['open']:
                         _refuse('Link an SSH connection in Remote management.', 'no_link')
-                    _refuse('Read host to open its SSH session.', 'no_session')
+                    _refuse('Start a collection in Workload > OS and eBPF to open its SSH session.', 'no_session')
                 if payload['open']:
                     # Host metrics need no bpftrace or sudo: only the proved PID
                     # matters (_prove refuses an unproved link), so eBPF readiness
@@ -825,10 +825,12 @@ def host(payload, workspace):
             read_cancel.check()
             with _look_session(workspace, target) as remote:
                 if remote is None:
-                    _refuse('The SSH session closed during the reading. Read host again.', 'no_session')
+                    _refuse('The SSH session closed during the reading. Start a collection in Workload > OS and eBPF '
+                            'to read the host again.', 'no_session')
                 _current(workspace, target)
                 if _start_time(remote, pid) != start_time:
-                    _refuse('The database process restarted during the reading. Read host again.', 'pid_changed')
+                    _refuse('The database process restarted during the reading. Start a collection in Workload > OS and eBPF '
+                            'to read the host again.', 'pid_changed')
                 # Bracket the SQL map with proc snapshots. Matching thread
                 # start times then exclude IDs reused around this read.
                 thread_snapshot = _thread_snapshot(conn, pid)

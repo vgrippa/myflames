@@ -62,6 +62,15 @@ class HostApiTests(TraceHarness):
         for path in remote_trace.PATHS:
             self.assertNotIn(path, ui._CONNECTION_PATHS)
 
+    def test_messages_name_only_controls_that_exist(self):
+        # "Read host" and "Record" were buttons of the views OS and eBPF replaced.
+        for module in (remote_trace, ui):
+            with open(module.__file__, encoding='utf-8') as stream:
+                source = stream.read()
+            self.assertIn('Start a collection in Workload > OS and eBPF', source)
+            for gone in ('Read host', 'Workload > Host', 'Workload > Recordings'):
+                self.assertNotIn(gone, source)
+
     def test_readiness_optional_open_through_http_without_session(self):
         self.metrics.cached_session.return_value = None
         with mock.patch.object(remote_service, '_secret') as secret, \
@@ -233,7 +242,7 @@ class HostApiTests(TraceHarness):
             status, result = self.post('/api/live/health', {'connection': self._conn_dict(), 'interval': 5})
         self.assertEqual(status, 200, result)
         self.assertEqual(result['host']['state'], 'no_session')
-        self.assertIn('Read host', result['host']['reason'])
+        self.assertIn('Start a collection in Workload > OS and eBPF', result['host']['reason'])
         self.assertEqual(result['host']['link'], 'remote-management')
         self.session_opener.assert_not_called()
         self.assertFalse(self.ro_cmds)
@@ -687,7 +696,7 @@ class HostApiTests(TraceHarness):
         with mock.patch.object(health, 'health_report', return_value={'schema_version': 'health-1.0'}):
             result = ui._health_host_response(mock.Mock(), {'connection': self._conn_dict(), 'interval': 5}, self.workspace)
         self.assertEqual(result['host']['state'], 'no_session')
-        self.assertIn('Read host', result['host']['reason'])
+        self.assertIn('Start a collection in Workload > OS and eBPF', result['host']['reason'])
         self.session_opener.assert_not_called()
         self.assertFalse(self.ro_cmds)
 
@@ -705,7 +714,7 @@ class HostApiTests(TraceHarness):
         return status, result, wait
 
     def test_explicit_host_read_opens_session_and_returns_family_and_readiness(self):
-        # No session open yet: Read host is the click that opens it.
+        # No session open yet: Start is the click that opens it.
         self.metrics.cached_session.return_value = None
         status, result, wait = self.read_host()
         self.assertEqual(status, 200, result)

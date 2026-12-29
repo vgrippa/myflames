@@ -5028,7 +5028,7 @@ GUIDES.push(
 );
 // ==== slot G11 end ====
 // ==== host-recordings guide ====
-// Workload > Host, Read host, then Recordings: a CPU profile with its review,
+// Workload > OS and eBPF: tick, Start, Stop: a CPU profile with its review,
 // the flame graph and the SQL context note. Every endpoint is mocked; the
 // recording and its context are the committed contract fixtures (the context
 // is built by remote_trace._context_compare, test_remote_trace_context_shape.py).

@@ -1064,14 +1064,14 @@ try {
   assert.equal(state.seen.at(-1).interval, 30, "manual Refresh uses the restored window");
   assert.equal(await page.$(".view-inspector"), null, "without a restored report there is no selected detail to open");
 
-  // Failing host session shows the backend reason and keeps space before Open Host, including at 720 px.
+  // Failing host session shows the backend reason and keeps space before Open OS and eBPF, including at 720 px.
   const hostError = "SSH failed: Permission denied (publickey).";
   state.queue.push({ status: 200, body: { ...mysql, host: { state: "no_session", reason: hostError, link: "remote-management" } } });
   await h.refresh();
   await page.waitForSelector(`${view} [data-host-state="no_session"]`, { visible: true });
   const hostNote = await text(`${view} [data-host-state="no_session"]`);
-  assert.equal(hostNote, `Host: not read. ${hostError} Open Host`);
-  assert.doesNotMatch(hostNote, /not read\.Open Host/);
+  assert.equal(hostNote, `Host: not read. ${hostError} Open OS and eBPF`);
+  assert.doesNotMatch(hostNote, /not read\.Open OS and eBPF/);
   await page.setViewport({ width: 720, height: 600 });
   await page.waitForSelector('.server-layout.is-compact .server-view[data-view="health"] .server-back', { visible: true });
   const host720 = await page.$eval(`${view} [data-host-state="no_session"]`, (el) => {
@@ -1098,10 +1098,10 @@ try {
   });
   assert.ok(host720.overflow <= 0, `no horizontal overflow at 720 px (${host720.overflow})`);
   assert.ok(host720.fits, "host note fits inside the view at 720 px");
-  if (host720.sameLineGap !== null) assert.ok(host720.sameLineGap >= 2, `space before Open Host at 720 px (${host720.sameLineGap})`);
+  if (host720.sameLineGap !== null) assert.ok(host720.sameLineGap >= 2, `space before Open OS and eBPF at 720 px (${host720.sameLineGap})`);
   state.queue.push({ status: 200, body: { ...mysql, host: { state: "no_session", reason: null, link: "remote-management" } } });
   await h.refresh();
-  await page.waitForFunction((v) => document.querySelector(`${v} [data-host-state="no_session"]`)?.textContent === "Host: not read. Open Host", {}, view);
+  await page.waitForFunction((v) => document.querySelector(`${v} [data-host-state="no_session"]`)?.textContent === "Host: not read. Open OS and eBPF", {}, view);
   const gapNull = await page.$eval(`${view} [data-host-state="no_session"]`, (el) => {
     const p = el.querySelector("p");
     const btn = el.querySelector('[data-action="open-host"]');
@@ -1118,7 +1118,7 @@ try {
     const btnRect = btn.getBoundingClientRect();
     return btnRect.left - lastText.right;
   });
-  assert.ok(gapNull >= 2, `space between "Host: not read." and "Open Host" at 720 px (${gapNull})`);
+  assert.ok(gapNull >= 2, `space between "Host: not read." and "Open OS and eBPF" at 720 px (${gapNull})`);
   await page.setViewport({ width: 1440, height: 1000 });
   await page.waitForFunction(() => !document.querySelector(".server-layout.is-compact"));
 

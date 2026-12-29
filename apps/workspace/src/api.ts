@@ -2,7 +2,6 @@ import type {
   CollectionView,
   HostFamily,
   HostNoSession,
-  HostResponse,
   TraceListResponse,
   TracePlan,
   TracePlanRequest,
@@ -2969,9 +2968,6 @@ export const previewConnections = (tool: ConnectionImportTool, choose = false) =
 // ---- OS and eBPF collections (SPEC 5.5) ----------------------------------------
 // Collections read OS statistics over SFTP and run reviewed bpftrace recordings
 // over SSH. SSH opens only from an explicit user click (Start or Check this host).
-/** Read the host once (used by Refresh all with open=false). */
-export const hostRead = (connection: Connection, interval: number, open: boolean, signal?: AbortSignal) =>
-  api<HostResponse>("remote/host", { connection, interval, open }, signal);
 /** Only an explicit host-check click may request an SSH sign-in. */
 export const traceReadiness = (connection: Connection, signal?: AbortSignal, open = false) =>
   api<TraceReadiness>("remote/trace/readiness", { connection, ...(open ? { open: true } : {}) }, signal);

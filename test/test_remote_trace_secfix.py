@@ -61,7 +61,7 @@ class RemoteTraceSecfixTests(TraceHarness):
             with self.assertRaises(remote_actions.RemoteActionRefusal) as caught:
                 self._host_read(open_session=False)
         self.assertEqual(caught.exception.code, 'needs_check')
-        self.assertEqual(str(caught.exception), 'Read host to check this host again.')
+        self.assertEqual(str(caught.exception), 'Start a collection in Workload > OS and eBPF to check this host again.')
         self.session_opener.assert_not_called()
 
     def test_s4_open_false_refuses_when_start_time_pid_or_trust_changed(self):

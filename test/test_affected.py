@@ -317,7 +317,7 @@ class AffectedSafetySuiteTests(unittest.TestCase):
         # kill, apply, or SQL/credential safety must carry the safety marker.
         fa5_safety = {
             "connections-hub.mjs", "remote-service.mjs", "indexes.mjs",
-            "tables.mjs", "editor-fixes.mjs", "host-recordings.mjs", "host-refresh-all.mjs",
+            "tables.mjs", "editor-fixes.mjs", "host-collect.mjs", "host-refresh-all.mjs",
             "files-browser.mjs", "schema-versions.mjs", "server-compare.mjs", "connections.mjs",
             "query-selection.mjs", "redacted-sample-unit.mjs", "sql-paste-safety-unit.mjs",
             "startup-reads.mjs", "editor-abuse.mjs", "completion-browser.mjs",
