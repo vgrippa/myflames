@@ -1261,6 +1261,8 @@ def run(payload, workspace):
                     'host_key_claims': remote_actions._host_key_claims(target['trust']['fingerprint'])}
             _CONNECTION_BUSY[target['identity']] = key
             registry['jobs'][key] = job
+            # Before the worker starts: another read may already show a later state.
+            answer = {'collection_id': key, 'state': 'planned', 'seq': next(_ANSWERS)}
         if details['recordings']:
             audit = dbops.AuditTrail(workspace.store, OPERATION, 'ui')
             audit.connection = {k: v for k, v in target['ctx']['route'].items() if k != 'password'}
@@ -1278,7 +1280,7 @@ def run(payload, workspace):
                 _refuse('The workspace is closing.', 'closed')
             job['worker'] = worker
             worker.start()
-        return {'collection_id': key, 'state': 'planned', 'seq': next(_ANSWERS)}
+        return answer
     except Exception as exc:
         if job is not None:
             with _LOCK:
@@ -1933,7 +1935,7 @@ def _execute(workspace, job, audit):
                 remote = stack.enter_context(sftp.SftpSession(
                     secret=job['secret'], before_login=lambda: _current(workspace, target),
                     host_key_alias=remote_service._host_key_alias(target['ssh']), pin_known_hosts=True,
-                    **ssh_connections.session_spec(target['ssh'])))
+                    hide=job['known'], **ssh_connections.session_spec(target['ssh'])))
                 conn = stack.enter_context(_sql(workspace, target, secrets_out=job['known'], extra_secrets=job['known']))
             # Warm the SQL connection on the coordinator before sharing it.
             # Each query owns its client process/options; SFTP locks itself.

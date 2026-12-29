@@ -3,14 +3,17 @@
 """Collections at their edges: damaged saved files, a Stop that crosses the end, closing the app."""
 import json
 import os
+import subprocess
+import sys
 import threading
 import time
 import types
 import unittest
 from unittest import mock
 
-from myflames import health, host_metrics, read_cancel, remote_actions, remote_trace
+from myflames import health, host_metrics, read_cancel, remote_actions, remote_trace, sftp
 from test_remote_collect import CollectHarness
+from test_remote_trace import _REAL_SFTP_SESSION
 
 
 class SavedFileEdgeTests(CollectHarness):
@@ -76,6 +79,33 @@ class SavedFileEdgeTests(CollectHarness):
         self.assertEqual(numbers, sorted(set(numbers)))
         path = remote_trace._save_path(self.workspace, started['collection_id'])
         self.assertNotIn('seq', json.loads(path.read_text())['collection'])
+
+    def test_start_is_numbered_before_its_worker_can_be_read(self):
+        planned, seen, real = self.planned(), [], threading.Thread.start
+
+        def start(thread):
+            real(thread)
+            if thread.name == 'host-collection':
+                key, = self.workspace.remote_traces['jobs']
+                seen.append(remote_trace.get({'collection_id': key, 'after': 0}, self.workspace)['seq'])
+
+        with mock.patch.object(threading.Thread, 'start', start):
+            started = self.start(planned)
+        self.assertLess(started['seq'], seen[0])
+        self.stop(started)
+        self.finish(started)
+
+    def test_a_password_of_several_lines_never_survives_a_shortened_ssh_message(self):
+        password = 'first-line-of-it\n' + 'x' * 390
+        for hide, hidden in (([password], True), ((), False)):
+            process = subprocess.Popen([sys.executable, '-c', 'import sys; sys.stderr.write(sys.argv[1])', 'notice\n%s\n' % password],
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+            with self.assertRaisesRegex(sftp.SftpError, 'notice') as refused:
+                _REAL_SFTP_SESSION({'ssh_host': 'db.example'}, hide=hide, _process=process)
+            self.assertEqual('first-line' in str(refused.exception), not hidden)
+        started = self.start(self.planned())
+        self.finish(started)
+        self.assertTrue([call for call in sftp.SftpSession.call_args_list if isinstance(call[1].get('hide'), list)])
 
     def test_the_reads_of_one_sample_overlap(self):
         # Each one waits for the other: one after the other would break the barrier.

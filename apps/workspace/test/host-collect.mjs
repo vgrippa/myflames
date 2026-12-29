@@ -1065,6 +1065,45 @@ try {
   assert.equal(calls.get.at(-1).collection_id, goneId);
   assert.equal(await page.$(`${view("host")} [data-collection-row="${goneId}"]`), null, "a deleted collection stays deleted");
 
+  // Two lists in flight: the older one arrives last and does not bring back what the newer one no longer has.
+  const elsewhereId = "deleted-elsewhere";
+  allCols.set(elsewhereId, { ...past, view: { ...past.view, collection_id: elsewhereId } });
+  colsByProfile["p-db1"].set(elsewhereId, allCols.get(elsewhereId));
+  holdNextList = true;
+  await h.view("top");
+  await h.view("host");
+  await waitFor(() => heldList !== null, "older list held");
+  await h.view("top");
+  await h.view("host");
+  await page.waitForSelector(`${view("host")} [data-collection-row="${elsewhereId}"]`, { visible: true });
+  allCols.delete(elsewhereId);
+  colsByProfile["p-db1"].delete(elsewhereId);
+  await h.view("top");
+  await h.view("host");
+  await page.waitForSelector(`${view("host")} [data-collection-row="${elsewhereId}"]`, { hidden: true });
+  const olderList = page.waitForResponse((response) => response.url().endsWith("/api/remote/trace/list"));
+  await heldList.request.respond({ status: 200, contentType: "application/json", body: JSON.stringify(heldList.body) });
+  await olderList;
+  heldList = null;
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await page.$(`${view("host")} [data-collection-row="${elsewhereId}"]`), null, "an older list never brings a collection back");
+
+  // A kept file changed by hand: the view says so, and the rest of the workspace stays.
+  const brokenId = "broken-file";
+  allCols.set(brokenId, { ...past, view: { ...structuredClone(past.view), collection_id: brokenId, os: { ...past.view.os, report: {} } } });
+  colsByProfile["p-db1"].set(brokenId, allCols.get(brokenId));
+  await h.view("top");
+  await h.view("host");
+  await clickAt(`${view("host")} [data-collection-row="${brokenId}"]`);
+  await page.waitForSelector("[data-collection-broken]", { visible: true });
+  assert.match(await text("[data-collection-broken]"), /^This collection cannot be shown\. Its file on this computer may be damaged\./);
+  await shoot("broken-file");
+  await clickAt('[data-action="leave-broken-collection"]');
+  await page.waitForSelector(`${view("host")} [data-collection-row="${pastId}"]`, { visible: true });
+  assert.ok(await page.$(`${view("host")} [data-action="collect-start"]`), "the view works again");
+  allCols.delete(brokenId);
+  colsByProfile["p-db1"].delete(brokenId);
+
   // F7: legacy stack results expose samples in text, tooltips and aria labels.
   const legacyId = "legacy-samples";
   const legacyResult = { ...stacksRec.result, total: 33, early_stop_ratio: 0, early_stop_note: "",

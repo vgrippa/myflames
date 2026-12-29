@@ -3,7 +3,7 @@
 // the same page. Keeps running collections alive across view and place switches
 // (mounted in Server.tsx keptViews). SSH opens only when Start or Check this
 // host is pressed.
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Component, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type PropsWithChildren } from "react";
 import {
   ApiError,
   traceDelete,
@@ -483,25 +483,47 @@ export function CollectView({
   const readingHere = lastReading && lastReading.key === key ? lastReading.report : null;
 
   return (
-    <CollectFor
-      key={key}
-      connKey={key}
-      connection={connection}
-      disabled={disabled}
-      onBack={onBack}
-      selection={selection}
-      draft={mem.draft}
-      readiness={mem.readiness || carriedReadiness}
-      selectedId={mem.selectedId}
-      lastReading={readingHere}
-      onDraftChange={handleDraftChange}
-      onReadinessChange={handleReadinessChange}
-      onSelectId={handleSelectId}
-      onHostCollected={onHostCollected}
-      onOpenRemoteSetup={onOpenRemoteSetup}
-      onOpenView={onOpenView}
-    />
+    <ShownBoundary key={key} onReset={() => handleSelectId("")}>
+      <CollectFor
+        connKey={key}
+        connection={connection}
+        disabled={disabled}
+        onBack={onBack}
+        selection={selection}
+        draft={mem.draft}
+        readiness={mem.readiness || carriedReadiness}
+        selectedId={mem.selectedId}
+        lastReading={readingHere}
+        onDraftChange={handleDraftChange}
+        onReadinessChange={handleReadinessChange}
+        onSelectId={handleSelectId}
+        onHostCollected={onHostCollected}
+        onOpenRemoteSetup={onOpenRemoteSetup}
+        onOpenView={onOpenView}
+      />
+    </ShownBoundary>
   );
+}
+
+/** The server checks what a kept file holds down to the parts of a result; a
+ * file changed by hand can still break one. That must not take the workspace down. */
+class ShownBoundary extends Component<PropsWithChildren<{ onReset: () => void }>, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <div className="collect-error-box" role="alert" data-collection-broken>
+        <p>This collection cannot be shown. Its file on this computer may be damaged.</p>
+        <button type="button" className="button" data-action="leave-broken-collection" onClick={() => {
+          this.props.onReset();
+          this.setState({ failed: false });
+        }}>Show the other collections</button>
+      </div>
+    );
+  }
 }
 
 function CollectFor({
@@ -572,6 +594,7 @@ function CollectFor({
   const fetchedDetails = useRef(new Set<string>());
   const finalDetails = useRef(new Set<string>());
   const removed = useRef(new Set<string>());
+  const newestList = useRef(0);
   const notifiedCollected = useRef(new Set<string>());
   const collectionsRef = useRef(collections);
   collectionsRef.current = collections;
@@ -608,6 +631,8 @@ function CollectFor({
     }
     setCollections((prev) => {
       const idx = prev.findIndex((c) => c.collection_id === cid);
+      // A later list no longer has it: deleted from another window.
+      if (idx < 0 && incoming.seq < newestList.current) return prev;
       if (idx < 0) return [mergeCollection(undefined, incoming, after), ...prev];
       const next = [...prev];
       next[idx] = mergeCollection(prev[idx], incoming, after);
@@ -634,6 +659,8 @@ function CollectFor({
     try {
       const answer = await traceList(connection);
       if (!mounted.current) return;
+      if (answer.seq < newestList.current) return; // A later list has answered already.
+      newestList.current = answer.seq;
       if (Array.isArray(answer.catalog)) setStaticCatalog(answer.catalog);
       const merged = reconcileCollectionList(collectionsRef.current, answer, removed.current);
       setCollections((prev) => reconcileCollectionList(prev, answer, removed.current));

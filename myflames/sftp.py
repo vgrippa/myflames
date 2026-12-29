@@ -661,7 +661,7 @@ class SftpSession(object):
 
     def __init__(self, spec, auth='agent', key_path='', secret=None, known_hosts=None,
                  _process=None, packet_timeout=PACKET_TIMEOUT, before_login=None,
-                 host_key_alias=None, pin_known_hosts=False):
+                 host_key_alias=None, pin_known_hosts=False, hide=()):
         self.spec = ssh_tunnel.ssh_fields(spec)
         if not self.spec:
             raise ValueError('An SSH host is required for file transfer.')
@@ -679,6 +679,7 @@ class SftpSession(object):
             quoted_path(known_hosts)
         self.auth, self.key_path, self.known_hosts = auth, key_path, known_hosts
         self.host_key_alias, self.pin_known_hosts = host_key_alias, pin_known_hosts
+        self.hide = hide  # Other secrets of the caller, hidden before a message is shortened.
         self._password = check_password(secret) if secret is not None else None
         if self._password is not None and os.name == 'nt':
             raise SftpAuthError('SSH password and key passphrase sign-in are unavailable on Windows in this build. '
@@ -746,6 +747,8 @@ class SftpSession(object):
             self.write_chunk = min(CHUNK_SIZE, write_length)
 
     def safe(self, text):
+        for secret in sorted(filter(None, self.hide), key=len, reverse=True):
+            text = dbops.redact(text, secret)
         return terminal_text(dbops.redact(text, self._password))
 
     def _spawn(self):
