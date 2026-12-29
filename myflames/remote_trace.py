@@ -26,6 +26,9 @@ OPERATION = 'remote_trace'
 OUTPUT_CAP = galera_host.TRACE_OUTPUT_CAP
 MAX_RESULTS = 64
 SPAWN_WINDOW_S = 30
+STOP_TIMEOUT_S = 15
+SHUTDOWN_STOP_TIMEOUT_S = 3
+STOP_REPEAT_DELAYS_S = (1, 2, 3, 5, 8, 13, 21, 34, 60)
 TERMINAL = frozenset(('done', 'failed'))
 FIELDS = {
     '/api/remote/host': frozenset(('connection', 'interval', 'open')),
@@ -1214,9 +1217,12 @@ def run(payload, workspace):
             pre = copy.deepcopy(pre)
             key = secrets.token_hex(16)
             job = {'pre': pre, 'event': threading.Event(), 'stop_event': threading.Event(),
-                   'wake': threading.Event(), 'spawn_lock': threading.Lock(), 'signal_lock': threading.Lock(),
-                   'io_lock': threading.Lock(), 'spawned': False, 'runners': [], 'timer': None,
+                   'wake': threading.Event(), 'starter_wake': threading.Event(),
+                   'spawn_lock': threading.Lock(), 'signal_lock': threading.Lock(),
+                   'io_lock': threading.Lock(), 'spawned': False, 'full_proved': False,
+                   'closing': False, 'runners': [], 'timer': None, 'starter': None,
                    'first_spawn': None, 'clock_started': None, 'known': [], 'secret': None,
+                   'stop_tried_at': None,
                    'fingerprint': review_tokens.ReviewTokens.fingerprint(OPERATION, target['identity'], details),
                    'public': _new_public(key, details)}
             _verify_material(job)
@@ -1346,7 +1352,53 @@ def _mark_started(workspace, job):
             job['public']['state'] = 'collecting'
 
 
-def _request_stop(workspace, job, ended_by='user', timeout_s=3):
+def _live_early_runners(job):
+    # Caller holds _LOCK.
+    return [r for r in job['runners'] if r['spawned'] and r['details']['early_stop'] and not r['exited'].is_set()]
+
+
+def _send_stop_signal(workspace, job, timeout_s=STOP_TIMEOUT_S, repeat=False):
+    """Send the reviewed stop command once. The caller holds signal_lock; this
+    releases it. A failed repeat never takes back a signal that was sent."""
+    public = job['public']
+    known, sent, reason = (), False, None
+    try:
+        with _LOCK:
+            if (public['state'] in TERMINAL or not _live_early_runners(job)
+                    or (repeat and (job['event'].is_set() or job['closing']))):
+                return
+            known, secret = tuple(job['known']), job['secret']
+        target = job['pre']['target']
+
+        def before_login():
+            _verify_material(job)
+            _current(workspace, target)
+        before_login()
+        result = galera_host.run(tuple(job['pre']['details']['stop_argv']), target['ssh'], secret, timeout_s,
+                                 cancel=job['event'], trace_stop=True, cap=65536,
+                                 host_key_alias=remote_service._host_key_alias(target['ssh']), before_login=before_login)
+        # kill answers 1 (no such process) by design; 255 is SSH's own failure.
+        sent = (type(result.get('exit_code')) is int and result['exit_code'] in (0, 1)
+                and result.get('outcome') in ('ok', 'error') and not result.get('truncated'))
+        reason = result.get('reason') or 'The SSH stop signal could not be confirmed.'
+    except Exception as exc:
+        reason = str(exc)
+    finally:
+        with _LOCK:
+            if sent:
+                public['stop'].update(signal='sent', message=None)
+                for runner in _live_early_runners(job):
+                    if runner['public']['state'] == 'running':
+                        runner['public']['state'] = 'resolving'
+            elif reason is not None and public['stop']['signal'] != 'sent':
+                public['stop'].update(signal='failed', message=_redact_text(
+                    reason + ' The recordings keep running until their timers. myflames tries again by itself.', known))
+            job['stop_tried_at'] = time.monotonic()
+        job['signal_lock'].release()
+        job['wake'].set()
+
+
+def _request_stop(workspace, job, ended_by='user', timeout_s=STOP_TIMEOUT_S):
     """Stop only sampling and future spawns. SSH readers keep their results.
 
     Lock order: io_lock (SQL/SFTP) -> spawn_lock -> SQLite claim -> _LOCK.
@@ -1362,6 +1414,7 @@ def _request_stop(workspace, job, ended_by='user', timeout_s=3):
             if public['state'] in TERMINAL:
                 return
             job['stop_event'].set()
+            job['starter_wake'].set()
             job['wake'].set()
             public['state'] = 'stopping'
             if public['ended_by'] is None:
@@ -1375,52 +1428,23 @@ def _request_stop(workspace, job, ended_by='user', timeout_s=3):
                         'Stopped before this recording started.', job['known']))
             live = [r for r in job['runners'] if r['spawned'] and not r['exited'].is_set()]
             stop_info['ends_by'] = _iso(max(r['ends_at'] for r in live)) if live else None
-            if stop_info['signal'] == 'sent':
-                return
+            early = [r for r in live if r['details']['early_stop']]
             if not live:
-                stop_info.update(signal='not_needed', message=None)
+                if stop_info['signal'] is None:
+                    stop_info.update(signal='not_needed', message=None)
                 return
-            if not any(r['details']['early_stop'] for r in live):
-                stop_info.update(signal='not_needed', message=_redact_text(
-                    'These recordings cannot stop early on this host. Their timers will end them.', job['known']))
+            if not early:
+                if stop_info['signal'] is None:
+                    stop_info.update(signal='not_needed', message=_redact_text(
+                        'These recordings cannot stop early on this host. Their timers will end them.', job['known']))
                 return
-    # Concurrent Stop clicks share one request. A failed attempt may be retried
-    # by the next click; a sent signal is never treated as confirmed exit.
-    if not job['signal_lock'].acquire(False):
-        return
-    try:
-        with _LOCK:
-            if public['stop']['signal'] == 'sent':
-                return
-            known, secret = tuple(job['known']), job['secret']
-        target = job['pre']['target']
-        def before_login():
-            _verify_material(job)
-            _current(workspace, target)
-        before_login()
-        result = galera_host.run(tuple(job['pre']['details']['stop_argv']), target['ssh'], secret, timeout_s,
-                                 trace_stop=True, cap=65536,
-                                 host_key_alias=remote_service._host_key_alias(target['ssh']), before_login=before_login)
-        sent = (type(result.get('exit_code')) is int and result.get('exit_code') in (0, 1)
-                and result.get('outcome') in ('ok', 'error')
-                and not result.get('truncated'))
-        message = None if sent else (result.get('reason') or 'The SSH stop signal could not be confirmed.')
-        if message:
-            message += ' The recordings keep running until their timers. Press Stop to retry.'
-        with _LOCK:
-            public['stop'].update(signal='sent' if sent else 'failed', message=_redact_text(message, known))
-            if sent:
-                for runner in live:
-                    item = runner['public']
-                    if runner['details']['early_stop'] and item['state'] == 'running':
-                        item['state'] = 'resolving'
-    except Exception as exc:
-        with _LOCK:
-            public['stop'].update(signal='failed', message=_redact_text(
-                str(exc) + ' The recordings keep running until their timers. Press Stop to retry.', known))
-    finally:
-        job['signal_lock'].release()
-        job['wake'].set()
+    # One send at a time. A click while one is in flight needs no other: the
+    # coordinator repeats until every early-stop recording has exited, because
+    # a signal sent before bpftrace attached its probes is lost. Closing waits
+    # for the one in flight, since nothing repeats after it.
+    acquired = job['signal_lock'].acquire(True, timeout_s) if ended_by == 'closed' else job['signal_lock'].acquire(False)
+    if acquired:
+        _send_stop_signal(workspace, job, timeout_s=timeout_s)
 
 
 def stop(payload, workspace):
@@ -1431,14 +1455,15 @@ def stop(payload, workspace):
         return _view(job)
 
 
-def _check_process(workspace, job, remote, conn, full=False):
+def _check_process(workspace, job, remote, conn, full=False, cancel=None):
+    cancel = job['stop_event'] if cancel is None else cancel
     target, details = job['pre']['target'], job['pre']['details']
-    if job['stop_event'].is_set():
+    if cancel.is_set():
         raise read_cancel.CancelledRead()
     _current(workspace, target)
     if full:
         proof = _redacted_proof(_prove(workspace, target, remote, conn,
-            _runner(workspace, target, job['secret'], job['stop_event']), hide=job['known']), job['known'])
+            _runner(workspace, target, job['secret'], cancel), hide=job['known']), job['known'])
         valid = _same_proof(details['proof'], proof)
     else:
         valid = (_refresh_pid(conn, details['proof']) == details['pid']
@@ -1475,7 +1500,10 @@ def _run_item(workspace, job, runner, audit, remote, conn, context):
                     context['first'] = _context_sample(conn)
                 except (ValueError, ConnectorError):
                     context['first'] = None
-            _check_process(workspace, job, remote, conn, full=True)
+            need_full = not job['full_proved']
+            _check_process(workspace, job, remote, conn, full=need_full)
+            if need_full:
+                job['full_proved'] = True
             job['spawn_lock'].acquire()
             gate = True
             if job['stop_event'].is_set():
@@ -1520,6 +1548,7 @@ def _run_item(workspace, job, runner, audit, remote, conn, context):
         finally:
             release_claim()
             runner['ready'].set()
+            job['starter_wake'].set()
             job['wake'].set()
 
     try:
@@ -1533,6 +1562,7 @@ def _run_item(workspace, job, runner, audit, remote, conn, context):
         runner['confirmed'] = (type(code) is int and code >= 0 and code != 255
                                and result.get('outcome') in ('ok', 'error') and not result.get('truncated'))
         runner['exited'].set()
+        job['wake'].set()
         with _LOCK:
             if runner['spawned']:
                 public['state'] = 'resolving'
@@ -1578,38 +1608,57 @@ def _run_item(workspace, job, runner, audit, remote, conn, context):
         runner['exited'].set()
         runner['ready'].set()
         runner['done'].set()
+        job['starter_wake'].set()
         job['wake'].set()
+
+
+def _append_os_point(job, point):
+    point = _redact_value(point, job['known'])
+    # Device and thread names are data keys, unlike schema keys.
+    for group in ('disks', 'threads'):
+        if isinstance(point.get(group), dict):
+            point[group] = {_redact_text(k, job['known']): v for k, v in point[group].items()}
+    with _LOCK:
+        part = job['public']['os']
+        part['points'].append(point)
+        part['next'] = len(part['points'])
 
 
 def _sample_os(workspace, job, remote, conn, samples):
     from . import health, host_metrics
     part, details = job['public']['os'], job['pre']['details']
     started = time.monotonic()
+    first_sample = 'first' not in samples
+    step = min(details['interval_s'], 2) if first_sample else details['interval_s']
     try:
-        with job['io_lock'], read_cancel.scope(job['stop_event']):
-            _check_process(workspace, job, remote, conn)
-            if 'paths' not in samples:
-                samples['paths'] = _paths(conn)
-                samples['variables'] = _sql_variables(conn)
-                samples['sql_first'] = health.take_sample(conn)
-            current = host_metrics.take_sample(remote, details['pid'], paths=samples['paths'], sections=details['os'])
-            _check_process(workspace, job, remote, conn)
-        previous = samples.get('last')
-        first = samples.get('first', current)
+        with job['io_lock']:
+            with read_cancel.scope(job['stop_event']):
+                _check_process(workspace, job, remote, conn)
+                if 'paths' not in samples:
+                    samples['paths'] = _paths(conn)
+                current = host_metrics.take_sample(remote, details['pid'], paths=samples['paths'], sections=details['os'])
+            with read_cancel.scope(job['event']):
+                _check_process(workspace, job, remote, conn, cancel=job['event'])
+            previous = samples.get('last')
+            first = samples.get('first', current)
+            samples.setdefault('first', current)
+            samples['last'] = current
+            samples['count'] = samples.get('count', 0) + 1
+            if first_sample:
+                try:
+                    with read_cancel.scope(job['stop_event']):
+                        samples['variables'] = _sql_variables(conn)
+                        samples['sql_first'] = health.take_sample(conn)
+                except (Exception, read_cancel.CancelledRead):
+                    samples.pop('variables', None)
+                    samples.pop('sql_first', None)
         point = host_metrics.series_point(host_metrics.compare(previous, current), first['t']) if previous else None
-        samples.setdefault('first', current)
-        samples['last'] = current
         _mark_started(workspace, job)
         with _LOCK:
             part['state'] = 'sampling'
-            if point is not None:
-                point = _redact_value(point, job['known'])
-                # Device and thread names are data keys, unlike schema keys.
-                for group in ('disks', 'threads'):
-                    if isinstance(point.get(group), dict):
-                        point[group] = {_redact_text(k, job['known']): v for k, v in point[group].items()}
-                part['points'].append(point)
-                part['next'] = len(part['points'])
+        if point is not None:
+            _append_os_point(job, point)
+        with _LOCK:
             if time.monotonic() - started > details['interval_s']:
                 part['late_samples'] += 1
     except read_cancel.CancelledRead:
@@ -1619,10 +1668,10 @@ def _sample_os(workspace, job, remote, conn, samples):
             samples['restarted'] = True
         with _LOCK:
             part.update(state='failed', message=_redact_text(str(exc), job['known']))
-    return started + details['interval_s']
+    return started + step
 
 
-def _finish_os(job, conn, samples):
+def _finish_os(workspace, job, remote, conn, samples):
     from . import health, host_metrics, host_rules
     part = job['public']['os']
     if part is None:
@@ -1632,21 +1681,38 @@ def _finish_os(job, conn, samples):
             if part['state'] != 'failed':
                 part.update(state='failed', message=_redact_text('No OS sample was completed.', job['known']))
         return
+    closing_report = None
+    if samples.get('count') == 1 and not samples.get('restarted') and not job['event'].is_set():
+        details = job['pre']['details']
+        try:
+            with job['io_lock'], read_cancel.scope(job['event']):
+                _check_process(workspace, job, remote, conn, cancel=job['event'])
+                current = host_metrics.take_sample(remote, details['pid'], paths=samples['paths'], sections=details['os'])
+                _check_process(workspace, job, remote, conn, cancel=job['event'])
+            closing_report = host_metrics.compare(samples['first'], current)
+            point = host_metrics.series_point(closing_report, samples['first']['t'])
+            samples['last'] = current
+            samples['count'] = 2
+            _append_os_point(job, point)
+        except (Exception, read_cancel.CancelledRead) as exc:
+            if getattr(exc, 'code', None) == 'pid_changed':
+                samples['restarted'] = True
+            closing_report = None
     try:
-        report = host_metrics.compare(samples['first'], samples['last'])
+        report = closing_report if closing_report is not None else host_metrics.compare(samples['first'], samples['last'])
         # Optional SQL and diagnostics cannot erase a successfully parsed OS
         # window. Keep it even when a later step fails.
         with _LOCK:
             part['report'] = _redact_value(report, job['known'])
         sql = None
-        try:
-            with read_cancel.scope(job['event']):
-                second = health.take_sample(conn)
-            if not samples.get('restarted'):
+        if not samples.get('restarted') and 'variables' in samples and 'sql_first' in samples:
+            try:
+                with job['io_lock'], read_cancel.scope(job['event']):
+                    second = health.take_sample(conn)
                 sql = {'variables': samples['variables'], 'status': second['status'],
                        'status_rates': _status_rates(samples['sql_first'], second)}
-        except (ValueError, ConnectorError, read_cancel.CancelledRead):
-            pass
+            except (Exception, read_cancel.CancelledRead):
+                pass
         family = host_rules.host_family(report, sql)
         shown = _redact_value(family, job['known'])
         _restore_host_family_facts(shown, family)
@@ -1682,29 +1748,57 @@ def _execute(workspace, job, audit):
                     host_key_alias=remote_service._host_key_alias(target['ssh']), pin_known_hosts=True,
                     packet_timeout=2, **ssh_connections.session_spec(target['ssh'])))
                 conn = stack.enter_context(_sql(workspace, target, secrets_out=job['known'], extra_secrets=job['known']))
+            starter = None
+            starter_done = threading.Event()
             try:
-                with job['io_lock'], read_cancel.scope(job['stop_event']):
-                    _check_process(workspace, job, remote, conn, full=True)
-                for details_item, public_item in zip(details['recordings'], job['public']['items']):
-                    with _LOCK:
-                        if job['stop_event'].is_set():
-                            break
-                        runner = {'details': details_item, 'public': public_item, 'spawned': False, 'confirmed': False,
-                                  'ready': threading.Event(), 'exited': threading.Event(), 'done': threading.Event(),
-                                  'started': None, 'ends_at': None}
-                        job['runners'].append(runner)
-                    thread = threading.Thread(target=_run_item, args=(workspace, job, runner, audit, remote, conn, context),
-                                              name='collection-' + details_item['catalog_id'], daemon=True)
-                    thread.start()
-                    runner['worker'] = thread
-                    # The next spawn cannot overtake before_login/on_spawn.
-                    while not runner['ready'].wait(.05):
-                        if job['event'].is_set():
-                            break
                 next_sample = time.monotonic()
-                if job['public']['os'] is not None:
+                if job['public']['os'] is not None and not job['stop_event'].is_set():
+                    next_sample = _sample_os(workspace, job, remote, conn, samples)
+                if details['recordings'] and not job['stop_event'].is_set():
+                    def start_recordings():
+                        try:
+                            for details_item, public_item in zip(details['recordings'], job['public']['items']):
+                                with _LOCK:
+                                    if job['stop_event'].is_set() or job['event'].is_set():
+                                        break
+                                    runner = {'details': details_item, 'public': public_item, 'spawned': False, 'confirmed': False,
+                                              'ready': threading.Event(), 'exited': threading.Event(), 'done': threading.Event(),
+                                              'started': None, 'ends_at': None}
+                                    job['runners'].append(runner)
+                                thread = threading.Thread(target=_run_item, args=(workspace, job, runner, audit, remote, conn, context),
+                                                          name='collection-' + details_item['catalog_id'], daemon=True)
+                                try:
+                                    thread.start()
+                                except Exception as exc:
+                                    with _LOCK:
+                                        public_item.update(state='failed', ended_at=_iso(),
+                                                           message=_redact_text(str(exc), job['known']))
+                                    runner['exited'].set()
+                                    runner['ready'].set()
+                                    runner['done'].set()
+                                    job['wake'].set()
+                                    continue
+                                runner['worker'] = thread
+                                # The next spawn cannot overtake before_login/on_spawn.
+                                # Stop ends the starter at once.
+                                while not runner['ready'].is_set() and not job['stop_event'].is_set() and not job['event'].is_set():
+                                    job['starter_wake'].clear()
+                                    if runner['ready'].is_set() or job['stop_event'].is_set() or job['event'].is_set():
+                                        break
+                                    job['starter_wake'].wait(.05)
+                                if job['stop_event'].is_set() or job['event'].is_set():
+                                    break
+                        finally:
+                            starter_done.set()
+                            job['wake'].set()
+                    starter_thread = threading.Thread(target=start_recordings, name='collection-starter', daemon=True)
+                    starter_thread.start()
+                    starter = starter_thread
                     with _LOCK:
-                        _arm_limit(workspace, job)
+                        job['starter'] = starter
+                else:
+                    starter_done.set()
+                repeats = 0
                 while True:
                     job['wake'].clear()
                     now = time.monotonic()
@@ -1715,16 +1809,34 @@ def _execute(workspace, job, audit):
                                     runner['public']['state'] = 'resolving'
                         part = job['public']['os']
                         sampling = part is not None and part['state'] in ('waiting', 'sampling') and not job['stop_event'].is_set()
-                        pending = any(not runner['done'].is_set() for runner in job['runners'])
+                        pending = (not starter_done.is_set()) or any(not runner['done'].is_set() for runner in job['runners'])
+                        next_repeat = None
+                        if (job['stop_event'].is_set() and not job['event'].is_set() and not job['closing']
+                                and job['stop_tried_at'] is not None and _live_early_runners(job)):
+                            next_repeat = job['stop_tried_at'] + STOP_REPEAT_DELAYS_S[min(repeats, len(STOP_REPEAT_DELAYS_S) - 1)]
                     if sampling and now >= next_sample:
                         next_sample = _sample_os(workspace, job, remote, conn, samples)
                         continue
+                    if next_repeat is not None and now >= next_repeat and job['signal_lock'].acquire(False):
+                        repeats += 1
+                        _send_stop_signal(workspace, job, repeat=True)
+                        continue
                     if not sampling and not pending:
                         break
-                    job['wake'].wait(min(.1, max(0, next_sample - now)) if sampling else .1)
+                    wait_s = .1
+                    if sampling:
+                        wait_s = min(wait_s, max(0, next_sample - now))
+                    if next_repeat is not None:
+                        wait_s = min(wait_s, max(.01, next_repeat - now))
+                    job['wake'].wait(wait_s)
             finally:
+                # Join the starter first so no new runner starts after this point.
+                if starter is not None:
+                    starter.join()
                 # No SQL or SFTP context closes while a recording uses it.
-                for runner in job['runners']:
+                with _LOCK:
+                    runners = tuple(job['runners'])
+                for runner in runners:
                     worker = runner.get('worker')
                     if worker is not None:
                         worker.join()
@@ -1734,7 +1846,7 @@ def _execute(workspace, job, audit):
                         good = bool(samples.get('first')) or any(item['has_result'] for item in job['public']['items'])
                         os_failed = job['public']['os'] is not None and job['public']['os']['state'] == 'failed'
                         job['public']['ended_by'] = 'finished' if good and not os_failed else 'error'
-                _finish_os(job, conn, samples)
+                _finish_os(workspace, job, remote, conn, samples)
                 if details['recordings']:
                     value = {'state': 'unavailable', 'reason': 'SQL context could not be sampled.'}
                     if context.get('first') is not None and job['spawned'] and not job['event'].is_set():
@@ -1974,10 +2086,15 @@ def shutdown(workspace):
         registry['closed'] = True
         registry['plans'].clear()
         jobs = tuple(registry['jobs'].values())
+        for job in jobs:
+            if 'closing' in job:
+                job['closing'] = True
     for job in jobs:
-        _request_stop(workspace, job, ended_by='closed', timeout_s=3)
+        _request_stop(workspace, job, ended_by='closed', timeout_s=SHUTDOWN_STOP_TIMEOUT_S)
         job['stop_event'].set()
         job['event'].set()  # Local cleanup only on shutdown, never ordinary Stop.
+        if 'starter_wake' in job:
+            job['starter_wake'].set()
         job['wake'].set()
     for job in jobs:
         worker = job.get('worker')

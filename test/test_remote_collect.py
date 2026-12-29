@@ -34,6 +34,7 @@ class CollectHarness(TraceHarness):
         self.trace_release.set()
         self.stop_commands = []
         self.stop_results = []
+        self.stop_hook = None
         self.before_trace = None
         self.after_spawn = None
         self.trace_result = None
@@ -120,6 +121,8 @@ class CollectHarness(TraceHarness):
         if kwargs.get('trace_stop'):
             kwargs['before_login']()
             self.stop_commands.append((tuple(argv), kwargs, timeout))
+            if self.stop_hook:
+                return self.stop_hook(len(self.stop_commands), tuple(argv), kwargs, timeout)
             result = self.stop_results.pop(0) if self.stop_results else {'exit_code': 1, 'outcome': 'error', 'reason': None}
             if isinstance(result, Exception):
                 raise result
@@ -179,7 +182,7 @@ class CollectionTests(CollectHarness):
         opens = len(self.sql_opens)
         with self.quick_samples():
             started = self.start(review)
-            self.wait_for(lambda: self.get(started)['os']['next'] >= 1)
+            self.wait_for(lambda: self.get(started)['os']['next'] >= 1 and len(self.trace_commands) == 3)
             self.assertEqual(len(self.trace_commands), 3)
             self.stop(started)
             view = self.finish(started)
@@ -396,7 +399,7 @@ class CollectionTests(CollectHarness):
     def test_slow_sample_does_not_delay_stop(self):
         entered, release = threading.Event(), threading.Event()
         def slow(number):
-            if number == 2:
+            if number >= 2 and self.spawned.is_set() and not entered.is_set():
                 entered.set()
                 release.wait(5)
         self.sample_hook = slow
@@ -553,7 +556,7 @@ class CollectionTests(CollectHarness):
         with self.quick_samples():
             review = self.planned(sections=('cpu',), connection=self._conn_dict(password=secrets[-1]))
             started = self.start(review)
-            self.wait_for(lambda: self.get(started)['os']['next'] >= 1)
+            self.wait_for(lambda: self.get(started)['os']['next'] >= 1 and self.spawned.is_set())
             failed_stop = self.stop(started)
             self.stop(started)
             view = self.finish(started)
@@ -900,3 +903,460 @@ class CollectionTests(CollectHarness):
         self.assertEqual(view['os']['state'], 'failed')
         self.assertIsNotNone(view['os']['report'])
         self.assertTrue(view['os']['points'])
+
+    def test_lost_first_stop_repeats_until_exit_and_failed_repeat_after_sent_keeps_sent(self):
+        self.assertEqual(remote_trace.STOP_REPEAT_DELAYS_S, (1, 2, 3, 5, 8, 13, 21, 34, 60))
+        self.trace_release.clear()
+        started_holder = []
+        second_failed = threading.Event()
+        def hook(number, argv, kwargs, timeout):
+            if number == 1:
+                # Signal confirmed over SSH, but bpftrace had not attached probes yet.
+                return {'exit_code': 1, 'outcome': 'error', 'reason': None}
+            if number == 2:
+                second_failed.set()
+                return {'exit_code': 255, 'outcome': 'unknown', 'reason': 'Transient SSH failure.'}
+            self.trace_release.set()
+            self.assertTrue(self.job(started_holder[0])['runners'][0]['exited'].wait(5))
+            return {'exit_code': 1, 'outcome': 'error', 'reason': None}
+        self.stop_hook = hook
+        with mock.patch.object(remote_trace, 'STOP_REPEAT_DELAYS_S', (.01, .01, .01)):
+            started = self.start()
+            started_holder.append(started)
+            self.assertTrue(self.spawned.wait(5))
+            first_view = self.stop(started)
+            self.assertEqual(first_view['stop']['signal'], 'sent')
+            self.assertTrue(second_failed.wait(5))
+            view = self.finish(started)
+        self.assertEqual(view['state'], 'done')
+        self.assertEqual(view['stop']['signal'], 'sent')
+        self.assertIsNone(view['stop']['message'])
+        self.assertEqual(len(self.stop_commands), 3)
+
+    def test_failed_first_stop_retries_on_schedule_and_turns_sent(self):
+        self.trace_release.clear()
+        started_holder = []
+        def hook(number, argv, kwargs, timeout):
+            if number == 1:
+                return {'exit_code': 255, 'outcome': 'unknown', 'reason': 'SSH lost.'}
+            self.trace_release.set()
+            self.assertTrue(self.job(started_holder[0])['runners'][0]['exited'].wait(5))
+            return {'exit_code': 1, 'outcome': 'error', 'reason': None}
+        self.stop_hook = hook
+        with mock.patch.object(remote_trace, 'STOP_REPEAT_DELAYS_S', (.01, .01)):
+            started = self.start()
+            started_holder.append(started)
+            self.assertTrue(self.spawned.wait(5))
+            first_view = self.stop(started)
+            self.assertEqual(first_view['stop']['signal'], 'failed')
+            view = self.finish(started)
+        self.assertEqual(view['state'], 'done')
+        self.assertEqual(view['stop']['signal'], 'sent')
+        self.assertIsNone(view['stop']['message'])
+        self.assertEqual(len(self.stop_commands), 2)
+
+    def test_no_stop_repeat_after_exit_or_shutdown_and_repeat_rechecks_target(self):
+        # 1. No repeat after all runners exited.
+        self.trace_release.clear()
+        started_holder = []
+        def exit_first(number, argv, kwargs, timeout):
+            self.trace_release.set()
+            self.assertTrue(self.job(started_holder[0])['runners'][0]['exited'].wait(5))
+            return {'exit_code': 1, 'outcome': 'error', 'reason': None}
+        self.stop_hook = exit_first
+        with mock.patch.object(remote_trace, 'STOP_REPEAT_DELAYS_S', (0, 0)):
+            started = self.start()
+            started_holder.append(started)
+            self.assertTrue(self.spawned.wait(5))
+            self.stop(started)
+            view = self.finish(started)
+        self.assertEqual(view['state'], 'done')
+        self.assertEqual(len(self.stop_commands), 1)
+
+        # 2. Repeat re-verifies target/material before SSH and refuses changed host key.
+        self.stop_commands.clear()
+        self.spawned.clear()
+        self.trace_release.clear()
+        refused = threading.Event()
+        current_fn = remote_trace._current
+        def spy_current(workspace, target):
+            try:
+                return current_fn(workspace, target)
+            except remote_actions.RemoteActionRefusal as exc:
+                if exc.code == 'host_key_changed':
+                    refused.set()
+                raise
+        self.stop_hook = lambda number, argv, kwargs, timeout: {'exit_code': 1, 'outcome': 'error', 'reason': None}
+        with mock.patch.object(remote_trace, 'STOP_REPEAT_DELAYS_S', (.01, .01)), \
+                mock.patch.object(remote_trace, '_current', side_effect=spy_current):
+            started = self.start()
+            self.assertTrue(self.spawned.wait(5))
+            self.stop(started)
+            self.kh_path.write_text(self.kh_line + '\n')
+            self.assertTrue(refused.wait(5))
+            self.trace_release.set()
+            view = self.finish(started)
+        self.assertEqual(len(self.stop_commands), 1)
+        self.assertEqual(view['stop']['signal'], 'sent')
+        self.assertIsNone(view['stop']['message'])
+
+        # 3. No repeat after shutdown even with zero repeat delay.
+        self.kh_path.write_text(self.kh_line)
+        self.stop_commands.clear()
+        self.spawned.clear()
+        self.trace_release.clear()
+        self.stop_hook = None
+        self.stop_results = [{'exit_code': 255, 'outcome': 'unknown', 'reason': 'SSH lost.'}]
+        with mock.patch.object(remote_trace, 'STOP_REPEAT_DELAYS_S', (0, 0)):
+            started = self.start()
+            self.assertTrue(self.spawned.wait(5))
+            remote_trace.shutdown(self.workspace)
+            view = self.finish(started)
+        self.assertEqual(view['ended_by'], 'closed')
+        self.assertEqual(len(self.stop_commands), 1)
+        self.assertEqual(self.stop_commands[0][2], remote_trace.SHUTDOWN_STOP_TIMEOUT_S)
+
+    def test_stop_click_during_a_repeat_shares_it_and_later_clicks_send_at_once(self):
+        for first_result in ({'exit_code': 255, 'outcome': 'unknown', 'reason': 'SSH lost.'},
+                             {'exit_code': 1, 'outcome': 'error', 'reason': None}):
+            with self.subTest(first_result=first_result):
+                self.stop_commands.clear()
+                self.spawned.clear()
+                self.trace_release.clear()
+                in_repeat, release_repeat = threading.Event(), threading.Event()
+                started_holder = []
+                lock = threading.Lock()
+                in_flight = [0]
+                max_in_flight = [0]
+                def hook(number, argv, kwargs, timeout):
+                    with lock:
+                        in_flight[0] += 1
+                        max_in_flight[0] = max(max_in_flight[0], in_flight[0])
+                    try:
+                        if number == 1:
+                            return first_result
+                        if number == 2:
+                            in_repeat.set()
+                            self.assertTrue(release_repeat.wait(5))
+                            return {'exit_code': 255, 'outcome': 'unknown', 'reason': 'Repeat failed.'}
+                        self.trace_release.set()
+                        self.assertTrue(self.job(started_holder[0])['runners'][0]['exited'].wait(5))
+                        return {'exit_code': 1, 'outcome': 'error', 'reason': None}
+                    finally:
+                        with lock:
+                            in_flight[0] -= 1
+                self.stop_hook = hook
+                # The second scheduled delay is 60 s: only a click after the repeat ended can send #3 now.
+                with mock.patch.object(remote_trace, 'STOP_REPEAT_DELAYS_S', (.01, 60)):
+                    started = self.start()
+                    started_holder.append(started)
+                    self.assertTrue(self.spawned.wait(5))
+                    self.stop(started)
+                    self.assertTrue(in_repeat.wait(5))
+                    clicked = self.stop(started)
+                    self.assertEqual(clicked['state'], 'stopping')
+                    self.assertEqual(max_in_flight[0], 1)
+                    release_repeat.set()
+                    job = self.job(started)
+                    self.assertTrue(job['signal_lock'].acquire(True, 5), 'the repeat ends')
+                    job['signal_lock'].release()
+                    self.assertEqual(len(self.stop_commands), 2, 'a click during a send adds none')
+                    self.stop(started)
+                    view = self.finish(started)
+                self.assertEqual(view['state'], 'done')
+                self.assertEqual(view['stop']['signal'], 'sent')
+                self.assertEqual(len(self.stop_commands), 3)
+                self.assertEqual(max_in_flight[0], 1)
+
+    def test_closing_waits_for_a_send_in_flight_then_sends_its_own(self):
+        self.trace_release.clear()
+        in_flight, release = threading.Event(), threading.Event()
+
+        def hook(number, argv, kwargs, timeout):
+            if number == 1:
+                in_flight.set()
+                self.assertTrue(release.wait(5))
+                return {'exit_code': 255, 'outcome': 'unknown', 'reason': 'SSH lost.'}
+            self.trace_release.set()
+            return {'exit_code': 1, 'outcome': 'error', 'reason': None}
+        self.stop_hook = hook
+        with mock.patch.object(remote_trace, 'STOP_REPEAT_DELAYS_S', (60,)):
+            started = self.start()
+            self.assertTrue(self.spawned.wait(5))
+            click = threading.Thread(target=self.stop, args=(started,))
+            click.start()
+            self.assertTrue(in_flight.wait(5))
+            closing = threading.Thread(target=remote_trace.shutdown, args=(self.workspace,))
+            closing.start()
+            release.set()
+            click.join(5)
+            closing.join(10)
+            self.finish(started)
+        self.assertEqual([cmd[2] for cmd in self.stop_commands],
+                         [remote_trace.STOP_TIMEOUT_S, remote_trace.SHUTDOWN_STOP_TIMEOUT_S])
+
+    def test_stop_timeouts_for_user_repeat_limit_and_shutdown(self):
+        # User stop and coordinator repeat both use 15 s.
+        self.trace_release.clear()
+        started_holder = []
+        def hook(number, argv, kwargs, timeout):
+            if number == 1:
+                return {'exit_code': 1, 'outcome': 'error', 'reason': None}
+            self.trace_release.set()
+            self.assertTrue(self.job(started_holder[0])['runners'][0]['exited'].wait(5))
+            return {'exit_code': 1, 'outcome': 'error', 'reason': None}
+        self.stop_hook = hook
+        with mock.patch.object(remote_trace, 'STOP_REPEAT_DELAYS_S', (.01, .01)):
+            started = self.start()
+            started_holder.append(started)
+            self.assertTrue(self.spawned.wait(5))
+            self.stop(started)
+            self.finish(started)
+        self.assertEqual([cmd[2] for cmd in self.stop_commands], [15, 15])
+
+        # Limit timer stop uses 15 s.
+        self.stop_commands.clear()
+        self.spawned.clear()
+        self.trace_release.clear()
+        self.stop_hook = None
+        started = self.start()
+        self.assertTrue(self.spawned.wait(5))
+        timer = self.job(started)['timer']
+        timer.function(*timer.args, **timer.kwargs)
+        self.finish(started)
+        self.assertEqual([cmd[2] for cmd in self.stop_commands], [15])
+
+        # Shutdown keeps 3 s.
+        self.stop_commands.clear()
+        self.spawned.clear()
+        self.trace_release.clear()
+        started = self.start()
+        self.assertTrue(self.spawned.wait(5))
+        remote_trace.shutdown(self.workspace)
+        self.finish(started)
+        self.assertEqual([cmd[2] for cmd in self.stop_commands], [3])
+
+    def test_first_os_sample_precedes_first_spawn_and_sql_baseline_follows_sample(self):
+        events = []
+        orig_sample = self.sample
+        def record_sample(remote, pid, paths=None, sections=None, **unused):
+            events.append('host_sample_%d' % (self.sample_calls + 1))
+            return orig_sample(remote, pid, paths=paths, sections=sections, **unused)
+        self.metrics.take_sample.side_effect = record_sample
+        self.patch(mock.patch.object(remote_trace, '_sql_variables', side_effect=lambda conn: (events.append('sql_vars'), {})[1]))
+        self.patch(mock.patch.object(health, 'take_sample', side_effect=lambda conn: (events.append('health_sample'), {'t': time.time(), 'status': {}})[1]))
+        self.before_trace = lambda index, args: events.append('spawn_%d' % index)
+        with self.quick_samples():
+            started = self.start(self.planned(ids=('cpu_profile', 'off_cpu'), sections=('cpu',)))
+            self.wait_for(lambda: self.get(started)['os']['next'] >= 1 and len(self.trace_commands) == 2)
+            self.stop(started)
+            view = self.finish(started)
+        self.assertEqual(view['state'], 'done')
+        self.assertLess(events.index('host_sample_1'), events.index('spawn_0'))
+        self.assertLess(events.index('host_sample_1'), events.index('sql_vars'))
+        self.assertLess(events.index('host_sample_1'), events.index('health_sample'))
+
+    def test_sql_baseline_failure_keeps_os_series_without_sql_checks(self):
+        from myflames.connector import ConnectorError
+        for target_obj, attr in ((remote_trace, '_sql_variables'), (health, 'take_sample')):
+            with self.subTest(failed=attr):
+                self.rules.host_family.reset_mock()
+                with mock.patch.object(target_obj, attr, side_effect=ConnectorError('SQL baseline failed')), self.quick_samples():
+                    started = self.start(self.planned(ids=(), sections=('cpu',)))
+                    self.wait_for(lambda: self.get(started)['os']['next'] >= 2)
+                    self.stop(started)
+                    view = self.finish(started)
+                self.assertEqual(view['state'], 'done')
+                self.assertEqual(view['os']['state'], 'done')
+                self.assertGreaterEqual(len(view['os']['points']), 2)
+                self.assertIsNotNone(view['os']['report'])
+                self.assertIsNone(self.rules.host_family.call_args[0][1])
+
+    def test_os_sampling_continues_while_spawns_are_in_progress(self):
+        self.trace_release.clear()
+        in_second_spawn, release_second_spawn = threading.Event(), threading.Event()
+        def slow_spawn(index, args):
+            if index == 1:
+                in_second_spawn.set()
+                self.assertTrue(release_second_spawn.wait(5))
+        self.before_trace = slow_spawn
+        with self.quick_samples():
+            started = self.start(self.planned(ids=('cpu_profile', 'off_cpu', 'fsync_by_file'), sections=('cpu',)))
+            self.assertTrue(in_second_spawn.wait(5))
+            # While recording 2 is blocked in starter, OS sampling keeps appending points.
+            self.wait_for(lambda: self.get(started)['os']['next'] >= 2)
+            self.assertEqual(len(self.trace_commands), 1)
+            release_second_spawn.set()
+            self.wait_for(lambda: len(self.trace_commands) == 3)
+            self.stop(started)
+            view = self.finish(started)
+        self.assertEqual(view['state'], 'done')
+        self.assertEqual([item['state'] for item in view['items']], ['done'] * 3)
+        self.assertEqual(view['os']['state'], 'done')
+        self.assertGreaterEqual(len(view['os']['points']), 2)
+
+    def test_one_full_proof_and_n_minus_one_light_checks_and_os_only_light_check(self):
+        # 1. Three recordings: 1 full proof before spawn 1, 2 light checks before spawns 2 and 3.
+        calls = []
+        orig_check = remote_trace._check_process
+        def spy_check(*args, **kwargs):
+            calls.append(bool(kwargs.get('full', False)))
+            return orig_check(*args, **kwargs)
+        with mock.patch.object(remote_trace, '_check_process', side_effect=spy_check):
+            view = self.finish(self.start(self.planned(ids=('cpu_profile', 'off_cpu', 'fsync_by_file'))))
+        self.assertEqual(view['state'], 'done')
+        self.assertEqual(calls, [True, False, False])
+
+        # 2. OS-only uses light check only (no full proof).
+        calls.clear()
+        with mock.patch.object(remote_trace, '_check_process', side_effect=spy_check), self.quick_samples():
+            started = self.start(self.planned(ids=(), sections=('cpu',)))
+            self.wait_for(lambda: self.get(started)['os']['next'] >= 1)
+            self.stop(started)
+            view = self.finish(started)
+        self.assertEqual(view['state'], 'done')
+        self.assertTrue(calls)
+        self.assertTrue(all(full is False for full in calls))
+
+        # 3. OS-only refuses immediately when light check fails at start.
+        calls.clear()
+        self.sample_calls = 0
+        review = self.planned(ids=(), sections=('cpu',))
+        self.default_sql['main_pid'] = [['999']]
+        with mock.patch.object(remote_trace, '_check_process', side_effect=spy_check):
+            view = self.finish(self.start(review))
+        self.assertEqual(view['state'], 'failed')
+        self.assertEqual(view['ended_by'], 'error')
+        self.assertEqual(view['os']['state'], 'failed')
+        self.assertIn('identity', view['os']['message'])
+        self.assertEqual(self.sample_calls, 0)
+        self.assertEqual(calls, [False])
+
+    def test_sql_pid_change_between_spawn_1_and_2_refuses_spawn_2(self):
+        calls = []
+        orig_check = remote_trace._check_process
+        def spy_check(*args, **kwargs):
+            calls.append(bool(kwargs.get('full', False)))
+            return orig_check(*args, **kwargs)
+        def change(index, args):
+            if index == 1:
+                self.default_sql['main_pid'] = [['999']]
+        self.before_trace = change
+        with mock.patch.object(remote_trace, '_check_process', side_effect=spy_check):
+            view = self.finish(self.start(self.planned(ids=('cpu_profile', 'off_cpu'))))
+        self.assertEqual(calls, [True, False])
+        self.assertEqual(len(self.trace_commands), 1)
+        self.assertEqual([item['state'] for item in view['items']], ['done', 'failed'])
+        self.assertIn('identity', view['items'][1]['message'])
+
+    def test_stop_during_starter_ends_starter_at_once(self):
+        self.trace_release.clear()
+        in_second, release_second = threading.Event(), threading.Event()
+        def block_second(index, args):
+            if index == 1:
+                in_second.set()
+                self.assertTrue(release_second.wait(5))
+        self.before_trace = block_second
+        started = self.start(self.planned(ids=('cpu_profile', 'off_cpu', 'fsync_by_file')))
+        self.assertTrue(in_second.wait(5))
+        starter = self.job(started)['starter']
+        self.assertIsNotNone(starter)
+        self.stop(started)
+        # Starter exits at once without waiting for runner 2's blocked before_trace.
+        starter.join(1)
+        self.assertFalse(starter.is_alive())
+        self.assertEqual(len(self.job(started)['runners']), 2)
+        release_second.set()
+        view = self.finish(started)
+        self.assertEqual([item['state'] for item in view['items']], ['done', 'cancelled', 'cancelled'])
+        self.assertEqual(len(self.trace_commands), 1)
+
+    def test_second_os_sample_comes_after_min_interval_2_then_interval_s(self):
+        for interval_s in (2, 10, 30):
+            with self.subTest(interval_s=interval_s):
+                deltas = []
+                orig_sample_os = remote_trace._sample_os
+                def record_step(*args):
+                    before = time.monotonic()
+                    next_at = orig_sample_os(*args)
+                    deltas.append(next_at - before)
+                    return time.monotonic() + .01
+                with mock.patch.object(remote_trace, '_sample_os', side_effect=record_step):
+                    started = self.start(self.planned(ids=(), sections=('cpu',), interval_s=interval_s))
+                    self.wait_for(lambda: self.get(started)['os']['next'] >= 2)
+                    self.stop(started)
+                    self.finish(started)
+                self.assertGreaterEqual(len(deltas), 3)
+                self.assertAlmostEqual(deltas[0], min(interval_s, 2), delta=.2)
+                self.assertAlmostEqual(deltas[1], interval_s, delta=.2)
+                self.assertAlmostEqual(deltas[2], interval_s, delta=.2)
+
+    def test_stop_before_second_sample_takes_closing_sample_and_appends_point(self):
+        steps = []
+        cancel_seen = []
+        orig_check = remote_trace._check_process
+        orig_sample = self.sample
+        def spy_check(workspace, job, remote, conn, full=False, cancel=None):
+            if job['stop_event'].is_set():
+                steps.append('closing_check')
+                cancel_seen.append(cancel is job['event'] and read_cancel.current() is job['event'])
+            return orig_check(workspace, job, remote, conn, full=full, cancel=cancel)
+        def spy_sample(remote, pid, paths=None, sections=None, **unused):
+            if self.sample_calls >= 1:
+                steps.append('closing_sample')
+            return orig_sample(remote, pid, paths=paths, sections=sections, **unused)
+        self.metrics.take_sample.side_effect = spy_sample
+        with mock.patch.object(remote_trace, '_check_process', side_effect=spy_check):
+            started = self.start(self.planned(ids=(), sections=('cpu',), interval_s=10))
+            self.wait_for(lambda: self.get(started)['os']['state'] == 'sampling')
+            self.assertEqual(self.get(started)['os']['next'], 0)
+            self.stop(started)
+            view = self.finish(started)
+        self.assertEqual(self.sample_calls, 2)
+        self.assertEqual(steps[:2], ['closing_check', 'closing_sample'])
+        self.assertTrue(cancel_seen and all(cancel_seen))
+        self.assertEqual(len(view['os']['points']), 1)
+        self.assertEqual(view['os']['next'], 1)
+        self.assertEqual(view['os']['state'], 'done')
+        self.assertEqual(view['state'], 'done')
+        first_arg, second_arg = self.metrics.compare.call_args[0][:2]
+        self.assertIsNot(first_arg, second_arg)
+
+    def test_closing_sample_failure_restart_and_shutdown_keep_single_sample_report(self):
+        # 1. Closing sample SFTP failure keeps the one-sample report.
+        def fail_second(number):
+            if number == 2:
+                raise OSError('SFTP lost during close')
+        self.sample_hook = fail_second
+        started = self.start(self.planned(ids=(), sections=('cpu',), interval_s=10))
+        self.wait_for(lambda: self.get(started)['os']['state'] == 'sampling')
+        self.stop(started)
+        view = self.finish(started)
+        self.assertEqual(view['state'], 'done')
+        self.assertEqual(view['os']['state'], 'done')
+        self.assertEqual(view['os']['points'], [])
+        self.assertIsNotNone(view['os']['report'])
+
+        # 2. Process restart before closing sample skips take_sample and SQL checks.
+        self.sample_hook = None
+        self.sample_calls = 0
+        self.rules.host_family.reset_mock()
+        started = self.start(self.planned(ids=(), sections=('cpu',), interval_s=10))
+        self.wait_for(lambda: self.get(started)['os']['state'] == 'sampling')
+        self.proc_start += 1
+        self.stop(started)
+        view = self.finish(started)
+        self.assertEqual(self.sample_calls, 1)
+        self.assertEqual(view['os']['points'], [])
+        self.assertIsNotNone(view['os']['report'])
+        self.assertIsNone(self.rules.host_family.call_args[0][1])
+
+        # 3. Shutdown skips the closing sample (cancellable by job['event']).
+        self.sample_calls = 0
+        started = self.start(self.planned(ids=(), sections=('cpu',), interval_s=10))
+        self.wait_for(lambda: self.get(started)['os']['state'] == 'sampling')
+        remote_trace.shutdown(self.workspace)
+        view = self.finish(started)
+        self.assertEqual(self.sample_calls, 1)
+        self.assertEqual(view['ended_by'], 'closed')
+        self.assertIsNotNone(view['os']['report'])
