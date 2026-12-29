@@ -167,6 +167,7 @@ class _Reader(object):
         self.remote, self.pid, self.clock = remote, pid, clock
         self.deadline = clock() + budget_s
         self.unreadable, self.notes, self._seen, self.times = [], [], set(), {}
+        self._reads = {}
 
     def note(self, text):
         if text not in self.notes:
@@ -193,18 +194,61 @@ class _Reader(object):
             return False
         return True
 
+    def prefetch(self, paths):
+        """Cache only allowed reads, publishing failures in consumption order.
+
+        The lazy path iterator rechecks the budget as each SFTP window is
+        admitted. Already completed reads remain usable after that budget;
+        unread paths still pass the normal gate. Older remotes stay serial.
+        """
+        batch = getattr(self.remote, 'read_pseudo_many', None)
+        if not callable(batch):
+            return
+        attempted, seen = [], set(self._reads)
+
+        def eligible():
+            for path in paths:
+                found = _allowed(path)
+                if found is None or ('pid' in found.groupdict() and int(found.group('pid')) != self.pid):
+                    continue
+                if path in seen:
+                    continue
+                seen.add(path)
+                if self.clock() >= self.deadline:
+                    break
+                attempted.append(path)
+                yield path
+
+        before, monotonic_before = self.clock(), time.monotonic()
+        try:
+            values = batch(eligible(), FILE_LIMIT)
+        except Exception as exc:
+            values = dict.fromkeys(attempted, exc)
+        fallback_time = (before + self.clock()) / 2.0
+        starts, answers = getattr(values, 'read_starts', {}), getattr(values, 'read_times', {})
+        for path in attempted:
+            when = fallback_time
+            if path in starts and path in answers:
+                # Preserve a per-source midpoint in the caller's clock domain;
+                # batch completion time would skew rates for early replies.
+                when = before + (starts[path] + answers[path]) / 2.0 - monotonic_before
+            self._reads[path] = (values[path], when)
+
     def read(self, path):
         """Return the file text, or None with an ``unreadable`` entry."""
-        if not self._gate(path, ALLOWED):
+        if not isinstance(path, str) or path not in self._reads:
+            if not self._gate(path, ALLOWED):
+                return None
+            before = self.clock()
+            try:
+                data = self.remote.read_pseudo(path, FILE_LIMIT)
+            except Exception as exc:  # SftpError and transport errors become unreadable entries.
+                data = exc
+            self._reads[path] = (data, (before + self.clock()) / 2.0)
+        data, self.times[path] = self._reads[path]
+        if isinstance(data, Exception):
+            self.fail(path, _reason(data))
             return None
-        before = self.clock()
-        try:
-            data = self.remote.read_pseudo(path, FILE_LIMIT)
-        except Exception as exc:  # SftpError and transport errors: never an exception for the caller.
-            self.fail(path, _reason(exc))
-            return None
-        finally:
-            self.times[path] = (before + self.clock()) / 2.0
         return data.decode('utf-8', 'replace')
 
     def listing(self, path):
@@ -762,6 +806,42 @@ def take_sample(remote, pid, paths=None, clock=None, budget_s=SAMPLE_BUDGET_S, s
     sample = {'schema': SAMPLE_SCHEMA, 'pid': pid, 't': clock(), 'paths': {}, 'sections': sections}
     base = '/proc/%d' % pid
 
+    # These paths do not depend on file contents. The remaining stages admit
+    # cgroup levels, disk queues and the two thread passes only after their
+    # prerequisites have been parsed and validated.
+    planned = []
+
+    def plan(section, *sources):
+        if section is None or section in sections:
+            planned.extend(sources)
+
+    plan('cpu', '/proc/stat', '/proc/loadavg')
+    plan(None, '/proc/uptime')
+    plan('memory', '/proc/meminfo', '/proc/vmstat')
+    plan('pressure', *('/proc/pressure/' + name for name in ('cpu', 'memory', 'io')))
+    plan(None, base + '/stat')
+    plan('memory', base + '/status', base + '/oom_score_adj')
+    plan(None, base + '/limits')
+    plan('disks', base + '/io')
+    plan(None, '/proc/sys/kernel/hostname', '/proc/sys/kernel/osrelease', '/etc/os-release')
+    plan('memory', *('/sys/kernel/mm/transparent_hugepage/' + name for name in ('enabled', 'defrag')))
+    vm_selected = 'memory' in sections or 'pressure' in sections
+    for name, path in _SYSCTLS:
+        if (vm_selected if name.startswith('vm.') else 'network' in sections):
+            planned.append(path)
+    plan('network', base + '/net/snmp', base + '/net/netstat')
+    port = paths.get('port') if isinstance(paths, dict) else None
+    port = port if type(port) is int and 0 <= port < 65536 and 'network' in sections else None
+    if port:
+        planned.extend(folder + '/' + name for folder in (base + '/net', '/proc/net') for name in ('tcp', 'tcp6'))
+    plan('disks', base + '/mountinfo')
+    cgroup_selected = 'cpu' in sections or 'memory' in sections
+    if cgroup_selected or 'disks' in sections:
+        planned.append('/proc/self/mountinfo')
+    if cgroup_selected:
+        planned.append(base + '/cgroup')
+    reader.prefetch(planned)
+
     # Keep the original read order when every section is selected. Skipping a
     # source never enters _Reader, so it cannot create an unreadable entry.
     def read(section, path):
@@ -812,7 +892,6 @@ def take_sample(remote, pid, paths=None, clock=None, budget_s=SAMPLE_BUDGET_S, s
     sample['thp'] = {name: _bracketed(read('memory', '/sys/kernel/mm/transparent_hugepage/' + name))
                      for name in ('enabled', 'defrag')}
     # vm.* settings explain the memory and pressure checks; net.* the network ones.
-    vm_selected = 'memory' in sections or 'pressure' in sections
     sample['sysctls'] = {name: _single_int(reader.read(path)
                                            if (vm_selected if name.startswith('vm.') else 'network' in sections)
                                            else None)
@@ -826,10 +905,6 @@ def take_sample(remote, pid, paths=None, clock=None, budget_s=SAMPLE_BUDGET_S, s
     ext = parse_pairs(netstat, 'TcpExt') if netstat is not None else {}
     sample['net'] = {'retrans_segs': tcp.get('RetransSegs'), 'out_segs': tcp.get('OutSegs'),
                      'listen_overflows': ext.get('ListenOverflows'), 'listen_drops': ext.get('ListenDrops')}
-    port = paths.get('port') if isinstance(paths, dict) else None
-    port = port if type(port) is int and 0 <= port < 65536 else None
-    if 'network' not in sections:
-        port = None
     # skip_networking sets the SQL-visible port to zero in both engines:
     # mysql-server/sql/mysqld.cc:13358; mariadb-server/sql/mysqld.cc:9134-9135.
     if 'network' in sections and port == 0:
@@ -851,14 +926,17 @@ def take_sample(remote, pid, paths=None, clock=None, budget_s=SAMPLE_BUDGET_S, s
     mounts = (_fxm1_table(reader, base + '/mountinfo', reader.read(base + '/mountinfo'))
               if 'disks' in sections else None)
     # cgroup reads also need the reader's mount table to validate the mount root.
-    cgroup_selected = 'cpu' in sections or 'memory' in sections
     own_mounts = (_fxm1_table(reader, '/proc/self/mountinfo', reader.read('/proc/self/mountinfo'))
                   if cgroup_selected or 'disks' in sections else None)
     sample['mount_namespace'] = _fxm1_mount_namespace(mounts, own_mounts)
     cgroup_text = reader.read(base + '/cgroup') if cgroup_selected else None
     path, version = _cgroup_path(cgroup_text) if cgroup_text is not None else (None, None)
-    sample['cgroup'] = _read_cgroup(reader, path, version, own_mounts or [], sections)
-    sample['disks'] = (_read_disks(reader, mounts or [], own_mounts, _role_paths(paths))
+    roles = _role_paths(paths) if 'disks' in sections else {}
+    # The mount answers make diskstats eligible at the same time as the
+    # cgroup paths. Share that flight, but consume its outcome in disk order.
+    disk_sources = ['/proc/diskstats'] if roles and mounts else []
+    sample['cgroup'] = _read_cgroup(reader, path, version, own_mounts or [], sections, disk_sources)
+    sample['disks'] = (_read_disks(reader, mounts or [], own_mounts, roles)
                        if 'disks' in sections else [])
 
     sample['threads'], sample['threads_truncated'] = (_read_threads(reader, base, sample['proc'])
@@ -870,26 +948,42 @@ def take_sample(remote, pid, paths=None, clock=None, budget_s=SAMPLE_BUDGET_S, s
     return sample
 
 
-def _read_cgroup(reader, path, version, mounts, sections=SECTIONS):
+def _read_cgroup(reader, path, version, mounts, sections=SECTIONS, prefetch_paths=()):
+    prefetch = getattr(reader, 'prefetch', lambda paths: None)
     result = {'path': path, 'version': version, 'cpu_stat': None, 'cpu_max': None,
               'memory': None, 'events': None, 'levels': None}
     if version == 1:
         reader.note('The server runs under cgroup v1, whose limits are not read.')
+        prefetch(prefetch_paths)
         return result
     if path is None:
+        prefetch(prefetch_paths)
         return result
     if not any(m['fs_type'] == 'cgroup2' and m['mount'] == '/sys/fs/cgroup' and m.get('root') == '/'
                for m in mounts):
         reader.note('No cgroup v2 filesystem with root / is mounted at /sys/fs/cgroup in the SFTP reader\'s '
                     'mount table, so its cgroup files were not read.')
+        prefetch(prefetch_paths)
         return result
     folder = _cgroup_dir(path)
     if folder is None or _allowed(folder + '/cpu.max') is None:
         reader.fail('/sys/fs/cgroup' + path[:200], 'not_allowed')
+        prefetch(prefetch_paths)
         return result
     # cgroup-v2.rst: restrictions are hierarchical; cpu.stat's throttling
     # counters are not. Read each non-root level separately, leaf first.
     levels = []
+    current = folder
+    sources = list(prefetch_paths)
+    while current != '/sys/fs/cgroup':
+        if 'cpu' in sections:
+            sources.extend((current + '/cpu.stat', current + '/cpu.max'))
+        if 'memory' in sections:
+            sources.extend((current + '/memory.max', current + '/memory.high'))
+        current = posixpath.dirname(current)
+    if 'memory' in sections:
+        sources.extend((folder + '/memory.current', folder + '/memory.events'))
+    prefetch(sources)
     current = folder
     while current != '/sys/fs/cgroup':
         text = reader.read(current + '/cpu.stat') if 'cpu' in sections else None
@@ -1008,6 +1102,15 @@ def _read_disks(reader, mounts, own_mounts, roles):
             if role not in entry['roles']:
                 entry['roles'].append(role)
     disks = []
+    sources = []
+    for mount in sorted(grouped):
+        item = grouped[mount]['item']
+        name = by_dev.get(item['dev']) or _hm3_source_device(item.get('source'), diskstats)
+        if name:
+            device = _parent_disk(name) or name
+            sources.extend('/sys/block/%s/queue/%s' % (device, key)
+                           for key in ('scheduler', 'rotational', 'read_ahead_kb', 'write_cache'))
+    reader.prefetch(sources)
     for mount in sorted(grouped):
         item = grouped[mount]['item']
         name = by_dev.get(item['dev'])
@@ -1052,6 +1155,7 @@ def _read_threads(reader, base, proc):
     tids = sorted(int(n) for n in names if re.fullmatch(r'[0-9]{1,10}', n))
     tids = tids[:MAX_THREADS]
     threads = {}
+    reader.prefetch('%s/task/%d/stat' % (base, tid) for tid in tids)
     for tid in tids:
         text = reader.read('%s/task/%d/stat' % (base, tid))
         parsed = parse_pid_stat(text) if text is not None else None
@@ -1059,6 +1163,7 @@ def _read_threads(reader, base, proc):
             threads[tid] = {'name': parsed['comm'], 'starttime': parsed['starttime'],
                             'ticks': parsed['utime'] + parsed['stime'],
                             'majflt': parsed['majflt'], 'vol': None, 'invol': None}
+    reader.prefetch('%s/task/%d/status' % (base, tid) for tid in tids if tid in threads)
     for tid in tids:
         if tid not in threads:
             continue

@@ -1,7 +1,8 @@
 """Bounded SFTP v3 over system OpenSSH, with no third-party dependencies.
 
 Wire format: https://www.ietf.org/archive/id/draft-ietf-secsh-filexfer-02.txt.
-One session serializes operations; transfers pipeline at most eight requests.
+One session serializes operations; transfers pipeline at most eight requests,
+and small pseudo-file batches at most 64 files.
 stdin/stdout carry only SFTP packets. ssh_watchdog cannot be reused because it
 replaces both streams with DEVNULL. We instead own the process group, kill it
 on close/error/timeout, and register exit cleanup. Unlike the tunnel watchdog,
@@ -44,6 +45,7 @@ CHUNK_SIZE = 256 * 1024
 # headers included, so a 256 KiB WRITE is never sent as is.
 SAFE_CHUNK = 32 * 1024
 PIPELINE = 8
+PSEUDO_WINDOW = 64
 PACKET_TIMEOUT = 30.0
 # One packet timeout bounds each READ; a trickling peer (one byte per READ)
 # must not stretch a small evidence read beyond one shared deadline.
@@ -117,6 +119,19 @@ class SftpError(ConnectorError):
         self.code = code
         if reason is not None:
             self.reason = reason
+
+
+class PseudoReadResults(dict):
+    """Path -> bytes/error, with monotonic first-READ send and reply times.
+
+    Times describe the counter read, not when an earlier request ID happened
+    to be consumed or when the batch finished. Missing/unopened files have
+    no READ timestamps. The mapping remains usable by ordinary dict callers.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.read_starts, self.read_times = {}, {}
 
 
 class SftpAuthError(SftpError):
@@ -675,7 +690,10 @@ class SftpSession(object):
         self.lock = threading.RLock()
         self._close_lock = threading.Lock()
         self._closed = threading.Event()
-        self._incoming = queue.Queue(maxsize=PIPELINE + 2)
+        # A pseudo-file phase can have 64 replies in flight. The reader must
+        # drain all of them while requests are being sent, even with small
+        # pipe buffers and large DATA packets, or both writers can deadlock.
+        self._incoming = queue.Queue(maxsize=max(PIPELINE, PSEUDO_WINDOW) + 2)
         self._outgoing = queue.Queue(maxsize=1)
         self._threads = []
         self._stderr = bytearray()
@@ -777,7 +795,8 @@ class SftpSession(object):
                 length = struct.unpack('>I', self._read_exact(4))[0]
                 if not 1 <= length <= MAX_PACKET:
                     raise SftpError('The SFTP server returned an oversized or empty packet.')
-                self._enqueue(self._read_exact(length))
+                packet = self._read_exact(length)
+                self._enqueue((packet, time.monotonic()))
         except (OSError, ValueError, EOFError, SftpError) as exc:
             self._enqueue(exc)
 
@@ -871,6 +890,7 @@ class SftpSession(object):
             error = packet if isinstance(packet, SftpError) else self._failure()
             self.close()
             raise error
+        packet, self._packet_arrived = packet
         return packet
 
     def _send(self, kind, payload=b''):
@@ -880,7 +900,7 @@ class SftpSession(object):
         self._send_packet(bytes([kind]) + _u32(rid) + payload)
         return rid
 
-    def _response(self, rid, expected):
+    def _response(self, rid, expected, on_response=None):
         deadline = time.monotonic() + self.packet_timeout
         while rid not in self._pending:
             packet = _Cursor(self._packet(deadline - time.monotonic()))
@@ -888,6 +908,8 @@ class SftpSession(object):
             if received not in self._waiting or received in self._pending:
                 self.close()
                 raise SftpError('The SFTP server returned an unknown or duplicate request ID.')
+            if on_response is not None:
+                on_response(received, self._packet_arrived)
             self._pending[received] = (kind, packet)
         kind, packet = self._pending.pop(rid)
         self._waiting.remove(rid)
@@ -952,6 +974,169 @@ class SftpSession(object):
     def read_pseudo(self, path, limit=65536):
         """Read a regular procfs or sysfs file through EOF, ignoring its size."""
         return self._read_small(path, limit, pseudo=True)
+
+    def read_pseudo_many(self, paths, limit=65536):
+        """Read small pseudo-files in bounded, request-ID matched phases.
+
+        Each window completes LSTAT, OPEN, FSTAT, READs through EOF, then
+        CLOSE. Per-file failures are values; a broken transport, cancellation
+        or the shared deadline fails the call. Cleanup consumes even pending
+        OPEN replies, then closes every handle before allowing session reuse.
+        ``paths`` may be lazy, allowing a caller to stop admitting files when
+        its own sample budget expires. Duplicate paths are read only once.
+        """
+        if type(limit) is not int or not 0 <= limit <= 65536:
+            raise ValueError('The small-file limit must be an integer between 0 and 65536 bytes.')
+        result = PseudoReadResults()
+        paths = iter(paths)
+        seen = set()
+
+        def error(path, exc):
+            reason = {2: 'missing', 3: 'permission'}.get(exc.code, getattr(exc, 'reason', 'io'))
+            if reason not in ('missing', 'not_regular', 'too_large', 'changed', 'permission', 'io'):
+                reason = 'io'
+            message = str(exc)
+            if reason == 'permission':
+                message = ('The SSH user cannot read %s (permission denied). Add it to the group that owns '
+                           'the data directory, often mysql, then read again.' % path)
+            return SftpError(message, code=exc.code, reason=reason)
+
+        with self.lock:
+            deadline = time.monotonic() + READ_SMALL_DEADLINE
+            packet_timeout = self.packet_timeout
+            pending, states = {}, []
+            cleanup_deadline = None
+
+            def guard(cleanup=False):
+                if not cleanup:
+                    read_cancel.check()
+                remaining = (cleanup_deadline if cleanup else deadline) - time.monotonic()
+                if remaining <= 0:
+                    raise SftpError('The SFTP server did not finish the file read within %g seconds.'
+                                    % READ_SMALL_DEADLINE, reason='io')
+                # Like read_pseudo, the read deadline is checked between replies:
+                # shortening a reply's own timeout would close a session that
+                # is slow but alive. Cleanup alone must end by its deadline.
+                self.packet_timeout = min(packet_timeout, remaining) if cleanup else packet_timeout
+
+            def arrived(rid, when):
+                state, kind = pending[rid]
+                if kind == READ:
+                    result.read_times.setdefault(state['path'], when)
+
+            def consume(state, kind, packet):
+                if kind in (LSTAT, FSTAT):
+                    attrs = packet.attrs()
+                    packet.end()
+                    if attrs['mode'] is None or not statmod.S_ISREG(attrs['mode']):
+                        raise SftpError('The remote path must be a regular file.', reason='not_regular')
+                elif kind == OPEN:
+                    handle = packet.string()
+                    packet.end()
+                    if not handle or len(handle) > 256 or any(s['handle'] == handle for s in states):
+                        # An unusable or aliased handle cannot be closed safely.
+                        raise SftpError('The SFTP server returned an invalid file handle.')
+                    state['handle'] = handle
+                elif kind == READ:
+                    chunk = packet.string()
+                    packet.end()
+                    if not chunk:
+                        raise SftpError('The remote file became shorter while reading.', reason='changed')
+                    if len(chunk) > state['amount']:
+                        raise SftpError('The SFTP server returned an oversized file chunk.', reason='io')
+                    state['data'].extend(chunk)
+                    if len(state['data']) > limit:
+                        raise SftpError('The remote file exceeds the %d-byte limit.' % limit, reason='too_large')
+                else:  # CLOSE was acknowledged, so the handle no longer exists.
+                    state['handle'] = None
+
+            def receive(cleanup=False):
+                for rid, (state, kind) in list(pending.items()):
+                    guard(cleanup)
+                    expected = {LSTAT: ATTRS, OPEN: HANDLE, FSTAT: ATTRS, READ: DATA, CLOSE: STATUS}[kind]
+                    try:
+                        packet = self._response(rid, expected, on_response=arrived)
+                        consume(state, kind, packet)
+                    except SftpError as exc:
+                        # Statuses describe one file. Malformed protocol and
+                        # failed CLOSE cannot leave a reusable live session.
+                        if (self._closed.is_set() or kind == CLOSE or exc.code in (6, 7)
+                                or (exc.code is None and not hasattr(exc, 'reason'))):
+                            self.close()
+                            raise
+                        if kind == READ and exc.code == 1:
+                            result[state['path']] = bytes(state['data'])
+                        else:
+                            result[state['path']] = error(state['path'], exc)
+                    finally:
+                        if rid not in self._waiting:
+                            pending.pop(rid, None)
+
+            def phase(kind, selected, cleanup=False):
+                for state in selected:
+                    guard(cleanup)
+                    path, handle = state['path'], state['handle']
+                    if kind == LSTAT:
+                        payload = _string(remote_path(path))
+                    elif kind == OPEN:
+                        payload = _string(remote_path(path)) + _u32(1) + _u32(0)
+                    elif kind == READ:
+                        state['amount'] = min(self.read_chunk, limit + 1 - len(state['data']))
+                        payload = _string(handle) + struct.pack('>QI', len(state['data']), state['amount'])
+                        result.read_starts.setdefault(path, time.monotonic())
+                    else:
+                        payload = _string(handle)
+                    rid = self._send(kind, payload)
+                    pending[rid] = (state, kind)
+                receive(cleanup)
+
+            try:
+                while True:
+                    guard()
+                    window = []
+                    for _ in range(PSEUDO_WINDOW):
+                        try:
+                            window.append(next(paths))
+                        except StopIteration:
+                            break
+                    if not window:
+                        break
+                    states = []
+                    for path in window:
+                        if path in seen:
+                            continue
+                        seen.add(path)
+                        if (not isinstance(path, str) or not path.startswith('/') or '..' in path
+                                or re.fullmatch(r'[A-Za-z0-9_./-]{1,4096}', path) is None):
+                            result[path] = SftpError('Use an absolute remote path without parent traversal or '
+                                                     'special characters.', reason='io')
+                            continue
+                        states.append({'path': path, 'handle': None, 'data': bytearray()})
+                    for kind in (LSTAT, OPEN, FSTAT):
+                        phase(kind, [s for s in states if s['path'] not in result])
+                    while any(s['path'] not in result for s in states):
+                        phase(READ, [s for s in states if s['path'] not in result])
+                    phase(CLOSE, [s for s in states if s['handle'] is not None])
+                return result
+            except BaseException as exc:
+                # Cancellation may interrupt a partly sent OPEN or CLOSE
+                # phase. Drain it without cancellation checks and retain the
+                # returned handles. Never let cleanup replace the root cause.
+                self.packet_timeout = packet_timeout
+                cleanup_deadline = time.monotonic() + packet_timeout
+                if not self._closed.is_set():
+                    try:
+                        receive(cleanup=True)
+                        phase(CLOSE, [s for s in states if s['handle'] is not None], cleanup=True)
+                        if self._waiting or self._pending:
+                            self.close()
+                    except BaseException:
+                        self.close()
+                if isinstance(exc, SftpError):
+                    raise SftpError(str(exc), code=exc.code, reason='io') from None
+                raise
+            finally:
+                self.packet_timeout = packet_timeout
 
     def _read_small(self, path, limit, pseudo):
         if (not isinstance(path, str) or not path.startswith('/') or '..' in path
