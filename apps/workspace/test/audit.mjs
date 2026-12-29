@@ -17,6 +17,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import puppeteer from "puppeteer";
+import { downloadedText } from "./chrome-helpers.mjs";
 import { applyCpuThrottle } from "./perf-harness.mjs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
@@ -221,7 +222,7 @@ try {
       const added = (await fs.readdir(downloads)).filter((f) => !before.has(f) && !f.endsWith(".crdownload"));
       if (added.length) {
         await page.keyboard.press("Escape");
-        return fs.readFile(path.join(downloads, added[0]), "utf8");
+        return downloadedText(path.join(downloads, added[0]));
       }
       await new Promise((r) => setTimeout(r, 50));
     }

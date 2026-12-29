@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
 import path from 'node:path';
 
 /** Race `promise` against `deadline`, disposing any late handle on timeout. */
@@ -270,4 +271,18 @@ export async function layoutMatrix(page, shotsDir, name, { frame } = {}) {
     }
   }
   return written;
+}
+
+/** The text of a file the browser downloads. Chrome creates the file before it
+ * writes the text, so a file that exists can still be empty or cut short. */
+export async function downloadedText(file, timeout = 10000) {
+  const deadline = Date.now() + timeout;
+  let previous = "";
+  while (Date.now() < deadline) {
+    const text = await fs.readFile(file, "utf8").catch(() => "");
+    if (text && text === previous) return text;
+    previous = text;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error(`${path.basename(file)} was not downloaded in ${timeout} ms.`);
 }

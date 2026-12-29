@@ -1,4 +1,4 @@
-import { chooseConnection, connectionOption, openRefreshMenu } from "./chrome-helpers.mjs";
+import { chooseConnection, connectionOption, downloadedText, openRefreshMenu } from "./chrome-helpers.mjs";
 // Full analysis (report-1.0 from myflames/report.py) and Refresh all in the
 // Server place. /api/live/report answers with a live run on the demo database
 // (fixtures/report-mysql-8.4.json, MySQL 8.4) given a problem finding and the
@@ -630,7 +630,7 @@ try {
     "the export names the connection it was read from");
   assert.equal(JSON.stringify(exports[0].source).includes("password"), false);
   await until(async () => (await fs.readdir(downloads)).some((f) => f.endsWith(".html")), "the HTML file is downloaded");
-  assert.equal(await fs.readFile(path.join(downloads, "myflames-report-20261015010720.html"), "utf8"), "html export");
+  assert.equal(await downloadedText(path.join(downloads, "myflames-report-20261015010720.html")), "html export");
   for (const format of ["markdown", "json", "text"]) {
     await page.waitForFunction(s => !document.querySelector(s)?.disabled, {}, `${view} .report-export button.button`);
     await page.click(`${view} .report-export button.button`);
@@ -994,7 +994,7 @@ try {
   await page.click(`${view} .report-export button.button`);
   await page.click('.popover .export-menu-items button[data-format="markdown"]');
   await until(async () => (await fs.readdir(downloads)).some((f) => f.endsWith(".md")), "the Markdown file is downloaded");
-  const markdown = await fs.readFile(path.join(downloads, (await fs.readdir(downloads)).find((f) => f.endsWith(".md"))), "utf8");
+  const markdown = await downloadedText(path.join(downloads, (await fs.readdir(downloads)).find((f) => f.endsWith(".md"))));
   assert.match(markdown, /^Connection: Local MySQL \(127\.0\.0\.1:3306\)/m);
   assert.doesNotMatch(markdown, /db\.staging/);
   flags.passExport = false;

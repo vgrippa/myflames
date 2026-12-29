@@ -1,5 +1,5 @@
 import { connectionAction, listView } from "./connection-helpers.mjs";
-import { chooseView, currentView, openConnectionPicker } from "./chrome-helpers.mjs";
+import { chooseView, currentView, downloadedText, openConnectionPicker } from "./chrome-helpers.mjs";
 import { setEditorText } from "./editor-helpers.mjs";
 // Session restore: reload, server restart, Start fresh, a two-tab conflict,
 // the startup toggle, and --no-restore, against the packaged UI and server.
@@ -410,15 +410,7 @@ try {
   await button(page, "Download backup and start fresh", ".fresh-workspace-sheet ");
   await page.waitForFunction(() => !document.querySelector(".plan-item"));
   const backupPath = path.join(directory, "unsaved-investigation.json");
-  for (let i = 0; i < 100; i++) {
-    try {
-      await fs.access(backupPath);
-      break;
-    } catch {
-      await new Promise((r) => setTimeout(r, 50));
-    }
-  }
-  const backup = JSON.parse(await fs.readFile(backupPath, "utf8"));
+  const backup = JSON.parse(await downloadedText(backupPath));
   assert.equal(backup.schema_version, "investigation-1.0");
   assert.equal(backup.plans.length, 1);
   assert.equal((await stored(page)).state, null);
