@@ -25,7 +25,7 @@ class _FakeTraceProcess(object):
         self.pid = 0
         self.stdin = io.BytesIO()
         self.stdout = io.BytesIO(data)
-        self.stderr = None
+        self.stderr = io.BytesIO()
         self.returncode = 0
 
     def poll(self):

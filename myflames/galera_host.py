@@ -382,6 +382,8 @@ def run(argv, ssh_record, secret, timeout_s, cancel=None, cap=_DEFAULT_CAP,
     ``on_spawn()`` runs immediately after Popen succeeds, before helper binding
     or output setup, and must not do network or other slow work. Failures before
     that point never signal a possible run.
+    ``parse_only`` keeps the two output streams apart: standard error follows
+    standard output in the text. Everywhere else they arrive as one stream.
     Output is capped in bytes before UTF-8 decoding, and the sanitized text
     is capped at the same budget in characters (each control character
     expands to its six-character escape), so the result never exceeds it.
@@ -431,20 +433,22 @@ def run(argv, ssh_record, secret, timeout_s, cancel=None, cap=_DEFAULT_CAP,
         result['reason'] = 'Cancelled before SSH started; nothing was run.'
         return result
 
-    helper, process, worker, writer = None, None, None, None
-    output = bytearray()
+    helper, process, writer = None, None, None
+    output, errors, room = bytearray(), bytearray(), threading.Lock()
+    reading, readers = [], []
     stopped, changed, drained, overflow = (threading.Event() for _ in range(4))
     failed = []
     env = {}
 
-    def drain():
+    def drain(stream, data):
         try:
             while not stopped.is_set():
-                chunk = process.stdout.read(min(65536, cap - len(output) + 1))
+                chunk = stream.read(max(1, min(65536, cap - len(output) - len(errors) + 1)))
                 if not chunk:
                     break
-                remaining = cap - len(output)
-                output.extend(chunk[:remaining])
+                with room:
+                    remaining = cap - len(output) - len(errors)
+                    data.extend(chunk[:remaining])
                 if len(chunk) > remaining:
                     overflow.set()
                     break
@@ -452,10 +456,13 @@ def run(argv, ssh_record, secret, timeout_s, cancel=None, cap=_DEFAULT_CAP,
             failed.append(True)
         finally:
             try:
-                process.stdout.close()
+                stream.close()
             except (OSError, ValueError):
                 failed.append(True)
-            drained.set()
+            with room:
+                reading.remove(stream)
+                if not reading:
+                    drained.set()
             changed.set()
 
     def feed():
@@ -490,8 +497,10 @@ def run(argv, ssh_record, secret, timeout_s, cancel=None, cap=_DEFAULT_CAP,
             before_login()
         deadline = time.monotonic() + timeout_s
         try:
+            # bpftrace writes errors while it prints its JSON. In one pipe the two
+            # can meet in the middle of a line, and no parser can part them.
             process = subprocess.Popen(ssh_argv, stdin=subprocess.PIPE if trace else subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                       stderr=subprocess.STDOUT, env=env, bufsize=0, **sftp._ssh_process_options())
+                                       stderr=subprocess.PIPE if parse_only else subprocess.STDOUT, env=env, bufsize=0, **sftp._ssh_process_options())
         except (OSError, subprocess.SubprocessError) as exc:
             result['reason'] = terminal_text(dbops.redact('Could not start SSH: ' + str(exc), secret))
             return result
@@ -508,9 +517,12 @@ def run(argv, ssh_record, secret, timeout_s, cancel=None, cap=_DEFAULT_CAP,
             else:
                 if os.name == 'nt':
                     ssh_tunnel._join_job(process)
-                reader = threading.Thread(target=drain, name='galera-ssh-output', daemon=True)
-                reader.start()
-                worker = reader  # Only a started thread may be joined in cleanup.
+                streams = [(process.stdout, output)] + ([(process.stderr, errors)] if parse_only else [])
+                reading.extend(stream for stream, _data in streams)
+                for stream in streams:
+                    reader = threading.Thread(target=drain, args=stream, name='galera-ssh-output', daemon=True)
+                    reader.start()
+                    readers.append(reader)  # Only a started thread may be joined in cleanup.
                 if trace:
                     writer = threading.Thread(target=feed, name='trace-ssh-input', daemon=True)
                     writer.start()
@@ -565,11 +577,11 @@ def run(argv, ssh_record, secret, timeout_s, cancel=None, cap=_DEFAULT_CAP,
                     process.wait(timeout=max(0.0, cleanup_deadline - time.monotonic()))
                 except (OSError, subprocess.TimeoutExpired):
                     result.update(outcome='unknown', reason='SSH cleanup could not be confirmed; it may have run.')
-                if worker is not None:
-                    worker.join(max(0.0, cleanup_deadline - time.monotonic()))
+                for reader in readers:
+                    reader.join(max(0.0, cleanup_deadline - time.monotonic()))
                 if writer is not None:
                     writer.join(max(0.0, cleanup_deadline - time.monotonic()))
-                if worker is not None and worker.is_alive():
+                if any(reader.is_alive() for reader in readers):
                     result.update(outcome='unknown', reason='SSH output did not finish; it may have run.')
                 else:
                     for pipe in (process.stdin, process.stdout, process.stderr):
@@ -586,6 +598,11 @@ def run(argv, ssh_record, secret, timeout_s, cancel=None, cap=_DEFAULT_CAP,
         result['truncated'] = result['truncated'] or overflow.is_set()
         if result['truncated'] or failed:
             result['outcome'] = 'unknown'
+        if errors:
+            if output and not output.endswith(b'\n'):
+                output.extend(b'\n')
+            output.extend(errors)
+            errors.clear()
         raw_text = output.decode('utf-8', 'replace')
         if parse_only:
             # Trace callers parse _parse_text directly and never display output,

@@ -26,10 +26,11 @@ _TYPES = {"attached_probes", "map", "hist", "stats", "printf",
 # (R1 fact sheet: helper_error from 0.17, msg from 0.20; runtime_error,
 # warnf and errorf from 0.26). Kept as one text "error" or "warning" event.
 _MESSAGE_TYPES = {"helper_error": "error", "runtime_error": "error", "errorf": "error", "warnf": "warning"}
-# The SSH transport merges stderr into stdout, and bpftrace prints parse,
-# semantic and attach errors there as plain text in every supported version
-# (src/log.h). Warnings and their source context are notes; other text stays
-# stderr. Only exact known diagnostics can be removed from interrupted JSON.
+# bpftrace prints parse, semantic and attach errors on stderr as plain text in
+# every supported version (src/log.h); galera_host.run puts them after stdout.
+# Warnings and their source context are notes; other text stays stderr. Output
+# captured through one pipe (older fixtures, a merging sudo) can hold them in
+# the middle of the JSON: only exact known diagnostics are removed from it.
 _TEXT_LINE_CAP = 500
 _TEXT_LINES_MAX = 50
 _THREAD_DEFAULTS = ("start_thread", "clone", "__clone", "clone3", "__clone3")
