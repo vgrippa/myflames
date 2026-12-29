@@ -506,10 +506,12 @@ try {
   });
   planDelay = 500;
   await page.click(`${view("host")} [data-action="collect-start"]`);
-  await page.waitForSelector(`${view("host")} [data-setup-summary]`, { visible: true });
-  assert.equal(await page.$(`${view("host")} [data-collect-setup]`), null, "Start collapses the checklist before planning finishes");
-  assert.match(await text(`${view("host")} [data-setup-summary]`), /^What to collect:/, "nothing is collected while the host is being checked");
+  await waitFor(async () => (await text(`${view("host")} [data-action="collect-start"]`)) === "Checking the host...", "Start shows that it checks the host");
+  assert.ok(await page.$(`${view("host")} [data-collect-setup]`), "the checklist stays while the host is checked");
+  assert.equal(await page.$eval(`${view("host")} [data-group="os"]`, (el) => el.disabled), true, "and cannot change under the plan");
   await page.waitForSelector(`${view("host")} [data-action="collect-stop"]`, { visible: true });
+  await page.waitForSelector(`${view("host")} [data-setup-summary]`, { visible: true });
+  assert.equal(await page.$(`${view("host")} [data-collect-setup]`), null, "a running collection collapses the checklist");
   assert.match(await text(`${view("host")} [data-setup-summary]`), /^Collecting: All OS statistics/);
   planDelay = 0;
   assert.equal(await page.$("dialog.collect-confirm"), null, "OS-only collection runs with no ConfirmSheet");
@@ -609,6 +611,7 @@ try {
   await page.waitForSelector(`${view("host")} [data-action="collect-start"]`, { visible: true });
   assert.match(await text(`${view("host")} [data-collect-status]`), /Collected 0:20 on db1, stopped by you\./);
   assert.ok(await page.$(`${view("host")} [data-setup-summary]`), "checklist collapses behind summary once results arrive");
+  assert.equal(await text(`${view("host")} #collect-live-h`), "Over time", "a finished collection is not live");
   assert.match(await text(`${view("host")} [data-setup-summary]`), /^What to collect:/, "after the end the line names what the next Start collects");
   await page.waitForSelector(`${view("host")} [data-host-report] .tile-grid`, { visible: true });
   assert.deepEqual(
@@ -688,6 +691,7 @@ try {
   await page.waitForSelector(`${view("host")} [data-plan-error]`, { hidden: true });
   assert.equal(calls.readiness.length, beforeRecheck + 1);
   planHandler = null;
+  assert.ok(await page.$(`${view("host")} [data-collect-setup]`), "a refused Start leaves the checklist open to change");
 
   // ---- 7. One ConfirmSheet for 3 recordings + Escape cancels cleanly -----------
   // Untick OS so recordings open first cleanly.

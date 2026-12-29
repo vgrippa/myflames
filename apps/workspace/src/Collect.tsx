@@ -533,8 +533,8 @@ function CollectFor({
   const [resultsCache, setResultsCache] = useState<Record<string, Record<string, RecordingResult>>>({});
   const [loadingResults, setLoadingResults] = useState<Record<string, boolean>>({});
   const [openParts, setOpenParts] = useState<Record<string, Record<string, boolean>>>({});
-  // null is the untouched checklist; an empty string means Start collapsed it.
-  // Keep that choice through planning errors and cancelled confirmation sheets.
+  // null is the untouched checklist; an empty string means a started
+  // collection collapsed it. A refused Start opens it again.
   const [setupExpandedFor, setSetupExpandedFor] = useState<string | null>(null);
 
   const [planning, setPlanning] = useState(false);
@@ -811,7 +811,10 @@ function CollectFor({
     };
     upsertDetail(initial, 0);
     onSelectId(started.collection_id);
+    // The checklist gives way to the live charts only once something runs, so
+    // a refused or cancelled Start leaves the choice open to change.
     setSetupExpandedFor("");
+    statusRef.current?.scrollIntoView({ block: "start", behavior: "instant" });
     setPollWarning("");
     // Immediately read once so points / collecting state show without waiting 2 s.
     void traceGet(started.collection_id, 0)
@@ -827,8 +830,6 @@ function CollectFor({
 
   async function handleStart() {
     if (planning || blocker) return;
-    setSetupExpandedFor("");
-    statusRef.current?.scrollIntoView({ block: "start", behavior: "instant" });
     setPlanning(true);
     setPlanError(null);
     setActionError("");
@@ -843,7 +844,10 @@ function CollectFor({
         setRunError(null);
       }
     } catch (e) {
-      if (mounted.current) setPlanError(toCollectError(e, "Could not plan the collection."));
+      if (mounted.current) {
+        setPlanError(toCollectError(e, "Could not plan the collection."));
+        setSetupExpandedFor(shownCollection?.collection_id || "draft");
+      }
     } finally {
       if (mounted.current) setPlanning(false);
     }
@@ -1154,7 +1158,7 @@ function CollectFor({
       {/* Live section: trend cards + recording progress rows */}
       {shownCollection && (shownCollection.os || shownCollection.items.length > 0) && (
         <section className="collect-section" aria-labelledby="collect-live-h" data-collect-live={shownCollection.collection_id}>
-          <h3 id="collect-live-h">Live</h3>
+          <h3 id="collect-live-h">{isActiveCollection(shownCollection) ? "Live" : "Over time"}</h3>
           {shownCollection.os?.message && (
             <p className="hint collect-os-note" role="status" data-os-message>
               {shownCollection.os.message}
