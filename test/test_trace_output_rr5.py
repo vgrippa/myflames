@@ -25,7 +25,7 @@ class _FakeTraceProcess(object):
         self.pid = 0
         self.stdin = io.BytesIO()
         self.stdout = io.BytesIO(data)
-        self.stderr = None
+        self.stderr = io.BytesIO()
         self.returncode = 0
 
     def poll(self):
@@ -100,22 +100,24 @@ class TraceOutputMemoryTests(TraceHarness):
                     plan = self.planned(catalog_id='off_cpu', options={'seconds': 5})
                     tracemalloc.start()
                     started = self.start(plan)
-                    job = self.workspace.remote_traces['jobs'][started['recording_id']]
+                    job = self.workspace.remote_traces['jobs'][started['collection_id']]
                     job['worker'].join(15)
                     self.assertFalse(job['worker'].is_alive())
-                    ended = remote_trace.get({'recording_id': started['recording_id']}, self.workspace)
+                    ended = remote_trace.get({'collection_id': started['collection_id'], 'after': 0}, self.workspace)
                     _cur, peak = tracemalloc.get_traced_memory()
                     tracemalloc.stop()
             else:
                 plan = self.planned(catalog_id='off_cpu', options={'seconds': 5})
                 tracemalloc.start()
                 started = self.start(plan)
-                job = self.workspace.remote_traces['jobs'][started['recording_id']]
+                job = self.workspace.remote_traces['jobs'][started['collection_id']]
                 job['worker'].join(15)
                 self.assertFalse(job['worker'].is_alive())
-                ended = remote_trace.get({'recording_id': started['recording_id']}, self.workspace)
+                ended = remote_trace.get({'collection_id': started['collection_id'], 'after': 0}, self.workspace)
                 _cur, peak = tracemalloc.get_traced_memory()
                 tracemalloc.stop()
+        ended['recording_result'] = remote_trace.result(
+            {'collection_id': started['collection_id'], 'catalog_id': 'off_cpu'}, self.workspace)
         return ended, peak, recorded_calls
 
     def test_control_bytes_keep_peak_memory_under_six_times_raw(self):
@@ -125,7 +127,7 @@ class TraceOutputMemoryTests(TraceHarness):
         with mock.patch.object(remote_trace, 'OUTPUT_CAP', size):
             ended_ctrl, peak_ctrl, calls_ctrl = self._run_trace_payload(ctrl_raw)
         self.assertEqual(ended_ctrl['state'], 'failed', ended_ctrl)
-        self.assertIn('exceeded the 1 MiB limit', ended_ctrl['message'])
+        self.assertIn('exceeded the 1 MiB limit', ended_ctrl['items'][0]['message'])
         self.assertTrue(calls_ctrl[0].get('parse_only'))
         self.assertLess(peak_ctrl, 6 * size, 'control-byte peak %d exceeded 6x %d' % (peak_ctrl, size))
 
@@ -144,7 +146,7 @@ class TraceOutputMemoryTests(TraceHarness):
         raw = b'\x01' * (6 << 20)
         ended, peak, _calls = self._run_trace_payload(raw)
         self.assertEqual(ended['state'], 'failed', ended)
-        self.assertIn('exceeded the 32 MiB limit', ended['message'])
+        self.assertIn('exceeded the 32 MiB limit', ended['items'][0]['message'])
         self.assertLess(peak, 6 * (32 << 20))
 
     def test_scaled_off_cpu_json_parses_identically_without_full_utf8_reencode(self):
@@ -159,8 +161,10 @@ class TraceOutputMemoryTests(TraceHarness):
             ended, peak, calls = self._run_trace_payload(offcpu_bytes, use_real_catalog=True)
         self.assertEqual(ended['state'], 'done', ended)
         self.assertTrue(calls[0].get('parse_only'))
-        self.assertEqual(checked.call_count, 1)
-        self.assertEqual(ended['result'], expected)
+        large_checks = [call.args[0] for call in checked.call_args_list
+                        if isinstance(call.args[0], (str, bytes)) and len(call.args[0]) > len(offcpu_bytes) // 2]
+        self.assertEqual(len(large_checks), 1, [len(value) for value in large_checks])
+        self.assertEqual(ended['recording_result']['result'], expected)
         self.assertLess(peak, 6 * len(offcpu_bytes))
 
     def test_parse_only_is_restricted_to_trace_mode(self):
@@ -227,7 +231,7 @@ class ReadinessCapabilityRestorationTests(TraceHarness):
         for host_ebpf in (h_alpha_open['host']['ebpf'], h_alpha_cached['host']['ebpf']):
             self.assertEqual(host_ebpf['sudo']['status'], 'allowed')
             self.assertEqual(host_ebpf['arch'], 'aarch64')
-        self.assertEqual(planned['catalog_id'], 'cpu_profile')
+        self.assertEqual(planned['recordings'][0]['catalog_id'], 'cpu_profile')
 
     def test_unrecognized_codes_are_not_restored(self):
         raw_ebpf = {

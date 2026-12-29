@@ -35,10 +35,19 @@ class Entry(NamedTuple):
     options: Dict[str, Tuple[int, int, int]]
     min_version: Optional[str]
     needs: Tuple[str, ...]
+    #: What the recording cannot see or how it groups, apart from the question:
+    #: the checklist shows it for a ticked recording, the results always.
+    scope: Optional[str] = None
 
 
 # Linux PID_MAX_LIMIT (2^22 = 4194304 on 64-bit).
 _MAX_LINUX_PID = 4194304
+
+# Random one-time early-stop numbers sit strictly above Linux PID_MAX_LIMIT so
+# `kill -0 N` never hits a real process.
+STOP_MIN = 1 << 30
+STOP_MAX = (1 << 31) - 1
+_MAX_KILL_BUDGET_S = 660
 
 # Maximum stack entries kept in one parsed stacks result to bound payload size.
 _MAX_STACK_ROWS = 500
@@ -76,12 +85,13 @@ CATALOG: Tuple[Entry, ...] = (
     Entry(
         id="run_queue_latency",
         title="Run queue latency",
-        question="Do MySQL and MariaDB threads wait for a CPU? The first wakeup before a thread has run is missed.",
+        question="Do MySQL and MariaDB threads wait for a CPU?",
         kind="histogram",
         overhead="medium",
-        options={"seconds": (5, 120, 30)},
+        options={"seconds": (5, 600, 30)},
         min_version=None,
         needs=(),
+        scope="The first wakeup before a thread has run is missed.",
     ),
     Entry(
         id="block_io_latency",
@@ -89,36 +99,34 @@ CATALOG: Tuple[Entry, ...] = (
         question="What is block device latency per operation and issuing thread?",
         kind="histogram",
         overhead="low",
-        options={"seconds": (5, 120, 30)},
+        options={"seconds": (5, 600, 30)},
         min_version=None,
         needs=(),
     ),
     Entry(
         id="fsync_by_file",
         title="fsync by file kind",
-        question=(
-            "How long do redo, binary log, data, and doublewrite fsync and fdatasync calls take? "
-            "Calls whose file name cannot be read from the file descriptor are grouped under other."
-        ),
+        question="How long do redo, binary log, data, and doublewrite fsync and fdatasync calls take?",
         kind="histogram",
         overhead="low",
-        options={"seconds": (5, 120, 30)},
+        options={"seconds": (5, 600, 30)},
         min_version=None,
         needs=("btf",),
+        scope="Calls whose file name cannot be read from the file descriptor are grouped under other.",
     ),
     Entry(
         id="slow_fs_ops",
         title="Slow filesystem ops",
-        question=(
-            "Which synchronous VFS read, write, and fsync calls exceed N ms? "
-            "Covers vfs_read, vfs_write, and vfs_fsync_range only; misses InnoDB native AIO "
-            "(io_submit), io_uring I/O, and kernels that inline vfs_fsync_range."
-        ),
+        question="Which file reads, writes, and fsyncs took longer than the limit you set?",
         kind="events",
         overhead="medium",
         options={"seconds": (5, 120, 30), "min_ms": (1, 5000, 10)},
         min_version=None,
         needs=("btf",),
+        scope=(
+            "Covers vfs_read, vfs_write, and vfs_fsync_range only. Misses InnoDB native AIO "
+            "(io_submit), io_uring I/O, and kernels that inline vfs_fsync_range."
+        ),
     ),
     Entry(
         id="tcp_sessions",
@@ -126,19 +134,20 @@ CATALOG: Tuple[Entry, ...] = (
         question="How much inbound and outbound connection churn occurs per client?",
         kind="table",
         overhead="low",
-        options={"seconds": (5, 120, 30), "port": (1, 65535, 3306)},
+        options={"seconds": (5, 600, 30), "port": (1, 65535, 3306)},
         min_version=None,
         needs=(),
     ),
     Entry(
         id="tcp_retransmits_drops",
         title="TCP retransmits and drops",
-        question="Are there TCP retransmits or server-context packet drops? Drop reason labels are unavailable.",
+        question="Are there TCP retransmits or server-context packet drops?",
         kind="table",
         overhead="low",
-        options={"seconds": (5, 120, 30), "port": (1, 65535, 3306)},
+        options={"seconds": (5, 600, 30), "port": (1, 65535, 3306)},
         min_version=None,
         needs=(),
+        scope="Drop reason labels are unavailable.",
     ),
     Entry(
         id="syscalls",
@@ -153,12 +162,13 @@ CATALOG: Tuple[Entry, ...] = (
     Entry(
         id="page_faults_oom",
         title="Page faults and OOM",
-        question="Is mysqld hitting major page faults or OOM kills? Victims not observed running as mysqld are reported as unclassified host victims.",
+        question="Is mysqld hitting major page faults or OOM kills?",
         kind="events",
         overhead="low",
-        options={"seconds": (5, 120, 30)},
+        options={"seconds": (5, 600, 30)},
         min_version=None,
         needs=(),
+        scope="Victims not observed running as mysqld are reported as unclassified host victims.",
     ),
 )
 
@@ -706,6 +716,25 @@ def _validate_pid(pid: Any) -> int:
     return int(pid)
 
 
+def _validate_stop_number(stop_number: Any) -> int:
+    """Validate that stop_number is a non-boolean int within [STOP_MIN, STOP_MAX]."""
+    if isinstance(stop_number, bool) or not isinstance(stop_number, int):
+        raise ValueError("Stop number must be an integer.")
+    if stop_number < STOP_MIN or stop_number > STOP_MAX:
+        raise ValueError(
+            "Stop number (%d) must be between %d and %d." % (stop_number, STOP_MIN, STOP_MAX)
+        )
+    return int(stop_number)
+
+
+def supports_early_stop(version: str, btf: Optional[bool]) -> bool:
+    """Return False on bpftrace 0.25+ when BTF is not confirmed True, else True."""
+    ver = parse_version(version)
+    if ver[:2] >= (0, 25) and btf is not True:
+        return False
+    return True
+
+
 def _extract_readiness_flags(
     version: Optional[str], readiness: Optional[Dict[str, Any]]
 ) -> Tuple[Optional[str], Optional[bool], Optional[bool], Optional[bool]]:
@@ -829,6 +858,7 @@ def entries(
                 "id": entry.id,
                 "title": entry.title,
                 "question": entry.question,
+                "scope": entry.scope,
                 "kind": entry.kind,
                 "overhead": entry.overhead,
                 "enabled": why_not is None,
@@ -886,25 +916,58 @@ class _Syntax:
         return "delete(%s[%s]);" % (map_name, ", ".join(keys))
 
 
-def _prog_cpu_profile(opts: Dict[str, Any], pid: int, syn: _Syntax) -> str:
+def _finish_program(
+    lines: List[str],
+    seconds: int,
+    cleanup: Tuple[str, ...],
+    syn: _Syntax,
+    stop_number: Optional[int] = None,
+) -> str:
+    """Append the interval exit block and optional early-stop probe."""
+    out = list(lines)
+    out.append("interval:s:%d {" % seconds)
+    out.extend(cleanup)
+    out.append("  exit();")
+    out.append("}")
+    if stop_number is not None:
+        a = syn.args
+        out.append(
+            # kptr(): 0.26 warns about the address space of a bare argument
+            # ("Addrspace mismatch"), and warnings become notes of the result.
+            "tracepoint:syscalls:sys_enter_kill /kptr(%spid) == %d && kptr(%ssig) == 0/ {"
+            % (a, stop_number, a)
+        )
+        out.extend(cleanup)
+        out.append("  exit();")
+        out.append("}")
+    return "\n".join(out)
+
+
+def _prog_cpu_profile(
+    opts: Dict[str, Any],
+    pid: int,
+    syn: _Syntax,
+    stop_number: Optional[int] = None,
+) -> str:
     seconds = opts["seconds"]
     # 0.26 src/output/json.cpp:111 erases spaces in tuple keys, making
     # perf's address/symbol boundary ambiguous. get_stack() at
     # src/bpftrace.cpp:1104 emits only the symbol in bpftrace mode.
     mode = "bpftrace" if syn.ver[:2] >= (0, 26) else "perf"
-    return "\n".join(
-        [
-            "profile:hz:49 /pid == %d/ {" % pid,
-            "  @samples[tid, comm, ustack(%s, 64), kstack(%s, 32)] = count();" % (mode, mode),
-            "}",
-            "interval:s:%d {" % seconds,
-            "  exit();",
-            "}",
-        ]
-    )
+    lines = [
+        "profile:hz:49 /pid == %d/ {" % pid,
+        "  @samples[tid, comm, ustack(%s, 64), kstack(%s, 32)] = count();" % (mode, mode),
+        "}",
+    ]
+    return _finish_program(lines, seconds, (), syn, stop_number)
 
 
-def _prog_off_cpu(opts: Dict[str, Any], pid: int, syn: _Syntax) -> str:
+def _prog_off_cpu(
+    opts: Dict[str, Any],
+    pid: int,
+    syn: _Syntax,
+    stop_number: Optional[int] = None,
+) -> str:
     seconds = opts["seconds"]
     mode = "bpftrace" if syn.ver[:2] >= (0, 26) else "perf"
     a = syn.args
@@ -916,108 +979,118 @@ def _prog_off_cpu(opts: Dict[str, Any], pid: int, syn: _Syntax) -> str:
     del_exit_cm = syn.delete("@off_comm", "$tid")
     del_exit_u = syn.delete("@off_u", "$tid")
     del_exit_k = syn.delete("@off_k", "$tid")
-    return "\n".join(
-        [
-            "tracepoint:sched:sched_switch {",
-            "  $tid = (uint64)tid;",
-            # Linux v6.1 kernel/exit.c:763-821: exit_files and other work
-            # can sleep after sched_process_exit. Do not use a one-switch
-            # flag. The tracepoint reports EXIT_DEAD (16)/EXIT_ZOMBIE (32)
-            # via __task_state_index, not the raw TASK_DEAD state (128):
-            # include/trace/events/sched.h:178-205, include/linux/sched.h.
-            # Intermediate cleanup sleeps are measurable; terminal switches
-            # cannot leave a timestamp to be consumed by a reused TID.
-            "  if (pid == %d && (%sprev_state & 48) == 0) {" % (pid, a),
-            "    @off_ts[$tid] = nsecs;",
-            "    @off_comm[$tid] = comm;",
-            "    @off_u[$tid] = ustack(%s, 64);" % mode,
-            "    @off_k[$tid] = kstack(%s, 32);" % mode,
-            "  }",
-            "  $t = (uint64)%snext_pid;" % a,
-            "  $st = @off_ts[$t];",
-            "  if ($st > 0) {",
-            "    $now = nsecs;",
-            "    $us = $now > $st ? (uint64)((int64)$now - (int64)$st) / (uint64)1000 : (uint64)0;",
-            "    @offcpu[$t, @off_comm[$t], @off_u[$t], @off_k[$t]] = sum($us);",
-            "    " + del_st,
-            "    " + del_cm,
-            "    " + del_u,
-            "    " + del_k,
-            "  }",
-            "}",
-            "tracepoint:sched:sched_process_exit /pid == %d/ {" % pid,
-            "  $tid = (uint64)tid;",
-            "  if (@off_ts[$tid] > 0) {",
-            "    " + del_exit_ts,
-            "    " + del_exit_cm,
-            "    " + del_exit_u,
-            "    " + del_exit_k,
-            "  }",
-            "}",
-            "interval:s:%d {" % seconds,
-            "  clear(@off_ts);",
-            "  clear(@off_comm);",
-            "  clear(@off_u);",
-            "  clear(@off_k);",
-            "  exit();",
-            "}",
-        ]
+    lines = [
+        "tracepoint:sched:sched_switch {",
+        "  $tid = (uint64)tid;",
+        # Linux v6.1 kernel/exit.c:763-821: exit_files and other work
+        # can sleep after sched_process_exit. Do not use a one-switch
+        # flag. The tracepoint reports EXIT_DEAD (16)/EXIT_ZOMBIE (32)
+        # via __task_state_index, not the raw TASK_DEAD state (128):
+        # include/trace/events/sched.h:178-205, include/linux/sched.h.
+        # Intermediate cleanup sleeps are measurable; terminal switches
+        # cannot leave a timestamp to be consumed by a reused TID.
+        "  if (pid == %d && (%sprev_state & 48) == 0) {" % (pid, a),
+        "    @off_ts[$tid] = nsecs;",
+        "    @off_comm[$tid] = comm;",
+        "    @off_u[$tid] = ustack(%s, 64);" % mode,
+        "    @off_k[$tid] = kstack(%s, 32);" % mode,
+        "  }",
+        "  $t = (uint64)%snext_pid;" % a,
+        "  $st = @off_ts[$t];",
+        "  if ($st > 0) {",
+        "    $now = nsecs;",
+        "    $us = $now > $st ? (uint64)((int64)$now - (int64)$st) / (uint64)1000 : (uint64)0;",
+        "    @offcpu[$t, @off_comm[$t], @off_u[$t], @off_k[$t]] = sum($us);",
+        "    " + del_st,
+        "    " + del_cm,
+        "    " + del_u,
+        "    " + del_k,
+        "  }",
+        "}",
+        "tracepoint:sched:sched_process_exit /pid == %d/ {" % pid,
+        "  $tid = (uint64)tid;",
+        "  if (@off_ts[$tid] > 0) {",
+        "    " + del_exit_ts,
+        "    " + del_exit_cm,
+        "    " + del_exit_u,
+        "    " + del_exit_k,
+        "  }",
+        "}",
+    ]
+    cleanup = (
+        "  clear(@off_ts);",
+        "  clear(@off_comm);",
+        "  clear(@off_u);",
+        "  clear(@off_k);",
     )
+    return _finish_program(lines, seconds, cleanup, syn, stop_number)
 
 
-def _prog_run_queue_latency(opts: Dict[str, Any], pid: int, syn: _Syntax) -> str:
+def _prog_run_queue_latency(
+    opts: Dict[str, Any],
+    pid: int,
+    syn: _Syntax,
+    stop_number: Optional[int] = None,
+) -> str:
     seconds = opts["seconds"]
     a = syn.args
     del_qtime_next = syn.delete("@qtime", "$next_t")
     del_qtime_tid = syn.delete("@qtime", "$tid")
     del_mysqld_tid = syn.delete("@mysqld", "$tid")
-    lines = [
-        "tracepoint:sched:sched_wakeup, tracepoint:sched:sched_wakeup_new {",
-        "  $wp = (uint64)%spid;" % a,
-        "  if (@mysqld[$wp] > 0 && @qtime[$wp] == 0) {",
-        "    @qtime[$wp] = nsecs;",
-        "  }",
-        "}",
-        "tracepoint:sched:sched_switch {",
-        "  $tid = (uint64)tid;",
-        # include/trace/events/sched.h:190-213 reports EXIT_DEAD/ZOMBIE.
-        "  if (pid == %d && (%sprev_state & 48) == 0) {" % (pid, a),
-        "    @mysqld[$tid] = 1;",
-        "    if ((%sprev_state & 255) == 0) {" % a,
-        "      @qtime[$tid] = nsecs;",
-        "    }",
-        "  } else if (pid == %d) {" % pid,
-        "    if (@qtime[$tid] > 0) { " + del_qtime_tid + " }",
-        "    if (@mysqld[$tid] > 0) { " + del_mysqld_tid + " }",
-        "  }",
-        "  $next_t = (uint64)%snext_pid;" % a,
-        "  $qt = @qtime[$next_t];",
-        "  if ($qt > 0) {",
-        "    $now = nsecs;",
-        "    $us = $now > $qt ? (uint64)((int64)$now - (int64)$qt) / (uint64)1000 : (uint64)0;",
-        "    " + del_qtime_next,
-        "    if (@mysqld[$next_t] > 0) {",
-        "      @runq_us[$next_t, %snext_comm] = hist($us);" % a,
-        "    }",
-        "  }",
-        "}",
-        "tracepoint:sched:sched_process_exit /pid == %d/ {" % pid,
-        "  $tid = (uint64)tid;",
-        "  if (@qtime[$tid] > 0) { " + del_qtime_tid + " }",
-        "  if (@mysqld[$tid] > 0) { " + del_mysqld_tid + " }",
-        "}",
-        "interval:s:%d {" % seconds,
+    lines: List[str] = []
+    if a == "args.":
+        lines.append("config = {\n  max_map_keys=4096\n}")
+    lines.extend(
+        [
+            "tracepoint:sched:sched_wakeup, tracepoint:sched:sched_wakeup_new {",
+            "  $wp = (uint64)%spid;" % a,
+            "  if (@mysqld[$wp] > 0 && @qtime[$wp] == 0) {",
+            "    @qtime[$wp] = nsecs;",
+            "  }",
+            "}",
+            "tracepoint:sched:sched_switch {",
+            "  $tid = (uint64)tid;",
+            # include/trace/events/sched.h:190-213 reports EXIT_DEAD/ZOMBIE.
+            "  if (pid == %d && (%sprev_state & 48) == 0) {" % (pid, a),
+            "    @mysqld[$tid] = 1;",
+            "    if ((%sprev_state & 255) == 0) {" % a,
+            "      @qtime[$tid] = nsecs;",
+            "    }",
+            "  } else if (pid == %d) {" % pid,
+            "    if (@qtime[$tid] > 0) { " + del_qtime_tid + " }",
+            "    if (@mysqld[$tid] > 0) { " + del_mysqld_tid + " }",
+            "  }",
+            "  $next_t = (uint64)%snext_pid;" % a,
+            "  $qt = @qtime[$next_t];",
+            "  if ($qt > 0) {",
+            "    $now = nsecs;",
+            "    $us = $now > $qt ? (uint64)((int64)$now - (int64)$qt) / (uint64)1000 : (uint64)0;",
+            "    " + del_qtime_next,
+            "    if (@mysqld[$next_t] > 0) {",
+            "      @runq_us[$next_t, %snext_comm] = hist($us);" % a,
+            "    }",
+            "  }",
+            "}",
+            "tracepoint:sched:sched_process_exit /pid == %d/ {" % pid,
+            "  $tid = (uint64)tid;",
+            "  if (@qtime[$tid] > 0) { " + del_qtime_tid + " }",
+            "  if (@mysqld[$tid] > 0) { " + del_mysqld_tid + " }",
+            "}",
+        ]
+    )
+    cleanup = (
         "  clear(@qtime);",
         "  clear(@mysqld);",
-        "  exit();",
-        "}",
-    ]
-    if a == "args.":
-        return "config = {\n  max_map_keys=4096\n}\n" + "\n".join(lines)
-    return "\n".join(lines)
+    )
+    return _finish_program(lines, seconds, cleanup, syn, stop_number)
 
 
-def _prog_block_io_latency(opts: Dict[str, Any], pid: int, syn: _Syntax) -> str:
+def _prog_block_io_latency(
+    opts: Dict[str, Any],
+    pid: int,
+    syn: _Syntax,
+    stop_number: Optional[int] = None,
+) -> str:
     seconds = opts["seconds"]
     a = syn.args
     del_ts = syn.delete("@rq_ts", "$dev", "$sec")
@@ -1026,51 +1099,54 @@ def _prog_block_io_latency(opts: Dict[str, Any], pid: int, syn: _Syntax) -> str:
     # Copy args.dev and args.sector (include/trace/events/block.h:125-126,197-198)
     # into locals before branching or map lookups so LLVM on bpftrace 0.14-0.20
     # does not hoist ctx+8/ctx+16 pointer arithmetic into a modified ctx deref.
-    return "\n".join(
-        [
-            "tracepoint:block:block_rq_insert /pid == %d/ {" % pid,
-            "  $dev = %sdev;" % a,
-            "  $sec = %ssector;" % a,
-            "  @rq_ts[$dev, $sec] = nsecs;",
-            "  @rq_tid[$dev, $sec] = tid;",
-            "  @rq_comm[$dev, $sec] = comm;",
-            "}",
-            "tracepoint:block:block_rq_issue {",
-            "  $dev = %sdev;" % a,
-            "  $sec = %ssector;" % a,
-            "  if (pid == %d || @rq_ts[$dev, $sec] > 0) {" % pid,
-            "    @rq_ts[$dev, $sec] = nsecs;",
-            "    if (pid == %d && @rq_tid[$dev, $sec] == 0) {" % pid,
-            "      @rq_tid[$dev, $sec] = tid;",
-            "      @rq_comm[$dev, $sec] = comm;",
-            "    }",
-            "  }",
-            "}",
-            "tracepoint:block:block_rq_complete {",
-            "  $dev = %sdev;" % a,
-            "  $sec = %ssector;" % a,
-            "  $ts = @rq_ts[$dev, $sec];",
-            "  if ($ts > 0) {",
-            "    $now = nsecs;",
-            "    $us = $now > $ts ? (uint64)((int64)$now - (int64)$ts) / (uint64)1000 : (uint64)0;",
-            "    @io_us[$dev >> 20, $dev & 1048575, %srwbs, @rq_tid[$dev, $sec], @rq_comm[$dev, $sec]] = hist($us);"
-            % a,
-            "    " + del_ts,
-            "    " + del_tid,
-            "    " + del_comm,
-            "  }",
-            "}",
-            "interval:s:%d {" % seconds,
-            "  clear(@rq_ts);",
-            "  clear(@rq_tid);",
-            "  clear(@rq_comm);",
-            "  exit();",
-            "}",
-        ]
+    lines = [
+        "tracepoint:block:block_rq_insert /pid == %d/ {" % pid,
+        "  $dev = %sdev;" % a,
+        "  $sec = %ssector;" % a,
+        "  @rq_ts[$dev, $sec] = nsecs;",
+        "  @rq_tid[$dev, $sec] = tid;",
+        "  @rq_comm[$dev, $sec] = comm;",
+        "}",
+        "tracepoint:block:block_rq_issue {",
+        "  $dev = %sdev;" % a,
+        "  $sec = %ssector;" % a,
+        "  if (pid == %d || @rq_ts[$dev, $sec] > 0) {" % pid,
+        "    @rq_ts[$dev, $sec] = nsecs;",
+        "    if (pid == %d && @rq_tid[$dev, $sec] == 0) {" % pid,
+        "      @rq_tid[$dev, $sec] = tid;",
+        "      @rq_comm[$dev, $sec] = comm;",
+        "    }",
+        "  }",
+        "}",
+        "tracepoint:block:block_rq_complete {",
+        "  $dev = %sdev;" % a,
+        "  $sec = %ssector;" % a,
+        "  $ts = @rq_ts[$dev, $sec];",
+        "  if ($ts > 0) {",
+        "    $now = nsecs;",
+        "    $us = $now > $ts ? (uint64)((int64)$now - (int64)$ts) / (uint64)1000 : (uint64)0;",
+        "    @io_us[$dev >> 20, $dev & 1048575, %srwbs, @rq_tid[$dev, $sec], @rq_comm[$dev, $sec]] = hist($us);"
+        % a,
+        "    " + del_ts,
+        "    " + del_tid,
+        "    " + del_comm,
+        "  }",
+        "}",
+    ]
+    cleanup = (
+        "  clear(@rq_ts);",
+        "  clear(@rq_tid);",
+        "  clear(@rq_comm);",
     )
+    return _finish_program(lines, seconds, cleanup, syn, stop_number)
 
 
-def _prog_fsync_by_file(opts: Dict[str, Any], pid: int, syn: _Syntax) -> str:
+def _prog_fsync_by_file(
+    opts: Dict[str, Any],
+    pid: int,
+    syn: _Syntax,
+    stop_number: Optional[int] = None,
+) -> str:
     seconds = opts["seconds"]
     a = syn.args
     p = syn.ptr
@@ -1160,20 +1236,20 @@ def _prog_fsync_by_file(opts: Dict[str, Any], pid: int, syn: _Syntax) -> str:
     lines.append("}")
     lines.append("tracepoint:syscalls:sys_exit_fdatasync /pid == %d && @ts[tid] > 0/ {" % pid)
     lines.extend(exit_body)
-    lines.extend(
-        [
-            "}",
-            "interval:s:%d {" % seconds,
-            "  clear(@ts);",
-            "  clear(@file);",
-            "  exit();",
-            "}",
-        ]
+    lines.append("}")
+    cleanup = (
+        "  clear(@ts);",
+        "  clear(@file);",
     )
-    return "\n".join(lines)
+    return _finish_program(lines, seconds, cleanup, syn, stop_number)
 
 
-def _prog_slow_fs_ops(opts: Dict[str, Any], pid: int, syn: _Syntax) -> str:
+def _prog_slow_fs_ops(
+    opts: Dict[str, Any],
+    pid: int,
+    syn: _Syntax,
+    stop_number: Optional[int] = None,
+) -> str:
     seconds = opts["seconds"]
     min_us = opts["min_ms"] * 1000
     a = syn.args
@@ -1226,27 +1302,31 @@ def _prog_slow_fs_ops(opts: Dict[str, Any], pid: int, syn: _Syntax) -> str:
                 "}",
             ]
         )
-    blocks.extend(
-        [
-            "interval:s:%d {" % seconds,
-            "  clear(@ts_r);",
-            "  clear(@ts_w);",
-            "  clear(@ts_f);",
-            "  exit();",
-            "}",
-        ]
+    cleanup = (
+        "  clear(@ts_r);",
+        "  clear(@ts_w);",
+        "  clear(@ts_f);",
     )
-    return "\n".join(blocks)
+    return _finish_program(blocks, seconds, cleanup, syn, stop_number)
 
 
-def _prog_tcp_sessions(opts: Dict[str, Any], pid: int, syn: _Syntax) -> str:
+def _prog_tcp_sessions(
+    opts: Dict[str, Any],
+    pid: int,
+    syn: _Syntax,
+    stop_number: Optional[int] = None,
+) -> str:
     seconds = opts["seconds"]
     port = opts["port"]
     a = syn.args
     del_conn = syn.delete("@conn_ts", "%sskaddr" % a)
     del_owned = syn.delete("@owned", "%sskaddr" % a)
     # include/net/tcp_states.h: TCP_ESTABLISHED=1, TCP_CLOSE=7; IPPROTO_TCP=6; AF_INET=2, AF_INET6=10.
-    lines = [
+    lines: List[str] = []
+    if a == "args.":
+        lines.append("config = {\n  max_map_keys=4096\n}")
+    lines.extend(
+        [
             "tracepoint:sock:inet_sock_set_state /((pid == %d && %ssport != %d && %soldstate == 7 && %snewstate == 2) || %ssport == %d || @owned[%sskaddr] > 0) && %sprotocol == 6/ {"
             % (pid, a, port, a, a, a, port, a, a),
             "  if (pid == %d && %ssport != %d && %soldstate == 7 && %snewstate == 2) {" % (pid, a, port, a, a),
@@ -1299,18 +1379,21 @@ def _prog_tcp_sessions(opts: Dict[str, Any], pid: int, syn: _Syntax) -> str:
             "    }",
             "  }",
             "}",
-            "interval:s:%d {" % seconds,
-            "  clear(@owned);",
-            "  clear(@conn_ts);",
-            "  exit();",
-            "}",
         ]
-    if a == "args.":
-        return "config = {\n  max_map_keys=4096\n}\n" + "\n".join(lines)
-    return "\n".join(lines)
+    )
+    cleanup = (
+        "  clear(@owned);",
+        "  clear(@conn_ts);",
+    )
+    return _finish_program(lines, seconds, cleanup, syn, stop_number)
 
 
-def _prog_tcp_retransmits_drops(opts: Dict[str, Any], pid: int, syn: _Syntax) -> str:
+def _prog_tcp_retransmits_drops(
+    opts: Dict[str, Any],
+    pid: int,
+    syn: _Syntax,
+    stop_number: Optional[int] = None,
+) -> str:
     seconds = opts["seconds"]
     port = opts["port"]
     a = syn.args
@@ -1318,7 +1401,11 @@ def _prog_tcp_retransmits_drops(opts: Dict[str, Any], pid: int, syn: _Syntax) ->
     # Keep sockets seen by the proved process so their softirq transitions
     # and retransmits remain attributable after pid and ephemeral port change.
     # Avoid optional kfree_skb fields because stable kernels backport them.
-    lines = [
+    lines: List[str] = []
+    if a == "args.":
+        lines.append("config = {\n  max_map_keys=4096\n}")
+    lines.extend(
+        [
             "tracepoint:sock:inet_sock_set_state /((pid == %d && %ssport != %d && %soldstate == 7 && %snewstate == 2) || %ssport == %d || @mysock[%sskaddr] > 0) && %sprotocol == 6/ {"
             % (pid, a, port, a, a, a, port, a, a),
             "  if (%snewstate == 7) {" % a,
@@ -1343,45 +1430,47 @@ def _prog_tcp_retransmits_drops(opts: Dict[str, Any], pid: int, syn: _Syntax) ->
             % (pid, a, a),
             "  @drops[ksym(%slocation)] = count();" % a,
             "}",
-            "interval:s:%d {" % seconds,
-            "  clear(@mysock);",
-            "  exit();",
-            "}",
         ]
-    if a == "args.":
-        return "config = {\n  max_map_keys=4096\n}\n" + "\n".join(lines)
-    return "\n".join(lines)
+    )
+    cleanup = ("  clear(@mysock);",)
+    return _finish_program(lines, seconds, cleanup, syn, stop_number)
 
 
-def _prog_syscalls(opts: Dict[str, Any], pid: int, syn: _Syntax) -> str:
+def _prog_syscalls(
+    opts: Dict[str, Any],
+    pid: int,
+    syn: _Syntax,
+    stop_number: Optional[int] = None,
+) -> str:
     seconds = opts["seconds"]
     a = syn.args
     del_ts = syn.delete("@ts", "tid")
-    return "\n".join(
-        [
-            "tracepoint:raw_syscalls:sys_enter /pid == %d/ {" % pid,
-            "  @ts[tid] = nsecs;",
-            "}",
-            "tracepoint:raw_syscalls:sys_exit /pid == %d && @ts[tid] > 0/ {" % pid,
-            "  $ts = @ts[tid];",
-            "  " + del_ts,
-            "  $now = nsecs;",
-            "  $us = $now > $ts ? (uint64)((int64)$now - (int64)$ts) / (uint64)1000 : (uint64)0;",
-            "  @calls[tid, comm, %sid] = count();" % a,
-            "  @total_us[tid, comm, %sid] = sum($us);" % a,
-            "  if (%sret < 0) {" % a,
-            "    @errors[tid, comm, %sid] = count();" % a,
-            "  }",
-            "}",
-            "interval:s:%d {" % seconds,
-            "  clear(@ts);",
-            "  exit();",
-            "}",
-        ]
-    )
+    lines = [
+        "tracepoint:raw_syscalls:sys_enter /pid == %d/ {" % pid,
+        "  @ts[tid] = nsecs;",
+        "}",
+        "tracepoint:raw_syscalls:sys_exit /pid == %d && @ts[tid] > 0/ {" % pid,
+        "  $ts = @ts[tid];",
+        "  " + del_ts,
+        "  $now = nsecs;",
+        "  $us = $now > $ts ? (uint64)((int64)$now - (int64)$ts) / (uint64)1000 : (uint64)0;",
+        "  @calls[tid, comm, %sid] = count();" % a,
+        "  @total_us[tid, comm, %sid] = sum($us);" % a,
+        "  if (%sret < 0) {" % a,
+        "    @errors[tid, comm, %sid] = count();" % a,
+        "  }",
+        "}",
+    ]
+    cleanup = ("  clear(@ts);",)
+    return _finish_program(lines, seconds, cleanup, syn, stop_number)
 
 
-def _prog_page_faults_oom(opts: Dict[str, Any], pid: int, syn: _Syntax) -> str:
+def _prog_page_faults_oom(
+    opts: Dict[str, Any],
+    pid: int,
+    syn: _Syntax,
+    stop_number: Optional[int] = None,
+) -> str:
     seconds = opts["seconds"]
     a = syn.args
     # tracepoint:oom:mark_victim had only __field(int, pid) prior to Linux 6.9
@@ -1389,41 +1478,37 @@ def _prog_page_faults_oom(opts: Dict[str, Any], pid: int, syn: _Syntax) -> str:
     # RHEL 9 5.14 lacks them). Use only args.pid so the probe compiles on every
     # supported kernel. Major faults are aggregated in @major_faults rather than
     # printed per fault so output stays bounded during a fault storm.
-    return "\n".join(
-        [
-            "software:major-faults:1 /pid == %d/ {" % pid,
-            "  @major_faults[tid, comm] = count();",
-            "}",
-            # The tracepoint exposes a TID, not its TGID. Only threads seen
-            # switching out under the proved process can be identified.
-            "tracepoint:sched:sched_switch /pid == %d/ {" % pid,
-            "  $tid = (uint64)tid;",
-            "  if ((%sprev_state & 48) == 0) {" % a,
-            "    @target_threads[$tid] = 1;",
-            "  } else if (@target_threads[$tid] > 0) {",
-            "    " + syn.delete("@target_threads", "$tid"),
-            "  }",
-            "}",
-            "tracepoint:sched:sched_process_exit /pid == %d/ {" % pid,
-            "  $tid = (uint64)tid;",
-            "  if (@target_threads[$tid] > 0) { " + syn.delete("@target_threads", "$tid") + " }",
-            "}",
-            "tracepoint:oom:mark_victim {",
-            "  if (%spid == %d || @target_threads[(uint64)%spid] > 0) {" % (a, pid, a),
-            '    printf("oom_kill\\t%%llu\\t%%d\\n", elapsed / (uint64)1000000, %spid);' % a,
-            "  } else {",
-            '    printf("oom_unclassified\\t%llu\\n", elapsed / (uint64)1000000);',
-            "  }",
-            "}",
-            "interval:s:%d {" % seconds,
-            "  clear(@target_threads);",
-            "  exit();",
-            "}",
-        ]
-    )
+    lines = [
+        "software:major-faults:1 /pid == %d/ {" % pid,
+        "  @major_faults[tid, comm] = count();",
+        "}",
+        # The tracepoint exposes a TID, not its TGID. Only threads seen
+        # switching out under the proved process can be identified.
+        "tracepoint:sched:sched_switch /pid == %d/ {" % pid,
+        "  $tid = (uint64)tid;",
+        "  if ((%sprev_state & 48) == 0) {" % a,
+        "    @target_threads[$tid] = 1;",
+        "  } else if (@target_threads[$tid] > 0) {",
+        "    " + syn.delete("@target_threads", "$tid"),
+        "  }",
+        "}",
+        "tracepoint:sched:sched_process_exit /pid == %d/ {" % pid,
+        "  $tid = (uint64)tid;",
+        "  if (@target_threads[$tid] > 0) { " + syn.delete("@target_threads", "$tid") + " }",
+        "}",
+        "tracepoint:oom:mark_victim {",
+        "  if (%spid == %d || @target_threads[(uint64)%spid] > 0) {" % (a, pid, a),
+        '    printf("oom_kill\\t%%llu\\t%%d\\n", elapsed / (uint64)1000000, %spid);' % a,
+        "  } else {",
+        '    printf("oom_unclassified\\t%llu\\n", elapsed / (uint64)1000000);',
+        "  }",
+        "}",
+    ]
+    cleanup = ("  clear(@target_threads);",)
+    return _finish_program(lines, seconds, cleanup, syn, stop_number)
 
 
-_PROGRAM_BUILDERS: Dict[str, Callable[[Dict[str, Any], int, _Syntax], str]] = {
+_PROGRAM_BUILDERS: Dict[str, Callable[[Dict[str, Any], int, _Syntax, Optional[int]], str]] = {
     "cpu_profile": _prog_cpu_profile,
     "off_cpu": _prog_off_cpu,
     "run_queue_latency": _prog_run_queue_latency,
@@ -1442,6 +1527,7 @@ def program(
     options: Optional[Dict[str, Any]],
     version: str,
     pid: int,
+    stop_number: Optional[int] = None,
 ) -> str:
     """Render a validated, self-ending bpftrace program for entry_id."""
     entry = get_entry(entry_id)
@@ -1451,9 +1537,10 @@ def program(
     if entry.min_version is not None and ver < parse_version(entry.min_version):
         raise ValueError("%s requires bpftrace %s or newer." % (entry.title, entry.min_version))
     valid_pid = _validate_pid(pid)
+    valid_stop = _validate_stop_number(stop_number) if stop_number is not None else None
     valid_opts = _validate_options(entry, options, require_ack=True)
     builder = _PROGRAM_BUILDERS[entry.id]
-    return builder(valid_opts, valid_pid, _Syntax(ver))
+    return builder(valid_opts, valid_pid, _Syntax(ver), valid_stop)
 
 
 def kill_budget(
@@ -1485,7 +1572,7 @@ def kill_budget(
       work grows with the number of distinct stacks, so on 0.17-0.19 the margin
       also grows with the duration: off_cpu max(150, 20 + 1.8 * s), cpu_profile
       max(95, 15 + 1.4 * s) (356 s and 303 s at 120 s).
-    - Total budget is capped at 600 s (matching remote_trace.plan's upper bound).
+    - Total budget is capped at 660 s so a 600 s recording keeps its margin.
     """
     entry = get_entry(entry_id)
     ver = parse_version(version)
@@ -1513,13 +1600,13 @@ def kill_budget(
                 resolution_margin = 45
             else:
                 resolution_margin = 35
-        return min(duration + resolution_margin, 600)
+        return min(duration + resolution_margin, _MAX_KILL_BUDGET_S)
 
     if entry.id == "tcp_retransmits_drops":
         # Uses ksym() resolution for kfree_skb locations at exit.
-        return min(duration + 20, 600)
+        return min(duration + 20, _MAX_KILL_BUDGET_S)
 
-    return min(duration + 15, 600)
+    return min(duration + 15, _MAX_KILL_BUDGET_S)
 
 
 def _lookup_os_thread_kind(comm: str) -> Optional[str]:

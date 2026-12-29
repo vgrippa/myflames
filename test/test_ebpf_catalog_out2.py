@@ -138,7 +138,7 @@ class Out2KillBudgetTests(unittest.TestCase):
                 meta["entry"], {"seconds": meta["requested_seconds"]}, version
             )
             self.assertGreater(budget, meta["seconds"], path)
-            self.assertLessEqual(budget, 600, path)
+            self.assertLessEqual(budget, 660, path)
         from test_ebpf_live_fixtures import KNOWN_ERRORS
         stems = {os.path.basename(path)[:-5] for path in timed_out}
         self.assertLessEqual(stems, set(KNOWN_ERRORS), timed_out)
@@ -157,7 +157,7 @@ class Out2KillBudgetTests(unittest.TestCase):
             with self.subTest(version=ver, entry=entry_id):
                 budget = ebpf_catalog.kill_budget(entry_id, {"seconds": 120}, ver)
                 self.assertGreater(budget, elapsed * 1.1)
-                self.assertLessEqual(budget, 600)
+                self.assertLessEqual(budget, 660)
 
     def test_kill_budget_is_bounded_at_max_duration_across_versions(self):
         for ver in ("0.14.0", "0.17.0", "0.20.2", "0.26.0"):
@@ -165,7 +165,7 @@ class Out2KillBudgetTests(unittest.TestCase):
                 max_sec = entry.options["seconds"][1]
                 budget = ebpf_catalog.kill_budget(entry.id, {"seconds": max_sec}, ver)
                 self.assertGreaterEqual(budget, max_sec)
-                self.assertLessEqual(budget, 600)
+                self.assertLessEqual(budget, 660)
 
 
 if __name__ == "__main__":

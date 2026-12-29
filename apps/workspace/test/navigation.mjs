@@ -1076,16 +1076,20 @@ try {
   const tableFit = async (width) => {
     await page.setViewport({ width, height: width === 720 ? 520 : 900 });
     await waitFor(
-      () => page.evaluate(() => {
+      () => page.evaluate((width) => {
         const frame = document.querySelector(".connections .data-table-frame");
         if (!frame) return false;
         const heads = [...frame.querySelectorAll("thead th[data-col]")];
         if (!heads.length) return false;
+        // A new window size is drawn in two steps: the columns that come or go,
+        // then the widths for the new frame. Only the second one fills it.
+        const columns = [...frame.querySelectorAll("col")].reduce((sum, col) => sum + parseFloat(col.style.width || "0"), 0);
+        if (innerWidth !== width || columns !== frame.querySelector("table").parentElement.clientWidth) return false;
         const last = heads.at(-1).getBoundingClientRect();
         const menu = frame.querySelector(".table-columns-cell").getBoundingClientRect();
         return last.right <= menu.left + 1;
-      }),
-      `the last header stays left of the Columns gutter at ${width} px`,
+      }, width),
+      `the columns fill the table and stay left of the Columns gutter at ${width} px`,
     );
     const m = await page.evaluate(() => {
       const frame = document.querySelector(".connections .data-table-frame");

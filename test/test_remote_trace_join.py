@@ -1,6 +1,7 @@
 """Window-local P_S joins, using generic MariaDB comms and real result parsing."""
 import copy
 import json
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -141,8 +142,10 @@ class RecordingJoinTests(TraceHarness):
         with mock.patch.object(myflames, 'ebpf_catalog', ebpf_catalog), \
                 mock.patch.dict('sys.modules', {'myflames.ebpf_catalog': ebpf_catalog}), \
                 mock.patch.object(ebpf_catalog, 'parse', wraps=ebpf_catalog.parse) as parse:
-            result = self.finish(self.start(self.planned(catalog_id='syscalls',
-                options={'seconds': 5, 'acknowledge_overhead': True})))
+            started = self.start(self.planned(catalog_id='syscalls',
+                options={'seconds': 5, 'acknowledge_overhead': True}))
+            result = self.finish(started)
+            result['result'] = self.recording_result(started, 'syscalls')['result']
         return result, parse
 
     def test_production_parse_joins_fixture_and_never_caches_across_runs(self):
@@ -160,7 +163,19 @@ class RecordingJoinTests(TraceHarness):
         self.assertIn('Performance Schema is off', result['result']['thread_kinds_note'])
 
     def test_error_parse_also_receives_current_map(self):
-        result, parse = self.recording('error')
+        timers = []
+        class ManualTimer:
+            def __init__(self, interval, callback, args=(), kwargs=None):
+                self.callback = lambda: callback(*args, **(kwargs or {}))
+                self.name = callback.__name__
+                timers.append(self)
+            def start(self): pass
+            def cancel(self): pass
+            def join(self): pass
+        def end_window():
+            next(timer for timer in timers if timer.name == 'resolving').callback()
+        with mock.patch.object(remote_trace.threading, 'Timer', ManualTimer):
+            result, parse = self.recording('error', during_trace=end_window)
         self.assertEqual(result['state'], 'failed', result)
         self.assertTrue(parse.call_args[1]['threads'])
         self.assertEqual(self.thread_reads, 1)
@@ -181,8 +196,9 @@ class RecordingJoinTests(TraceHarness):
         timers = []
 
         class ManualTimer:
-            def __init__(self, interval, callback):
-                self.interval, self.callback = interval, callback
+            def __init__(self, interval, callback, args=(), kwargs=None):
+                self.interval = interval
+                self.callback = lambda: callback(*args, **(kwargs or {}))
                 timers.append(self)
 
             def start(self):
@@ -195,8 +211,8 @@ class RecordingJoinTests(TraceHarness):
                 pass
 
         def resolving():
-            self.assertEqual(timers[0].interval, 5)
-            timers[0].callback()
+            self.assertEqual(timers[1].interval, 10)
+            timers[1].callback()
             self.assertEqual(self.thread_reads, 1)
             # During symbol resolution these OS IDs might disappear or be
             # reused. Parsing must use the snapshot from the recording window.
@@ -257,8 +273,9 @@ class RecordingCompletionTests(TraceHarness):
         owner = self
 
         class ManualTimer:
-            def __init__(self, interval, callback):
-                self.callback = callback
+            def __init__(self, interval, callback, args=(), kwargs=None):
+                self.callback = lambda: callback(*args, **(kwargs or {}))
+                self.name = callback.__name__
                 self.cancelled = False
                 self.joined = False
                 owner.timers.append(self)
@@ -271,7 +288,7 @@ class RecordingCompletionTests(TraceHarness):
 
             def join(self):
                 self.joined = True
-                if owner.join_hook:
+                if self.name == 'resolving' and owner.join_hook:
                     owner.join_hook()
 
         patch = mock.patch.object(remote_trace.threading, 'Timer', ManualTimer)
@@ -284,16 +301,23 @@ class RecordingCompletionTests(TraceHarness):
         self.assertNotIn(('db1.example', 22), remote_trace._BUSY)
 
     def test_late_cancel_during_post_trace_sql_keeps_completed_recording(self):
+        baseline = threading.Event()
         def sample(conn):
-            if self.trace_commands:
+            if self.context_reader.call_count == 1:
+                baseline.set()
+            else:
                 self.trace_commands[-1][1]['cancel'].set()
-            raise ValueError('optional context unavailable')
+            return {'t': 1}
 
         self.context_reader.side_effect = sample
+        def trace(_kwargs):
+            self.assertTrue(baseline.wait(2))
+            return {'outcome': 'ok', 'output': '{}'}
+        self.trace_handler = trace
         result = self.finish(self.start())
         self.assertEqual(self.context_reader.call_count, 2)
         self.assertEqual(result['state'], 'done', result)
-        self.assertIsNotNone(result['result'])
+        self.assertTrue(result['items'][0]['has_result'])
         self.assert_released(result, 'ok')
 
     def test_late_cancel_while_joining_resolving_timer_keeps_completed_recording(self):
@@ -308,9 +332,9 @@ class RecordingCompletionTests(TraceHarness):
     def test_post_trace_sql_exception_releases_host_and_finishes_audit(self):
         self.context_reader.side_effect = [ValueError('no baseline'), RuntimeError('post-trace failure')]
         result = self.finish(self.start())
-        self.assertEqual(result['state'], 'failed', result)
-        self.assertIn('post-trace failure', result['message'])
-        self.assert_released(result, 'error')
+        self.assertEqual(result['state'], 'done', result)
+        self.assertTrue(result['items'][0]['has_result'])
+        self.assert_released(result, 'ok')
 
     def test_timer_join_exception_releases_host_and_finishes_audit(self):
         def fail_once():
@@ -319,9 +343,9 @@ class RecordingCompletionTests(TraceHarness):
 
         self.join_hook = fail_once
         result = self.finish(self.start())
-        self.assertEqual(result['state'], 'failed', result)
-        self.assertIn('join failure', result['message'])
-        self.assert_released(result, 'error')
+        self.assertEqual(result['state'], 'done', result)
+        self.assertTrue(result['items'][0]['has_result'])
+        self.assert_released(result, 'ok')
 
     def assert_no_post_trace_sql(self, response, cancelled=False):
         def trace(kwargs):
@@ -333,7 +357,8 @@ class RecordingCompletionTests(TraceHarness):
         with mock.patch.object(remote_trace, '_thread_snapshot') as snapshot, \
                 mock.patch.object(remote_trace, 'OUTPUT_CAP', 128):
             result = self.finish(self.start())
-        self.assertEqual(result['state'], 'cancelled' if cancelled else 'failed', result)
+        self.assertEqual(result['state'], 'failed', result)
+        self.assertEqual(result['items'][0]['state'], 'failed')
         self.assertEqual(self.context_reader.call_count, 1, 'only the baseline may be read')
         snapshot.assert_not_called()
         self.catalog.parse.assert_not_called()
@@ -341,7 +366,7 @@ class RecordingCompletionTests(TraceHarness):
     def test_timeout_does_not_read_post_trace_sql(self):
         self.assert_no_post_trace_sql({'outcome': 'unknown', 'output': '', 'reason': 'SSH timed out.'})
 
-    def test_cancel_does_not_read_post_trace_sql(self):
+    def test_shutdown_does_not_read_post_trace_sql(self):
         self.assert_no_post_trace_sql({'outcome': 'unknown', 'output': ''}, cancelled=True)
 
     def test_empty_error_does_not_read_post_trace_sql(self):
@@ -384,9 +409,10 @@ class RecordingCompletionTests(TraceHarness):
         self.trace_handler = mock.Mock(side_effect=RuntimeError('transport failure'))
         result = self.finish(self.start())
         self.assertEqual(result['state'], 'failed', result)
-        self.assertIn('transport failure', result['message'])
-        self.assertTrue(self.timers[0].cancelled)
-        self.assertTrue(self.timers[0].joined)
+        self.assertIn('transport failure', result['items'][0]['message'])
+        window, = [timer for timer in self.timers if timer.name == 'resolving']
+        self.assertTrue(window.cancelled)
+        self.assertTrue(window.joined)
         self.assertTrue(connections[-1].closed)
         self.assertEqual(joined_while_open, [True])
 
@@ -410,9 +436,10 @@ class RecordingCompletionTests(TraceHarness):
         with mock.patch.object(galera_host, 'parse_text', side_effect=parse_text):
             result = self.finish(self.start(plan))
         self.assertEqual(result['state'], 'failed', result)
-        self.assertIn('parse text failure', result['message'])
-        self.assertTrue(self.timers[0].cancelled)
-        self.assertTrue(self.timers[0].joined)
+        self.assertIn('parse text failure', result['items'][0]['message'])
+        window, = [timer for timer in self.timers if timer.name == 'resolving']
+        self.assertTrue(window.cancelled)
+        self.assertTrue(window.joined)
         self.assertTrue(connections[-1].closed)
         self.assertEqual(joined_while_open, [True])
         self.assert_released(result, 'error')
@@ -426,7 +453,6 @@ class StopReplyTruthTests(RecordingCompletionTests):
     """Stop never claims a cancellation the worker did not make."""
 
     def test_stop_during_post_trace_read_replies_with_the_finished_state(self):
-        import threading
         entered, release = threading.Event(), threading.Event()
         calls = []
 
@@ -435,35 +461,16 @@ class StopReplyTruthTests(RecordingCompletionTests):
             if len(calls) == 2:
                 entered.set()
                 release.wait(5)
-            raise ValueError('optional context unavailable')
+            return {'t': len(calls)}
 
         self.context_reader.side_effect = sample
         started = self.start()
         self.assertTrue(entered.wait(5))
-        job = self.workspace.remote_traces['jobs'][started['recording_id']]
-        replies = []
-        stopper = threading.Thread(target=lambda: replies.append(
-            remote_trace.cancel({'recording_id': started['recording_id']}, self.workspace)))
-        stopper.start()
-        self.assertTrue(job['event'].wait(5))
+        job = self.workspace.remote_traces['jobs'][started['collection_id']]
+        reply = remote_trace.stop({'collection_id': started['collection_id']}, self.workspace)
+        self.assertIn(reply['state'], ('stopping', 'done'))
+        self.assertEqual(reply['stop']['signal'], 'not_needed')
+        self.assertFalse(job['event'].is_set(), 'Stop must not cancel local SQL readers')
         release.set()
-        stopper.join(5)
-        reply, = replies
-        self.assertEqual(reply['state'], 'done', reply)
-        self.assertNotEqual(reply.get('message'), remote_trace.CANCEL_MESSAGE)
-        self.assertIsNone(reply.get('busy_until'))
+        self.assertEqual(self.finish(started)['state'], 'done')
 
-    def test_stop_before_ssh_started_says_nothing_was_run(self):
-        plan = self.planned()
-
-        def unspawned(argv, ssh, secret, timeout, **kwargs):
-            if not kwargs.get('trace'):
-                return self._fake_host_run(argv, ssh, secret, timeout, **kwargs)
-            kwargs['before_login']()
-            kwargs['cancel'].set()
-            return {'outcome': 'unknown', 'output': '', 'reason': 'cancelled'}
-
-        with mock.patch.object(galera_host, 'run', side_effect=unspawned):
-            result = self.finish(self.start(plan))
-        self.assertEqual(result['state'], 'cancelled', result)
-        self.assertEqual(result['message'], 'Cancelled before SSH started; nothing was run.')

@@ -147,6 +147,34 @@ def _trace_command(args):
     return head in _TRACE_ENV_PREFIXES
 
 
+_TRACE_STOP_MIN = 1 << 30
+_TRACE_STOP_MAX = (1 << 31) - 1
+_TRACE_STOP_NUMBER_RE = re.compile(r'[1-9][0-9]{9}\Z')
+
+
+def _validate_trace_stop_number(number):
+    if isinstance(number, bool) or not isinstance(number, int):
+        raise ValueError('Trace stop number must be an integer.')
+    if number < _TRACE_STOP_MIN or number > _TRACE_STOP_MAX:
+        raise ValueError('Trace stop number must be between %d and %d.'
+                         % (_TRACE_STOP_MIN, _TRACE_STOP_MAX))
+    return int(number)
+
+
+def STOP_ARGV(number):
+    """Return the exact argv tuple to signal early stop for ``number``."""
+    return ('kill', '-0', str(_validate_trace_stop_number(number)))
+
+
+def _trace_stop_command(args):
+    if len(args) != 3 or args[0] != 'kill' or args[1] != '-0':
+        return False
+    if _TRACE_STOP_NUMBER_RE.fullmatch(args[2]) is None:
+        return False
+    num = int(args[2])
+    return _TRACE_STOP_MIN <= num <= _TRACE_STOP_MAX
+
+
 # These properties are also the complete read protocol. No caller can add a
 # shell fragment, another systemctl verb, or a sudo execution in read mode.
 SERVICE_PROPERTIES = ('Id,LoadState,ActiveState,SubState,MainPID,ExecMainStartTimestamp,'
@@ -180,7 +208,7 @@ def _validate_service_action(tail):
                      'commands are allowed.')
 
 
-def _command(argv, read_only=False, remote_action=False, trace=False):
+def _command(argv, read_only=False, remote_action=False, trace=False, trace_stop=False):
     # Copy before validation: a caller mutating its list cannot change what
     # was validated while SSH options or credentials are being prepared.
     if not isinstance(argv, (list, tuple)) or not argv:
@@ -195,12 +223,19 @@ def _command(argv, read_only=False, remote_action=False, trace=False):
         raise ValueError('The remote action flag must be a boolean.')
     if type(trace) is not bool:
         raise ValueError('The trace flag must be a boolean.')
-    if sum((read_only, remote_action, trace)) > 1:
-        raise ValueError('Host read, remote action and trace modes are exclusive.')
+    if type(trace_stop) is not bool:
+        raise ValueError('The trace stop flag must be a boolean.')
+    if sum((read_only, remote_action, trace, trace_stop)) > 1:
+        raise ValueError('Host read, remote action, trace and trace stop modes are exclusive.')
     if trace:
         if not _trace_command(args):
             raise ValueError('Only an allowlisted bpftrace -f json - with optional fixed /usr/bin/env '
                              'prefix before optional sudo -n -- is allowed.')
+        return ' '.join(args)
+    if trace_stop:
+        if not _trace_stop_command(args):
+            raise ValueError('Only kill -0 with a stop number in %d..%d is allowed in trace stop mode.'
+                             % (_TRACE_STOP_MIN, _TRACE_STOP_MAX))
         return ' '.join(args)
     if read_only:
         from .workspace_store import remote_unit
@@ -333,7 +368,8 @@ def _safe_output(data, secret, incomplete=False):
 
 def run(argv, ssh_record, secret, timeout_s, cancel=None, cap=_DEFAULT_CAP,
         host_key_alias=None, on_spawn=None, read_only=False, before_login=None,
-        remote_action=False, trace=False, stdin_bytes=None, parse_only=False):
+        remote_action=False, trace=False, stdin_bytes=None, parse_only=False,
+        trace_stop=False):
     """Run once and return exit_code, output, truncated, outcome and reason.
 
     ``ssh_record`` comes from ssh_connections.get and includes its private
@@ -346,11 +382,14 @@ def run(argv, ssh_record, secret, timeout_s, cancel=None, cap=_DEFAULT_CAP,
     ``on_spawn()`` runs immediately after Popen succeeds, before helper binding
     or output setup, and must not do network or other slow work. Failures before
     that point never signal a possible run.
+    ``parse_only`` keeps the two output streams apart: standard error follows
+    standard output in the text. Everywhere else they arrive as one stream.
     Output is capped in bytes before UTF-8 decoding, and the sanitized text
     is capped at the same budget in characters (each control character
     expands to its six-character escape), so the result never exceeds it.
     """
-    command = _command(argv, read_only=read_only, remote_action=remote_action, trace=trace)
+    command = _command(argv, read_only=read_only, remote_action=remote_action,
+                       trace=trace, trace_stop=trace_stop)
     if type(parse_only) is not bool:
         raise ValueError('The parse-only flag must be a boolean.')
     if parse_only and not trace:
@@ -394,20 +433,22 @@ def run(argv, ssh_record, secret, timeout_s, cancel=None, cap=_DEFAULT_CAP,
         result['reason'] = 'Cancelled before SSH started; nothing was run.'
         return result
 
-    helper, process, worker, writer = None, None, None, None
-    output = bytearray()
+    helper, process, writer = None, None, None
+    output, errors, room = bytearray(), bytearray(), threading.Lock()
+    reading, readers = [], []
     stopped, changed, drained, overflow = (threading.Event() for _ in range(4))
     failed = []
     env = {}
 
-    def drain():
+    def drain(stream, data):
         try:
             while not stopped.is_set():
-                chunk = process.stdout.read(min(65536, cap - len(output) + 1))
+                chunk = stream.read(max(1, min(65536, cap - len(output) - len(errors) + 1)))
                 if not chunk:
                     break
-                remaining = cap - len(output)
-                output.extend(chunk[:remaining])
+                with room:
+                    remaining = cap - len(output) - len(errors)
+                    data.extend(chunk[:remaining])
                 if len(chunk) > remaining:
                     overflow.set()
                     break
@@ -415,10 +456,13 @@ def run(argv, ssh_record, secret, timeout_s, cancel=None, cap=_DEFAULT_CAP,
             failed.append(True)
         finally:
             try:
-                process.stdout.close()
+                stream.close()
             except (OSError, ValueError):
                 failed.append(True)
-            drained.set()
+            with room:
+                reading.remove(stream)
+                if not reading:
+                    drained.set()
             changed.set()
 
     def feed():
@@ -453,8 +497,10 @@ def run(argv, ssh_record, secret, timeout_s, cancel=None, cap=_DEFAULT_CAP,
             before_login()
         deadline = time.monotonic() + timeout_s
         try:
+            # bpftrace writes errors while it prints its JSON. In one pipe the two
+            # can meet in the middle of a line, and no parser can part them.
             process = subprocess.Popen(ssh_argv, stdin=subprocess.PIPE if trace else subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                       stderr=subprocess.STDOUT, env=env, bufsize=0, **sftp._ssh_process_options())
+                                       stderr=subprocess.PIPE if parse_only else subprocess.STDOUT, env=env, bufsize=0, **sftp._ssh_process_options())
         except (OSError, subprocess.SubprocessError) as exc:
             result['reason'] = terminal_text(dbops.redact('Could not start SSH: ' + str(exc), secret))
             return result
@@ -471,9 +517,12 @@ def run(argv, ssh_record, secret, timeout_s, cancel=None, cap=_DEFAULT_CAP,
             else:
                 if os.name == 'nt':
                     ssh_tunnel._join_job(process)
-                reader = threading.Thread(target=drain, name='galera-ssh-output', daemon=True)
-                reader.start()
-                worker = reader  # Only a started thread may be joined in cleanup.
+                streams = [(process.stdout, output)] + ([(process.stderr, errors)] if parse_only else [])
+                reading.extend(stream for stream, _data in streams)
+                for stream in streams:
+                    reader = threading.Thread(target=drain, args=stream, name='galera-ssh-output', daemon=True)
+                    reader.start()
+                    readers.append(reader)  # Only a started thread may be joined in cleanup.
                 if trace:
                     writer = threading.Thread(target=feed, name='trace-ssh-input', daemon=True)
                     writer.start()
@@ -528,11 +577,11 @@ def run(argv, ssh_record, secret, timeout_s, cancel=None, cap=_DEFAULT_CAP,
                     process.wait(timeout=max(0.0, cleanup_deadline - time.monotonic()))
                 except (OSError, subprocess.TimeoutExpired):
                     result.update(outcome='unknown', reason='SSH cleanup could not be confirmed; it may have run.')
-                if worker is not None:
-                    worker.join(max(0.0, cleanup_deadline - time.monotonic()))
+                for reader in readers:
+                    reader.join(max(0.0, cleanup_deadline - time.monotonic()))
                 if writer is not None:
                     writer.join(max(0.0, cleanup_deadline - time.monotonic()))
-                if worker is not None and worker.is_alive():
+                if any(reader.is_alive() for reader in readers):
                     result.update(outcome='unknown', reason='SSH output did not finish; it may have run.')
                 else:
                     for pipe in (process.stdin, process.stdout, process.stderr):
@@ -549,6 +598,11 @@ def run(argv, ssh_record, secret, timeout_s, cancel=None, cap=_DEFAULT_CAP,
         result['truncated'] = result['truncated'] or overflow.is_set()
         if result['truncated'] or failed:
             result['outcome'] = 'unknown'
+        if errors:
+            if output and not output.endswith(b'\n'):
+                output.extend(b'\n')
+            output.extend(errors)
+            errors.clear()
         raw_text = output.decode('utf-8', 'replace')
         if parse_only:
             # Trace callers parse _parse_text directly and never display output,

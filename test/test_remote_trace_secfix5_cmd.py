@@ -541,11 +541,12 @@ class Secfix5RemoteTraceTests(TraceHarness):
                 # Non-stack recording still plans and runs, carrying a clear note.
                 with self.subTest(ver=ver, env_keep=env_keep_state, catalog_id='syscalls'):
                     plan = self.planned(catalog_id='syscalls', options={'seconds': 5, 'acknowledge_overhead': True})
-                    self.assertIn('4096', plan.get('note', ''))
-                    self.assertIn('slowly', plan.get('note', ''))
-                    self.assertIn(expected_defaults, plan.get('note', ''))
-                    self.assertTrue(plan['command'].startswith('/usr/bin/env '))
-                    self.assertIn(' sudo -n -- %s -f json -' % path, plan['command'])
+                    self.assertIn('4096', plan['recordings'][0]['note'])
+                    self.assertIn('slowly', plan['recordings'][0]['note'])
+                    self.assertIn(expected_defaults, plan['recordings'][0]['note'])
+                    command = plan['recordings'][0]['command']
+                    self.assertTrue(command.startswith('/usr/bin/env '))
+                    self.assertIn(' sudo -n -- %s -f json -' % path, command)
 
         # With env_keep present, stack recordings plan cleanly without a warning note.
         self.ebpf = {
@@ -555,9 +556,9 @@ class Secfix5RemoteTraceTests(TraceHarness):
             'root_login': False,
         }
         plan = self.planned(catalog_id='cpu_profile', options={'seconds': 5})
-        self.assertIsNone(plan.get('note'))
+        self.assertIsNone(plan['recordings'][0]['note'])
         self.assertEqual(
-            plan['command'],
+            plan['recordings'][0]['command'],
             '/usr/bin/env BPFTRACE_MAP_KEYS_MAX=16384 BPFTRACE_CACHE_USER_SYMBOLS=1 '
             'sudo -n -- /usr/bin/bpftrace -f json -',
         )
@@ -582,9 +583,9 @@ class Secfix5RemoteTraceTests(TraceHarness):
             'root_login': True,
         }
         root_plan = self.planned(catalog_id='cpu_profile', options={'seconds': 5})
-        self.assertIsNone(root_plan.get('note'))
+        self.assertIsNone(root_plan['recordings'][0]['note'])
         self.assertEqual(
-            root_plan['command'],
+            root_plan['recordings'][0]['command'],
             '/usr/bin/env BPFTRACE_MAP_KEYS_MAX=16384 BPFTRACE_CACHE_USER_SYMBOLS=1 '
             '/usr/bin/bpftrace -f json -',
         )

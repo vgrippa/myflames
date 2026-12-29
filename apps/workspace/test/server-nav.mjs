@@ -587,10 +587,40 @@ try {
   assert.deepEqual(await switcher("top").then(({ popup, expanded, name }) => ({ popup, expanded, name })), { popup: "dialog", expanded: "false", name: "Top statements" });
   await page.click("#top-switcher");
   await page.waitForSelector('.view-switcher-popover[role=dialog][aria-label="Workload views"]');
-  assert.deepEqual(await texts(".view-switcher-popover .source-label"), ["Top statements", "Processlist", "Memory", "Waits", "I/O", "Host", "Recordings"]);
+  assert.deepEqual(await texts(".view-switcher-popover .source-label"), ["Top statements", "Processlist", "Memory", "Waits", "I/O", "OS and eBPF"]);
   await page.waitForFunction(() => document.activeElement?.id === "server-nav-top");
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => document.activeElement?.id === "top-switcher");
+
+  // About Workload names every view of the place and says OS and eBPF opens SSH only when Start is pressed.
+  const aboutWorkload = await h.popover("About Workload");
+  for (const name of ["Top statements", "Processlist", "Memory", "Waits", "I/O", "OS and eBPF"]) {
+    assert.ok(aboutWorkload.includes(name), `About Workload names ${name}`);
+  }
+  assert.match(aboutWorkload, /OS and eBPF opens SSH only when Start is pressed/);
+
+  // Command palette finds OS and eBPF for ebpf, bpftrace, cpu, and os stats.
+  for (const query of ["ebpf", "bpftrace", "cpu", "os stats"]) {
+    await page.keyboard.down("Meta"); await page.keyboard.press("k"); await page.keyboard.up("Meta");
+    await page.waitForSelector("dialog.command-palette[open]");
+    await page.type('input[aria-label="Search commands"]', query);
+    const hits = await page.$$eval("dialog.command-palette .command-option > span", (els) => els.map((e) => e.textContent));
+    assert.ok(hits.includes("OS and eBPF"), `command palette query "${query}" finds OS and eBPF (${hits})`);
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => !document.querySelector("dialog.command-palette"));
+  }
+
+  // A saved session on the removed "recordings" view opens OS and eBPF (host).
+  await page.evaluate(async (t) => {
+    const call = (route, body) => fetch(route, { method: "POST", headers: { "Content-Type": "application/json", "X-Myflames-Token": t }, body: JSON.stringify(body) }).then((r) => r.json());
+    const stored = await call("/api/session/load", {});
+    const state = stored.state;
+    state.mode = "workload";
+    state.query_lab.slow.kind = "recordings";
+    await call("/api/session/save", { revision: stored.revision, client_id: "an-earlier-version-recordings", seq: 1, state });
+  }, token);
+  await page.reload({ waitUntil: "networkidle0" });
+  await page.waitForSelector('.server-view[data-view="host"]', { visible: true });
 
   assert.deepEqual(h.errors, []);
   console.log("server navigation: ok");

@@ -295,49 +295,51 @@ class RemoteTraceSpawnOrderTests(TraceHarness):
         sample = {
             'top': {'reading_server': {'verified': True, 'server_key': 'mysql:uuid'},
                     'coverage': {'uptime_s': 100}, 'statements': []},
-            'waits': {}, 'server': object(),
+            'waits': {}, 'server': object(), 't': 1,
         }
         sql_calls = [0]
+        run_phase = [False]
+        def track(name):
+            events.append((name, threading.get_ident()))
 
         def slow_context(_conn):
             sql_calls[0] += 1
-            events.append('sql_sample')
+            track('sql_sample')
             if sql_calls[0] == 1 and slow_sql_s > 0:
                 time.sleep(slow_sql_s)
             return sample
 
         def tracked_read_pseudo(path, limit=65536):
-            events.append('proof_read')
-            if slow_proof_s > 0:
+            track('proof_read')
+            if run_phase[0] and slow_proof_s > 0:
                 time.sleep(slow_proof_s)
             return orig_read_pseudo(path, limit)
 
         def tracked_read_small(path, limit=65536):
-            events.append('ssh_read')
+            track('ssh_read')
             return orig_read_small(path, limit)
 
         def tracked_bind(helper_self, pid):
-            events.append('bind')
+            track('bind')
             return orig_bind(helper_self, pid)
 
         def host_router(argv, ssh, secret, timeout, **kwargs):
             if not kwargs.get('trace'):
-                events.append('ssh_read')
+                track('ssh_read')
                 return self._fake_host_run(argv, ssh, secret, timeout, **kwargs)
             return _ORIG_GALERA_HOST_RUN(argv, ssh, secret, timeout, **kwargs)
 
         def spawn_trace(_args, **kwargs):
-            events.append('popen')
+            track('popen')
             proc = _ORIG_POPEN([sys.executable, '-u', '-c', child_code], **kwargs)
             if proc.stdin is not None:
-                proc.stdin = _StdinSpy(proc.stdin, lambda _chunk: events.append('stdin_write'))
+                proc.stdin = _StdinSpy(proc.stdin, lambda _chunk: track('stdin_write'))
             self.processes.append(proc)
             return proc
 
         if trace_timeout_s is not None:
-            self.entries[0]['options']['seconds'] = {'min': 1, 'max': 10, 'default': 1}
             self.catalog.kill_budget = mock.Mock(return_value=trace_timeout_s)
-            plan_opts = {'seconds': 1}
+            plan_opts = {'seconds': 10}
         else:
             plan_opts = {'seconds': 5}
 
@@ -347,32 +349,42 @@ class RemoteTraceSpawnOrderTests(TraceHarness):
                 mock.patch.object(waits, 'compute_waits', return_value={'window': {}}):
             plan = self.planned(options=plan_opts)
             events.clear()
+            run_phase[0] = True
             with mock.patch.object(galera_host, 'run', side_effect=host_router), \
                     mock.patch.object(subprocess, 'Popen', side_effect=spawn_trace), \
                     mock.patch.object(sftp._Askpass, 'bind', tracked_bind):
-                return self.finish(self.start(plan))
+                started_at = time.monotonic()
+                started = self.start(plan)
+                if trace_timeout_s is not None:
+                    self.workspace.remote_traces['jobs'][started['collection_id']]['worker'].join(20)
+                result = self.finish(started)
+                if trace_timeout_s is not None:
+                    self.assertGreater(time.monotonic() - started_at, trace_timeout_s)
+                return result
 
     @unittest.skipUnless(os.name == 'posix', 'real local child process requires POSIX')
     def test_slow_context_and_proof_run_before_popen_with_no_io_before_stdin(self):
-        # Context read (0.7 s) + proof check (0.5 s) exceed the 1.0 s kill budget,
-        # yet both finish inside before_spawn before Popen so the recording succeeds.
+        # The warm-up and full proof each take 5.2 s, exceeding the minimum
+        # 10 s recording budget before Popen. Context runs independently.
         events = []
         child_code = 'import sys; sys.stdin.buffer.read(); print("{}")'
         result = self._run_recording_with_real_galera_host(
-            events, child_code, slow_sql_s=0.7, slow_proof_s=0.5, trace_timeout_s=1.0,
+            events, child_code, slow_sql_s=0.7, slow_proof_s=5.2, trace_timeout_s=10,
         )
         self.assertEqual(result['state'], 'done', result)
-        self.assertIn('popen', events)
-        self.assertIn('stdin_write', events)
-        popen_idx = events.index('popen')
-        stdin_idx = events.index('stdin_write')
+        names = [name for name, _ in events]
+        self.assertIn('popen', names)
+        self.assertIn('stdin_write', names)
+        popen_idx = names.index('popen')
+        stdin_idx = names.index('stdin_write')
         self.assertLess(popen_idx, stdin_idx)
-        first_sql_idx = events.index('sql_sample')
+        first_sql_idx = names.index('sql_sample')
         self.assertLess(first_sql_idx, popen_idx)
-        # In before_spawn, SQL sample runs before the revalidating proof check, both before Popen.
+        # The concurrent SQL baseline and the full proof both finish before Popen here.
         self.assertTrue(any(first_sql_idx < idx < popen_idx
-                            for idx, name in enumerate(events) if name == 'proof_read'))
-        between = events[popen_idx + 1:stdin_idx]
+                            for idx, name in enumerate(names) if name == 'proof_read'))
+        spawn_thread = events[popen_idx][1]
+        between = [name for name, thread in events[popen_idx + 1:stdin_idx] if thread == spawn_thread]
         self.assertNotIn('sql_sample', between)
         self.assertNotIn('proof_read', between)
         self.assertNotIn('ssh_read', between)
@@ -432,12 +444,15 @@ class RemoteTraceSpawnOrderTests(TraceHarness):
             rec_events, child_code, slow_sql_s=0.25, slow_proof_s=0.2,
         )
         self.assertEqual(rec_result['state'], 'done', rec_result)
-        popen_idx = rec_events.index('popen')
-        bind_idx = rec_events.index('bind')
-        stdin_idx = rec_events.index('stdin_write')
+        rec_names = [name for name, _ in rec_events]
+        popen_idx = rec_names.index('popen')
+        bind_idx = rec_names.index('bind')
+        stdin_idx = rec_names.index('stdin_write')
         self.assertLess(popen_idx, bind_idx)
         self.assertLess(bind_idx, stdin_idx)
-        between_popen_and_bind = rec_events[popen_idx + 1:bind_idx]
+        spawn_thread = rec_events[popen_idx][1]
+        between_popen_and_bind = [name for name, thread in rec_events[popen_idx + 1:bind_idx]
+                                  if thread == spawn_thread]
         self.assertNotIn('sql_sample', between_popen_and_bind)
         self.assertNotIn('proof_read', between_popen_and_bind)
         self.assertNotIn('ssh_read', between_popen_and_bind)

@@ -734,6 +734,7 @@ export function Select<V extends string | number>({
 /** A checkbox and its label: a drawn box over the native input. */
 export function Checkbox({
   checked,
+  indeterminate,
   onChange,
   children,
   disabled,
@@ -745,6 +746,7 @@ export function Checkbox({
   "aria-label": ariaLabel,
 }: {
   checked: boolean;
+  indeterminate?: boolean;
   onChange: (checked: boolean) => void;
   children: ReactNode;
   disabled?: boolean;
@@ -757,14 +759,20 @@ export function Checkbox({
   id?: string;
   "aria-label"?: string;
 }) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (inputRef.current) inputRef.current.indeterminate = !!indeterminate;
+  }, [indeterminate]);
   return (
     <label className={`checkbox${busy ? " is-busy" : ""} ${className}`.trim()} title={title}>
       <input
+        ref={inputRef}
         id={id}
         type="checkbox"
         checked={checked}
         disabled={disabled}
         aria-label={ariaLabel}
+        aria-checked={indeterminate ? "mixed" : undefined}
         aria-disabled={busy || undefined}
         aria-describedby={describedBy}
         onChange={(e) => { if (!busy) onChange(e.target.checked); }}

@@ -5028,80 +5028,155 @@ GUIDES.push(
 );
 // ==== slot G11 end ====
 // ==== host-recordings guide ====
-// Workload > Host, Read host, then Recordings: a CPU profile with its review,
+// Workload > OS and eBPF: tick, Start, Stop: a CPU profile with its review,
 // the flame graph and the SQL context note. Every endpoint is mocked; the
 // recording and its context are the committed contract fixtures (the context
 // is built by remote_trace._context_compare, test_remote_trace_context_shape.py).
 const hostReport = await load("host-report.json");
 const hostReadiness = await load("trace-readiness.json");
+const hostCatalog = await load("trace-collection-catalog.json");
+const hostOsSeries = await load("trace-collection-os.json");
 const cpuRecording = await load("trace-recording-stacks.json");
 const recordingContexts = JSON.parse(await fs.readFile(path.join(root, "test/fixtures/host/recording-context.json"), "utf8"));
 const hostFamily = { family: "host", status: "ok", diagnostics: [], metrics: [] };
 let recordingProfile = "";
-const recordingsState = new Map();
+const collectionsState = new Map();
+let seq = Date.now(); // The server numbers its answers.
 GUIDE_MOCKS.set("host-recordings", () => {
-  recordingsState.clear();
+  collectionsState.clear();
   return {
     "/api/remote/access/list": () => ok({ links: recordingProfile
       ? [{ profile_id: recordingProfile, ssh_connection_id: "ssh-abc", unit: "mysql.service", state: "linked" }] : [] }),
     "/api/remote/host": ok({ host: hostReport, family: hostFamily, readiness: hostReadiness }),
     "/api/remote/trace/readiness": ok(hostReadiness),
     "/api/remote/trace/plan": (body) => ok({
-      token: `tok-${body.catalog_id}`, catalog_id: body.catalog_id,
-      program: "profile:hz:99 /pid == 1234/ { @[ustack] = count(); }\ninterval:s:30 { exit(); }",
-      command: ["sudo", "-n", "--", "/usr/bin/bpftrace", "-f", "json", "-"],
-      duration_s: 30, kill_budget_s: 50, overhead: "low", expires_at: "2026-10-14T16:31:00Z" }),
-    "/api/remote/trace/run": (body) => {
-      const id = "rec-1";
-      recordingsState.set(id, { recording_id: id, catalog_id: body.token.replace(/^tok-/, ""), state: "running", started_at: cpuRecording.started_at, duration_s: 30 });
-      return ok({ recording_id: id, state: "running" });
+      token: "tok-col-1",
+      os: body.os,
+      limit_s: body.limit_s,
+      interval_s: body.interval_s,
+      needs_review: (body.recordings || []).length > 0,
+      recordings: (body.recordings || []).map((r) => ({
+        catalog_id: r.catalog_id,
+        title: hostCatalog.find((c) => c.id === r.catalog_id)?.title || r.catalog_id,
+        program: "profile:hz:99 /pid == 1234/ { @[ustack] = count(); }\ninterval:s:120 { exit(); }",
+        command: ["sudo", "-n", "--", "/usr/bin/bpftrace", "-f", "json", "-"],
+        seconds: 120,
+        kill_budget_s: 140,
+        overhead: "low",
+        early_stop: true,
+        note: null,
+      })),
+      stop_command: (body.recordings || []).length > 0 ? ["kill", "-0", "1987654321"] : null,
+      memory: (body.recordings || []).length > 0 ? { needed_bytes: 67108864, available_bytes: 2147483648 } : null,
+      expires_at: "2026-10-14T16:31:00Z",
+    }),
+    "/api/remote/trace/run": () => {
+      const id = "col-1";
+      collectionsState.set(id, {
+        collection_id: id,
+        state: "collecting",
+        ended_by: null,
+        created_at: cpuRecording.started_at,
+        started_at: cpuRecording.started_at,
+        finished_at: null,
+        limit_s: 300,
+        interval_s: 5,
+        stop: { requested_at: null, signal: null, message: null, ends_by: null },
+        os: {
+          state: "sampling",
+          sections: ["cpu", "memory", "pressure", "disks", "network", "threads"],
+          points: hostOsSeries.points,
+          next: hostOsSeries.points.length,
+          report: null,
+          family: null,
+          message: null,
+          late_samples: 0,
+        },
+        items: [{
+          catalog_id: "cpu_profile",
+          options: {},
+          seconds: 120,
+          state: "running",
+          started_at: cpuRecording.started_at,
+          ended_at: null,
+          message: null,
+          has_result: false,
+        }],
+        context: null,
+        saved: false,
+        audit_id: 1,
+        host: "db1",
+      });
+      return ok({ collection_id: id, state: "collecting", seq: ++seq });
     },
-    "/api/remote/trace/get": (body) => ok(recordingsState.get(body.recording_id)),
-    "/api/remote/trace/list": () => ok({ recordings: [...recordingsState.values()] }),
-    "/api/remote/trace/save": (body) => ok({ recording_id: body.recording_id, saved: true }),
+    "/api/remote/trace/stop": (body) => {
+      const cur = collectionsState.get(body.collection_id);
+      const done = {
+        ...cur,
+        state: "done",
+        ended_by: "user",
+        finished_at: cpuRecording.finished_at,
+        stop: { requested_at: cpuRecording.finished_at, signal: "sent", message: null, ends_by: null },
+        os: { ...cur.os, state: "done", report: hostReport, family: hostFamily },
+        items: [{ ...cur.items[0], state: "done", ended_at: cpuRecording.finished_at, has_result: true }],
+        context: recordingContexts.partial,
+      };
+      collectionsState.set(body.collection_id, done);
+      return ok({ ...done, seq: ++seq });
+    },
+    "/api/remote/trace/get": (body) => {
+      const cur = collectionsState.get(body.collection_id);
+      const after = Number(body.after || 0);
+      return ok({
+        ...cur,
+        seq: ++seq,
+        os: cur.os ? { ...cur.os, points: cur.os.points.slice(after), next: cur.os.points.length } : null,
+      });
+    },
+    "/api/remote/trace/result": () => ok({ catalog_id: "cpu_profile", result: cpuRecording.result, message: null }),
+    "/api/remote/trace/list": () => ok({ collections: [...collectionsState.values()].map(({ context, ...c }) => ({ ...c, seq: ++seq })), seq, catalog: hostCatalog }),
+    "/api/remote/trace/save": (body) => ok({ ...collectionsState.get(body.collection_id), saved: true, seq: ++seq }),
   };
 });
 GUIDES.push(
-  ["host-recordings", ["apps/workspace/src/Host.tsx", "apps/workspace/src/Recordings.tsx", "apps/workspace/src/hostTypes.ts"], async (h, rec) => {
+  ["host-recordings", [
+    "apps/workspace/src/Collect.tsx",
+    "apps/workspace/src/CollectSetup.tsx",
+    "apps/workspace/src/CollectResults.tsx",
+    "apps/workspace/src/TimeChart.tsx",
+    "apps/workspace/src/collectState.ts",
+    "apps/workspace/src/hostTypes.ts",
+  ], async (h, rec) => {
     const { page } = h;
     recordingProfile = h.seeded["Dev MySQL"];
     const host = '.server-view[data-view="host"]';
-    const recordings = '.server-view[data-view="recordings"]';
-    await rec.caption("Workload > Host");
+    await rec.caption("Workload > OS and eBPF");
     await h.workload();
     await useDev(h, rec);
     await h.view("host");
-    await page.waitForSelector(`${host} .view-empty button.primary`, { visible: true });
+    await page.waitForSelector(`${host} [data-catalog="cpu_profile"] input[type="checkbox"]`, { visible: true });
     await rec.restart();
     await rec.caption("");
     await rec.hold(1800);
-    await rec.caption("Read host");
-    await page.click(`${host} .view-empty button.primary`);
-    await page.waitForSelector(`${host} .tile-grid`, { visible: true });
-    await rec.caption("");
-    await rec.hold(3000);
-    await rec.caption("Record CPU over time (eBPF)");
-    await page.waitForSelector(`${host} [data-action="open-recordings"]`);
-    await page.$eval(`${host} [data-action="open-recordings"]`, (b) => b.scrollIntoView({ block: "center" }));
+    await rec.caption("Tick CPU profile");
+    await page.click(`${host} [data-catalog="cpu_profile"] input[type="checkbox"]`);
     await rec.hold(1200);
-    await page.click(`${host} [data-action="open-recordings"]`);
-    await page.waitForSelector(`${recordings} .rec-card[data-catalog="cpu_profile"]`, { visible: true });
-    await rec.caption("");
-    await rec.hold(2200);
-    await rec.caption("CPU profile: Record");
-    await page.click(`${recordings} button[data-action="record"][data-catalog="cpu_profile"]`);
-    await page.waitForSelector("dialog.recording-confirm[open]", { visible: true });
-    await rec.caption("");
-    await rec.hold(3200);
-    await rec.caption("Start recording");
-    await clickText(page, "dialog.recording-confirm button", "Start recording");
-    await page.waitForSelector(`${recordings} .rec-active[data-state="running"]`, { visible: true });
-    await rec.hold(2000);
-    recordingsState.set("rec-1", { ...cpuRecording, recording_id: "rec-1", catalog_id: "cpu_profile", context: recordingContexts.partial });
-    await page.waitForSelector(`${recordings} .rec-chart svg.mfc-flame g[data-node-id]`, { visible: true, timeout: 15000 });
-    await rec.caption("Done: where mysqld spends CPU");
+    await rec.caption("Press Start and confirm");
+    await page.click(`${host} [data-action="collect-start"]`);
+    await page.waitForSelector("dialog.collect-confirm[open]", { visible: true });
     await rec.hold(3000);
-    await page.$eval(`${recordings} [data-recording-context]`, (e) => e.scrollIntoView({ block: "center" }));
+    await clickText(page, "dialog.collect-confirm button", "Start collecting");
+    await page.waitForSelector(`${host} [data-live-charts]`, { visible: true });
+    await rec.caption("Live OS trends and running recording");
+    await rec.hold(2400);
+    await rec.caption("Press Stop");
+    await page.click(`${host} [data-action="collect-stop"]`);
+    await page.waitForSelector(`${host} [data-action="show-result"][data-catalog="cpu_profile"]`, { visible: true });
+    await page.click(`${host} [data-action="show-result"][data-catalog="cpu_profile"]`);
+    await page.waitForSelector(`${host} .rec-chart svg.mfc-flame g[data-node-id]`, { visible: true, timeout: 15000 });
+    await rec.caption("Done: OS report and CPU flame graph");
+    await rec.hold(3000);
+    await page.$eval(`${host} [data-recording-context]`, (e) => e.scrollIntoView({ block: "center" }));
     await rec.caption("The same window in Top statements and Waits");
     await rec.hold(3600);
   }],

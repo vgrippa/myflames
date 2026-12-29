@@ -301,7 +301,7 @@ class TestWorkspaceWorkerStarvation(unittest.TestCase):
             conn.close()
 
     def wait_for_full_pool(self):
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 20
         while self.server._worker_slots._value > 0 and time.monotonic() < deadline:
             time.sleep(0.01)
         self.assertEqual(self.server._worker_slots._value, 0,
@@ -336,6 +336,11 @@ class TestWorkspaceWorkerStarvation(unittest.TestCase):
         stub = assets / 'worker-starvation-stub.js'
         stub.write_bytes(b'x' * (4 * 1024 * 1024))
         self.addCleanup(stub.unlink)
+        # On a busy machine the pool can take seconds to fill. Only the server
+        # may free a worker here, never the end of a stalled write.
+        slow = mock.patch.object(WorkspaceHandler, 'timeout', 60)
+        slow.start()
+        self.addCleanup(slow.stop)
         cookie, token = self.bootstrap()
         request = ('GET /assets/worker-starvation-stub.js HTTP/1.1\r\n'
                    'Host: 127.0.0.1:%d\r\n\r\n' % self.server.server_address[1]).encode()

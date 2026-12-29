@@ -1,0 +1,144 @@
+{
+  "points": [
+    {
+      "at": "2026-12-29T18:00:05+00:00",
+      "s": 5.0,
+      "cpu_busy_pct": 38.0,
+      "cpu_iowait_pct": 4.2,
+      "cpu_steal_pct": 0.2,
+      "load1": 1.6,
+      "mem_available_bytes": 2415919104,
+      "swap_pages_per_s": 0.0,
+      "mysqld_rss_bytes": 4347396096,
+      "psi_cpu_pct": 2.4,
+      "psi_memory_pct": 0.0,
+      "psi_io_pct": 8.1,
+      "disks": {
+        "sda2": {
+          "util_pct": 28.0,
+          "read_await_ms": 0.7,
+          "write_await_ms": 1.9,
+          "read_kib_per_s": 160.0,
+          "write_kib_per_s": 7400.0
+        }
+      },
+      "retrans_per_s": 0.2,
+      "listen_overflows_per_s": 0.0,
+      "listen_drops_per_s": 0.0,
+      "threads": {
+        "connection": 72.0,
+        "ib_pg_flush_co": 4.1,
+        "ib_log_writer": 2.8,
+        "ib_io_wr": 1.9,
+        "ib_io_rd": 1.1,
+        "ib_dict_stats": 0.4,
+        "other": 0.3
+      }
+    },
+    {
+      "at": "2026-12-29T18:00:10+00:00",
+      "s": 10.0,
+      "cpu_busy_pct": 45.0,
+      "cpu_iowait_pct": 6.9,
+      "cpu_steal_pct": 0.3,
+      "load1": 2.1,
+      "mem_available_bytes": 2147483648,
+      "swap_pages_per_s": 1.5,
+      "mysqld_rss_bytes": 4360000000,
+      "psi_cpu_pct": 3.9,
+      "psi_memory_pct": 0.1,
+      "psi_io_pct": 11.8,
+      "disks": {
+        "sda2": {
+          "util_pct": 37.0,
+          "read_await_ms": 0.8,
+          "write_await_ms": 2.4,
+          "read_kib_per_s": 192.0,
+          "write_kib_per_s": 9800.0
+        }
+      },
+      "retrans_per_s": 0.3,
+      "listen_overflows_per_s": 0.0,
+      "listen_drops_per_s": 0.0,
+      "threads": {
+        "connection": 88.0,
+        "ib_pg_flush_co": 3.1,
+        "ib_log_writer": 3.4,
+        "ib_io_wr": 2.5,
+        "ib_io_rd": 1.4,
+        "ib_dict_stats": 0.5,
+        "other": 0.4
+      }
+    },
+    {
+      "at": "2026-12-29T18:00:15+00:00",
+      "s": 15.0,
+      "cpu_busy_pct": null,
+      "cpu_iowait_pct": null,
+      "cpu_steal_pct": null,
+      "load1": 2.2,
+      "mem_available_bytes": 2100000000,
+      "swap_pages_per_s": 0.5,
+      "mysqld_rss_bytes": 4365000000,
+      "psi_cpu_pct": 3.0,
+      "psi_memory_pct": 0.0,
+      "psi_io_pct": 9.5,
+      "disks": {
+        "sda2": {
+          "util_pct": 33.0,
+          "read_await_ms": 0.9,
+          "write_await_ms": 2.1,
+          "read_kib_per_s": 180.0,
+          "write_kib_per_s": 8900.0
+        }
+      },
+      "retrans_per_s": 0.1,
+      "listen_overflows_per_s": 0.0,
+      "listen_drops_per_s": 0.0,
+      "threads": {
+        "connection": 80.5,
+        "ib_pg_flush_co": 2.9,
+        "ib_log_writer": 3.0,
+        "ib_io_wr": 2.1,
+        "ib_io_rd": 1.2,
+        "ib_dict_stats": 0.3,
+        "other": 0.2
+      }
+    },
+    {
+      "at": "2026-12-29T18:00:20+00:00",
+      "s": 20.0,
+      "cpu_busy_pct": 52.0,
+      "cpu_iowait_pct": 8.4,
+      "cpu_steal_pct": 0.4,
+      "load1": 2.4,
+      "mem_available_bytes": 2080000000,
+      "swap_pages_per_s": 0.0,
+      "mysqld_rss_bytes": 4370000000,
+      "psi_cpu_pct": 4.8,
+      "psi_memory_pct": 0.0,
+      "psi_io_pct": 14.2,
+      "disks": {
+        "sda2": {
+          "util_pct": 44.0,
+          "read_await_ms": 1.1,
+          "write_await_ms": 3.2,
+          "read_kib_per_s": 220.0,
+          "write_kib_per_s": 11200.0
+        }
+      },
+      "retrans_per_s": 0.4,
+      "listen_overflows_per_s": 0.1,
+      "listen_drops_per_s": 0.0,
+      "threads": {
+        "connection": 94.0,
+        "ib_pg_flush_co": 3.8,
+        "ib_log_writer": 4.1,
+        "ib_io_wr": 2.9,
+        "ib_io_rd": 1.6,
+        "ib_dict_stats": 0.6,
+        "other": 0.5
+      }
+    }
+  ]
+}

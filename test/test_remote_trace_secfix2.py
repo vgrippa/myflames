@@ -62,7 +62,10 @@ class RemoteTraceSecfix2Tests(TraceHarness):
             # ebpf_catalog is imported lazily inside _execute via `from . import ebpf_catalog`
             with mock.patch.dict('sys.modules', {'myflames.ebpf_catalog': ebpf_catalog}):
                 plan = self.planned()
-                return self.finish(self.start(plan)), plan
+                started = self.start(plan)
+                ended = self.finish(started)
+                ended['recording_result'] = self.recording_result(started)
+                return ended, plan
 
     def _assert_no_leaks(self, obj, *forbidden):
         blob = json.dumps(obj)
@@ -117,9 +120,9 @@ class RemoteTraceSecfix2Tests(TraceHarness):
                 ended, _plan = self._run_with_real_catalog(lambda _kw, r=res: r)
                 self._assert_no_leaks(ended, ascii_secret, cut_prefix)
                 if outcome == 'ok':
-                    saved = remote_trace.save({'recording_id': ended['recording_id']}, self.workspace)
+                    saved = remote_trace.save({'collection_id': ended['collection_id']}, self.workspace)
                     self._assert_no_leaks(saved, ascii_secret, cut_prefix)
-                    saved_text = (self.store.path.parent / 'recordings' / (ended['recording_id'] + '.json')).read_text()
+                    saved_text = (self.store.path.parent / 'recordings' / (ended['collection_id'] + '.json')).read_text()
                     self.assertNotIn(ascii_secret, saved_text)
                     self.assertNotIn(cut_prefix, saved_text)
 
@@ -160,9 +163,9 @@ class RemoteTraceSecfix2Tests(TraceHarness):
                 ended, _plan = self._run_with_real_catalog(lambda _kw, r=res: r)
                 self._assert_no_leaks(ended, esc_secret, esc_escaped, esc_stripped)
                 if mode == 'json_ok_warning_and_stack':
-                    saved = remote_trace.save({'recording_id': ended['recording_id']}, self.workspace)
+                    saved = remote_trace.save({'collection_id': ended['collection_id']}, self.workspace)
                     self._assert_no_leaks(saved, esc_secret, esc_escaped, esc_stripped)
-                    saved_text = (self.store.path.parent / 'recordings' / (ended['recording_id'] + '.json')).read_text()
+                    saved_text = (self.store.path.parent / 'recordings' / (ended['collection_id'] + '.json')).read_text()
                     for forbidden in (esc_secret, esc_escaped, esc_stripped):
                         self.assertNotIn(forbidden, saved_text)
 
@@ -203,9 +206,9 @@ class RemoteTraceSecfix2Tests(TraceHarness):
         res = _host_result(output='\n'.join(lines), parse_text='\n'.join(lines), outcome='ok')
         ended, _plan = self._run_with_real_catalog(lambda _kw: res)
         self._assert_no_leaks(ended, sql_esc, sql_escaped, sql_stripped, sql_escaped[:6])
-        saved = remote_trace.save({'recording_id': ended['recording_id']}, self.workspace)
+        saved = remote_trace.save({'collection_id': ended['collection_id']}, self.workspace)
         self._assert_no_leaks(saved, sql_esc, sql_escaped, sql_stripped)
-        saved_text = (self.store.path.parent / 'recordings' / (ended['recording_id'] + '.json')).read_text()
+        saved_text = (self.store.path.parent / 'recordings' / (ended['collection_id'] + '.json')).read_text()
         for forbidden in (sql_esc, sql_escaped, sql_stripped):
             self.assertNotIn(forbidden, saved_text)
 
@@ -257,8 +260,8 @@ class RemoteTraceSecfix2Tests(TraceHarness):
         plan2_other = self.planned(connection=self._conn_dict(p2), options={'seconds': 5})
 
         def block(kwargs):
-            kwargs['cancel'].wait(5)
-            return {'outcome': 'unknown', 'reason': 'cancelled', 'output': '', 'truncated': False}
+            self.remote_stop.wait(5)
+            return {'exit_code': 0, 'outcome': 'ok', 'output': '{}', 'truncated': False}
 
         self.trace_handler = block
         started = self.start(plan1)
@@ -285,7 +288,8 @@ class RemoteTraceSecfix2Tests(TraceHarness):
             self.assertEqual(caught_cross.exception.code, 'busy')
             # Second process workspace with ws2.store also sees the pending claim in SQLite.
             plan2_ws2 = remote_trace.plan(
-                {'connection': self._conn_dict(p2), 'catalog_id': 'cpu_profile', 'options': {'seconds': 5}},
+                {'connection': self._conn_dict(p2), 'os': [],
+                 'recordings': [{'catalog_id': 'cpu_profile', 'options': {}}], 'limit_s': 10, 'interval_s': 2},
                 ws2,
             )
             with self.assertRaises(remote_actions.RemoteActionRefusal) as caught_ws2:
@@ -297,29 +301,21 @@ class RemoteTraceSecfix2Tests(TraceHarness):
                 remote_trace._BUSY.clear()
                 remote_trace._BUSY.update(saved_busy)
 
-        # Cancelling leaves ssh1 cooling until kill_budget_s, still blocking ssh2 until expiry.
-        remote_trace.cancel({'recording_id': started['recording_id']}, self.workspace)
-        self.finish(started)
-        with self.assertRaises(remote_actions.RemoteActionRefusal) as caught_cool:
-            self.planned(connection=self._conn_dict(p2), options={'seconds': 5})
-        self.assertEqual(caught_cool.exception.code, 'busy')
-
-        claim = remote_trace._BUSY[('db1.example', 22)]
-        with mock.patch.object(remote_trace.time, 'monotonic', return_value=claim['until'] + 1):
-            self.assertIsNone(remote_trace._busy_until(('10.0.0.10', 22), alias_fp))
-        # The durable spawned lease has its own runtime plus margin. A cleared
-        # in-memory cooldown alone must no longer permit another process to run.
-        audit_id = self.workspace.remote_traces['jobs'][started['recording_id']]['public']['audit_id']
-        self._age_audit_row(audit_id, 20 + cluster_recovery.PENDING_MARGIN + 1, spawned=True)
-        self.trace_handler = None
-        ok = self.finish(self.start(self.planned(connection=self._conn_dict(p2), options={'seconds': 5})))
-        self.assertEqual(ok['state'], 'done', ok)
+        # A confirmed early Stop releases the shared host claim; uncertain-exit
+        # cooling and durable expiry are exercised by the collection tests.
+        stopped = remote_trace.stop({'collection_id': started['collection_id']}, self.workspace)
+        self.assertIn(stopped['state'], ('stopping', 'done'))
+        self.assertEqual(self.finish(started)['state'], 'done')
+        # The failed attempt consumed plan2_other's one-use token.
+        second_started = self.start(self.planned(connection=self._conn_dict(p2), options={'seconds': 5}))
+        self.assertEqual(self.finish(second_started)['state'], 'done')
+        self.assertEqual(self.planned(connection=self._conn_dict(p2), options={'seconds': 5})['needs_review'], True)
 
     def test_g4_cross_process_pending_trace_claim_blocks_service_action_and_expires(self):
         self.assertIn(remote_trace.OPERATION, remote_actions.HOST_CLAIM_OPERATIONS)
 
         # Simulate a second process opening the same WorkspaceStore while Process 1 has an active
-        # (or crashed) pending remote_trace claim with kill_budget_s = 20.
+        # (or crashed) pending remote_trace claim.
         ws2 = types.SimpleNamespace(store=WorkspaceStore(self.store.path))
         self.addCleanup(self._clear_runs)
 
@@ -349,7 +345,7 @@ class RemoteTraceSecfix2Tests(TraceHarness):
             ),
             {'proof': pre['details']['proof']},
         )
-        self.assertEqual(pre['details']['kill_budget_s'], 20)
+        self.assertEqual(pre['details']['kill_budget_s'], pre['details']['recordings'][0]['kill_budget_s'] + 30)
 
         # Fresh pending claim from Process 1 refuses service action in Process 2 (ws2),
         # refuses cluster topology claim check, and refuses acknowledge as too_soon.
@@ -433,14 +429,14 @@ class RemoteTraceSecfix2Tests(TraceHarness):
         with mock.patch.object(health, 'health_report', return_value={'schema_version': 'health-1.0'}):
             h_res = ui._health_host_response(conn, {'connection': self._conn_dict(), 'interval': 5}, self.workspace)
         self.assertEqual(h_res['host']['state'], 'no_session')
-        self.assertIn('Read host', h_res['host']['reason'])
+        self.assertIn('Start a collection in Workload > OS and eBPF', h_res['host']['reason'])
         self.assertEqual(self.sftp_reads, [])
         self.metrics.take_sample.assert_not_called()
         self.session_opener.assert_not_called()
 
         r_res = ui._report_host(conn, self._conn_dict(), self.workspace)
         self.assertEqual(r_res['state'], 'no_session')
-        self.assertIn('Read host', r_res['reason'])
+        self.assertIn('Start a collection in Workload > OS and eBPF', r_res['reason'])
         self.assertEqual(self.sftp_reads, [])
         self.metrics.take_sample.assert_not_called()
         self.session_opener.assert_not_called()
@@ -474,13 +470,13 @@ class RemoteTraceSecfix2Tests(TraceHarness):
                 with mock.patch.object(health, 'health_report', return_value={'schema_version': 'health-1.0'}):
                     h_res = ui._health_host_response(conn, {'connection': self._conn_dict(), 'interval': 5}, self.workspace)
                 self.assertEqual(h_res['host']['state'], 'no_session')
-                self.assertIn('Read host again', h_res['host']['reason'])
+                self.assertIn('Start a collection in Workload > OS and eBPF', h_res['host']['reason'])
                 self.assertEqual(self.sftp_reads, [])
                 self.metrics.take_sample.assert_not_called()
 
                 r_res = ui._report_host(conn, self._conn_dict(), self.workspace)
                 self.assertEqual(r_res['state'], 'no_session')
-                self.assertIn('Read host again', r_res['reason'])
+                self.assertIn('Start a collection in Workload > OS and eBPF', r_res['reason'])
                 self.assertEqual(self.sftp_reads, [])
                 self.metrics.take_sample.assert_not_called()
 

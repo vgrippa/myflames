@@ -150,9 +150,12 @@ class PidFileProofRefreshTests(TraceHarness):
         self.default_sql['uptime'] = [['Uptime', str(uptime)]]
         plan = self.planned()
         self.default_sql['uptime'] = [['Uptime', str(uptime - 5)]]
+        commands_before = len(self.trace_commands)
         result = self.finish(self.start(plan))
-        self.assertNotEqual(result['state'], 'done', result)
-        self.assertIn('PID or its start time changed', json.dumps(result))
+        self.assertEqual(result['state'], 'failed', result)
+        self.assertEqual(result['items'][0]['message'],
+                         'The database process restarted or its identity changed during collection.')
+        self.assertEqual(len(self.trace_commands), commands_before)
 
     def test_short_secret_inside_the_identity_digest_keeps_refresh_working(self):
         first = self._host_read(open_session=True)

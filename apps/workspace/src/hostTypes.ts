@@ -1,11 +1,15 @@
-// Types of the Host and Recordings endpoints (batch ebpf-1218 contract):
+// Types of the OS and eBPF collection endpoints (SPEC 5.3 / 5.5):
 // host-1.0 (host_metrics.py), the host family (host_rules.py), the
-// recordings readiness and catalog (ebpf_catalog.py, remote_trace.py) and a
-// recording with its parsed result. Server and host text is untrusted: the
-// views render it as text only.
+// recordings readiness and catalog (ebpf_catalog.py, remote_trace.py), and a
+// collection with its OS time series and parsed recording results. Server and
+// host text is untrusted: the views render it as text only.
 
 /** A value that could not be read is null (host-1.0). */
 export type Num = number | null;
+
+/** OS statistics sections accepted by take_sample and /api/remote/trace/plan. */
+export const OS_SECTIONS = ["cpu", "memory", "pressure", "disks", "network", "threads"] as const;
+export type OsSection = (typeof OS_SECTIONS)[number];
 
 export type HostSudo = {
   status: "allowed" | "denied" | "missing" | "unknown" | string;
@@ -61,11 +65,13 @@ export type HostDisk = {
   free_inodes: Num;
 };
 
-/** host-1.0, two samples of the host over interval_s. */
+/** host-1.0, two samples of the host over interval_s (null: one sample only, so no rates). */
 export type HostReport = {
   schema: "host-1.0";
   read_at: string;
-  interval_s: number;
+  interval_s: Num;
+  /** Selected OS sections when collected as part of a partial collection. */
+  sections?: OsSection[];
   host: {
     hostname: string;
     kernel: string;
@@ -91,7 +97,7 @@ export type HostReport = {
   cpu: {
     user_pct: Num; nice_pct: Num; system_pct: Num; idle_pct: Num; iowait_pct: Num; irq_pct: Num;
     softirq_pct: Num; steal_pct: Num; context_switches_per_s: Num; procs_running: Num; procs_blocked: Num;
-    loadavg: Num[];
+    loadavg: Num[] | null;
   };
   pressure: { cpu: HostPressure | null; memory: HostPressure | null; io: HostPressure | null };
   memory: {
@@ -116,7 +122,7 @@ export type HostReport = {
     listen: { port: Num; queue: Num; backlog_limit: Num };
   };
   kernel: Record<string, Num>;
-  ebpf: HostEbpf;
+  ebpf: HostEbpf | null;
   unreadable: { path: string; reason: string }[];
   notes: string[];
 };
@@ -138,14 +144,17 @@ export type CatalogEntry = {
   id: string;
   title: string;
   question: string;
+  /** What the recording cannot see, or how it groups. */
+  scope: string | null;
   kind: CatalogKind;
   overhead: CatalogOverhead;
-  enabled: boolean;
+  /** Null in static /api/remote/trace/list before the host is checked. */
+  enabled: boolean | null;
   why_not: string | null;
   options: Record<string, CatalogOption>;
 };
 
-/** Why Host and Recordings cannot read: the Remote management link is not proved. */
+/** Why Host and OS/eBPF cannot read: the Remote management link is not proved. */
 export type HostGateState = "no_link" | "invalid_link" | "ssh_error" | "not_proved" | "not_ready" | string;
 
 export type TraceReadiness = {
@@ -166,22 +175,143 @@ export type HostResponse = {
   readiness: TraceReadiness | null;
 };
 
-export type TracePlan = {
-  token: string;
+export type TracePlanRequest = {
+  os: OsSection[];
+  recordings: { catalog_id: string; options: Record<string, number | boolean> }[];
+  limit_s: number;
+  interval_s: number;
+};
+
+export type TracePlanRecording = {
   catalog_id: string;
+  title: string;
   /** The bpftrace program text that will run, exactly. */
   program: string;
   /** The exact command line on the host. */
   command: string | string[];
-  duration_s: number;
+  seconds: number;
   kill_budget_s: number;
   overhead: CatalogOverhead;
-  expires_at: string | null;
-  /** A caveat about this run (for example sudoers env_keep not confirmed). */
+  early_stop: boolean;
+  /** A caveat about this item (for example sudoers env_keep not confirmed). */
   note?: string | null;
 };
 
-export type RecordingState = "planned" | "running" | "resolving" | "done" | "failed" | "cancelled";
+export type TracePlan = {
+  token: string;
+  os: OsSection[];
+  limit_s: number;
+  interval_s: number;
+  needs_review: boolean;
+  recordings: TracePlanRecording[];
+  stop_command: string | string[] | null;
+  memory: { needed_bytes: number; available_bytes: number | null } | null;
+  expires_at: string | null;
+};
+
+export type CollectionState = "planned" | "collecting" | "stopping" | "done" | "failed";
+export type CollectionEndedBy = "user" | "limit" | "finished" | "error" | "closed" | null;
+export type RecordingItemState = "planned" | "running" | "resolving" | "done" | "failed" | "cancelled";
+export type OsPartState = "waiting" | "sampling" | "done" | "failed";
+
+export type CollectionStop = {
+  requested_at: string | null;
+  signal: null | "sent" | "failed" | "not_needed";
+  message: string | null;
+  ends_by: string | null;
+};
+
+export type SeriesDiskPoint = {
+  util_pct: Num;
+  read_await_ms: Num;
+  write_await_ms: Num;
+  read_kib_per_s: Num;
+  write_kib_per_s: Num;
+};
+
+/** One sample from host_metrics.series_point(report, started_t) (SPEC 5.3). */
+export type SeriesPoint = {
+  at: string;
+  s: number;
+  cpu_busy_pct?: Num;
+  cpu_iowait_pct?: Num;
+  cpu_steal_pct?: Num;
+  load1?: Num;
+  mem_available_bytes?: Num;
+  swap_pages_per_s?: Num;
+  mysqld_rss_bytes?: Num;
+  psi_cpu_pct?: Num;
+  psi_memory_pct?: Num;
+  psi_io_pct?: Num;
+  disks?: Record<string, SeriesDiskPoint>;
+  retrans_per_s?: Num;
+  listen_overflows_per_s?: Num;
+  listen_drops_per_s?: Num;
+  threads?: Record<string, Num>;
+};
+
+export type CollectionOsPart = {
+  state: OsPartState;
+  sections: OsSection[];
+  points?: SeriesPoint[];
+  next?: number;
+  report?: HostReport | null;
+  family?: HostFamily | null;
+  message?: string | null;
+  late_samples?: number;
+};
+
+export type CollectionItem = {
+  catalog_id: string;
+  /** Null in a recording saved by 3.8.0 or 3.8.1, which kept only the result. */
+  options: Record<string, number | boolean> | null;
+  seconds: number | null;
+  state: RecordingItemState;
+  started_at: string | null;
+  ended_at: string | null;
+  message: string | null;
+  has_result: boolean;
+};
+
+export type CollectionView = {
+  collection_id: string;
+  /** The server's order of its answers: a higher one describes a later state. */
+  seq: number;
+  /** Set here, not by the server: the answer that brought points, reports and context. */
+  detail_seq?: number;
+  state: CollectionState;
+  ended_by: CollectionEndedBy;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  limit_s: number | null;
+  interval_s: number | null;
+  stop: CollectionStop;
+  os: CollectionOsPart | null;
+  items: CollectionItem[];
+  context: RecordingContext | null;
+  saved: boolean;
+  audit_id: string | number | null;
+  host?: string | null;
+};
+
+export type TraceRunResult = {
+  collection_id: string;
+  state: CollectionState;
+  seq: number;
+};
+
+export type TraceResultResponse = {
+  catalog_id: string;
+  result: RecordingResult | null;
+  message: string | null;
+};
+
+export type TraceListResponse = {
+  collections: CollectionView[];
+  seq: number;
+  catalog: CatalogEntry[];
+};
 
 export type StackSample = { thread: string; count: number; frames: string[] };
 export type StacksResult = {
@@ -219,26 +349,9 @@ export type EventsResult = {
 };
 export type RecordingResult = StacksResult | HistogramResult | TableResult | EventsResult | { error: string; retryable?: boolean };
 
-export type Recording = {
-  recording_id: string;
-  catalog_id: string;
-  state: RecordingState;
-  started_at?: string;
-  duration_s?: number;
-  host?: string;
-  pid?: number;
-  saved?: boolean;
-  /** A plain sentence for a failed or cancelled recording. */
-  reason?: string | null;
-  result?: RecordingResult | null;
-  finished_at?: string | null;
-  /** The SQL context sampled around a finished recording (remote_trace._context_compare),
-   *  or `{ state: "unavailable", reason }` when it could not be sampled. Server-derived:
-   *  every field may be missing or malformed. */
-  context?: RecordingContext | null;
-};
-
 export type RecordingContext = {
+  started_at?: string | null;
+  ended_at?: string | null;
   state?: "unavailable";
   reason?: string;
   top?: { state?: "partial" | "reset" | "unknown"; statements?: Record<string, unknown>[]; note?: string } | null;

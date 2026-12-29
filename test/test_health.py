@@ -1602,7 +1602,7 @@ class TestHealthAPI(HealthCase):
                                       'interval': 1}, workspace=Workspace())
         self.assertEqual(result['host'], {
             'state': 'no_session',
-            'reason': 'Read host to open its SSH session.',
+            'reason': 'Start a collection in Workload > OS and eBPF to open its SSH session.',
             'link': 'remote-management',
         })
         self.assertEqual(factory.options['password'], 'from-keychain')

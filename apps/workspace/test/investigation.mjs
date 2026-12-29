@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { listView } from "./connection-helpers.mjs";
-import { readyFrame } from "./chrome-helpers.mjs";
+import { downloadedText, readyFrame } from "./chrome-helpers.mjs";
 import puppeteer from "puppeteer";
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const directory = await fs.mkdtemp(
@@ -655,12 +655,7 @@ try {
   await page.waitForSelector(".library-evidence-view [role=status]");
   assert.equal(await page.$eval(".library-evidence-view [role=status]", (e) => e.textContent),
     "Downloaded watch-trigger-snapshot-watch-1.txt.");
-  // The browser writes a download after the click returns: wait for the file.
-  const evDownloaded = path.join(directory, "watch-trigger-snapshot-watch-1.txt");
-  for (let i = 0; i < 100; i++) {
-    try { await fs.access(evDownloaded); break; } catch { await new Promise((r) => setTimeout(r, 50)); }
-  }
-  assert.match(await fs.readFile(evDownloaded, "utf8"), /Threads running: 57/, "the downloaded text is the evidence text");
+  assert.match(await downloadedText(path.join(directory, "watch-trigger-snapshot-watch-1.txt")), /Threads running: 57/, "the downloaded text is the evidence text");
   // Evidence right-click and Shift+F10 menu: Open, Copy text, Download .txt.
   await page.evaluate(() => {
     window.__copied = [];
@@ -692,11 +687,7 @@ try {
   await page.click('.library-evidence [data-evidence-kind="sessions"] button.grouped-row', { button: "right" });
   await page.waitForSelector('.context-menu[aria-label="Evidence Processlist actions"]');
   await page.locator('.context-menu [role="menuitem"] ::-p-text(Download .txt)').click();
-  const sessDownloaded = path.join(directory, "processlist-sessions-1.txt");
-  for (let i = 0; i < 100; i++) {
-    try { await fs.access(sessDownloaded); break; } catch { await new Promise((r) => setTimeout(r, 50)); }
-  }
-  assert.match(await fs.readFile(sessDownloaded, "utf8"), /#42 app shop/, "Download .txt saves the evidence text");
+  assert.match(await downloadedText(path.join(directory, "processlist-sessions-1.txt")), /#42 app shop/, "Download .txt saves the evidence text");
   await page.click(".library-evidence-text", { button: "right" });
   await new Promise((r) => setTimeout(r, 100));
   assert.equal(await page.$(".context-menu"), null, "evidence text keeps native menu");
@@ -829,8 +820,7 @@ try {
   await button("Export investigation bundle");
   await page.waitForNetworkIdle();
   const filename = path.join(directory, "Index-investigation.json");
-  await fs.access(filename);
-  const bundle = JSON.parse(await fs.readFile(filename, "utf8"));
+  const bundle = JSON.parse(await downloadedText(filename));
   assert.equal(bundle.schema_version, "investigation-1.0");
   assert.equal(bundle.plans.length, 1);
   assert.equal(bundle.baseline_id, bundle.plans[0].id);

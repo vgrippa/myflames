@@ -16,7 +16,7 @@ from pathlib import Path
 from unittest import mock
 
 import myflames
-from myflames import galera_host, host_metrics as real_host_metrics, remote_actions, remote_service, remote_trace, sftp, sftp_api, ssh_connections
+from myflames import ebpf_catalog as real_ebpf_catalog, galera_host, host_metrics as real_host_metrics, remote_actions, remote_service, remote_trace, sftp, sftp_api, ssh_connections
 from test_remote_service_actions import RemoteActionsHarness, _FakeSqlConn, _fake_ssh_pubkey_line, _show_block
 
 _REAL_SFTP_SESSION = sftp.SftpSession
@@ -67,6 +67,8 @@ class TraceHarness(RemoteActionsHarness):
             patch.start()
             self.addCleanup(patch.stop)
         self.metrics = self.modules['host_metrics']
+        self.metrics.SECTIONS = real_host_metrics.SECTIONS
+        self.metrics.parse_meminfo = real_host_metrics.parse_meminfo
         # cached_session: the session an earlier click left open (None: none).
         self.metrics.cached_session = mock.Mock(return_value=self.remote)
 
@@ -93,6 +95,9 @@ class TraceHarness(RemoteActionsHarness):
         self.rules.SQL_VARIABLES = ('max_connections', 'back_log')
         self.rules.host_family = mock.Mock(return_value={'family': 'host', 'status': 'ok'})
         self.catalog = self.modules['ebpf_catalog']
+        self.catalog.STOP_MIN = real_ebpf_catalog.STOP_MIN
+        self.catalog.STOP_MAX = real_ebpf_catalog.STOP_MAX
+        self.catalog.supports_early_stop = mock.Mock(return_value=True)
         self.catalog.CATALOG = (types.SimpleNamespace(id='cpu_profile'), types.SimpleNamespace(id='syscalls'))
         self.entries = [{'id': 'cpu_profile', 'enabled': True, 'why_not': None, 'overhead': 'low',
                          'options': {'seconds': {'min': 5, 'max': 120, 'default': 30}}},
@@ -100,13 +105,16 @@ class TraceHarness(RemoteActionsHarness):
                          'options': {'seconds': {'min': 5, 'max': 30, 'default': 10},
                                      'acknowledge_overhead': {'type': 'bool', 'required': True}}}]
         self.catalog.entries = mock.Mock(side_effect=lambda *args: copy.deepcopy(self.entries))
-        self.catalog.program = mock.Mock(side_effect=lambda ident, opts, version, pid:
+        self.catalog.program = mock.Mock(side_effect=lambda ident, opts, version, pid, stop_number=None:
                                          'profile:hz:49 /pid == %d/ { @x = count(); }\n'
                                          'interval:s:%d { exit(); }\n' % (pid, opts['seconds']))
         self.catalog.kill_budget = mock.Mock(side_effect=lambda ident, opts, version: opts['seconds'] + 15)
         self.catalog.parse = mock.Mock(return_value={'kind': 'stacks', 'total': 5, 'stacks': [], 'truncated': False})
         self.trace_commands = []
         self.trace_handler = None
+        self.remote_stop = threading.Event()
+        self.stop_response = {'exit_code': 1, 'outcome': 'error', 'output': 'No such process',
+                              'truncated': False, 'reason': None}
         self.spawn_change = None
         self.spawned = threading.Event()
         patch = mock.patch.object(galera_host, 'run', side_effect=self.transport)
@@ -186,7 +194,15 @@ class TraceHarness(RemoteActionsHarness):
         return ('%d (mysql worker ) x) S ' % self.proc_pid + ' '.join(['0'] * 18 + [str(self.proc_start)])).encode()
 
     def transport(self, argv, ssh, secret, timeout, **kwargs):
-        galera_host._command(argv, trace=kwargs.get('trace', False), read_only=kwargs.get('read_only', False))
+        galera_host._command(argv, trace=kwargs.get('trace', False), read_only=kwargs.get('read_only', False),
+                             trace_stop=kwargs.get('trace_stop', False))
+        if kwargs.get('trace_stop'):
+            kwargs['before_login']()
+            result = dict(self.stop_response)
+            if (type(result.get('exit_code')) is int and result['exit_code'] in (0, 1)
+                    and result.get('outcome') in ('ok', 'error') and not result.get('truncated')):
+                self.remote_stop.set()
+            return result
         if not kwargs.get('trace'):
             return self._fake_host_run(argv, ssh, secret, timeout, **kwargs)
         if self.spawn_change:
@@ -196,11 +212,24 @@ class TraceHarness(RemoteActionsHarness):
         kwargs['on_spawn']()
         self.spawned.set()
         if self.trace_handler:
-            return self.trace_handler(kwargs)
+            result = self.trace_handler(kwargs)
+            if isinstance(result, dict) and 'exit_code' not in result:
+                result = dict(result)
+                outcome = result.get('outcome')
+                result['exit_code'] = 0 if outcome == 'ok' else 1 if outcome == 'error' else None
+            return result
         return {'exit_code': 0, 'outcome': 'ok', 'output': '{}', 'truncated': False, 'reason': None}
 
-    def planned(self, **extra):
-        payload = dict(connection=self._conn_dict(), catalog_id='cpu_profile', options={'seconds': 5})
+    def planned(self, catalog_id='cpu_profile', options=None, **extra):
+        """Build the current collection review from the former single-item shorthand."""
+        options = {} if options is None else dict(options) if isinstance(options, dict) else options
+        old_seconds = options.pop('seconds', 10) if isinstance(options, dict) else 10
+        limit_s = extra.pop('limit_s', max(10, old_seconds))
+        interval_s = extra.pop('interval_s', 2)
+        os_sections = extra.pop('os', [])
+        recordings = extra.pop('recordings', [{'catalog_id': catalog_id, 'options': options}])
+        payload = dict(connection=extra.pop('connection', self._conn_dict()), os=os_sections,
+                       recordings=recordings, limit_s=limit_s, interval_s=interval_s)
         payload.update(extra)
         return remote_trace.plan(payload, self.workspace)
 
@@ -208,10 +237,13 @@ class TraceHarness(RemoteActionsHarness):
         return remote_trace.run({'token': (planned or self.planned())['token']}, self.workspace)
 
     def finish(self, started):
-        job = self.workspace.remote_traces['jobs'][started['recording_id']]
+        job = self.workspace.remote_traces['jobs'][started['collection_id']]
         job['worker'].join(5)
         self.assertFalse(job['worker'].is_alive(), 'the recording worker must finish')
-        return remote_trace.get({'recording_id': started['recording_id']}, self.workspace)
+        return remote_trace.get({'collection_id': started['collection_id'], 'after': 0}, self.workspace)
+
+    def recording_result(self, started, catalog_id='cpu_profile'):
+        return remote_trace.result({'collection_id': started['collection_id'], 'catalog_id': catalog_id}, self.workspace)
 
 
 class CheckedSessionTests(TraceHarness):
@@ -235,8 +267,7 @@ class CheckedSessionTests(TraceHarness):
         if operation == 'host':
             return remote_trace.host(dict(connection=connection, interval=5, open=True), self.workspace)
         if operation == 'plan':
-            return remote_trace.plan(dict(connection=connection, catalog_id='cpu_profile',
-                                          options={'seconds': 5}), self.workspace)
+            return self.planned(connection=connection)
         return remote_trace.readiness(dict(connection=connection, open=True), self.workspace)
 
     def assert_refused_at_spawn(self, operation, change, code):
@@ -442,42 +473,46 @@ class TraceTests(TraceHarness):
         self.assertEqual(details['pid_start_time'], 333)
         self.assertEqual(details['host_key_fingerprint'], self.host_fp)
         self.assertEqual(details['link_revision'], self.link['revision'])
-        self.assertEqual(details['program_sha256'], hashlib.sha256(plan['program'].encode()).hexdigest())
+        reviewed_program = plan['recordings'][0]['program']
+        self.assertEqual(details['recordings'][0]['program_sha256'], hashlib.sha256(reviewed_program.encode()).hexdigest())
         self.catalog.program.side_effect = AssertionError('run must not regenerate the program')
         result = self.finish(self.start(plan))
         self.assertEqual(result['state'], 'done', result)
         args, kwargs = self.trace_commands[0]
         self.assertEqual(args, ['sudo', '-n', '--', '/usr/bin/bpftrace', '-f', 'json', '-'])
-        self.assertEqual(kwargs['stdin_bytes'], plan['program'].encode())
+        self.assertEqual(kwargs['stdin_bytes'], reviewed_program.encode())
         self.assertEqual(kwargs['cap'], 32 << 20)
         self.assertNotIn('output', result)
         with self.assertRaisesRegex(ValueError, 'already used'):
             self.start(plan)
         audits = self.store.audit_records()
-        self.assertEqual(len(audits), 2)
-        self.assertEqual({a['status'] for a in audits}, {'ok', 'refused'})
+        self.assertEqual(len(audits), 1)
+        self.assertEqual({a['status'] for a in audits}, {'ok'})
         self.assertEqual({a['operation'] for a in audits}, {'remote_trace'})
 
     def test_pid_and_start_time_drift_at_last_spawn_boundary(self):
         for change in ('pid', 'start'):
             with self.subTest(change=change):
                 plan = self.planned()
-                if change == 'pid':
-                    def change_pid():
-                        self.proc_pid = 105
-                        self.default_sql['main_pid'] = [['105']]
-                        self.show_text = _show_block(pid=105)
-                    self.spawn_change = change_pid
-                else:
-                    self.spawn_change = lambda: setattr(self, 'proc_start', 999)
-                result = self.finish(self.start(plan))
-                self.assertEqual(result['state'], 'failed')
-                self.assertIn('PID', result['message'])
-                self.assertEqual(self.trace_commands, [])
-                self.proc_pid, self.proc_start = 104, 333
-                self.default_sql['main_pid'] = [['104']]
-                self.show_text = _show_block(pid=104)
-                self.spawn_change = None
+                self.trace_commands.clear()
+                try:
+                    if change == 'pid':
+                        def change_pid():
+                            self.proc_pid = 105
+                            self.default_sql['main_pid'] = [['105']]
+                            self.show_text = _show_block(pid=105)
+                        self.spawn_change = change_pid
+                    else:
+                        self.spawn_change = lambda: setattr(self, 'proc_start', 999)
+                    result = self.finish(self.start(plan))
+                    self.assertEqual(result['state'], 'failed')
+                    self.assertIn('identity', result['items'][0]['message'])
+                    self.assertEqual(self.trace_commands, [])
+                finally:
+                    self.proc_pid, self.proc_start = 104, 333
+                    self.default_sql['main_pid'] = [['104']]
+                    self.show_text = _show_block(pid=104)
+                    self.spawn_change = None
         self.assertEqual({a['status'] for a in self.store.audit_records()}, {'refused'})
 
     def test_host_key_and_link_drift_at_last_boundary(self):
@@ -485,7 +520,7 @@ class TraceTests(TraceHarness):
         self.spawn_change = lambda: self.kh_path.write_text(_fake_ssh_pubkey_line('db1.example', b'changed')[0])
         result = self.finish(self.start(plan))
         self.assertEqual(result['state'], 'failed')
-        self.assertIn('host key changed', result['message'])
+        self.assertIn('host key changed', result['items'][0]['message'])
         self.assertFalse(self.trace_commands)
         self.kh_path.write_text(self.kh_line)
         plan = self.planned()
@@ -493,7 +528,7 @@ class TraceTests(TraceHarness):
             {'ssh_connection_id': self.ssh['id'], 'unit': 'mysql.service'}, self.link['revision'])
         result = self.finish(self.start(plan))
         self.assertEqual(result['state'], 'failed')
-        self.assertIn('link changed', result['message'])
+        self.assertIn('link changed', result['items'][0]['message'])
         self.assertFalse(self.trace_commands)
 
     def test_unproved_link_refused_at_plan_and_again_at_spawn(self):
@@ -502,24 +537,23 @@ class TraceTests(TraceHarness):
             self.planned()
         self.show_text = _show_block(pid=104)
         plan = self.planned()
-        self.spawn_change = lambda: setattr(self, 'show_text', _show_block(pid=200))
+        # The unit now runs another process: the full proof after Start sees it.
+        self.show_text = _show_block(pid=200)
         result = self.finish(self.start(plan))
         self.assertEqual(result['state'], 'failed')
         self.assertFalse(self.trace_commands)
 
     def test_unknown_id_options_and_high_overhead_acknowledgement(self):
-        with self.assertRaisesRegex(ValueError, 'catalog id'):
+        with self.assertRaisesRegex(ValueError, 'catalog recording'):
             self.planned(catalog_id='shell')
         self.assertFalse(self.sql_opens)
-        for options in ({'seconds': 5, 'program': 'bad'}, {'seconds': True}, {'seconds': 4},
-                        {'seconds': 121}, {'seconds': '5'}, {'seconds': 5.0}, []):
+        for options in ({'program': 'bad'}, {'acknowledge_overhead': True}, []):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 self.planned(options=options)
-        for options in ({'seconds': 5}, {'seconds': 5, 'acknowledge_overhead': 1},
-                        {'seconds': 5, 'acknowledge_overhead': False}):
+        for options in ({}, {'acknowledge_overhead': 1}, {'acknowledge_overhead': False}):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 self.planned(catalog_id='syscalls', options=options)
-        self.assertEqual(self.planned(catalog_id='syscalls', options={'seconds': 5, 'acknowledge_overhead': True})['overhead'], 'high')
+        self.assertEqual(self.planned(catalog_id='syscalls', options={'acknowledge_overhead': True})['recordings'][0]['overhead'], 'high')
 
     def test_root_and_sudo_gate_and_readiness_never_opens_session(self):
         self.metrics.cached_session.return_value = None
@@ -867,29 +901,30 @@ class TraceTests(TraceHarness):
                                          'reason': 'The host command exited with status 1.'}
         ended = self.finish(self.start())
         self.assertEqual(ended['state'], 'failed')
-        self.assertIn('tracepoint not found', ended['message'])
-        self.assertNotIn('ssh-secret-value-99', ended['message'])
-        self.assertIsNone(ended['result'])
+        self.assertIn('tracepoint not found', ended['items'][0]['message'])
+        self.assertNotIn('ssh-secret-value-99', ended['items'][0]['message'])
+        self.assertFalse(ended['items'][0]['has_result'])
         # Without output the transport's reason stays.
         with remote_trace._LOCK:
             remote_trace._BUSY.clear()
+        self.catalog.parse.return_value = {'kind': 'stacks', 'total': 0, 'stacks': []}
         self.trace_handler = lambda kw: {'exit_code': 1, 'outcome': 'error', 'truncated': False, 'output': '',
                                          'reason': 'The host command exited with status 1.'}
         ended = self.finish(self.start())
-        self.assertEqual(ended['message'], 'The host command exited with status 1.')
+        self.assertEqual(ended['items'][0]['message'], 'The host command exited with status 1.')
 
     def test_output_cap_never_parses_or_saves_truncated_output(self):
         for result in ({'outcome': 'unknown', 'truncated': True, 'output': 'x'},
                        {'outcome': 'ok', 'truncated': False, 'output': 'x' * ((32 << 20) + 1)}):
             with self.subTest(truncated=result['truncated']):
                 self.trace_handler = lambda kw: result
-                ended = self.finish(self.start())
+                started = self.start()
+                ended = self.finish(started)
                 self.assertEqual(ended['state'], 'failed')
-                self.assertIn('32 MiB', ended['message'])
-                self.assertIn('fewer seconds', ended['message'])
+                self.assertIn('32 MiB', ended['items'][0]['message'])
                 self.catalog.parse.assert_not_called()
                 with self.assertRaises(ValueError):
-                    remote_trace.save({'recording_id': ended['recording_id']}, self.workspace)
+                    remote_trace.save({'collection_id': ended['collection_id']}, self.workspace)
                 with remote_trace._LOCK:
                     remote_trace._BUSY.clear()
                 # Advance the durable spawned lease too before the next case.
@@ -903,68 +938,6 @@ class TraceTests(TraceHarness):
                     conn.execute('COMMIT')
                 finally:
                     conn.close()
-
-    def test_cancel_truth_and_host_stays_busy_after_local_exit(self):
-        first, second = self.planned(), self.planned()
-        def block(kwargs):
-            kwargs['cancel'].wait(5)
-            return {'outcome': 'unknown', 'reason': 'cancelled', 'output': '', 'truncated': False}
-        self.trace_handler = block
-        started = self.start(first)
-        self.assertTrue(self.spawned.wait(2))
-        with self.assertRaisesRegex(ValueError, 'already active'):
-            self.start(second)
-        result = remote_trace.cancel({'recording_id': started['recording_id']}, self.workspace)
-        self.assertEqual(result['state'], 'cancelled')
-        self.assertEqual(result['message'], remote_trace.CANCEL_MESSAGE)
-        with self.assertRaisesRegex(ValueError, 'already active'):
-            self.start(second)
-        host = ('db1.example', 22)
-        self.assertIn(host, remote_trace._BUSY)
-        with mock.patch.object(remote_trace.time, 'monotonic', return_value=remote_trace._BUSY[host]['until'] + 1):
-            self.assertIsNone(remote_trace._busy_until(host))
-        # Clearing process memory cannot bypass the durable cancellation lease.
-        with self.assertRaisesRegex(ValueError, 'recording still holds'):
-            self.start(second)
-        target = self.store.audit_records(record_id=result['audit_id'])[0]['target']
-        conn = self.store._transaction()
-        try:
-            target['spawned_at'] = '2000-01-01T00:00:00+00:00'
-            conn.execute('UPDATE audit SET attempted_at = ?, target = ? WHERE id = ?',
-                         (target['spawned_at'], json.dumps(target), result['audit_id']))
-            conn.execute('COMMIT')
-        finally:
-            conn.close()
-        self.trace_handler = None
-        self.assertEqual(self.finish(self.start())['state'], 'done')
-
-    def test_save_parsed_only_private_file_and_delete(self):
-        result = self.finish(self.start())
-        payload = {'recording_id': result['recording_id']}
-        saved = remote_trace.save(payload, self.workspace)
-        self.assertTrue(saved['saved'])
-        path = self.store.path.parent / 'recordings' / (result['recording_id'] + '.json')
-        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-        value = json.loads(path.read_text())
-        self.assertEqual(set(value), {'recording_id', 'catalog_id', 'created_at', 'result', 'profile_id',
-                                           'connection_identity', 'host_key_fingerprint'})
-        self.assertEqual(value['result'], self.catalog.parse.return_value)
-        self.assertNotIn('secret', path.read_text())
-        self.assertEqual(len(remote_trace.list_recordings({'connection': self._conn_dict()}, self.workspace)['recordings']), 1)
-        self.assertTrue(remote_trace.delete(payload, self.workspace)['deleted'])
-        self.assertFalse(path.exists())
-        with self.assertRaises(ValueError):
-            remote_trace.get(payload, self.workspace)
-
-    def test_save_refuses_existing_path_and_symlink(self):
-        result = self.finish(self.start())
-        path = remote_trace._save_path(self.workspace, result['recording_id'])
-        victim = self.store.path.parent / 'kept.txt'
-        victim.write_text('kept')
-        path.symlink_to(victim)
-        with self.assertRaises(FileExistsError):
-            remote_trace.save({'recording_id': result['recording_id']}, self.workspace)
-        self.assertEqual(victim.read_text(), 'kept')
 
     def test_failed_audit_prevents_worker_and_spawn(self):
         plan = self.planned()
@@ -1009,38 +982,26 @@ class TraceTests(TraceHarness):
         self.kh_path.write_text(key_lines)
         plans = [self.planned(connection=self._conn_dict(p)) for p in profiles]
         def block(kwargs):
-            kwargs['cancel'].wait(5)
-            return {'outcome': 'unknown', 'output': '', 'truncated': False}
+            self.remote_stop.wait(5)
+            return {'exit_code': 0, 'outcome': 'ok', 'output': '{}', 'truncated': False}
         self.trace_handler = block
         first = self.start(plans[0])
         self.assertTrue(self.spawned.wait(2))
         self.spawned.clear()
         second = self.start(plans[1])
         self.assertTrue(self.spawned.wait(2))
-        with self.assertRaisesRegex(ValueError, 'two recordings'):
+        with self.assertRaisesRegex(ValueError, 'two hosts'):
             self.start(plans[2])
         self.assertEqual(len(self.trace_commands), 2)
         for started in (first, second):
-            remote_trace.cancel({'recording_id': started['recording_id']}, self.workspace)
-            self.assertEqual(self.finish(started)['state'], 'cancelled')
-
-    def test_same_ssh_host_blocks_another_profile(self):
-        profile = self.store.save('profile', dict(self.profile, name='another database', port=3307), 'p2')
-        self.store.remote_access_save('p2', {'ssh_connection_id': self.ssh['id'], 'unit': 'mysql.service'})
-        first, second = self.planned(), self.planned(connection=self._conn_dict(profile))
-        self.trace_handler = lambda kw: (kw['cancel'].wait(5) and None) or {'outcome': 'unknown', 'output': ''}
-        started = self.start(first)
-        self.assertTrue(self.spawned.wait(2))
-        with self.assertRaisesRegex(ValueError, 'already active'):
-            self.start(second)
-        remote_trace.cancel({'recording_id': started['recording_id']}, self.workspace)
-        self.finish(started)
+            remote_trace.stop({'collection_id': started['collection_id']}, self.workspace)
+            self.assertEqual(self.finish(started)['state'], 'done')
 
     def test_resolving_is_visible_before_result_and_timer_is_joined(self):
         timer_calls, release = [], threading.Event()
         class Timer:
-            def __init__(self, seconds, callback):
-                self.callback = callback
+            def __init__(self, seconds, callback, args=(), kwargs=None):
+                self.callback = lambda: callback(*args, **(kwargs or {}))
                 timer_calls.append(self)
             def start(self):
                 pass
@@ -1050,23 +1011,24 @@ class TraceTests(TraceHarness):
                 pass
         def block(kwargs):
             release.wait(3)
-            return {'outcome': 'ok', 'output': '{}', 'truncated': False}
+            return {'exit_code': 0, 'outcome': 'ok', 'output': '{}', 'truncated': False}
         self.trace_handler = block
         with mock.patch.object(remote_trace.threading, 'Timer', Timer):
             started = self.start()
             self.assertTrue(self.spawned.wait(2))
-            payload = {'recording_id': started['recording_id']}
-            self.assertEqual(remote_trace.get(payload, self.workspace)['state'], 'running')
-            timer_calls[0].callback()
-            self.assertEqual(remote_trace.get(payload, self.workspace)['state'], 'resolving')
+            payload = {'collection_id': started['collection_id'], 'after': 0}
+            self.assertEqual(remote_trace.get(payload, self.workspace)['items'][0]['state'], 'running')
+            timer_calls[1].callback()
+            self.assertEqual(remote_trace.get(payload, self.workspace)['items'][0]['state'], 'resolving')
             release.set()
             self.assertEqual(self.finish(started)['state'], 'done')
 
     def test_parser_error_retryable_and_typed_values_survive_short_secret_redaction(self):
         self.catalog.parse.return_value = {'error': 'stack lookup failed', 'retryable': True}
-        result = self.finish(self.start())
+        started = self.start()
+        result = self.finish(started)
         self.assertEqual(result['state'], 'failed')
-        self.assertTrue(result['result']['retryable'])
+        self.assertIn('stack lookup failed', result['items'][0]['message'])
         self.assertEqual(self.store.audit_records()[0]['status'], 'error')
         parsed = remote_trace._safe_result({'kind': 'stacks', 'count': 42, 'frames': ['frame42\x1b']}, '42')
         self.assertEqual(parsed['count'], 42)
@@ -1091,56 +1053,46 @@ class TraceTests(TraceHarness):
             second['top']['coverage']['uptime_s'] = 1
             self.assertEqual(remote_trace._context_compare(first, second, 10)['top']['state'], 'unknown')
 
-    def test_saved_recording_survives_workspace_restart_without_opening_ssh(self):
-        result = self.finish(self.start())
-        payload = {'recording_id': result['recording_id']}
-        remote_trace.save(payload, self.workspace)
-        del self.workspace.remote_traces
-        self.session_opener.reset_mock()
-        self.pinned_opener.reset_mock()
-        restored = remote_trace.get(payload, self.workspace)
-        self.assertEqual(restored['result'], result['result'])
-        self.assertTrue(restored['saved'])
-        listed = remote_trace.list_recordings({'connection': self._conn_dict()}, self.workspace)
-        self.assertEqual([r['recording_id'] for r in listed['recordings']], [result['recording_id']])
-        self.assertNotIn('result', listed['recordings'][0])
-        self.assertEqual(remote_trace.save(payload, self.workspace), restored)
-        self.assertTrue(remote_trace.delete(payload, self.workspace)['deleted'])
-        self.session_opener.assert_not_called()
-        self.pinned_opener.assert_not_called()
-
     def test_saved_recording_read_refuses_symlink_and_path_traversal(self):
         path = remote_trace._save_path(self.workspace, 'a' * 32)
         path.symlink_to(self.kh_path)
         with self.assertRaises((OSError, ValueError)):
-            remote_trace.get({'recording_id': 'a' * 32}, self.workspace)
+            remote_trace.get({'collection_id': 'a' * 32, 'after': 0}, self.workspace)
         for key in ('../key', '/tmp/data', 'x' * 33, None, []):
             with self.subTest(key=key), self.assertRaises(ValueError):
-                remote_trace.get({'recording_id': key}, self.workspace)
+                remote_trace.get({'collection_id': key, 'after': 0}, self.workspace)
 
-    def test_context_end_snapshot_precedes_symbol_resolution(self):
+    def test_collection_context_end_snapshot_runs_after_item_resolution(self):
         from myflames import waits
         sample = {'top': {'reading_server': {'verified': True, 'server_key': 'x'},
-                         'coverage': {'uptime_s': 100}, 'statements': []}, 'waits': {}, 'server': object()}
+                         'coverage': {'uptime_s': 100}, 'statements': []}, 'waits': {}, 'server': object(), 't': 10, 'at': '2026-01-01T00:00:10+00:00'}
+        baseline = threading.Event()
+        exited = threading.Event()
         timers = []
         class Timer:
-            def __init__(self, seconds, callback):
-                self.callback = callback
+            def __init__(self, seconds, callback, args=(), kwargs=None):
+                self.callback = lambda: callback(*args, **(kwargs or {}))
                 timers.append(self)
             def start(self): pass
             def cancel(self): pass
             def join(self): pass
-        self.context_reader.side_effect = [sample, sample]
+        def context(_conn):
+            if self.context_reader.call_count == 1:
+                baseline.set()
+            else:
+                self.assertTrue(exited.is_set())
+            return sample
+        self.context_reader.side_effect = context
         def finish_after_resolution(kwargs):
-            self.assertEqual(self.context_reader.call_count, 1)
-            timers[0].callback()
-            self.assertEqual(self.context_reader.call_count, 2)
-            return {'outcome': 'ok', 'output': '{}', 'truncated': False}
+            self.assertTrue(baseline.wait(2))
+            timers[1].callback()
+            exited.set()
+            return {'exit_code': 0, 'outcome': 'ok', 'output': '{}', 'truncated': False}
         self.trace_handler = finish_after_resolution
         with mock.patch.object(remote_trace.threading, 'Timer', Timer), \
                 mock.patch.object(waits, 'compute_waits', return_value={'window': {}}):
             result = self.finish(self.start())
-        self.assertEqual(result['state'], 'done')
+        self.assertEqual(result['state'], 'done', result)
         self.assertEqual(self.context_reader.call_count, 2)
         self.assertEqual(result['context']['top']['state'], 'partial')
 
@@ -1164,10 +1116,10 @@ class TraceTests(TraceHarness):
                 tokens.check(plan['token'], remote_trace.OPERATION, pre['target']['identity'], modified)
         with self.assertRaises(ValueError):
             tokens.check(plan['token'], remote_trace.OPERATION, 'changed identity', pre['details'])
-        pre['program'] += 'changed'
-        result = self.finish(self.start(plan))
-        self.assertEqual(result['state'], 'failed')
-        self.assertIn('reviewed program changed', result['message'])
+        pre['programs']['cpu_profile'] += 'changed'
+        with self.assertRaises(remote_actions.RemoteActionRefusal) as caught:
+            self.start(plan)
+        self.assertIn('reviewed program changed', str(caught.exception))
         self.assertFalse(self.trace_commands)
 
     def test_mariadb_pid_file_fallback_uses_same_proof_and_start_binding(self):

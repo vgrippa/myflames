@@ -1,5 +1,7 @@
 {
  "partial": {
+  "ended_at": "2026-12-18T18:01:30+00:00",
+  "started_at": "2026-12-18T18:01:00+00:00",
   "top": {
    "note": "Deltas include only digests present in both top-200 samples.",
    "state": "partial",
@@ -118,6 +120,8 @@
   }
  },
  "reset": {
+  "ended_at": "2026-12-18T18:01:30+00:00",
+  "started_at": "2026-12-18T18:01:00+00:00",
   "top": {
    "note": "Deltas include only digests present in both top-200 samples.",
    "state": "reset",
@@ -165,6 +169,8 @@
   "state": "unavailable"
  },
  "unknown": {
+  "ended_at": "2026-12-18T18:01:30+00:00",
+  "started_at": "2026-12-18T18:01:00+00:00",
   "top": {
    "note": "Deltas include only digests present in both top-200 samples.",
    "state": "unknown",
@@ -173,6 +179,8 @@
   "waits": null
  },
  "waits_capped": {
+  "ended_at": "2026-12-18T18:01:30+00:00",
+  "started_at": "2026-12-18T18:01:00+00:00",
   "top": {
    "note": "Deltas include only digests present in both top-200 samples.",
    "state": "partial",
@@ -694,6 +702,8 @@
   }
  },
  "waits_reset": {
+  "ended_at": "2026-12-18T18:01:30+00:00",
+  "started_at": "2026-12-18T18:01:00+00:00",
   "top": {
    "note": "Deltas include only digests present in both top-200 samples.",
    "state": "partial",

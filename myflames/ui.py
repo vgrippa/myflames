@@ -3870,17 +3870,18 @@ def _host_attach(conn, connection, workspace):
         pid = remote_trace._refresh_pid(conn, cached['proof'])
         remote_trace._current(workspace, target)
         if pid is None or pid != cached['proof']['pid']:
-            raise ValueError('The proved process changed. Read host again.')
+            raise ValueError('The proved process changed. Start a collection in Workload > OS and eBPF to check this host again.')
         try:
             start_time = remote_trace._start_time(remote, pid)
         except remote_actions.RemoteActionRefusal as exc:
             if exc.code == 'pid_unreadable':
                 remote_trace._current(workspace, target)
-                raise ValueError('The proved process changed. Read host again.') from None
+                raise ValueError('The proved process changed. Start a collection in Workload > OS and eBPF '
+                                 'to check this host again.') from None
             raise
         remote_trace._current(workspace, target)
         if start_time != cached['proof']['start_time']:
-            raise ValueError('The proved process changed. Read host again.')
+            raise ValueError('The proved process changed. Start a collection in Workload > OS and eBPF to check this host again.')
         paths = remote_trace._paths(conn)
         remote_trace._current(workspace, target)
         return target, pid, paths, start_time
@@ -3909,7 +3910,7 @@ def _host_second_sample(conn, workspace, attached, profile_id):
 
     with remote_trace._look_session(workspace, target) as remote:
         if remote is None:
-            raise ValueError('The SSH session closed. Read host to open it again.')
+            raise ValueError('The SSH session closed. Start a collection in Workload > OS and eBPF to open it again.')
         check_process(remote)
         remote_trace._current(workspace, target)
         sample = host_metrics.take_sample(remote, pid, paths=paths)
@@ -3940,7 +3941,7 @@ def _report_host(conn, connection, workspace):
             return None
     except ValueError:
         return None
-    unavailable = {'state': 'no_session', 'reason': 'Read host to open its SSH session.',
+    unavailable = {'state': 'no_session', 'reason': 'Start a collection in Workload > OS and eBPF to open its SSH session.',
                    'link': 'remote-management'}
     attached = None
     try:
@@ -3952,7 +3953,7 @@ def _report_host(conn, connection, workspace):
         target = attached[0]
         with remote_trace._look_session(workspace, target) as remote:
             if remote is None:
-                raise ValueError('The SSH session closed. Read host to open it again.')
+                raise ValueError('The SSH session closed. Start a collection in Workload > OS and eBPF to open it again.')
             remote_trace._current(workspace, target)
             host_first = host_metrics.take_sample(remote, attached[1], paths=attached[2])
     except (ValueError, ConnectorError) as exc:
@@ -3986,7 +3987,7 @@ def _health_host_response(conn, payload, workspace):
     with_identity = payload.get('with_identity') is True
     connection = payload.get('connection') or {}
     profile_id = connection.get('profile_id')
-    unavailable = {'state': 'no_session', 'reason': 'Read host to open its SSH session.',
+    unavailable = {'state': 'no_session', 'reason': 'Start a collection in Workload > OS and eBPF to open its SSH session.',
                    'link': 'remote-management'}
     attached = None
     try:
@@ -4014,7 +4015,7 @@ def _health_host_response(conn, payload, workspace):
         target = attached[0]
         with remote_trace._look_session(workspace, target) as remote:
             if remote is None:
-                unavailable['reason'] = 'The SSH session closed. Read host to open it again.'
+                unavailable['reason'] = 'The SSH session closed. Start a collection in Workload > OS and eBPF to open it again.'
             else:
                 remote_trace._current(workspace, target)
                 host_first = host_metrics.take_sample(remote, attached[1], paths=attached[2])
@@ -5117,7 +5118,7 @@ _SQL_OUTCOME_PATHS = _WRITE_PATHS + ("/api/table-data/apply", "/api/table-data/c
                                      "/api/editor/rollback", "/api/editor/stop", "/api/editor/close",
                                      "/api/editor/use", "/api/lifecycle/cancel", "/api/live/cancel",
                                      "/api/live/cluster/recovery/cancel", "/api/remote/action/cancel",
-                                     "/api/import/csv/stop", "/api/remote/trace/cancel")
+                                     "/api/import/csv/stop", "/api/remote/trace/stop")
 
 
 def _unexpected_error_message(path):

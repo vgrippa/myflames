@@ -1,13 +1,18 @@
 // Unit tests for hostFold.ts (Recordings: stacks folded into chart-data for the
 // flame graph, histogram series as display bins). Run: node test/host-fold.mjs
 import assert from "node:assert/strict";
-import fs from "node:fs/promises";
-import { transformWithEsbuild } from "vite";
+import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
 
-const source = await fs.readFile(new URL("../src/hostFold.ts", import.meta.url), "utf8");
-const { code } = await transformWithEsbuild(source, "hostFold.ts", { loader: "ts", format: "esm", target: "es2020" });
-const { MAX_FRAMES, OTHER_LABEL, foldStacks, percent, seriesBins, unitToMs } =
-  await import("data:text/javascript;base64," + Buffer.from(code).toString("base64"));
+// Bundle a source file with its imports in memory (no browser or workspace build needed).
+const bundled = async (name) => {
+  const { outputFiles } = await build({
+    entryPoints: [fileURLToPath(new URL(`../src/${name}.ts`, import.meta.url))],
+    bundle: true, write: false, format: "esm", target: "es2020",
+  });
+  return import("data:text/javascript;base64," + Buffer.from(outputFiles[0].contents).toString("base64"));
+};
+const { MAX_FRAMES, OTHER_LABEL, foldStacks, percent, seriesBins, unitToMs } = await bundled("hostFold");
 
 const stacks = {
   kind: "stacks", total: 380, truncated: false, early_stop_ratio: 0.04, early_stop_note: "",
@@ -61,12 +66,15 @@ assert.equal(Math.round(capped.nodes.find((n) => n.id === capped.root_id).total_
 
 // ---- histogram bins: gaps become an empty bin, order is fast to slow -----------------------
 const series = { label: "x", count: 60, p50: 1, p95: 2, p99: 3, buckets: [
-  { low: 1024, high: 2048, count: 10 }, { low: 256, high: 512, count: 40 }, { low: 512, high: 1024, count: 0 }, { low: 4096, high: 8192, count: 10 },
+  { low: 1024, high: 2047, count: 10 }, { low: 256, high: 511, count: 40 }, { low: 512, high: 1023, count: 0 }, { low: 4096, high: 8191, count: 10 },
 ] };
 const bins = seriesBins(series, "us");
 assert.deepEqual(bins.map((b) => b.count), [40, 0, 10, 0, 10]);
 assert.deepEqual(bins.map((b) => [b.low_ms, b.high_ms]), [[0.256, 0.512], [0.512, 1.024], [1.024, 2.048], [2.048, 4.096], [4.096, 8.192]]);
 assert.deepEqual(seriesBins({ ...series, buckets: [] }, "us"), []);
+// The fastest buckets hold one value each. They stay, and no empty bin appears between neighbors.
+const fast = seriesBins({ ...series, buckets: [[0, 0, 74], [1, 1, 108], [2, 3, 150], [4, 7, 276]].map(([low, high, count]) => ({ low, high, count })) }, "ms");
+assert.deepEqual(fast.map((b) => [b.low_ms, b.high_ms, b.count]), [[0, 1, 74], [1, 2, 108], [2, 4, 150], [4, 8, 276]]);
 assert.equal(unitToMs("ns"), 1e-6);
 assert.equal(unitToMs("us"), 1e-3);
 assert.equal(unitToMs("ms"), 1);
@@ -76,4 +84,22 @@ assert.equal(percent(0.04), "4%");
 assert.equal(percent(0.5), "50%");
 assert.equal(percent(0.004), "0.4%");
 assert.equal(percent(null), "unknown");
+// ---- legacy recording: counts and shares, with no invented duration ----------
+const { recordingFlameData, sampleFrameLabel } = await bundled("collectState");
+const legacy = recordingFlameData(stacks, null, "Saved profile");
+assert.equal(legacy.timing_available, false);
+assert.equal(legacy.display_unit, "samples");
+assert.equal(legacy.metrics_meta.self_time.unit, "samples");
+const legacyRoot = legacy.nodes.find((n) => n.id === legacy.root_id);
+assert.equal(Math.round(legacyRoot.total_ms * 1000), 220);
+for (let i = 0; i < data.nodes.length; i++) {
+  assert.ok(Math.abs(legacy.nodes[i].total_ms / legacyRoot.total_ms - data.nodes[i].total_ms / root.total_ms) < 1e-12,
+    "sample-only widths keep the same shares as a timed recording");
+  assert.doesNotMatch(legacy.nodes[i].flame_details, /\bms\b|\bseconds\b/);
+}
+assert.equal(sampleFrameLabel("frame", 33, 66), "frame (33 samples, 50.00%)");
+assert.equal(sampleFrameLabel("empty", 0, 0), "empty (0 samples, 0.00%)");
+assert.equal(recordingFlameData({ ...stacks, stacks: [] }, null, "empty").nodes[0].total_ms, 0);
+assert.equal(recordingFlameData(stacks, 30, "timed").timing_available, true);
+
 console.log("host-fold: ok");

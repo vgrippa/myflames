@@ -1,4 +1,4 @@
-// Pure helpers for the Recordings view: a stacks result folded into
+// Pure helpers for the recordings of OS and eBPF: a stacks result folded into
 // chart-data (the flame graph in charts/flamegraph.ts draws it), a histogram
 // series as display bins (the shape latencyHistogram.ts summarizes), and
 // small text helpers. No React and no runtime imports, so node tests run it.
@@ -110,20 +110,22 @@ export function unitToMs(unit: string): number {
   return unit === "ns" ? 1e-6 : unit === "us" || unit === "µs" ? 1e-3 : unit === "ms" ? 1 : unit === "s" ? 1000 : 1e-3;
 }
 
-/** A series' buckets as display bins in milliseconds, lowest first. A gap
- * between two busy buckets becomes one empty bin, so the bars stay in order
- * and the axis reads left to right from fast to slow. */
+/** A series' buckets as display bins in milliseconds, lowest first. bpftrace
+ * counts whole units and its edges are inclusive (0-0, 1-1, 2-3, 4-7), so a
+ * bucket covers [low, high + 1) and the next one starts right there. A real
+ * gap between two busy buckets becomes one empty bin, so the bars stay in
+ * order and the axis reads from fast to slow. */
 export function seriesBins(series: HistogramSeries, unit: string): { low_ms: number; high_ms: number | null; count: number; index: number }[] {
   const per = unitToMs(unit);
   const busy = series.buckets
-    .filter((b) => b.count > 0 && Number.isFinite(b.low) && Number.isFinite(b.high) && b.high > b.low)
+    .filter((b) => b.count > 0 && Number.isFinite(b.low) && Number.isFinite(b.high) && b.high >= b.low)
     .sort((a, b) => a.low - b.low);
   const bins: { low_ms: number; high_ms: number | null; count: number; index: number }[] = [];
   let edge: number | null = null;
   for (const b of busy) {
     if (edge !== null && b.low > edge) bins.push({ low_ms: edge * per, high_ms: b.low * per, count: 0, index: bins.length });
-    bins.push({ low_ms: b.low * per, high_ms: b.high * per, count: b.count, index: bins.length });
-    edge = b.high;
+    edge = b.high + 1;
+    bins.push({ low_ms: b.low * per, high_ms: edge * per, count: b.count, index: bins.length });
   }
   return bins;
 }

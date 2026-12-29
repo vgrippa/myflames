@@ -19,16 +19,21 @@ export const SERVER_VIEWS: { id: ServerKind; label: string; icon: IconName; grou
   { id: "service", label: "Service", icon: "server", group: "Setup" },
   { id: "accounts", label: "Users and roles", icon: "users", group: "Security" },
 ];
-export const WORKLOAD_VIEWS: { id: ServerKind; label: string; icon: IconName; group: string }[] = [
+export const WORKLOAD_VIEWS: { id: ServerKind; label: string; icon: IconName; group: string; keywords?: string }[] = [
   { id: "top", label: "Top statements", icon: "statements", group: "Queries" },
   { id: "sessions", label: "Processlist", icon: "sessions", group: "Queries" },
   { id: "memory", label: "Memory", icon: "memory", group: "Resources" },
   { id: "waits", label: "Waits", icon: "waits", group: "Resources" },
   { id: "io", label: "I/O", icon: "io", group: "Resources" },
-  { id: "host", label: "Host", icon: "server", group: "Host" },
-  { id: "recordings", label: "Recordings", icon: "run", group: "Host" },
+  {
+    id: "host",
+    label: "OS and eBPF",
+    icon: "server",
+    group: "Host",
+    keywords: "ebpf bpftrace os stats operating system host cpu memory swap disk iops pressure psi network threads recordings record collect start stop flame graph off-cpu fsync latency syscalls tcp oom linux",
+  },
 ];
-export const WORKLOAD_KINDS: ServerKind[] = ["top", "sessions", "memory", "waits", "io", "host", "recordings"];
+export const WORKLOAD_KINDS: ServerKind[] = ["top", "sessions", "memory", "waits", "io", "host"];
 /** Server inserts this only after the active connection is known to be
  * VillageSQL. Keeping it outside SERVER_VIEWS also keeps generic palette
  * navigation from offering a product-specific view on other connections. */

@@ -1,5 +1,5 @@
-"""The SQL context of a finished recording has one shape: the Recordings view
-reads it and apps/workspace/test/host-recordings.mjs mocks it from the same
+"""The SQL context of a finished recording has one shape: the OS and eBPF view
+reads it and apps/workspace/test/host-collect.mjs mocks it from the same
 committed fixture, so the backend and the browser suite cannot drift apart."""
 import json
 import os
@@ -21,7 +21,7 @@ def _server():
 def _sample(uptime, statements, rows, taken_at):
     return {'top': {'reading_server': IDENTITY, 'coverage': {'uptime_s': uptime}, 'statements': statements},
             'waits': {'uptime': uptime, 'rows': rows, 't': float(uptime), 'taken_at': taken_at},
-            'server': _server()}
+            'server': _server(), 't': float(uptime), 'at': taken_at}
 
 
 def build_partial():
@@ -34,7 +34,7 @@ def build_partial():
         {'schema': 'shop', 'digest': 'd2', 'count': 50, 'total_ms': 80.0},
         {'schema': 'shop', 'digest': 'new', 'count': 9, 'total_ms': 9.0}],
         {WAIT_A: (60, 9000000000, 7000), WAIT_B: (4, 200000000, 900)}, '2026-12-18T18:01:30+00:00')
-    return remote_trace._context_compare(first, second, 30)
+    return remote_trace._context_value(first, second)
 
 
 def build_reset():
@@ -42,7 +42,7 @@ def build_reset():
                     '2026-12-18T18:01:00+00:00')
     second = _sample(1030, [{'schema': 'shop', 'digest': 'd1', 'count': 3, 'total_ms': 4.0}], {},
                      '2026-12-18T18:01:30+00:00')
-    return remote_trace._context_compare(first, second, 30)
+    return remote_trace._context_value(first, second)
 
 
 def build_unknown():
@@ -50,7 +50,7 @@ def build_unknown():
                     '2026-12-18T18:01:00+00:00')
     second = _sample(5, [{'schema': 'shop', 'digest': 'd1', 'count': 2, 'total_ms': 2.0}], {},
                      '2026-12-18T18:01:30+00:00')
-    return remote_trace._context_compare(first, second, 30)
+    return remote_trace._context_value(first, second)
 
 
 def build_waits_reset():
@@ -58,7 +58,7 @@ def build_waits_reset():
                     {WAIT_A: (50, 5000000000, 5000)}, '2026-12-18T18:01:00+00:00')
     second = _sample(1030, [{'schema': 'shop', 'digest': 'd1', 'count': 110, 'total_ms': 450.0}],
                      {WAIT_A: (5, 500000000, 5000)}, '2026-12-18T18:01:30+00:00')
-    return remote_trace._context_compare(first, second, 30)
+    return remote_trace._context_value(first, second)
 
 
 def build_waits_capped():
@@ -74,7 +74,7 @@ def build_waits_capped():
                     {}, '2026-12-18T18:01:00+00:00')
     second = _sample(1030, [{'schema': 'shop', 'digest': 'd1', 'count': 115, 'total_ms': 460.0}],
                      rows_second, '2026-12-18T18:01:30+00:00')
-    return remote_trace._context_compare(first, second, 30)
+    return remote_trace._context_value(first, second)
 
 
 UNAVAILABLE = {'state': 'unavailable', 'reason': 'SQL context could not be sampled.'}

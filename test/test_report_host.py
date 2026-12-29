@@ -276,7 +276,8 @@ class TestHostReport(unittest.TestCase):
             finding = report._host_findings({"family": {"diagnostics": []}, "recordings": [recording]})[0]
         self.assertIn("2026-12-18T18:00:00Z", finding["title"])
         self.assertIn("(2 hours old)", finding["title"])
-        self.assertEqual(finding["links"][0]["view"], "recordings")
+        self.assertEqual(finding["links"][0]["view"], "host")
+        self.assertEqual(finding["links"][0]["label"], "Open OS and eBPF")
 
     def test_age_text(self):
         now = _epoch("2026-12-18T20:00:00+00:00")

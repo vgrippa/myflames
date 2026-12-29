@@ -21,9 +21,9 @@
       }
     },
     "cluster-host-actions": {
-      "app_version": "3.8.1",
+      "app_version": "3.8.2",
       "file": "howto-cluster-host-actions.gif",
-      "recorded_at": "2026-12-24T20:11:56Z",
+      "recorded_at": "2026-12-29T20:47:57Z",
       "sources": {
         "apps/workspace/src/ClusterPlace.tsx": "e28312ed2a60625cb176b2df85f2cc7c50e6988ecf04dc1cc02a38f147ef0aec",
         "apps/workspace/src/RemoteActionSheet.tsx": "6c29a2ea4f3d65dc771176de3ab524f97a13d4e0726e31bddda635e0e6096814",
@@ -31,7 +31,7 @@
         "apps/workspace/src/TopologyPlace.tsx": "b44e4ec0b21382d103dd79ca970e538b5b3c58270851caed4f02e7d7423dd58a",
         "apps/workspace/src/cluster.css": "2f1479f4373a1d6a2443667100014d38d7c062c5c5d4b6b6cec8beadc99543fa",
         "apps/workspace/src/clusterApi.ts": "fd060397bd90d05df206590c9c40fb7d0a3e164cb6ba756af830e9038dc53723",
-        "apps/workspace/src/remoteApi.ts": "f6f7f18b675fab30b8bb8344d1ff3b390bd695ec2812f106640e2c5f2b8d4ac2"
+        "apps/workspace/src/remoteApi.ts": "ff556e15736615f02204fec50f0f7ab2888062dd1a960eda2a6126c22671d576"
       }
     },
     "cluster-primary": {
@@ -264,11 +264,11 @@
       }
     },
     "health-capture-when": {
-      "app_version": "3.8.1",
+      "app_version": "3.8.2",
       "file": "howto-health-capture-when.gif",
-      "recorded_at": "2026-12-24T20:04:52Z",
+      "recorded_at": "2026-12-29T20:46:49Z",
       "sources": {
-        "apps/workspace/src/Health.tsx": "a4fec070c4fb0d212eab10db5c4c88d231e03b6f2a2e594ec59a4063c17b8d74",
+        "apps/workspace/src/Health.tsx": "2d7806116168f1361035e22305278fc3418cad543f5eb71d299b8b7516bae335",
         "apps/workspace/src/Library.tsx": "ab91ba3dc774e01fcc4a80355fcfd83e83cd2babb2f071437fc2601d9f5f8aef",
         "apps/workspace/src/health.css": "646f6b2c8f50acd11fb80f5ff6951ff48852d7a075c7d8d230d5be4e6c76d6c6"
       }
@@ -284,13 +284,16 @@
       }
     },
     "host-recordings": {
-      "app_version": "3.8.1",
+      "app_version": "3.8.2",
       "file": "howto-host-recordings.gif",
-      "recorded_at": "2026-12-24T20:14:09Z",
+      "recorded_at": "2026-12-29T20:59:03Z",
       "sources": {
-        "apps/workspace/src/Host.tsx": "0f7c30c410b4987b2960d6aefd32b731dbdc3d8ee0ed9474044d545a7921a6fb",
-        "apps/workspace/src/Recordings.tsx": "5f3acd9f1b0a6d8c2c00ec264370a2748cecb881a1a4fe02af0f7aadde40c81f",
-        "apps/workspace/src/hostTypes.ts": "60940fe5c74cdb715055c14359f9ab5be11d426badf59d43e09dd33c71b3a1df"
+        "apps/workspace/src/Collect.tsx": "b9b2b603aea147de65bc7c3d9746a134553a4e537ca531e9928904a5a5a1ad4d",
+        "apps/workspace/src/CollectResults.tsx": "119146975470cef824a9129211a0db4b140d9c49781aa55c94e71a3393984220",
+        "apps/workspace/src/CollectSetup.tsx": "eeb39c7fd51c821bbe8f25d655aee2f466dbf16f338e243f505f499006d54d7d",
+        "apps/workspace/src/TimeChart.tsx": "ed33130b01596397302f1725b3ee7ed9de49d658768bfefcb0a02f97d34cabdf",
+        "apps/workspace/src/collectState.ts": "f0e6a5856c90cd12bb0ff96921f46000a29d4b0c6de82a6c4d082229ac48cbeb",
+        "apps/workspace/src/hostTypes.ts": "dff11c529e252cb8b26281102216373517d07cc16632a77f9be6a163aede6e66"
       }
     },
     "import-connections": {
@@ -438,14 +441,14 @@
       }
     },
     "remote-management-link": {
-      "app_version": "3.8.1",
+      "app_version": "3.8.2",
       "file": "howto-remote-management-link.gif",
-      "recorded_at": "2026-12-25T00:03:38Z",
+      "recorded_at": "2026-12-29T20:47:06Z",
       "sources": {
         "apps/workspace/src/ConnectionFormSections.tsx": "9e17c33fcdf9b154c9ef78721d2c548913d712a30d2f5cfdd0533ee9ec083254",
         "apps/workspace/src/ConnectionsInspector.tsx": "dbdd5a840d9a2ca00892f6774df6c3a2168088331c1e44b163239f7623765511",
         "apps/workspace/src/RemoteSettings.tsx": "d55cdb1ae7c60762e883c4b8a18e76960f5025af3c4930f70337e476fca0369b",
-        "apps/workspace/src/remoteApi.ts": "f6f7f18b675fab30b8bb8344d1ff3b390bd695ec2812f106640e2c5f2b8d4ac2"
+        "apps/workspace/src/remoteApi.ts": "ff556e15736615f02204fec50f0f7ab2888062dd1a960eda2a6126c22671d576"
       }
     },
     "replication-skip": {
@@ -524,13 +527,13 @@
       }
     },
     "service-restart-review": {
-      "app_version": "3.8.1",
+      "app_version": "3.8.2",
       "file": "howto-service-restart-review.gif",
-      "recorded_at": "2026-12-24T20:11:23Z",
+      "recorded_at": "2026-12-29T20:47:30Z",
       "sources": {
         "apps/workspace/src/RemoteActionSheet.tsx": "6c29a2ea4f3d65dc771176de3ab524f97a13d4e0726e31bddda635e0e6096814",
         "apps/workspace/src/ServiceView.tsx": "b58a944e7784733193a8f692cd330497cd29773937fe853ca080412df3b05981",
-        "apps/workspace/src/remoteApi.ts": "f6f7f18b675fab30b8bb8344d1ff3b390bd695ec2812f106640e2c5f2b8d4ac2",
+        "apps/workspace/src/remoteApi.ts": "ff556e15736615f02204fec50f0f7ab2888062dd1a960eda2a6126c22671d576",
         "apps/workspace/src/service.css": "ea7a43e3f5a89c4cac0f9855b8dde4536477819bbf166f75e60a0030ff50899b"
       }
     },

@@ -38,7 +38,7 @@ The shell (`apps/workspace/src/main.tsx`, `apps/workspace/src/Sidebar.tsx`) sets
 | --- | --- | --- | --- | --- |
 | `home` | `Home.tsx`, `HomeNews.tsx`, `Connections.tsx`, `ConnectionsHub.tsx`, `ConnectionsInspector.tsx` | `home-workspace.mjs`, `connections.mjs`, `connections-hub.mjs`, `profiles.mjs`, `saved-connections.mjs` | `/api/profiles/*`, `/api/connection/test`, `/api/connect`, `/api/connections/import`, `/api/news` | `workspace_store.py`, `connection_groups.py`, `connection_import.py`, `news.py` |
 | `server` | `Server.tsx`, `serverViews.ts`, `ServerCompare.tsx` (plus views below) | `server-nav.mjs`, `server-compare.mjs`, plus per-view suites below | `/api/live/*`, `/api/lifecycle/*`, `/api/remote/*`, `/api/accounts/*`, `/api/config/*` | See Server and Workload view table below |
-| `workload` | `Server.tsx`, `serverViews.ts` (plus views below) | `discover.mjs`, `sessions.mjs`, `memory.mjs`, `waits.mjs`, `io.mjs`, `host-recordings.mjs` | `/api/live/top`, `/api/live/running`, `/api/live/sessions`, `/api/live/kill*`, `/api/live/memory`, `/api/live/waits`, `/api/live/io`, `/api/remote/host`, `/api/remote/trace/*` | See Server and Workload view table below |
+| `workload` | `Server.tsx`, `serverViews.ts` (plus views below) | `discover.mjs`, `sessions.mjs`, `memory.mjs`, `waits.mjs`, `io.mjs`, `host-collect.mjs`, `host-refresh-all.mjs` | `/api/live/top`, `/api/live/running`, `/api/live/sessions`, `/api/live/kill*`, `/api/live/memory`, `/api/live/waits`, `/api/live/io`, `/api/remote/host`, `/api/remote/trace/*` | See Server and Workload view table below |
 | `topology` | `TopologyPlace.tsx`, `TopologyMap.tsx`, `ClusterPlace.tsx`, `ClusterRecovery.tsx`, `RollingChangeSheet.tsx` | `topology-place.mjs`, `topology-groups.mjs`, `cluster.mjs`, `clusterset-forms.mjs` | `/api/live/topology`, `/api/live/topology/variable/*`, `/api/live/cluster`, `/api/live/cluster/*`, `/api/remote/action/*` | `topology_group.py`, `topology_change.py`, `cluster.py`, `cluster_recovery.py`, `galera_peers.py`, `galera_window.py`, `remote_cluster_actions.py` |
 | `replication` | `ReplicationPlace.tsx`, `Replication.tsx`, `ReplicationTopology.tsx` | `replication.mjs`, `replication-source-version.mjs` | `/api/live/replication`, `/api/live/replication/skip*` | `replication.py` |
 | `proxysql` | `ProxySqlPlace.tsx`, `ProxySqlTopology.tsx` | `proxysql.mjs` | `/api/live/proxysql`, `/api/live/proxysql/digests`, `/api/live/proxysql/plan`, `/api/live/proxysql/action` | `proxysql.py`, `proxysql_digests.py`, `reviewed_writes.py` |
@@ -75,8 +75,7 @@ The shell (`apps/workspace/src/main.tsx`, `apps/workspace/src/Sidebar.tsx`) sets
 | `memory` | `Memory.tsx` | `memory.mjs` | `/api/live/memory` | `memory.py` |
 | `waits` | `Waits.tsx` | `waits.mjs` | `/api/live/waits` | `waits.py` |
 | `io` | `IoStats.tsx` | `io.mjs` | `/api/live/io` | `io_stats.py` |
-| `host` | `Host.tsx` | `host-recordings.mjs` | `/api/remote/host` | `host_metrics.py`, `host_rules.py` |
-| `recordings` | `Recordings.tsx` | `host-recordings.mjs` | `/api/remote/trace/*` | `remote_trace.py`, `ebpf_catalog.py` |
+| `host` | `Collect.tsx`, `CollectSetup.tsx`, `CollectResults.tsx`, `TimeChart.tsx`, `collectState.ts` | `host-collect.mjs`, `collect-state.mjs`, `host-fold.mjs`, `host-refresh-all.mjs` | `/api/remote/host`, `/api/remote/trace/*` | `host_metrics.py`, `host_rules.py`, `remote_trace.py`, `ebpf_catalog.py`, `ebpf_output.py` |
 
 ### Module layers (`scripts/modules.json`)
 

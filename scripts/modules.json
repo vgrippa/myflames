@@ -488,6 +488,7 @@
         "test/test_clusterset_execution.py",
         "test/test_clusterset_final_regressions.py",
         "test/test_clusterset_plan_exactness.py",
+        "test/test_ebpf_stop.py",
         "test/test_ga_matrix.py",
         "test/test_galera_checks.py",
         "test/test_galera_host.py",
@@ -972,6 +973,7 @@
         "test/test_sftp_jobs.py",
         "test/test_sftp_listdir_bounds.py",
         "test/test_sftp_pseudo.py",
+        "test/test_sftp_batch_read.py",
         "test/test_sftp_read_head.py",
         "test/test_windows_ssh.py"
       ],
@@ -1072,8 +1074,11 @@
         "myflames/remote_trace.py"
       ],
       "workspace": [
-        "apps/workspace/src/Host.tsx",
-        "apps/workspace/src/Recordings.tsx",
+        "apps/workspace/src/Collect.tsx",
+        "apps/workspace/src/CollectResults.tsx",
+        "apps/workspace/src/CollectSetup.tsx",
+        "apps/workspace/src/TimeChart.tsx",
+        "apps/workspace/src/collectState.ts",
         "apps/workspace/src/host.css",
         "apps/workspace/src/hostFold.ts",
         "apps/workspace/src/hostLink.ts"
@@ -1092,7 +1097,9 @@
         "test/test_ebpf_output_hist_scale.py",
         "test/test_ebpf_output_out1.py",
         "test/test_ebpf_output_out3.py",
+        "test/test_ebpf_stop.py",
         "test/test_host_metrics.py",
+        "test/test_host_sections.py",
         "test/test_host_metrics_fxm1.py",
         "test/test_host_metrics_fxm2.py",
         "test/test_host_metrics_hm3.py",
@@ -1109,6 +1116,9 @@
         "test/test_host_rv3g.py",
         "test/test_host_rv4.py",
         "test/test_remote_trace.py",
+        "test/test_remote_collect.py",
+        "test/test_remote_collect_edges.py",
+        "test/test_remote_trace_catalog_fixture.py",
         "test/test_remote_trace_join.py",
         "test/test_remote_trace_env.py",
         "test/test_remote_trace_secfix.py",
@@ -1131,6 +1141,7 @@
         "test/test_report_host.py",
         "test/test_sftp_listdir_bounds.py",
         "test/test_sftp_pseudo.py",
+        "test/test_sftp_batch_read.py",
         "test/test_sftp_read_head.py",
         "test/test_spawn_stamp_clock.py",
         "test/test_ui_host_api.py",
@@ -1138,8 +1149,9 @@
         "test/test_ui_host_secfix.py"
       ],
       "suites": [
+        "collect-state.mjs",
+        "host-collect.mjs",
         "host-fold.mjs",
-        "host-recordings.mjs",
         "host-refresh-all.mjs"
       ]
     },

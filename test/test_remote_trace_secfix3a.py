@@ -73,7 +73,10 @@ class RemoteTraceSecfix3aTests(TraceHarness):
                 catalog_id=catalog_id,
                 options=options if options is not None else {'seconds': 5},
             )
-            return self.finish(self.start(plan)), plan
+            started = self.start(plan)
+            ended = self.finish(started)
+            ended['recording_result'] = self.recording_result(started, catalog_id)
+            return ended, plan
 
     def _assert_no_prefix_leaks(self, value, *secrets):
         if isinstance(value, str):
@@ -88,9 +91,9 @@ class RemoteTraceSecfix3aTests(TraceHarness):
     def _assert_clean_recording_and_audit(self, ended, *secrets):
         self._assert_no_prefix_leaks(ended, *secrets)
         if ended.get('state') == 'done':
-            saved = remote_trace.save({'recording_id': ended['recording_id']}, self.workspace)
+            saved = remote_trace.save({'collection_id': ended['collection_id']}, self.workspace)
             self._assert_no_prefix_leaks(saved, *secrets)
-            saved_path = self.store.path.parent / 'recordings' / (ended['recording_id'] + '.json')
+            saved_path = self.store.path.parent / 'recordings' / (ended['collection_id'] + '.json')
             saved_text = saved_path.read_text(encoding='utf-8')
             self._assert_no_prefix_leaks(saved_text, *secrets)
         self._assert_no_prefix_leaks(self.store.audit_records(), *secrets)
@@ -126,8 +129,8 @@ class RemoteTraceSecfix3aTests(TraceHarness):
                     raw = '\n'.join(lines) + '\n'
                     ended, _ = self._run_real(_host_result(raw, outcome='ok'))
                     self.assertEqual(ended['state'], 'done', ended)
-                    self.assertTrue(ended['result'].get('notes'))
-                    self.assertIn('may be incomplete', ended['result']['notes'][0])
+                    self.assertTrue(ended['recording_result']['result'].get('notes'))
+                    self.assertIn('may be incomplete', ended['recording_result']['result']['notes'][0])
                     self._assert_clean_recording_and_audit(ended, SSH_TRICKY, SQL_TRICKY)
 
     def test_error_warning_map_key_and_printf_with_map_present_and_absent(self):
@@ -173,7 +176,7 @@ class RemoteTraceSecfix3aTests(TraceHarness):
                     raw = '\n'.join(warn_lines) + '\n'
                     ended, _ = self._run_real(_host_result(raw, outcome='ok'))
                     self.assertEqual(ended['state'], 'done', ended)
-                    self.assertTrue(ended['result'].get('notes'))
+                    self.assertTrue(ended['recording_result']['result'].get('notes'))
                     self._assert_clean_recording_and_audit(ended, SSH_TRICKY, SQL_TRICKY)
 
             # 3. Map key (with map data present, plus non-numeric helper map value).
@@ -186,7 +189,7 @@ class RemoteTraceSecfix3aTests(TraceHarness):
                 raw = map_line + '\n' + helper_map + '\n'
                 ended, _ = self._run_real(_host_result(raw, outcome='ok'))
                 self.assertEqual(ended['state'], 'done', ended)
-                self.assertEqual(ended['result']['total'], 5)
+                self.assertEqual(ended['recording_result']['result']['total'], 5)
                 self._assert_clean_recording_and_audit(ended, SSH_TRICKY, SQL_TRICKY)
 
             # 4. Printf line (slow_fs_ops): with map data present and absent, straddling comm (64) and file (256).
@@ -211,8 +214,8 @@ class RemoteTraceSecfix3aTests(TraceHarness):
                         options={'seconds': 5, 'min_ms': 10},
                     )
                     self.assertEqual(ended['state'], 'done', ended)
-                    self.assertEqual(len(ended['result']['events']), 1)
-                    self.assertEqual(ended['result']['events'][0]['fields']['duration_us'], 15000)
+                    self.assertEqual(len(ended['recording_result']['result']['events']), 1)
+                    self.assertEqual(ended['recording_result']['result']['events'][0]['fields']['duration_us'], 15000)
                     self._assert_clean_recording_and_audit(ended, SSH_TRICKY, SQL_TRICKY)
 
     def test_read_events_redacts_all_decoded_strings_and_keeps_typed_numbers(self):

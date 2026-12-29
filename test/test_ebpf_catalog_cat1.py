@@ -94,7 +94,7 @@ class TestCat1FsyncByFile(unittest.TestCase):
     def test_entry_text_documents_fallback_and_classifier_handles_empty_and_redo_dir(self):
         entry = ebpf_catalog.get_entry("fsync_by_file")
         self.assertIn("fdatasync", entry.question.lower())
-        self.assertIn("other", entry.question.lower())
+        self.assertIn("other", entry.scope.lower())
         self.assertIn("btf", entry.needs)
         self.assertEqual(ebpf_catalog._classify_mysql_file("", ""), "other")
         self.assertEqual(ebpf_catalog._classify_mysql_file("mysql", "#innodb_redo"), "redo log")
@@ -148,12 +148,26 @@ class TestCat1SlowFsOps(unittest.TestCase):
 
     def test_entry_text_states_vfs_scope_and_aio_io_uring_exclusion(self):
         entry = ebpf_catalog.get_entry("slow_fs_ops")
-        q = entry.question.lower()
+        q = entry.scope.lower()
         self.assertIn("vfs_read", q)
         self.assertIn("vfs_write", q)
         self.assertIn("vfs_fsync_range", q)
         self.assertIn("io_submit", q)
         self.assertIn("io_uring", q)
+
+
+class TestCatalogText(unittest.TestCase):
+    def test_a_question_is_one_short_question_and_limits_live_in_scope(self):
+        for entry in ebpf_catalog.CATALOG:
+            with self.subTest(entry=entry.id):
+                self.assertTrue(entry.question.endswith("?"))
+                self.assertEqual(entry.question.count("?"), 1)
+                self.assertLessEqual(len(entry.question), 100)
+                if entry.scope is not None:
+                    self.assertTrue(entry.scope.endswith("."))
+        shown = {e["id"]: e["scope"] for e in ebpf_catalog.entries("0.26.0")}
+        self.assertIn("io_uring", shown["slow_fs_ops"])
+        self.assertIsNone(shown["cpu_profile"])
 
 
 class TestCat1PageFaultsOom(unittest.TestCase):

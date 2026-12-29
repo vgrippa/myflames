@@ -69,13 +69,16 @@ class Secfix5RedactionOrderEndToEndTests(TraceHarness):
                 catalog_id=catalog_id,
                 options=options if options is not None else {'seconds': 5},
             )
-            return self.finish(self.start(plan)), plan
+            started = self.start(plan)
+            ended = self.finish(started)
+            ended['recording_result'] = self.recording_result(started)
+            return ended, plan
 
     def _assert_clean_sinks(self, ended, *forbidden):
         blobs = [json.dumps(ended), json.dumps(ended, ensure_ascii=False)]
         if ended.get('state') == 'done':
-            saved = remote_trace.save({'recording_id': ended['recording_id']}, self.workspace)
-            saved_path = self.store.path.parent / 'recordings' / (ended['recording_id'] + '.json')
+            saved = remote_trace.save({'collection_id': ended['collection_id']}, self.workspace)
+            saved_path = self.store.path.parent / 'recordings' / (ended['collection_id'] + '.json')
             blobs.extend([
                 json.dumps(saved),
                 json.dumps(saved, ensure_ascii=False),
@@ -102,7 +105,7 @@ class Secfix5RedactionOrderEndToEndTests(TraceHarness):
         res = _galera_style_result('\n'.join(lines) + '\n', ssh_pw, outcome='ok')
         ended, _ = self._run_real(res)
         self.assertEqual(ended['state'], 'done', ended)
-        self.assertTrue(ended['result'].get('notes'))
+        self.assertTrue(ended['recording_result']['result'].get('notes'))
         self._assert_clean_sinks(ended, ssh_pw, sql_pw, tail)
 
     def test_ssh_password_substring_of_sql_password_error_branch(self):
@@ -118,7 +121,7 @@ class Secfix5RedactionOrderEndToEndTests(TraceHarness):
         )
         ended, _ = self._run_real(res)
         self.assertEqual(ended['state'], 'failed', ended)
-        self.assertIn('[redacted]', ended['message'])
+        self.assertIn('[redacted]', ended['items'][0]['message'])
         self._assert_clean_sinks(ended, ssh_pw, sql_pw, tail)
 
     def test_shorter_sql_secret_inside_json_escaped_longer_ssh_secret_success_branch(self):
@@ -134,7 +137,7 @@ class Secfix5RedactionOrderEndToEndTests(TraceHarness):
         res = _galera_style_result('\n'.join(lines) + '\n', ssh_pw, outcome='ok')
         ended, _ = self._run_real(res)
         self.assertEqual(ended['state'], 'done', ended)
-        self.assertTrue(ended['result'].get('notes'))
+        self.assertTrue(ended['recording_result']['result'].get('notes'))
         self._assert_clean_sinks(ended, ssh_pw, sql_pw, 'pre"', '"post_ssh_secret', 'post_ssh_secret')
 
     def test_shorter_sql_secret_inside_json_escaped_longer_ssh_secret_error_branch(self):
@@ -149,7 +152,7 @@ class Secfix5RedactionOrderEndToEndTests(TraceHarness):
         )
         ended, _ = self._run_real(res)
         self.assertEqual(ended['state'], 'failed', ended)
-        self.assertIn('[redacted]', ended['message'])
+        self.assertIn('[redacted]', ended['items'][0]['message'])
         self._assert_clean_sinks(ended, ssh_pw, sql_pw, 'pre"', '"post_ssh_secret', 'post_ssh_secret')
 
     def test_shorter_ssh_secret_inside_json_escaped_longer_sql_secret(self):

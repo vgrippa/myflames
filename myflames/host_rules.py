@@ -23,6 +23,36 @@ from .server_info import product_identity
 
 SCHEMA_VERSION = "host-rules-1.0"
 
+# Dependencies include displayed settings, not only the values being judged.
+# vm.* sysctls are read with memory or pressure and net.* with network;
+# process identity and limits are always read.
+CHECK_SECTIONS = {
+    "cpu_steal": frozenset(("cpu",)),
+    "cpu_iowait": frozenset(("cpu",)),
+    "cpu_pressure": frozenset(("pressure",)),
+    "memory_pressure": frozenset(("pressure",)),
+    "io_pressure": frozenset(("pressure",)),
+    "run_queue": frozenset(("cpu",)),
+    "memory_available": frozenset(("memory",)),
+    "swap_activity": frozenset(("memory",)),
+    "mysqld_rss": frozenset(("memory",)),
+    "cgroup_cpu_throttling": frozenset(("cpu",)),
+    "cgroup_memory_limit": frozenset(("memory",)),
+    "oom_kills": frozenset(("memory",)),
+    "disk_free_space": frozenset(("disks",)),
+    "disk_latency": frozenset(("disks",)),
+    "disk_utilization": frozenset(("disks",)),
+    "listen_overflows": frozenset(("network",)),
+    "tcp_retransmits": frozenset(("network",)),
+    "memory_budget_vs_host": frozenset(("memory",)),
+    "open_files_limit_vs_os": frozenset(),
+    "back_log_vs_somaxconn": frozenset(("network",)),
+    "threads_running_vs_cpus": frozenset(("cpu",)),
+    "fsyncs_vs_device_latency": frozenset(("disks",)),
+    "tmp_disk_tables_vs_tmpdir": frozenset(("disks",)),
+    "flush_method_vs_filesystem": frozenset(("disks",)),
+}
+
 #: Variables and status names cross_checks reads from sql when available.
 SQL_VARIABLES = (
     "version",
@@ -3819,7 +3849,7 @@ def _check_flush_method_vs_filesystem(host, sql):
 # ---- summary metrics + public entry points -----------------------------------
 
 
-def _host_metrics_list(host, diagnostics):
+def _host_metrics_list(host, diagnostics, sections=None):
     """Scalar metric dicts (health-1.0 metric shape) for host values."""
     diag_by_key = dict((d["key"], d) for d in diagnostics)
     h = _dict(host)
@@ -3833,6 +3863,8 @@ def _host_metrics_list(host, diagnostics):
     dd = (_disks_with_role(host, "datadir") or [{}])[0]
 
     def _make(mkey, label, unit, val, rule_key, rate=None, detail=""):
+        if sections is not None and not CHECK_SECTIONS[rule_key] <= sections:
+            return None
         d = diag_by_key.get(rule_key) or {}
         status = d.get("status", "unknown")
         meta = RULES[rule_key]
@@ -3866,7 +3898,7 @@ def _host_metrics_list(host, diagnostics):
     oom_diag = diag_by_key.get("oom_kills") or {}
     retrans_diag = diag_by_key.get("tcp_retransmits") or {}
 
-    return [
+    metrics = [
         _make("host_cpu_steal", "CPU steal", "%", _num(cpu.get("steal_pct")), "cpu_steal"),
         _make("host_cpu_iowait", "CPU iowait", "%", _num(cpu.get("iowait_pct")), "cpu_iowait"),
         _make("host_cpu_pressure", "CPU pressure (some)", "%", _num(_dict(pressure.get("cpu")).get("some_pct")), "cpu_pressure"),
@@ -3886,6 +3918,7 @@ def _host_metrics_list(host, diagnostics):
         _make("host_listen_overflows", "TCP listen overflows", "", _num(net.get("listen_overflows")), "listen_overflows"),
         _make("host_retrans_pct", "TCP retransmits", "%", retrans_diag.get("value"), "tcp_retransmits"),
     ]
+    return [metric for metric in metrics if metric is not None]
 
 
 def cross_checks(host, sql):
@@ -3924,7 +3957,12 @@ def host_family(host, sql=None):
     ]
     if sql is not None:
         diagnostics.extend(cross_checks(host, sql))
-    metrics = _host_metrics_list(host, diagnostics)
+    sections = _dict(host).get("sections")
+    selected = None
+    if sections is not None:
+        selected = frozenset(sections)
+        diagnostics = [d for d in diagnostics if CHECK_SECTIONS[d["key"]] <= selected]
+    metrics = _host_metrics_list(host, diagnostics, selected)
     return {
         "family": "host",
         "status": _worst_status(diagnostics),

@@ -1,7 +1,7 @@
 """Every SQL variable a host check reads is in host_rules.SQL_VARIABLES.
 
 Health reads only its own few variables; Health, the Full analysis report and
-Read host top them up from SQL_VARIABLES (remote_trace._sql_variables). A
+Host readings top them up from SQL_VARIABLES (remote_trace._sql_variables). A
 name missing from the list would leave its check "unknown" on real servers,
 which mocked unit tests never show.
 """

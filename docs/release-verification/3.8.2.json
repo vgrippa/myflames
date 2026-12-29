@@ -1,0 +1,1539 @@
+{
+  "version": "3.8.2",
+  "items": [
+    {
+      "entry": "Adds Start and Stop collections",
+      "section": "New features",
+      "needs": [
+        "tests",
+        "live",
+        "layout",
+        "reviews"
+      ],
+      "tests": [
+        {
+          "command": "./run-tests.sh --result-json (throwaway HOME, MYFLAMES_SECRET_BACKEND=vault); python3 -I scripts/check_python_receipts.py",
+          "commit": "7de009e57ca559a0f220da66fdc53e842e718d5a",
+          "executed": 14201,
+          "skipped": 31,
+          "outcome": "pass",
+          "result": "Ran 14201 tests in 324.632s, OK (skipped=31), clean tree; the receipt covers every module exactly once (log local/rel382/evidence/7de009e5/fullsuite.log)."
+        },
+        {
+          "command": "node scripts/run_workspace_suites.mjs --no-build --retries 0 --jobs 3 --receipt (throwaway HOME, vault backend, after npm run build)",
+          "commit": "7de009e57ca559a0f220da66fdc53e842e718d5a",
+          "executed": 196,
+          "skipped": 0,
+          "outcome": "pass",
+          "result": "196 workspace browser suites passed on the first attempt, 0 live-lab suites skipped (receipt local/rel382/evidence/7de009e5/browser-receipt.json)."
+        }
+      ],
+      "live": [
+        {
+          "commit": "7de009e57ca559a0f220da66fdc53e842e718d5a",
+          "outcome": "pass",
+          "driver": "local/rel382/live_collections.py on lab virtual machines over SSH and SQL (throwaway HOME, vault backend; record local/rel382/evidence/7de009e5/live-collections.json): Start, Stop, the limit, ten recordings at once, Keep and the audit entry",
+          "servers": [
+            "deb12-ps84: 8.4.13-13 Percona Server (GPL), Release '13', Revision '58f70bbe'",
+            "gal1: 11.8.10-MariaDB-ubu2404-log mariadb.org binary distribution",
+            "gal2: 11.8.10-MariaDB-ubu2404-log mariadb.org binary distribution",
+            "gal3: 11.8.10-MariaDB-ubu2404-log mariadb.org binary distribution",
+            "r9-ma114: 11.4.14-MariaDB MariaDB Server",
+            "u2204-ma1011: 10.11.20-MariaDB-ubu2204 mariadb.org binary distribution"
+          ],
+          "tools": [
+            "bpftrace 0.14.0 on u2204-ma1011",
+            "bpftrace 0.17.0 on deb12-ps84",
+            "bpftrace 0.20.2 on gal1",
+            "bpftrace 0.20.2 on gal2",
+            "bpftrace 0.20.2 on gal3",
+            "bpftrace 0.26.0 on r9-ma114"
+          ],
+          "checks": [
+            {
+              "action": "three on gal1: the collection is done",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on gal1: it ended by Stop",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on gal1: the audit log has one completed entry",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on gal1: it was kept and is listed",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on gal1: the kept file holds no password",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on gal1: OS statistics have points and a report",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on gal1: 3 recordings have results",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on gal1: the Stop signal was sent",
+              "outcome": "pass"
+            },
+            {
+              "action": "os on gal1: the collection is done",
+              "outcome": "pass"
+            },
+            {
+              "action": "os on gal1: it ended by Stop",
+              "outcome": "pass"
+            },
+            {
+              "action": "os on gal1: no audit entry for OS statistics",
+              "outcome": "pass"
+            },
+            {
+              "action": "os on gal1: it was kept and is listed",
+              "outcome": "pass"
+            },
+            {
+              "action": "os on gal1: the kept file holds no password",
+              "outcome": "pass"
+            },
+            {
+              "action": "os on gal1: OS statistics have points and a report",
+              "outcome": "pass"
+            },
+            {
+              "action": "early on gal2: the collection is done",
+              "outcome": "pass"
+            },
+            {
+              "action": "early on gal2: it ended by Stop",
+              "outcome": "pass"
+            },
+            {
+              "action": "early on gal2: the audit log has one completed entry",
+              "outcome": "pass"
+            },
+            {
+              "action": "early on gal2: it was kept and is listed",
+              "outcome": "pass"
+            },
+            {
+              "action": "early on gal2: the kept file holds no password",
+              "outcome": "pass"
+            },
+            {
+              "action": "early on gal2: 3 recordings ended cleanly",
+              "outcome": "pass"
+            },
+            {
+              "action": "early on gal2: the Stop signal was sent",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on gal2: the collection is done",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on gal2: it ended by Stop",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on gal2: the audit log has one completed entry",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on gal2: it was kept and is listed",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on gal2: the kept file holds no password",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on gal2: OS statistics have points and a report",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on gal2: 3 recordings have results",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on gal2: the Stop signal was sent",
+              "outcome": "pass"
+            },
+            {
+              "action": "all on gal3: the collection is done",
+              "outcome": "pass"
+            },
+            {
+              "action": "all on gal3: it ended by Stop",
+              "outcome": "pass"
+            },
+            {
+              "action": "all on gal3: the audit log has one completed entry",
+              "outcome": "pass"
+            },
+            {
+              "action": "all on gal3: it was kept and is listed",
+              "outcome": "pass"
+            },
+            {
+              "action": "all on gal3: the kept file holds no password",
+              "outcome": "pass"
+            },
+            {
+              "action": "all on gal3: OS statistics have points and a report",
+              "outcome": "pass"
+            },
+            {
+              "action": "all on gal3: 10 recordings have results",
+              "outcome": "pass"
+            },
+            {
+              "action": "all on gal3: the Stop signal was sent",
+              "outcome": "pass"
+            },
+            {
+              "action": "quick on gal3: the collection is done",
+              "outcome": "pass"
+            },
+            {
+              "action": "quick on gal3: it ended by Stop",
+              "outcome": "pass"
+            },
+            {
+              "action": "quick on gal3: no audit entry for OS statistics",
+              "outcome": "pass"
+            },
+            {
+              "action": "quick on gal3: it was kept and is listed",
+              "outcome": "pass"
+            },
+            {
+              "action": "quick on gal3: the kept file holds no password",
+              "outcome": "pass"
+            },
+            {
+              "action": "quick on gal3: OS statistics have points and a report",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on u2204-ma1011: the collection is done",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on u2204-ma1011: it ended by Stop",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on u2204-ma1011: the audit log has one completed entry",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on u2204-ma1011: it was kept and is listed",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on u2204-ma1011: the kept file holds no password",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on u2204-ma1011: OS statistics have points and a report",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on u2204-ma1011: 3 recordings have results",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on u2204-ma1011: the Stop signal was sent",
+              "outcome": "pass"
+            },
+            {
+              "action": "early on u2204-ma1011: the collection is done",
+              "outcome": "pass"
+            },
+            {
+              "action": "early on u2204-ma1011: it ended by Stop",
+              "outcome": "pass"
+            },
+            {
+              "action": "early on u2204-ma1011: the audit log has one completed entry",
+              "outcome": "pass"
+            },
+            {
+              "action": "early on u2204-ma1011: it was kept and is listed",
+              "outcome": "pass"
+            },
+            {
+              "action": "early on u2204-ma1011: the kept file holds no password",
+              "outcome": "pass"
+            },
+            {
+              "action": "early on u2204-ma1011: 3 recordings ended cleanly",
+              "outcome": "pass"
+            },
+            {
+              "action": "early on u2204-ma1011: the Stop signal was sent",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on deb12-ps84: the collection is done",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on deb12-ps84: it ended by Stop",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on deb12-ps84: the audit log has one completed entry",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on deb12-ps84: it was kept and is listed",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on deb12-ps84: the kept file holds no password",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on deb12-ps84: OS statistics have points and a report",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on deb12-ps84: 3 recordings have results",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on deb12-ps84: the Stop signal was sent",
+              "outcome": "pass"
+            },
+            {
+              "action": "quick on deb12-ps84: the collection is done",
+              "outcome": "pass"
+            },
+            {
+              "action": "quick on deb12-ps84: it ended by Stop",
+              "outcome": "pass"
+            },
+            {
+              "action": "quick on deb12-ps84: no audit entry for OS statistics",
+              "outcome": "pass"
+            },
+            {
+              "action": "quick on deb12-ps84: it was kept and is listed",
+              "outcome": "pass"
+            },
+            {
+              "action": "quick on deb12-ps84: the kept file holds no password",
+              "outcome": "pass"
+            },
+            {
+              "action": "quick on deb12-ps84: OS statistics have points and a report",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on r9-ma114: the collection is done",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on r9-ma114: it ended by Stop",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on r9-ma114: the audit log has one completed entry",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on r9-ma114: it was kept and is listed",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on r9-ma114: the kept file holds no password",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on r9-ma114: OS statistics have points and a report",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on r9-ma114: 3 recordings have results",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on r9-ma114: the Stop signal was sent",
+              "outcome": "pass"
+            },
+            {
+              "action": "limit on r9-ma114: the collection is done",
+              "outcome": "pass"
+            },
+            {
+              "action": "limit on r9-ma114: it ended by its limit",
+              "outcome": "pass"
+            },
+            {
+              "action": "limit on r9-ma114: the audit log has one completed entry",
+              "outcome": "pass"
+            },
+            {
+              "action": "limit on r9-ma114: it was kept and is listed",
+              "outcome": "pass"
+            },
+            {
+              "action": "limit on r9-ma114: the kept file holds no password",
+              "outcome": "pass"
+            },
+            {
+              "action": "limit on r9-ma114: OS statistics have points and a report",
+              "outcome": "pass"
+            },
+            {
+              "action": "limit on r9-ma114: 1 recordings have results",
+              "outcome": "pass"
+            }
+          ]
+        }
+      ],
+      "layout": [
+        {
+          "commit": "7de009e57ca559a0f220da66fdc53e842e718d5a",
+          "view": "collect-setup: what to collect before Start (local/rel382/shots/release-shots.mjs, throwaway HOME; looked at every shot; 2 server read(s) the shot harness refuses with 400 because this scene does not stage them; no console errors, no page overflow)",
+          "looked_at": true,
+          "shots": [
+            {
+              "width": 1440,
+              "theme": "light",
+              "file": "local/rel382/shots/7de009e5/collect-setup/collect-setup-light-1440.png",
+              "sha256": "d28cfa89b8f2434d9bc1dc42a66fc7de6b3e89444a6316f3d46c8ccd39158a25"
+            },
+            {
+              "width": 1440,
+              "theme": "dark",
+              "file": "local/rel382/shots/7de009e5/collect-setup/collect-setup-dark-1440.png",
+              "sha256": "05ac95c44d3bbddec5a9363983a2abc1df47f4af240bc68965fa2511a3655e10"
+            },
+            {
+              "width": 720,
+              "theme": "light",
+              "file": "local/rel382/shots/7de009e5/collect-setup/collect-setup-light-720.png",
+              "sha256": "2d106d841b92cc946eb960c17bd9a6c99d6895b3d474b8153e31d5902515270b"
+            },
+            {
+              "width": 720,
+              "theme": "dark",
+              "file": "local/rel382/shots/7de009e5/collect-setup/collect-setup-dark-720.png",
+              "sha256": "9048058931338017caa1b27eab431ed2d35ffedd11bbe01737d6c45410eb9864"
+            }
+          ]
+        },
+        {
+          "commit": "7de009e57ca559a0f220da66fdc53e842e718d5a",
+          "view": "collect-running: live charts while collecting (local/rel382/shots/release-shots.mjs, throwaway HOME; looked at every shot; 2 server read(s) the shot harness refuses with 400 because this scene does not stage them; no console errors, no page overflow)",
+          "looked_at": true,
+          "shots": [
+            {
+              "width": 1440,
+              "theme": "light",
+              "file": "local/rel382/shots/7de009e5/collect-running/collect-running-light-1440.png",
+              "sha256": "5363afcac164fe4c7f3dc818f69d515cd6b18a24f2ee131f28203e793af95cec"
+            },
+            {
+              "width": 1440,
+              "theme": "dark",
+              "file": "local/rel382/shots/7de009e5/collect-running/collect-running-dark-1440.png",
+              "sha256": "c84ac7d615e07bf5fac6132d10b2a15c93b45919b49b7dee6b52930ef06defc2"
+            },
+            {
+              "width": 720,
+              "theme": "light",
+              "file": "local/rel382/shots/7de009e5/collect-running/collect-running-light-720.png",
+              "sha256": "33a933bc116e911b61ccf37eddc5718b693a066da1ea448a87ea69d021ab73ee"
+            },
+            {
+              "width": 720,
+              "theme": "dark",
+              "file": "local/rel382/shots/7de009e5/collect-running/collect-running-dark-720.png",
+              "sha256": "94e27d01c7547aea59ac47c3515c0030b7cb8932ea07ea9e05d15b3c182dd85c"
+            }
+          ]
+        },
+        {
+          "commit": "7de009e57ca559a0f220da66fdc53e842e718d5a",
+          "view": "collect-finished: a finished collection (local/rel382/shots/release-shots.mjs, throwaway HOME; looked at every shot; 2 server read(s) the shot harness refuses with 400 because this scene does not stage them; no console errors, no page overflow)",
+          "looked_at": true,
+          "shots": [
+            {
+              "width": 1440,
+              "theme": "light",
+              "file": "local/rel382/shots/7de009e5/collect-finished/collect-finished-light-1440.png",
+              "sha256": "892c4b3b560ded643743db11ea1815482574c2ba916aee3de779bfe51fd812fb"
+            },
+            {
+              "width": 1440,
+              "theme": "dark",
+              "file": "local/rel382/shots/7de009e5/collect-finished/collect-finished-dark-1440.png",
+              "sha256": "d25b09caf03c3c4c35383928548c551fbcd2daae3d12cb3f0677953a55795667"
+            },
+            {
+              "width": 720,
+              "theme": "light",
+              "file": "local/rel382/shots/7de009e5/collect-finished/collect-finished-light-720.png",
+              "sha256": "33ee76b09378e8b7ee1ac2740e016ba977e8e68f5a744cdde777e902f7de4004"
+            },
+            {
+              "width": 720,
+              "theme": "dark",
+              "file": "local/rel382/shots/7de009e5/collect-finished/collect-finished-dark-720.png",
+              "sha256": "b5bd69533bedf542e25ff7b341091462a080eee355278bfc8548e4225df5bb90"
+            }
+          ]
+        }
+      ],
+      "reviews": [
+        {
+          "reviewer": "3.8.2 review gate: two independent code reviews (back end, front end) and two independent security reviews of the collections (review binding, commands on the host, Stop, secrets, untrusted text, saved files, local API). Every finding above Low was fixed with a test that fails without the fix, and the fixes were re-reviewed by a different reviewer than their author. Commit b56a6d5b answers that re-review; its tests fail without it. The commits after it change message wording and tests only.",
+          "verdict": "ship-with-follow-ups",
+          "follow_ups": [
+            "Low follow-ups are tracked outside the repository."
+          ],
+          "commit": "7de009e57ca559a0f220da66fdc53e842e718d5a"
+        }
+      ]
+    },
+    {
+      "entry": "Workload > OS and eBPF replaces",
+      "section": "Improvements",
+      "needs": [
+        "tests",
+        "live",
+        "layout",
+        "reviews"
+      ],
+      "tests": [
+        {
+          "command": "./run-tests.sh --result-json (throwaway HOME, MYFLAMES_SECRET_BACKEND=vault); python3 -I scripts/check_python_receipts.py",
+          "commit": "7de009e57ca559a0f220da66fdc53e842e718d5a",
+          "executed": 14201,
+          "skipped": 31,
+          "outcome": "pass",
+          "result": "Ran 14201 tests in 324.632s, OK (skipped=31), clean tree; the receipt covers every module exactly once (log local/rel382/evidence/7de009e5/fullsuite.log)."
+        },
+        {
+          "command": "node scripts/run_workspace_suites.mjs --no-build --retries 0 --jobs 3 --receipt (throwaway HOME, vault backend, after npm run build)",
+          "commit": "7de009e57ca559a0f220da66fdc53e842e718d5a",
+          "executed": 196,
+          "skipped": 0,
+          "outcome": "pass",
+          "result": "196 workspace browser suites passed on the first attempt, 0 live-lab suites skipped (receipt local/rel382/evidence/7de009e5/browser-receipt.json)."
+        }
+      ],
+      "live": [
+        {
+          "commit": "7de009e57ca559a0f220da66fdc53e842e718d5a",
+          "outcome": "pass",
+          "driver": "local/rel382/live_collections.py on lab virtual machines over SSH and SQL (throwaway HOME, vault backend; record local/rel382/evidence/7de009e5/live-collections.json): Keep and the list of collections",
+          "servers": [
+            "deb12-ps84: 8.4.13-13 Percona Server (GPL), Release '13', Revision '58f70bbe'",
+            "gal1: 11.8.10-MariaDB-ubu2404-log mariadb.org binary distribution",
+            "gal2: 11.8.10-MariaDB-ubu2404-log mariadb.org binary distribution",
+            "gal3: 11.8.10-MariaDB-ubu2404-log mariadb.org binary distribution",
+            "r9-ma114: 11.4.14-MariaDB MariaDB Server",
+            "u2204-ma1011: 10.11.20-MariaDB-ubu2204 mariadb.org binary distribution"
+          ],
+          "tools": [
+            "bpftrace 0.14.0 on u2204-ma1011",
+            "bpftrace 0.17.0 on deb12-ps84",
+            "bpftrace 0.20.2 on gal1",
+            "bpftrace 0.20.2 on gal2",
+            "bpftrace 0.20.2 on gal3",
+            "bpftrace 0.26.0 on r9-ma114"
+          ],
+          "checks": [
+            {
+              "action": "three on gal1: it was kept and is listed",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on gal1: the kept file holds no password",
+              "outcome": "pass"
+            },
+            {
+              "action": "os on gal1: it was kept and is listed",
+              "outcome": "pass"
+            },
+            {
+              "action": "os on gal1: the kept file holds no password",
+              "outcome": "pass"
+            },
+            {
+              "action": "early on gal2: it was kept and is listed",
+              "outcome": "pass"
+            },
+            {
+              "action": "early on gal2: the kept file holds no password",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on gal2: it was kept and is listed",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on gal2: the kept file holds no password",
+              "outcome": "pass"
+            },
+            {
+              "action": "all on gal3: it was kept and is listed",
+              "outcome": "pass"
+            },
+            {
+              "action": "all on gal3: the kept file holds no password",
+              "outcome": "pass"
+            },
+            {
+              "action": "quick on gal3: it was kept and is listed",
+              "outcome": "pass"
+            },
+            {
+              "action": "quick on gal3: the kept file holds no password",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on u2204-ma1011: it was kept and is listed",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on u2204-ma1011: the kept file holds no password",
+              "outcome": "pass"
+            },
+            {
+              "action": "early on u2204-ma1011: it was kept and is listed",
+              "outcome": "pass"
+            },
+            {
+              "action": "early on u2204-ma1011: the kept file holds no password",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on deb12-ps84: it was kept and is listed",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on deb12-ps84: the kept file holds no password",
+              "outcome": "pass"
+            },
+            {
+              "action": "quick on deb12-ps84: it was kept and is listed",
+              "outcome": "pass"
+            },
+            {
+              "action": "quick on deb12-ps84: the kept file holds no password",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on r9-ma114: it was kept and is listed",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on r9-ma114: the kept file holds no password",
+              "outcome": "pass"
+            },
+            {
+              "action": "limit on r9-ma114: it was kept and is listed",
+              "outcome": "pass"
+            },
+            {
+              "action": "limit on r9-ma114: the kept file holds no password",
+              "outcome": "pass"
+            }
+          ]
+        }
+      ],
+      "layout": [
+        {
+          "commit": "7de009e57ca559a0f220da66fdc53e842e718d5a",
+          "view": "collect-setup: one view with one checklist (local/rel382/shots/release-shots.mjs, throwaway HOME; looked at every shot; 2 server read(s) the shot harness refuses with 400 because this scene does not stage them; no console errors, no page overflow)",
+          "looked_at": true,
+          "shots": [
+            {
+              "width": 1440,
+              "theme": "light",
+              "file": "local/rel382/shots/7de009e5/collect-setup/collect-setup-light-1440.png",
+              "sha256": "d28cfa89b8f2434d9bc1dc42a66fc7de6b3e89444a6316f3d46c8ccd39158a25"
+            },
+            {
+              "width": 1440,
+              "theme": "dark",
+              "file": "local/rel382/shots/7de009e5/collect-setup/collect-setup-dark-1440.png",
+              "sha256": "05ac95c44d3bbddec5a9363983a2abc1df47f4af240bc68965fa2511a3655e10"
+            },
+            {
+              "width": 720,
+              "theme": "light",
+              "file": "local/rel382/shots/7de009e5/collect-setup/collect-setup-light-720.png",
+              "sha256": "2d106d841b92cc946eb960c17bd9a6c99d6895b3d474b8153e31d5902515270b"
+            },
+            {
+              "width": 720,
+              "theme": "dark",
+              "file": "local/rel382/shots/7de009e5/collect-setup/collect-setup-dark-720.png",
+              "sha256": "9048058931338017caa1b27eab431ed2d35ffedd11bbe01737d6c45410eb9864"
+            }
+          ]
+        }
+      ],
+      "reviews": [
+        {
+          "reviewer": "3.8.2 review gate: two independent code reviews (back end, front end) and two independent security reviews of the collections (review binding, commands on the host, Stop, secrets, untrusted text, saved files, local API). Every finding above Low was fixed with a test that fails without the fix, and the fixes were re-reviewed by a different reviewer than their author. Commit b56a6d5b answers that re-review; its tests fail without it. The commits after it change message wording and tests only.",
+          "verdict": "ship-with-follow-ups",
+          "follow_ups": [
+            "Low follow-ups are tracked outside the repository."
+          ],
+          "commit": "7de009e57ca559a0f220da66fdc53e842e718d5a"
+        }
+      ]
+    },
+    {
+      "entry": "Search (",
+      "section": "Improvements",
+      "needs": [
+        "tests",
+        "layout",
+        "reviews"
+      ],
+      "tests": [
+        {
+          "command": "node scripts/run_workspace_suites.mjs --no-build --retries 0 --jobs 3 --receipt (throwaway HOME, vault backend, after npm run build)",
+          "commit": "7de009e57ca559a0f220da66fdc53e842e718d5a",
+          "executed": 196,
+          "skipped": 0,
+          "outcome": "pass",
+          "result": "196 workspace browser suites passed on the first attempt, 0 live-lab suites skipped (receipt local/rel382/evidence/7de009e5/browser-receipt.json)."
+        }
+      ],
+      "layout": [
+        {
+          "commit": "7de009e57ca559a0f220da66fdc53e842e718d5a",
+          "view": "search-collect: Search for ebpf (local/rel382/shots/release-shots.mjs, throwaway HOME; looked at every shot; 6 server read(s) the shot harness refuses with 400 because this scene does not stage them; no console errors, no page overflow)",
+          "looked_at": true,
+          "shots": [
+            {
+              "width": 1440,
+              "theme": "light",
+              "file": "local/rel382/shots/7de009e5/search-collect/search-collect-light-1440.png",
+              "sha256": "cf49d132679c07131282ee062903e5a62dd9138fb965d0aeb2bd6912afbfcfc8"
+            },
+            {
+              "width": 1440,
+              "theme": "dark",
+              "file": "local/rel382/shots/7de009e5/search-collect/search-collect-dark-1440.png",
+              "sha256": "0ff1f77a69fb5008c92f846b6fe08f9554449080dc744fa493a4d301fc34d628"
+            },
+            {
+              "width": 720,
+              "theme": "light",
+              "file": "local/rel382/shots/7de009e5/search-collect/search-collect-light-720.png",
+              "sha256": "445ba7de40dd9582db7d8132dd15e5ddabdb27befbba4c62ca47e4a02e12743b"
+            },
+            {
+              "width": 720,
+              "theme": "dark",
+              "file": "local/rel382/shots/7de009e5/search-collect/search-collect-dark-720.png",
+              "sha256": "acf11a3a7bd37363f9558b6b5d8b6bb1353aa66dec88b1ed1f958d05a632afd5"
+            }
+          ]
+        }
+      ],
+      "reviews": [
+        {
+          "reviewer": "3.8.2 review gate: two independent code reviews (back end, front end) and two independent security reviews of the collections (review binding, commands on the host, Stop, secrets, untrusted text, saved files, local API). Every finding above Low was fixed with a test that fails without the fix, and the fixes were re-reviewed by a different reviewer than their author. Commit b56a6d5b answers that re-review; its tests fail without it. The commits after it change message wording and tests only.",
+          "verdict": "ship-with-follow-ups",
+          "follow_ups": [
+            "Low follow-ups are tracked outside the repository."
+          ],
+          "commit": "7de009e57ca559a0f220da66fdc53e842e718d5a"
+        }
+      ]
+    },
+    {
+      "entry": "Reading OS statistics over SSH",
+      "section": "Improvements",
+      "needs": [
+        "tests",
+        "live",
+        "reviews"
+      ],
+      "tests": [
+        {
+          "command": "./run-tests.sh --result-json (throwaway HOME, MYFLAMES_SECRET_BACKEND=vault); python3 -I scripts/check_python_receipts.py",
+          "commit": "7de009e57ca559a0f220da66fdc53e842e718d5a",
+          "executed": 14201,
+          "skipped": 31,
+          "outcome": "pass",
+          "result": "Ran 14201 tests in 324.632s, OK (skipped=31), clean tree; the receipt covers every module exactly once (log local/rel382/evidence/7de009e5/fullsuite.log)."
+        },
+        {
+          "command": "node scripts/run_workspace_suites.mjs --no-build --retries 0 --jobs 3 --receipt (throwaway HOME, vault backend, after npm run build)",
+          "commit": "7de009e57ca559a0f220da66fdc53e842e718d5a",
+          "executed": 196,
+          "skipped": 0,
+          "outcome": "pass",
+          "result": "196 workspace browser suites passed on the first attempt, 0 live-lab suites skipped (receipt local/rel382/evidence/7de009e5/browser-receipt.json)."
+        }
+      ],
+      "live": [
+        {
+          "commit": "7de009e57ca559a0f220da66fdc53e842e718d5a",
+          "outcome": "pass",
+          "driver": "local/rel382/live_collections.py on lab virtual machines over SSH and SQL (throwaway HOME, vault backend; record local/rel382/evidence/7de009e5/live-collections.json): OS statistics over SFTP",
+          "servers": [
+            "deb12-ps84: 8.4.13-13 Percona Server (GPL), Release '13', Revision '58f70bbe'",
+            "gal1: 11.8.10-MariaDB-ubu2404-log mariadb.org binary distribution",
+            "gal2: 11.8.10-MariaDB-ubu2404-log mariadb.org binary distribution",
+            "gal3: 11.8.10-MariaDB-ubu2404-log mariadb.org binary distribution",
+            "r9-ma114: 11.4.14-MariaDB MariaDB Server",
+            "u2204-ma1011: 10.11.20-MariaDB-ubu2204 mariadb.org binary distribution"
+          ],
+          "tools": [
+            "bpftrace 0.14.0 on u2204-ma1011",
+            "bpftrace 0.17.0 on deb12-ps84",
+            "bpftrace 0.20.2 on gal1",
+            "bpftrace 0.20.2 on gal2",
+            "bpftrace 0.20.2 on gal3",
+            "bpftrace 0.26.0 on r9-ma114"
+          ],
+          "checks": [
+            {
+              "action": "three on gal1: OS statistics have points and a report",
+              "outcome": "pass"
+            },
+            {
+              "action": "os on gal1: OS statistics have points and a report",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on gal2: OS statistics have points and a report",
+              "outcome": "pass"
+            },
+            {
+              "action": "all on gal3: OS statistics have points and a report",
+              "outcome": "pass"
+            },
+            {
+              "action": "quick on gal3: OS statistics have points and a report",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on u2204-ma1011: OS statistics have points and a report",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on deb12-ps84: OS statistics have points and a report",
+              "outcome": "pass"
+            },
+            {
+              "action": "quick on deb12-ps84: OS statistics have points and a report",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on r9-ma114: OS statistics have points and a report",
+              "outcome": "pass"
+            },
+            {
+              "action": "limit on r9-ma114: OS statistics have points and a report",
+              "outcome": "pass"
+            }
+          ]
+        }
+      ],
+      "reviews": [
+        {
+          "reviewer": "3.8.2 review gate: two independent code reviews (back end, front end) and two independent security reviews of the collections (review binding, commands on the host, Stop, secrets, untrusted text, saved files, local API). Every finding above Low was fixed with a test that fails without the fix, and the fixes were re-reviewed by a different reviewer than their author. Commit b56a6d5b answers that re-review; its tests fail without it. The commits after it change message wording and tests only.",
+          "verdict": "ship-with-follow-ups",
+          "follow_ups": [
+            "Low follow-ups are tracked outside the repository."
+          ],
+          "commit": "7de009e57ca559a0f220da66fdc53e842e718d5a"
+        }
+      ]
+    },
+    {
+      "entry": "Fixed an issue where Restart, Stop, Rolling restart",
+      "section": "Bug fixes",
+      "needs": [
+        "tests",
+        "live",
+        "reviews"
+      ],
+      "tests": [
+        {
+          "command": "./run-tests.sh --result-json (throwaway HOME, MYFLAMES_SECRET_BACKEND=vault); python3 -I scripts/check_python_receipts.py",
+          "commit": "7de009e57ca559a0f220da66fdc53e842e718d5a",
+          "executed": 14201,
+          "skipped": 31,
+          "outcome": "pass",
+          "result": "Ran 14201 tests in 324.632s, OK (skipped=31), clean tree; the receipt covers every module exactly once (log local/rel382/evidence/7de009e5/fullsuite.log)."
+        },
+        {
+          "command": "node scripts/run_workspace_suites.mjs --no-build --retries 0 --jobs 3 --receipt (throwaway HOME, vault backend, after npm run build)",
+          "commit": "7de009e57ca559a0f220da66fdc53e842e718d5a",
+          "executed": 196,
+          "skipped": 0,
+          "outcome": "pass",
+          "result": "196 workspace browser suites passed on the first attempt, 0 live-lab suites skipped (receipt local/rel382/evidence/7de009e5/browser-receipt.json)."
+        }
+      ],
+      "live": [
+        {
+          "commit": "7de009e57ca559a0f220da66fdc53e842e718d5a",
+          "outcome": "pass",
+          "driver": "scripts/live-tests.sh galera-systemd (throwaway HOME, vault backend; record local/rel382/evidence/7de009e5/live-evidence-galera-systemd.json): stopped nodes, saved state and Start / Rejoin over SSH and systemd",
+          "servers": [
+            "Docker lab on the release Mac"
+          ],
+          "tools": [
+            "myflames backend in-process against the Docker labs"
+          ],
+          "checks": [
+            {
+              "action": "live_galera_systemd_recovery.GaleraSystemdRecoveryLiveTest.test_01_effective_config_and_run_mode_gates",
+              "outcome": "pass in 21.8 s"
+            },
+            {
+              "action": "live_galera_systemd_recovery.GaleraSystemdRecoveryLiveTest.test_02_full_crash_recover_and_restart_all_over_ssh",
+              "outcome": "pass in 19.5 s"
+            },
+            {
+              "action": "live_galera_systemd_recovery.GaleraSystemdRecoveryLiveTest.test_03_clean_shutdown_bootstrap_over_ssh",
+              "outcome": "pass in 15.2 s"
+            },
+            {
+              "action": "live_galera_systemd_recovery.GaleraSystemdRecoveryLiveTest.test_04_mixed_outage_safe_flag_edit_and_bootstrap_over_ssh",
+              "outcome": "pass in 16.8 s"
+            }
+          ]
+        },
+        {
+          "commit": "7de009e57ca559a0f220da66fdc53e842e718d5a",
+          "outcome": "pass",
+          "driver": "scripts/live-tests.sh all (throwaway HOME, vault backend; record local/rel382/evidence/7de009e5/live-evidence-all.json): Remote management reads and service actions over SSH",
+          "servers": [
+            "galera lab: 3 node(s), 11.8.10-MariaDB-ubu2404-log",
+            "ic lab: 4 node(s), 8.4.13, mysqlrouter",
+            "mysql_shell: mysqlsh Ver 8.4.10 for Linux on aarch64 - for MySQL 8.4.10 (MySQL Community Server (GPL))",
+            "proxysql: 3.0.11-797-g7c91137",
+            "pxc lab: 3 node(s), 8.4.11-12.1"
+          ],
+          "tools": [
+            "myflames backend in-process against the Docker labs"
+          ],
+          "checks": [
+            {
+              "action": "live_remote_service.RemoteServiceLiveTest.test_01_mysql80_remote_service",
+              "outcome": "pass in 3.7 s"
+            },
+            {
+              "action": "live_remote_service.RemoteServiceLiveTest.test_02_mariadb1011_remote_service",
+              "outcome": "pass in 4.2 s"
+            },
+            {
+              "action": "live_remote_service_actions.RemoteServiceActionsLiveTest.test_01_mysql80_restart_replay_stop_start_and_refusals",
+              "outcome": "pass in 16.0 s"
+            },
+            {
+              "action": "live_remote_service_actions.RemoteServiceActionsLiveTest.test_02_mariadb1011_warning_proof_refusal",
+              "outcome": "pass in 2.6 s"
+            },
+            {
+              "action": "live_remote_service_actions.RemoteServiceActionsLiveTest.test_03_failed_verification_does_not_record_last_proved",
+              "outcome": "pass in 3.2 s"
+            },
+            {
+              "action": "live_remote_service_actions.RemoteServiceActionsLiveTest.test_04_ssh_port_edit_clears_proof_and_refuses_actions",
+              "outcome": "pass in 2.2 s"
+            }
+          ]
+        },
+        {
+          "commit": "7de009e57ca559a0f220da66fdc53e842e718d5a",
+          "outcome": "pass",
+          "driver": "scripts/live-tests.sh remote-clusters (throwaway HOME, vault backend; record local/rel382/evidence/7de009e5/live-evidence-remote-clusters.json): Remote management on Galera and InnoDB Cluster members",
+          "servers": [
+            "Docker lab on the release Mac"
+          ],
+          "tools": [
+            "myflames backend in-process against the Docker labs"
+          ],
+          "checks": [
+            {
+              "action": "live_remote_cluster_actions.RemoteGaleraActionsLiveTest.test_01_galera_rolling_restart",
+              "outcome": "pass in 27.4 s"
+            },
+            {
+              "action": "live_remote_cluster_actions.RemoteGaleraActionsLiveTest.test_02_galera_stop_quorum_refusal_and_rejoin",
+              "outcome": "pass in 22.5 s"
+            },
+            {
+              "action": "live_remote_cluster_actions.RemoteGaleraActionsLiveTest.test_03_galera_ordered_full_stop_bootstrap_and_safe_zero_refusal",
+              "outcome": "pass in 32.5 s"
+            },
+            {
+              "action": "live_remote_cluster_actions.RemoteICActionsLiveTest.test_01_ic_secondary_restart",
+              "outcome": "pass in 17.9 s"
+            },
+            {
+              "action": "live_remote_cluster_actions.RemoteICActionsLiveTest.test_02_ic_primary_restart_with_failover",
+              "outcome": "pass in 15.9 s"
+            },
+            {
+              "action": "live_remote_cluster_actions.RemoteICActionsLiveTest.test_03_ic_quorum_start_on_boot_and_nosudo_refusals",
+              "outcome": "pass in 13.9 s"
+            },
+            {
+              "action": "live_remote_cluster_lab.RemoteGaleraLabSmokeTest.test_01_all_nodes_sql_galera_systemd_and_sudo",
+              "outcome": "pass in 2.5 s"
+            },
+            {
+              "action": "live_remote_cluster_lab.RemoteGaleraLabSmokeTest.test_02_phase1_remote_management_check",
+              "outcome": "pass in 2.5 s"
+            },
+            {
+              "action": "live_remote_cluster_lab.RemoteICLabSmokeTest.test_01_all_nodes_sql_ic_systemd_sudo_and_mysqlsh",
+              "outcome": "pass in 3.1 s"
+            },
+            {
+              "action": "live_remote_cluster_lab.RemoteICLabSmokeTest.test_02_phase1_remote_management_check",
+              "outcome": "pass in 2.9 s"
+            }
+          ]
+        },
+        {
+          "commit": "7de009e57ca559a0f220da66fdc53e842e718d5a",
+          "outcome": "pass",
+          "driver": "g_restart_scenario.py on the galera-systemd lab (MariaDB 10.11 Galera with systemd and SSH, nodes 1-3; log local/rel382/evidence/7de009e5/live-g-restart.log): Stop, Start / Rejoin and host readings on a Galera node",
+          "servers": [
+            "galera-systemd lab: 3 MariaDB 10.11 Galera nodes in Docker with systemd and OpenSSH"
+          ],
+          "tools": [
+            "myflames workspace API in-process over SQL and SSH"
+          ],
+          "checks": [
+            {
+              "action": "b: Remote management proof gal-1 ready",
+              "outcome": "pass"
+            },
+            {
+              "action": "b: Remote management proof gal-2 ready",
+              "outcome": "pass"
+            },
+            {
+              "action": "b: Remote management proof gal-3 ready",
+              "outcome": "pass"
+            },
+            {
+              "action": "b: cluster report available kind galera galera",
+              "outcome": "pass"
+            },
+            {
+              "action": "b: gal-1 identity galera + Synced + role {'cluster_kind': 'galera', 'last_state': 'Synced', 'last_role': 'node'}",
+              "outcome": "pass"
+            },
+            {
+              "action": "b: gal-2 identity galera + Synced + role {'cluster_kind': 'galera', 'last_state': 'Synced', 'last_role': 'node'}",
+              "outcome": "pass"
+            },
+            {
+              "action": "b: gal-3 identity galera + Synced + role {'cluster_kind': 'galera', 'last_state': 'Synced', 'last_role': 'node'}",
+              "outcome": "pass"
+            },
+            {
+              "action": "b: same wsrep_cluster_uuid, distinct own wsrep_node_uuid",
+              "outcome": "pass"
+            },
+            {
+              "action": "E: readiness open=False answers 200, never a 500 200",
+              "outcome": "pass"
+            },
+            {
+              "action": "E: readiness open=True answers 200, never a 500 200",
+              "outcome": "pass"
+            },
+            {
+              "action": "E: open=true state is ready, or unavailable with the documented short reason ('unavailable', 'bpftrace and passwordless sudo must be ready before recording.')",
+              "outcome": "pass"
+            },
+            {
+              "action": "c: lab stop 3",
+              "outcome": "pass"
+            },
+            {
+              "action": "c: node 3 saved identity kept {'cluster_kind': 'galera', 'last_state': 'Synced', 'last_role': 'node'}",
+              "outcome": "pass"
+            },
+            {
+              "action": "c: topology Map/Members read marks node 3 not read (unreachable) [True, True, True]",
+              "outcome": "pass"
+            },
+            {
+              "action": "c: cluster/peers marks node 3 not read [True, True, True]",
+              "outcome": "pass"
+            },
+            {
+              "action": "c: cluster read marks node 3 not read in connection_group {'id': '0d089179a03941fface10f877ee67fce', 'name': 'gal-3', 'type': 'development', 'outcome': 'not_reached', 'message': 'This node is not in the component in the current cluster read; it may be down or still joining.'}",
+              "outcome": "pass"
+            },
+            {
+              "action": "c: cluster summary says mf-galera-sd-3 may be down",
+              "outcome": "pass"
+            },
+            {
+              "action": "c: saved identity keeps galera kind so Start / Rejoin is offered",
+              "outcome": "pass"
+            },
+            {
+              "action": "d: plan galera_rejoin status 200 with review_token",
+              "outcome": "pass"
+            },
+            {
+              "action": "d: run status done/ok {'status': 'done', 'outcome': 'ok'}",
+              "outcome": "pass"
+            },
+            {
+              "action": "d: lab check all Synced",
+              "outcome": "pass"
+            },
+            {
+              "action": "d: saved identity updated (Synced; new wsrep_node_uuid expected) node_uuid changed=True",
+              "outcome": "pass"
+            }
+          ]
+        },
+        {
+          "commit": "7de009e57ca559a0f220da66fdc53e842e718d5a",
+          "outcome": "pass",
+          "driver": "local/rel382/live_collections.py on lab virtual machines over SSH and SQL (throwaway HOME, vault backend; record local/rel382/evidence/7de009e5/live-collections.json): host readings on three MariaDB Galera nodes",
+          "servers": [
+            "deb12-ps84: 8.4.13-13 Percona Server (GPL), Release '13', Revision '58f70bbe'",
+            "gal1: 11.8.10-MariaDB-ubu2404-log mariadb.org binary distribution",
+            "gal2: 11.8.10-MariaDB-ubu2404-log mariadb.org binary distribution",
+            "gal3: 11.8.10-MariaDB-ubu2404-log mariadb.org binary distribution",
+            "r9-ma114: 11.4.14-MariaDB MariaDB Server",
+            "u2204-ma1011: 10.11.20-MariaDB-ubu2204 mariadb.org binary distribution"
+          ],
+          "tools": [
+            "bpftrace 0.14.0 on u2204-ma1011",
+            "bpftrace 0.17.0 on deb12-ps84",
+            "bpftrace 0.20.2 on gal1",
+            "bpftrace 0.20.2 on gal2",
+            "bpftrace 0.20.2 on gal3",
+            "bpftrace 0.26.0 on r9-ma114"
+          ],
+          "checks": [
+            {
+              "action": "three on gal1: the collection is done",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on gal1: it ended by Stop",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on gal1: the audit log has one completed entry",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on gal1: it was kept and is listed",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on gal1: the kept file holds no password",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on gal1: OS statistics have points and a report",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on gal1: 3 recordings have results",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on gal1: the Stop signal was sent",
+              "outcome": "pass"
+            },
+            {
+              "action": "os on gal1: the collection is done",
+              "outcome": "pass"
+            },
+            {
+              "action": "os on gal1: it ended by Stop",
+              "outcome": "pass"
+            },
+            {
+              "action": "os on gal1: no audit entry for OS statistics",
+              "outcome": "pass"
+            },
+            {
+              "action": "os on gal1: it was kept and is listed",
+              "outcome": "pass"
+            },
+            {
+              "action": "os on gal1: the kept file holds no password",
+              "outcome": "pass"
+            },
+            {
+              "action": "os on gal1: OS statistics have points and a report",
+              "outcome": "pass"
+            },
+            {
+              "action": "early on gal2: the collection is done",
+              "outcome": "pass"
+            },
+            {
+              "action": "early on gal2: it ended by Stop",
+              "outcome": "pass"
+            },
+            {
+              "action": "early on gal2: the audit log has one completed entry",
+              "outcome": "pass"
+            },
+            {
+              "action": "early on gal2: it was kept and is listed",
+              "outcome": "pass"
+            },
+            {
+              "action": "early on gal2: the kept file holds no password",
+              "outcome": "pass"
+            },
+            {
+              "action": "early on gal2: 3 recordings ended cleanly",
+              "outcome": "pass"
+            },
+            {
+              "action": "early on gal2: the Stop signal was sent",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on gal2: the collection is done",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on gal2: it ended by Stop",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on gal2: the audit log has one completed entry",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on gal2: it was kept and is listed",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on gal2: the kept file holds no password",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on gal2: OS statistics have points and a report",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on gal2: 3 recordings have results",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on gal2: the Stop signal was sent",
+              "outcome": "pass"
+            },
+            {
+              "action": "all on gal3: the collection is done",
+              "outcome": "pass"
+            },
+            {
+              "action": "all on gal3: it ended by Stop",
+              "outcome": "pass"
+            },
+            {
+              "action": "all on gal3: the audit log has one completed entry",
+              "outcome": "pass"
+            },
+            {
+              "action": "all on gal3: it was kept and is listed",
+              "outcome": "pass"
+            },
+            {
+              "action": "all on gal3: the kept file holds no password",
+              "outcome": "pass"
+            },
+            {
+              "action": "all on gal3: OS statistics have points and a report",
+              "outcome": "pass"
+            },
+            {
+              "action": "all on gal3: 10 recordings have results",
+              "outcome": "pass"
+            },
+            {
+              "action": "all on gal3: the Stop signal was sent",
+              "outcome": "pass"
+            },
+            {
+              "action": "quick on gal3: the collection is done",
+              "outcome": "pass"
+            },
+            {
+              "action": "quick on gal3: it ended by Stop",
+              "outcome": "pass"
+            },
+            {
+              "action": "quick on gal3: no audit entry for OS statistics",
+              "outcome": "pass"
+            },
+            {
+              "action": "quick on gal3: it was kept and is listed",
+              "outcome": "pass"
+            },
+            {
+              "action": "quick on gal3: the kept file holds no password",
+              "outcome": "pass"
+            },
+            {
+              "action": "quick on gal3: OS statistics have points and a report",
+              "outcome": "pass"
+            }
+          ]
+        }
+      ],
+      "reviews": [
+        {
+          "reviewer": "3.8.2 review gate: two independent code reviews (back end, front end) and two independent security reviews of the collections (review binding, commands on the host, Stop, secrets, untrusted text, saved files, local API). Every finding above Low was fixed with a test that fails without the fix, and the fixes were re-reviewed by a different reviewer than their author. Commit b56a6d5b answers that re-review; its tests fail without it. The commits after it change message wording and tests only.",
+          "verdict": "ship-with-follow-ups",
+          "follow_ups": [
+            "Low follow-ups are tracked outside the repository."
+          ],
+          "commit": "7de009e57ca559a0f220da66fdc53e842e718d5a"
+        }
+      ]
+    },
+    {
+      "entry": "Fixed an issue where the charts of Run queue latency",
+      "section": "Bug fixes",
+      "needs": [
+        "tests",
+        "live",
+        "layout",
+        "reviews"
+      ],
+      "tests": [
+        {
+          "command": "./run-tests.sh --result-json (throwaway HOME, MYFLAMES_SECRET_BACKEND=vault); python3 -I scripts/check_python_receipts.py",
+          "commit": "7de009e57ca559a0f220da66fdc53e842e718d5a",
+          "executed": 14201,
+          "skipped": 31,
+          "outcome": "pass",
+          "result": "Ran 14201 tests in 324.632s, OK (skipped=31), clean tree; the receipt covers every module exactly once (log local/rel382/evidence/7de009e5/fullsuite.log)."
+        },
+        {
+          "command": "node scripts/run_workspace_suites.mjs --no-build --retries 0 --jobs 3 --receipt (throwaway HOME, vault backend, after npm run build)",
+          "commit": "7de009e57ca559a0f220da66fdc53e842e718d5a",
+          "executed": 196,
+          "skipped": 0,
+          "outcome": "pass",
+          "result": "196 workspace browser suites passed on the first attempt, 0 live-lab suites skipped (receipt local/rel382/evidence/7de009e5/browser-receipt.json)."
+        }
+      ],
+      "live": [
+        {
+          "commit": "7de009e57ca559a0f220da66fdc53e842e718d5a",
+          "outcome": "pass",
+          "driver": "local/rel382/live_collections.py on lab virtual machines over SSH and SQL (throwaway HOME, vault backend; record local/rel382/evidence/7de009e5/live-collections.json): latency recordings on bpftrace 0.14 to 0.26",
+          "servers": [
+            "deb12-ps84: 8.4.13-13 Percona Server (GPL), Release '13', Revision '58f70bbe'",
+            "gal1: 11.8.10-MariaDB-ubu2404-log mariadb.org binary distribution",
+            "gal2: 11.8.10-MariaDB-ubu2404-log mariadb.org binary distribution",
+            "gal3: 11.8.10-MariaDB-ubu2404-log mariadb.org binary distribution",
+            "r9-ma114: 11.4.14-MariaDB MariaDB Server",
+            "u2204-ma1011: 10.11.20-MariaDB-ubu2204 mariadb.org binary distribution"
+          ],
+          "tools": [
+            "bpftrace 0.14.0 on u2204-ma1011",
+            "bpftrace 0.17.0 on deb12-ps84",
+            "bpftrace 0.20.2 on gal1",
+            "bpftrace 0.20.2 on gal2",
+            "bpftrace 0.20.2 on gal3",
+            "bpftrace 0.26.0 on r9-ma114"
+          ],
+          "checks": [
+            {
+              "action": "three on gal1: 3 recordings have results",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on gal2: 3 recordings have results",
+              "outcome": "pass"
+            },
+            {
+              "action": "all on gal3: 10 recordings have results",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on u2204-ma1011: 3 recordings have results",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on deb12-ps84: 3 recordings have results",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on r9-ma114: 3 recordings have results",
+              "outcome": "pass"
+            },
+            {
+              "action": "limit on r9-ma114: 1 recordings have results",
+              "outcome": "pass"
+            }
+          ]
+        }
+      ],
+      "layout": [
+        {
+          "commit": "7de009e57ca559a0f220da66fdc53e842e718d5a",
+          "view": "latency-recording: a latency recording with its fastest calls (local/rel382/shots/release-shots.mjs, throwaway HOME; looked at every shot; 2 server read(s) the shot harness refuses with 400 because this scene does not stage them; no console errors, no page overflow)",
+          "looked_at": true,
+          "shots": [
+            {
+              "width": 1440,
+              "theme": "light",
+              "file": "local/rel382/shots/7de009e5/latency-recording/latency-recording-light-1440.png",
+              "sha256": "fc44ac461b2e6f6932e07efcb2fd79f72103280dbbb8f5d637ac5d3135010977"
+            },
+            {
+              "width": 1440,
+              "theme": "dark",
+              "file": "local/rel382/shots/7de009e5/latency-recording/latency-recording-dark-1440.png",
+              "sha256": "ffd7498be566dc8ffb6486986dc4c9e865b0aa07e18ffb5eeab9a87e2d255144"
+            },
+            {
+              "width": 720,
+              "theme": "light",
+              "file": "local/rel382/shots/7de009e5/latency-recording/latency-recording-light-720.png",
+              "sha256": "316f067452715359919495fb8cf45ff63e28f742f105fd5e97f7859a30c676c3"
+            },
+            {
+              "width": 720,
+              "theme": "dark",
+              "file": "local/rel382/shots/7de009e5/latency-recording/latency-recording-dark-720.png",
+              "sha256": "0579427e69c697cf0ba7e8ae1e4c4fe0f0dc8039abb82f905d7c59f4e5af722c"
+            }
+          ]
+        }
+      ],
+      "reviews": [
+        {
+          "reviewer": "3.8.2 review gate: two independent code reviews (back end, front end) and two independent security reviews of the collections (review binding, commands on the host, Stop, secrets, untrusted text, saved files, local API). Every finding above Low was fixed with a test that fails without the fix, and the fixes were re-reviewed by a different reviewer than their author. Commit b56a6d5b answers that re-review; its tests fail without it. The commits after it change message wording and tests only.",
+          "verdict": "ship-with-follow-ups",
+          "follow_ups": [
+            "Low follow-ups are tracked outside the repository."
+          ],
+          "commit": "7de009e57ca559a0f220da66fdc53e842e718d5a"
+        }
+      ]
+    },
+    {
+      "entry": "Fixed an issue where a recording, most often Off-CPU time",
+      "section": "Bug fixes",
+      "needs": [
+        "tests",
+        "live",
+        "reviews"
+      ],
+      "tests": [
+        {
+          "command": "./run-tests.sh --result-json (throwaway HOME, MYFLAMES_SECRET_BACKEND=vault); python3 -I scripts/check_python_receipts.py",
+          "commit": "7de009e57ca559a0f220da66fdc53e842e718d5a",
+          "executed": 14201,
+          "skipped": 31,
+          "outcome": "pass",
+          "result": "Ran 14201 tests in 324.632s, OK (skipped=31), clean tree; the receipt covers every module exactly once (log local/rel382/evidence/7de009e5/fullsuite.log)."
+        },
+        {
+          "command": "node scripts/run_workspace_suites.mjs --no-build --retries 0 --jobs 3 --receipt (throwaway HOME, vault backend, after npm run build)",
+          "commit": "7de009e57ca559a0f220da66fdc53e842e718d5a",
+          "executed": 196,
+          "skipped": 0,
+          "outcome": "pass",
+          "result": "196 workspace browser suites passed on the first attempt, 0 live-lab suites skipped (receipt local/rel382/evidence/7de009e5/browser-receipt.json)."
+        }
+      ],
+      "live": [
+        {
+          "commit": "7de009e57ca559a0f220da66fdc53e842e718d5a",
+          "outcome": "pass",
+          "driver": "local/rel382/live_collections.py on lab virtual machines over SSH and SQL (throwaway HOME, vault backend; record local/rel382/evidence/7de009e5/live-collections.json): ten recordings at once and Off-CPU time on bpftrace 0.14 to 0.26",
+          "servers": [
+            "deb12-ps84: 8.4.13-13 Percona Server (GPL), Release '13', Revision '58f70bbe'",
+            "gal1: 11.8.10-MariaDB-ubu2404-log mariadb.org binary distribution",
+            "gal2: 11.8.10-MariaDB-ubu2404-log mariadb.org binary distribution",
+            "gal3: 11.8.10-MariaDB-ubu2404-log mariadb.org binary distribution",
+            "r9-ma114: 11.4.14-MariaDB MariaDB Server",
+            "u2204-ma1011: 10.11.20-MariaDB-ubu2204 mariadb.org binary distribution"
+          ],
+          "tools": [
+            "bpftrace 0.14.0 on u2204-ma1011",
+            "bpftrace 0.17.0 on deb12-ps84",
+            "bpftrace 0.20.2 on gal1",
+            "bpftrace 0.20.2 on gal2",
+            "bpftrace 0.20.2 on gal3",
+            "bpftrace 0.26.0 on r9-ma114"
+          ],
+          "checks": [
+            {
+              "action": "three on gal1: 3 recordings have results",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on gal2: 3 recordings have results",
+              "outcome": "pass"
+            },
+            {
+              "action": "all on gal3: 10 recordings have results",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on u2204-ma1011: 3 recordings have results",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on deb12-ps84: 3 recordings have results",
+              "outcome": "pass"
+            },
+            {
+              "action": "three on r9-ma114: 3 recordings have results",
+              "outcome": "pass"
+            },
+            {
+              "action": "limit on r9-ma114: 1 recordings have results",
+              "outcome": "pass"
+            }
+          ]
+        }
+      ],
+      "reviews": [
+        {
+          "reviewer": "3.8.2 review gate: two independent code reviews (back end, front end) and two independent security reviews of the collections (review binding, commands on the host, Stop, secrets, untrusted text, saved files, local API). Every finding above Low was fixed with a test that fails without the fix, and the fixes were re-reviewed by a different reviewer than their author. Commit b56a6d5b answers that re-review; its tests fail without it. The commits after it change message wording and tests only.",
+          "verdict": "ship-with-follow-ups",
+          "follow_ups": [
+            "Low follow-ups are tracked outside the repository."
+          ],
+          "commit": "7de009e57ca559a0f220da66fdc53e842e718d5a"
+        }
+      ]
+    }
+  ]
+}

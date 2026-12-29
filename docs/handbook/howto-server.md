@@ -14,7 +14,7 @@ Task guides for the Server and Workload places and the Tuning place. Reading a s
 - [Check an upgrade and dump or restore a database](howto-server.md#check-an-upgrade-and-dump-or-restore-a-database)
 - [Get MySQL Shell](howto-server.md#get-mysql-shell)
 - [Create a database user and edit its grants](howto-server.md#create-a-database-user-and-edit-its-grants)
-- [Read host metrics and record a CPU profile](howto-server.md#read-host-metrics-and-record-a-cpu-profile)
+- [Collect OS statistics and eBPF recordings](howto-server.md#collect-os-statistics-and-ebpf-recordings)
 - [Grade a server and run a full analysis](howto-server.md#grade-a-server-and-run-a-full-analysis)
 
 ## Capture diagnostics automatically when load spikes
@@ -232,26 +232,26 @@ Good to know:
 - Right-click an account row (or press Shift+F10) for lock, expire, password, rename, drop and copy actions.
 - To find privilege drift between two servers, open the **Compare** tab and pick another saved connection; accounts only on one side and differing grants are listed.
 
-## Read host metrics and record a CPU profile
+## Collect OS statistics and eBPF recordings
 
-Use this on a saved connection linked to a Linux host in **Remote management** when you want to see whether the host or `mysqld` is the bottleneck, then profile where `mysqld` spends CPU time.
+Use this on a saved connection linked to a Linux host in **Remote management** when you want to see whether the host or `mysqld` is the bottleneck, and collect OS trends and `bpftrace` recordings on one timeline.
 
-1. Open **Workload** > **Host**. If the connection is not linked yet, click **Link SSH host**, pair it with its saved **File transfer** SSH connection, and save the link (see [Set up Remote management](howto-connections.md#set-up-remote-management)).
-2. Choose a **Window** (default **10 s**) and click **Read host**. Read the top tiles (**CPU busy**, **Waiting for disk**, **Memory available**, **Swap traffic**, **mysqld memory**, **Busiest disk**), **Checks**, **mysqld threads by kind**, **Disks**, **Pressure**, and **Network**.
-3. Click **Record CPU over time (eBPF)** (or go directly to **Workload** > **Recordings** without reading Host first), then click **Open SSH session** if offered, or **Check this host**. The status line under the toolbar says whether a recording is running on this host. These checks and **Refresh all** never start a recording. If `bpftrace` or passwordless `sudo` is missing, run the shown install command or add the shown `NOPASSWD:` `sudoers` line on the host first.
-4. On **CPU profile**, keep **Seconds** at **30** (or choose 5 to 120 s) and click **Record**. Review **Command on the host** and **bpftrace program**, then click **Start recording**.
-5. Wait through **Recording** and **Resolving symbols** until **Done** appears, then click frames in the flame graph to inspect where `mysqld` spends CPU, and click **Keep this recording** to save the parsed result on this computer.
+1. Open **Workload** > **OS and eBPF**. If the connection is not linked yet, click **Link SSH host**, pair it with its saved **File transfer** SSH connection, and save the link (see [Set up Remote management](howto-connections.md#set-up-remote-management)).
+2. Under **What to collect**, keep all six **OS statistics** sections ticked (or untick any you do not need) and tick **CPU profile** (or any other **eBPF recordings** you want on the same timeline). Keep **Stop by itself after** at **5 min** and **Sample every** at **5 s** (or adjust them). To check `bpftrace` and `sudo` before starting, click **Check this host** (or **Open SSH session** if a previous session closed); if `bpftrace` or passwordless `sudo` is missing, run the shown install command or add the shown `NOPASSWD:` `sudoers` line on the host first.
+3. Click **Start**. When only OS statistics are ticked, collection begins right away; when any recording is ticked, review **Recordings**, **OS statistics**, **Commands that run on the host** (the `bpftrace` command and the harmless stop command), and **Programs** in **Start collecting**, then click **Start collecting**.
+4. Watch the live **OS statistics** trend cards (**CPU**, **Memory available**, **Swap traffic**, **Pressure (PSI)**, **Disk busy**, **Disk wait**, **Network**, **mysqld threads**) and each recording's progress row while collecting, then click **Stop** when you have enough data (or let the collection stop at its limit).
+5. Under **Results**, expand **OS statistics** for the top tiles, **Checks**, **mysqld threads by kind**, **Disks**, **Pressure**, and **Network**, click **Show result** on **CPU profile** to zoom into the flame graph and read the **Top statements** and **Waits** note over the same window, and click **Keep** to save the parsed results on this computer.
 
-![Open Workload > Host, click Read host, click Record CPU over time (eBPF), click Record on CPU profile, review the command and program, click Start recording, and read the done flame graph with the note about Top statements and Waits over the same window.](../screenshots/howto-host-recordings.gif)
+![Open Workload > OS and eBPF, tick CPU profile alongside the default OS statistics, press Start, review the command, stop command and program in Start collecting, click Start collecting, watch live OS trends and the running recording, press Stop, click Show result on CPU profile to read the OS report and CPU flame graph, and view the note about Top statements and Waits over the same window.](../screenshots/howto-host-recordings.gif)
 
-What you see: **Host** shows whether CPU, memory, swap, cgroup limits, disk wait, filesystem free space, or network overflows constrain `mysqld`, and **Recordings** turns the `CPU profile` into an interactive flame graph with a note under it of how many **Top statements** and **Waits** events changed over the same window (and **Open Top statements**).
+What you see: **OS statistics** shows live trend charts while collecting and a full report of whether CPU, memory, swap, cgroup limits, disk wait, filesystem free space, or network overflows constrain `mysqld`, while **CPU profile** turns into an interactive flame graph with a note under it showing how many **Top statements** and **Waits** events changed over the same window (and **Open Top statements**).
 
 Good to know:
 
-- SSH never opens when you browse to **Host**, **Recordings**, **Health**, or **Tuning**; it opens only when you click **Read host**, **Open SSH session**, **Check this host**, or **Record**. While that SSH session remains open, **Health** and **Full analysis** include the Host checks automatically.
-- Clicking **Cancel** while a recording runs stops waiting locally; the `bpftrace` timer stops on the host when its set seconds end, and the host stays marked busy until then.
+- SSH never opens when you browse to **OS and eBPF**, **Health**, or **Tuning**; it opens only when you press **Start**, **Check this host**, **Check host again**, or **Open SSH session**. While that SSH session stays open, **Health** and **Full analysis** include Host checks automatically.
+- Clicking **Stop** stops OS sampling and any not-yet-started recordings at once, and sends a harmless signal (`kill -0` to a one-time number above Linux's maximum PID) so `bpftrace` flushes its collected data and exits cleanly with valid partial results; if a recording had not finished attaching its probes yet, myflames retries the signal automatically until it exits (on `bpftrace` 0.25+ without kernel BTF, **CPU profile** ends at its own timer).
 
-Related: [Host and Recordings](server.md#host-and-recordings) explains every host metric and recording option, and [Set up Remote management](howto-connections.md#set-up-remote-management) covers linking an SSH login.
+Related: [OS and eBPF](server.md#os-and-ebpf) explains every OS metric, chart, and recording option, and [Set up Remote management](howto-connections.md#set-up-remote-management) covers linking an SSH login.
 
 ## Grade a server and run a full analysis
 

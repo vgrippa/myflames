@@ -694,7 +694,7 @@ def _host_findings(host):
             diag_title = str(title_raw) if title_raw is not None and title_raw != "" else key
             findings.append(_host_diagnostic_finding(
                 "host.recording.%d.%s" % (index, key), key, "%s: %s" % (label, diag_title),
-                diagnostic, (_view_link("recordings", label="Open Recordings"),), "recordings",
+                diagnostic, (_view_link("host", label="Open OS and eBPF"),), "recordings",
             ))
     return findings
 

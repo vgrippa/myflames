@@ -1,13 +1,13 @@
-// Refresh all and Host (Server.tsx hostRefreshes):
-// (d) Host never read on this connection: skipped by Refresh all (even when
-//     Health sees an open session or no_session).
-// (a) Health records no_session, then Host read succeeds (open: true):
-//     Refresh all includes Host (open: false) and updates the section count.
-// (b) A Health no_session read that started before a Host read and arrives
-//     after it does not stop Refresh all from refreshing Host (open: false).
+// Refresh all and OS and eBPF (Server.tsx hostRefreshes):
+// (d) No OS collection or host read on this connection: skipped by Refresh all
+//     (even when Health sees an open session or no_session).
+// (a) Health records no_session, then an OS collection runs in OS and eBPF:
+//     Refresh all includes OS and eBPF (open: false) and updates the section count.
+// (b) A Health no_session read that started before an OS collection and arrives
+//     after it does not stop Refresh all from refreshing OS and eBPF (open: false).
 // (c) When /api/remote/host (open: false) answers with the backend no_session
-//     refusal, Refresh all shows a plain non-error status for Host, keeps the
-//     previous Host report on screen, and never opens SSH.
+//     refusal, Refresh all shows a plain non-error status for OS and eBPF,
+//     keeps the previous report on screen, and never opens SSH.
 // Every endpoint is mocked: no SSH, no host, no database.
 import assert from "node:assert/strict";
 import { connectionAction } from "./connection-helpers.mjs";
@@ -16,6 +16,8 @@ import { load, open, pause } from "./perf-harness.mjs";
 
 const hostReport = await load("host-report.json");
 const readiness = await load("trace-readiness.json");
+const staticCatalog = await load("trace-collection-catalog.json");
+const osSeries = await load("trace-collection-os.json");
 const health = await load("health-mysql-8.4.json");
 
 const family = {
@@ -79,6 +81,9 @@ let heldHealthRequest = null;
 let heldHealthBody = null;
 let healthCalls = 0;
 let configCalls = 0;
+let colSeq = 1;
+let seq = Date.now(); // The server numbers its answers.
+const collections = new Map();
 
 const h = await open("/api/remote/host", "host-refresh-all", {
   "/api/profiles/list": () => ({
@@ -103,6 +108,84 @@ const h = await open("/api/remote/host", "host-refresh-all", {
   "/api/live/config": () => {
     configCalls += 1;
     return { status: 500, body: { error: "Not mocked" } };
+  },
+  "/api/remote/trace/list": () => ({
+    status: 200,
+    body: {
+      collections: [...collections.values()].reverse().map(({ context, ...c }) => ({ ...c, seq: ++seq })),
+      seq,
+      catalog: staticCatalog,
+    },
+  }),
+  "/api/remote/trace/plan": (body) => ({
+    status: 200,
+    body: {
+      token: `tok-${colSeq}`,
+      os: body.os,
+      limit_s: body.limit_s,
+      interval_s: body.interval_s,
+      needs_review: false,
+      recordings: [],
+      stop_command: null,
+      memory: null,
+      expires_at: new Date(Date.now() + 300000).toISOString(),
+    },
+  }),
+  "/api/remote/trace/run": () => {
+    const id = `col-${colSeq++}`;
+    const now = new Date().toISOString();
+    collections.set(id, {
+      collection_id: id,
+      state: "collecting",
+      ended_by: null,
+      created_at: now,
+      started_at: now,
+      finished_at: null,
+      limit_s: 300,
+      interval_s: 5,
+      stop: { requested_at: null, signal: null, message: null, ends_by: null },
+      os: {
+        state: "sampling",
+        sections: ["cpu", "memory", "pressure", "disks", "network", "threads"],
+        points: osSeries.points.slice(0, 2),
+        next: 2,
+        report: null,
+        family: null,
+        message: null,
+        late_samples: 0,
+      },
+      items: [],
+      context: null,
+      saved: false,
+      audit_id: null,
+      host: "db1",
+    });
+    return { status: 200, body: { collection_id: id, state: "collecting", seq: ++seq } };
+  },
+  "/api/remote/trace/stop": (body) => {
+    const cur = collections.get(body.collection_id);
+    const done = {
+      ...cur,
+      state: "done",
+      ended_by: "user",
+      finished_at: new Date().toISOString(),
+      stop: { requested_at: new Date().toISOString(), signal: "not_needed", message: null, ends_by: null },
+      os: { ...cur.os, state: "done", report: hostReport, family },
+    };
+    collections.set(body.collection_id, done);
+    return { status: 200, body: { ...done, seq: ++seq } };
+  },
+  "/api/remote/trace/get": (body) => {
+    const cur = collections.get(body.collection_id);
+    const after = Number(body.after || 0);
+    return {
+      status: 200,
+      body: {
+        ...cur,
+        seq: ++seq,
+        os: cur.os ? { ...cur.os, points: cur.os.points.slice(after), next: cur.os.points.length } : null,
+      },
+    };
   },
 }, { list: "docked" });
 
@@ -225,16 +308,16 @@ try {
   await page.waitForSelector("#connections-table", { visible: true });
   await connectionAction(page, "db1-prod", "Use");
 
-  // ---- (d) Host never read: skipped even if Health reports a session, and when Health reports no_session ----
+  // ---- (d) Host never collected: skipped even if Health reports a session or no_session ----
   await h.server();
   await h.view("health");
   await page.waitForSelector(`${view("health")} .health-host [data-diagnostic="host:host_swap"]`, { visible: true });
   assert.equal(hostRead().length, 0, "Health never calls /api/remote/host");
 
   const { menuCount: baseCount } = await runRefreshAll();
-  assert.equal(hostRead().length, 0, "(d) Host never read: Refresh all skips Host even when Health saw a session");
+  assert.equal(hostRead().length, 0, "(d) OS and eBPF never collected: Refresh all skips Host even when Health saw a session");
 
-  // Record Health no_session (still without ever reading Host).
+  // Record Health no_session (still without ever starting a collection).
   healthBody = { ...health, host: noSession };
   const healthBeforeNoSession = healthCalls;
   await h.refresh();
@@ -242,33 +325,36 @@ try {
   await page.waitForSelector(`${view("health")} [data-host-state="no_session"]`, { visible: true });
   assert.equal(await readRefreshMenuCount(), baseCount, "(d) menu count excludes Host after Health no_session");
   await runRefreshAll();
-  assert.equal(hostRead().length, 0, "(d) Host never read: Refresh all skips Host after Health no_session");
+  assert.equal(hostRead().length, 0, "(d) OS and eBPF never collected: Refresh all skips Host after Health no_session");
 
-  // ---- (a) Health no_session, then Host read succeeds, then Refresh all includes Host (open: false) ----
+  // ---- (a) Health no_session, then OS collection runs, then Refresh all includes Host (open: false) ----
   await h.workload();
   await h.view("host");
-  await page.waitForSelector(`${view("host")} .view-empty`, { visible: true });
-  assert.equal(hostRead().length, 0, "opening Host reads nothing until clicked");
+  await page.waitForSelector(`${view("host")} [data-action="collect-start"]`, { visible: true });
+  assert.equal(hostRead().length, 0, "opening OS and eBPF reads nothing over SSH until Start is clicked");
 
-  await page.click(`${view("host")} .view-empty button.primary`);
-  await page.waitForSelector(`${view("host")} .tile-grid`, { visible: true });
-  assert.equal(hostRead().length, 1, "Read host calls /api/remote/host once");
-  assert.equal(hostRead()[0].open, true, "Read host click sends open=true");
+  await page.click(`${view("host")} [data-action="collect-start"]`);
+  await page.waitForSelector(`${view("host")} [data-action="collect-stop"]`, { visible: true });
+  await page.waitForSelector(`${view("host")} [data-live-charts]`, { visible: true });
+  await page.click(`${view("host")} [data-action="collect-stop"]`);
+  await page.waitForSelector(`${view("host")} [data-host-report] .tile-grid`, { visible: true });
 
   healthBody = { ...health, host: family };
+  await h.server();
+  await h.view("health");
   assert.equal(
     await readRefreshMenuCount(),
     baseCount + 1,
-    "(a) menu section count includes Host once Host read succeeds after older Health no_session",
+    "(a) menu section count includes OS and eBPF once an OS collection ran after older Health no_session",
   );
 
   const afterHostRun = await runRefreshAll();
-  assert.equal(afterHostRun.menuCount, baseCount + 1, "(a) Refresh all includes Host in section count");
-  assert.equal(hostRead().length, 2, "(a) Refresh all calls /api/remote/host after Host read succeeded");
-  assert.equal(hostRead()[1].open, false, "(a) Refresh all sends open=false and never opens SSH");
+  assert.equal(afterHostRun.menuCount, baseCount + 1, "(a) Refresh all includes OS and eBPF in section count");
+  assert.equal(hostRead().length, 1, "(a) Refresh all calls /api/remote/host after OS collection");
+  assert.equal(hostRead()[0].open, false, "(a) Refresh all sends open=false and never opens SSH");
   await checkViewports("host-after-refresh-all");
 
-  // ---- (b) Delayed Health no_session that started before Host read and arrives after it ----
+  // ---- (b) Delayed Health no_session that started before OS collection and arrives after it ----
   await h.server();
   await h.view("health");
   await page.waitForSelector(`${view("health")} .health-host [data-diagnostic="host:host_swap"]`, { visible: true });
@@ -278,15 +364,16 @@ try {
   await h.refresh();
   await waitFor(() => heldHealthRequest !== null, "delayed Health request to start");
 
-  // While that older Health request is still in flight, click Refresh on Host (open: true).
+  // While that older Health request is still in flight, start and stop a new OS collection.
   await h.workload();
   await h.view("host");
-  await page.waitForSelector(`${view("host")} .tile-grid`, { visible: true });
-  await h.refresh();
-  await waitFor(() => hostRead().length === 3, "Host click refresh while Health is still in flight");
-  assert.equal(hostRead()[2].open, true, "(b) Host refresh click sends open=true");
+  await page.waitForSelector(`${view("host")} [data-action="collect-start"]`, { visible: true });
+  await page.click(`${view("host")} [data-action="collect-start"]`);
+  await page.waitForSelector(`${view("host")} [data-action="collect-stop"]`, { visible: true });
+  await page.click(`${view("host")} [data-action="collect-stop"]`);
+  await page.waitForSelector(`${view("host")} [data-action="collect-start"]`, { visible: true });
 
-  // Now let the older Health no_session response arrive AFTER the Host read succeeded.
+  // Now let the older Health no_session response arrive AFTER the OS collection succeeded.
   await heldHealthRequest.respond({
     status: 200,
     contentType: "application/json",
@@ -297,23 +384,21 @@ try {
   await h.view("health");
   await page.waitForSelector(`${view("health")} [data-host-state="no_session"]`, { visible: true });
 
-  // Host must still be included in Refresh all despite the late-arriving Health no_session.
   assert.equal(
     await readRefreshMenuCount(),
     baseCount + 1,
-    "(b) delayed Health no_session arriving after Host read does not drop Host from Refresh all",
+    "(b) delayed Health no_session arriving after OS collection does not drop OS and eBPF from Refresh all",
   );
   const afterDelayedHealth = await runRefreshAll();
-  assert.equal(afterDelayedHealth.menuCount, baseCount + 1, "(b) Refresh all still includes Host");
-  assert.equal(hostRead().length, 4, "(b) Refresh all calls /api/remote/host after late Health no_session");
-  assert.equal(hostRead()[3].open, false, "(b) Refresh all still sends open=false");
+  assert.equal(afterDelayedHealth.menuCount, baseCount + 1, "(b) Refresh all still includes OS and eBPF");
+  assert.equal(hostRead().length, 2, "(b) Refresh all calls /api/remote/host after late Health no_session");
+  assert.equal(hostRead()[1].open, false, "(b) Refresh all still sends open=false");
 
-  // ---- (c) Backend no_session refusal shows plain non-error status and keeps Host report ----
-  // Exact refusal shape from myflames/ui.py + remote_trace.host for open:false when no SSH session is open.
+  // ---- (c) Backend no_session refusal shows plain non-error status and keeps previous report ----
   state.queue.push({
     status: 400,
     body: {
-      error: "Read host to open its SSH session.",
+      error: "Start a collection in OS and eBPF to open its SSH session.",
       code: "no_session",
       fix: null,
       sudoers_line: null,
@@ -321,11 +406,10 @@ try {
   });
   const afterClosedSession = await runRefreshAll();
   assert.equal(afterClosedSession.menuCount, baseCount + 1, "(c) Refresh all attempts Host with open=false");
-  assert.equal(hostRead().length, 5, "(c) Refresh all calls /api/remote/host once and never retries with open=true");
-  assert.equal(hostRead()[4].open, false, "(c) Refresh all sends open=false and never opens SSH");
-  assert.doesNotMatch(afterClosedSession.statusText, /\bHost\b.*failed/, "(c) closed SSH session is not reported as a Host failure");
+  assert.equal(hostRead().length, 3, "(c) Refresh all calls /api/remote/host once and never retries with open=true");
+  assert.equal(hostRead()[2].open, false, "(c) Refresh all sends open=false and never opens SSH");
+  assert.doesNotMatch(afterClosedSession.statusText, /\bOS and eBPF\b.*failed/, "(c) closed SSH session is not reported as a failure");
 
-  // Open the Refresh all popover and verify the Host entry is a plain, non-error status.
   await page.click(".server-place .refresh-all-status");
   await page.waitForSelector('.popover .refresh-all-list li[data-view="host"]', { visible: true });
   const hostEntry = await page.$eval('.popover .refresh-all-list li[data-view="host"]', (el) => {
@@ -342,23 +426,23 @@ try {
   assert.equal(hostEntry.state, "skipped", "(c) Refresh all Host entry is in skipped state");
   assert.doesNotMatch(hostEntry.pillClass, /tone-problem|problem/, "(c) Refresh all Host status pill is non-error");
   assert.match(hostEntry.text, /Not refreshed/, "(c) Refresh all Host pill uses existing non-error wording");
-  assert.match(hostEntry.text, /SSH session closed\. Read host on Host to reopen it\./, "(c) Refresh all Host entry explains closed SSH session");
-  assert.equal(hostEntry.errorBdi, "SSH session closed. Read host on Host to reopen it.", "(c) Refresh all error text is isolated in bdi");
+  assert.match(hostEntry.text, /SSH session closed\. Start a collection in OS and eBPF to reopen it\./, "(c) Refresh all Host entry explains closed SSH session");
+  assert.equal(hostEntry.errorBdi, "SSH session closed. Start a collection in OS and eBPF to reopen it.", "(c) Refresh all error text is isolated in bdi");
   assert.equal(hostEntry.popoverOverflowX, false, "(c) Refresh all popover wraps long text without horizontal overflow");
   assert.ok(await page.$('.popover .popover-title bdi'), "(c) Refresh all popover title isolates connection label in bdi");
   assert.match(hostEntry.text, /The previous report stays\./, "(c) Refresh all Host entry says the previous report stays");
   await page.keyboard.press("Escape");
   await page.waitForSelector(".popover .refresh-all-list", { hidden: true });
 
-  // The last Host report stays on screen, with a plain note above it, and no SSH read was triggered.
+  // The previous report stays on screen, with a plain note above it, and no SSH read was triggered.
   await h.workload();
   await h.view("host");
-  await page.waitForSelector(`${view("host")} .tile-grid`, { visible: true });
-  assert.equal(await page.$(`${view("host")} .gate`), null, "(c) last Host report stays on screen instead of gate");
+  await page.waitForSelector(`${view("host")} [data-host-report] .tile-grid`, { visible: true });
+  assert.equal(await page.$(`${view("host")} .gate`), null, "(c) previous report stays on screen instead of gate");
   const hostNote = await page.$eval('.refresh-note[data-view="host"]', (e) => e.textContent.trim());
-  assert.match(hostNote, /SSH session closed\. Read host on Host to reopen it\./);
+  assert.match(hostNote, /SSH session closed\. Start a collection in OS and eBPF to reopen it\./);
   assert.match(hostNote, /This is the previous report\./);
-  assert.equal(hostRead().length, 5, "(c) viewing Host after no_session opens no SSH");
+  assert.equal(hostRead().length, 3, "(c) viewing OS and eBPF after no_session opens no SSH");
   await checkViewports("host-after-no-session");
 } finally {
   const errors = h.errors.filter((e) => !/Not mocked/.test(e));

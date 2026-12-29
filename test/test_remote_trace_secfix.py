@@ -61,7 +61,7 @@ class RemoteTraceSecfixTests(TraceHarness):
             with self.assertRaises(remote_actions.RemoteActionRefusal) as caught:
                 self._host_read(open_session=False)
         self.assertEqual(caught.exception.code, 'needs_check')
-        self.assertEqual(str(caught.exception), 'Read host to check this host again.')
+        self.assertEqual(str(caught.exception), 'Start a collection in Workload > OS and eBPF to check this host again.')
         self.session_opener.assert_not_called()
 
     def test_s4_open_false_refuses_when_start_time_pid_or_trust_changed(self):
@@ -126,55 +126,6 @@ class RemoteTraceSecfixTests(TraceHarness):
 
     # --- S1: post-spawn busy claim uses kill_budget_s unless bpftrace exit was seen ---
 
-    def test_s1_cancel_after_spawn_keeps_busy_until_kill_budget_and_blocks_plan(self):
-        # Catalog mock gives kill_budget_s = seconds + 15 = 20 for seconds = 5.
-        planned = self.planned(options={'seconds': 5})
-        self.assertEqual(planned['duration_s'], 5)
-        self.assertEqual(planned['kill_budget_s'], 20)
-
-        def block(kwargs):
-            kwargs['cancel'].wait(5)
-            return {'outcome': 'unknown', 'reason': 'cancelled', 'output': '', 'truncated': False}
-
-        self.trace_handler = block
-        before_mono = remote_trace.time.monotonic()
-        before_wall = remote_trace.time.time()
-        started = self.start(planned)
-        self.assertTrue(self.spawned.wait(2))
-        cancelled = remote_trace.cancel({'recording_id': started['recording_id']}, self.workspace)
-        after_mono = remote_trace.time.monotonic()
-        after_wall = remote_trace.time.time()
-
-        self.assertEqual(cancelled['state'], 'cancelled')
-        self.assertEqual(cancelled['message'], remote_trace.CANCEL_MESSAGE)
-        self.assertIn('symbol-resolution', cancelled['message'])
-        self.assertIsNotNone(cancelled.get('busy_until'))
-
-        host = ('db1.example', 22)
-        claim = remote_trace._BUSY[host]
-        self.assertGreaterEqual(claim['until'], before_mono + 20)
-        self.assertLessEqual(claim['until'], after_mono + 20)
-        busy_wall = _iso_epoch(cancelled['busy_until'])
-        self.assertGreaterEqual(busy_wall, before_wall + 20 - 0.1)
-        self.assertLessEqual(busy_wall, after_wall + 20 + 0.1)
-
-        # Past duration_s (5s), still before kill_budget_s (20s): host stays busy and plan refuses.
-        mid_mono = before_mono + 10
-        with mock.patch.object(remote_trace.time, 'monotonic', return_value=mid_mono):
-            self.assertIsNotNone(remote_trace._busy_until(host))
-            ready = remote_trace.readiness({'connection': self._conn_dict()}, self.workspace)
-            self.assertEqual(ready['state'], 'busy')
-            self.assertEqual(ready['busy_until'], cancelled['busy_until'])
-            with self.assertRaises(remote_actions.RemoteActionRefusal) as caught:
-                self.planned(options={'seconds': 5})
-            self.assertEqual(caught.exception.code, 'busy')
-
-        # Past kill_budget_s: claim clears and a second plan succeeds.
-        with mock.patch.object(remote_trace.time, 'monotonic', return_value=claim['until'] + 1):
-            self.assertIsNone(remote_trace._busy_until(host))
-            second = self.planned(options={'seconds': 5})
-            self.assertIn('token', second)
-
     def test_s1_done_and_bpftrace_error_with_output_release_at_once(self):
         host = ('db1.example', 22)
 
@@ -196,17 +147,16 @@ class RemoteTraceSecfixTests(TraceHarness):
         self.assertIsNone(remote_trace._busy_until(host))
         self.assertIn('token', self.planned())
 
-        # outcome == 'error' WITHOUT bpftrace output keeps claim for kill_budget_s.
+        # A confirmed nonzero exit releases the claim even without output.
         self.trace_handler = lambda kw: {
             'exit_code': 1, 'outcome': 'error', 'truncated': False,
             'output': '', 'reason': 'The host command exited with status 1.',
         }
         ended = self.finish(self.start())
         self.assertEqual(ended['state'], 'failed')
-        self.assertIsNotNone(remote_trace._busy_until(host))
-        with self.assertRaises(remote_actions.RemoteActionRefusal) as caught:
-            self.planned()
-        self.assertEqual(caught.exception.code, 'busy')
+        self.assertIsNone(remote_trace._busy_until(host))
+        self.assertNotIn(host, remote_trace._BUSY)
+        self.assertIn('token', self.planned())
 
     # --- S3: both SSH secret and SQL password redacted across all outputs, files and audit ---
 
@@ -298,19 +248,21 @@ class RemoteTraceSecfixTests(TraceHarness):
         with mock.patch.object(waits, 'compute_waits', return_value={
             'window': {'events': [{'name': 'wait/%s/%s' % (SSH_SECRET, SQL_SECRET), 'count': 3}]}
         }):
-            done = self.finish(self.start())
+            started = self.start()
+            done = self.finish(started)
+        parsed = remote_trace.result({'collection_id': started['collection_id'], 'catalog_id': 'cpu_profile'}, self.workspace)
 
         self.assertEqual(done['state'], 'done')
-        done_blob = json.dumps(done)
+        done_blob = json.dumps([done, parsed])
         self.assertNotIn(SSH_SECRET, done_blob)
         self.assertNotIn(SQL_SECRET, done_blob)
-        self.assertIs(done['result']['total'], 9)
-        self.assertIs(done['result']['truncated'], False)
+        self.assertIs(parsed['result']['total'], 9)
+        self.assertIs(parsed['result']['truncated'], False)
 
-        saved = remote_trace.save({'recording_id': done['recording_id']}, self.workspace)
+        saved = remote_trace.save({'collection_id': done['collection_id']}, self.workspace)
         self.assertNotIn(SSH_SECRET, json.dumps(saved))
         self.assertNotIn(SQL_SECRET, json.dumps(saved))
-        saved_path = self.store.path.parent / 'recordings' / (done['recording_id'] + '.json')
+        saved_path = self.store.path.parent / 'recordings' / (done['collection_id'] + '.json')
         saved_text = saved_path.read_text(encoding='utf-8')
         self.assertNotIn(SSH_SECRET, saved_text)
         self.assertNotIn(SQL_SECRET, saved_text)

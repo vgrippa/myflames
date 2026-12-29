@@ -831,6 +831,42 @@ class TraceTransportTests(unittest.TestCase):
         self.assertEqual(result['outcome'], 'unknown')
         self.assertFalse(any(t.name == 'trace-ssh-input' for t in threading.enumerate()))
 
+    @unittest.skipUnless(os.name == 'posix', 'local process boundary uses POSIX')
+    def test_errors_printed_in_the_middle_of_the_json_leave_it_whole(self):
+        # bpftrace 0.20.2 on a busy host: one error line arrived in two pieces
+        # around a piece of the map it was printing.
+        from myflames import ebpf_catalog
+        code = '\n'.join((
+            'import sys',
+            'out, err = sys.stdout.buffer, sys.stderr.buffer',
+            'def say(stream, text): stream.write(text.encode()); stream.flush()',
+            r"""say(out, '{"type": "attached_probes", "data": {"probes": 3}}\n{"type": "map", "data": {"@offcpu": {')""",
+            "say(err, 'ERROR: failed to look up stack id 129634 (pid 517)')",
+            r"""say(out, '"518,ib_log_writer,\\n\\t1234 fn+0\\n,\\n": 99, ')""",
+            r"say(err, ': -9\n')",
+            r"""say(out, '"519,connection,\\n\\t1235 fn+1\\n,\\n": 5}}}\n')""",
+        ))
+        for _ in range(5):
+            result = self.local_run(code, argv=['/usr/bin/bpftrace', '-f', 'json', '-'], trace=True, parse_only=True, stdin_bytes=b'')
+            self.assertEqual((result['outcome'], result['output']), ('ok', ''))
+            text = galera_host.parse_text(result)
+            self.assertTrue(text.endswith('}}}\nERROR: failed to look up stack id 129634 (pid 517): -9\n'), text[-200:])
+            parsed = ebpf_catalog.parse('off_cpu', text, '0.20.2')
+            self.assertNotIn('error', parsed)
+            self.assertEqual(parsed['total'], 104)
+            self.assertTrue(any('1 diagnostics' in note and 'lost' in note for note in parsed['notes']), parsed['notes'])
+
+    @unittest.skipUnless(os.name == 'posix', 'local process boundary uses POSIX')
+    def test_both_streams_share_one_output_cap(self):
+        for out, err, truncated in ((60, 39, False), (60, 41, True), (0, 101, True), (101, 0, True)):
+            with self.subTest(out=out, err=err):
+                result = self.local_run('import sys; sys.stdout.write("o" * %d); sys.stderr.write("e" * %d)' % (out, err),
+                                        argv=['/usr/bin/bpftrace', '-f', 'json', '-'], trace=True, parse_only=True,
+                                        stdin_bytes=b'', cap=100)
+                self.assertEqual(result['truncated'], truncated)
+                self.assertLessEqual(len(galera_host.parse_text(result)), 100)
+        self.assertFalse(any(t.name == 'galera-ssh-output' for t in threading.enumerate()))
+
 
 if __name__ == '__main__':
     unittest.main()

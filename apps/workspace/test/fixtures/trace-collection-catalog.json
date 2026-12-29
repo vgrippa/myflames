@@ -1,0 +1,191 @@
+[
+  {
+    "id": "cpu_profile",
+    "title": "CPU profile",
+    "question": "Where does mysqld spend CPU, per thread kind?",
+    "scope": null,
+    "kind": "stacks",
+    "overhead": "low",
+    "enabled": null,
+    "why_not": null,
+    "options": {
+      "seconds": {
+        "min": 5,
+        "max": 120,
+        "default": 30
+      }
+    }
+  },
+  {
+    "id": "off_cpu",
+    "title": "Off-CPU time",
+    "question": "Why do threads wait (I/O, fsync, futex contention, network)?",
+    "scope": null,
+    "kind": "stacks",
+    "overhead": "medium",
+    "enabled": null,
+    "why_not": null,
+    "options": {
+      "seconds": {
+        "min": 5,
+        "max": 120,
+        "default": 30
+      }
+    }
+  },
+  {
+    "id": "run_queue_latency",
+    "title": "Run queue latency",
+    "question": "Do MySQL and MariaDB threads wait for a CPU?",
+    "scope": "The first wakeup before a thread has run is missed.",
+    "kind": "histogram",
+    "overhead": "medium",
+    "enabled": null,
+    "why_not": null,
+    "options": {
+      "seconds": {
+        "min": 5,
+        "max": 600,
+        "default": 30
+      }
+    }
+  },
+  {
+    "id": "block_io_latency",
+    "title": "Block I/O latency",
+    "question": "What is block device latency per operation and issuing thread?",
+    "scope": null,
+    "kind": "histogram",
+    "overhead": "low",
+    "enabled": null,
+    "why_not": null,
+    "options": {
+      "seconds": {
+        "min": 5,
+        "max": 600,
+        "default": 30
+      }
+    }
+  },
+  {
+    "id": "fsync_by_file",
+    "title": "fsync by file kind",
+    "question": "How long do redo, binary log, data, and doublewrite fsync and fdatasync calls take?",
+    "scope": "Calls whose file name cannot be read from the file descriptor are grouped under other.",
+    "kind": "histogram",
+    "overhead": "low",
+    "enabled": null,
+    "why_not": null,
+    "options": {
+      "seconds": {
+        "min": 5,
+        "max": 600,
+        "default": 30
+      }
+    }
+  },
+  {
+    "id": "slow_fs_ops",
+    "title": "Slow filesystem ops",
+    "question": "Which file reads, writes, and fsyncs took longer than the limit you set?",
+    "scope": "Covers vfs_read, vfs_write, and vfs_fsync_range only. Misses InnoDB native AIO (io_submit), io_uring I/O, and kernels that inline vfs_fsync_range.",
+    "kind": "events",
+    "overhead": "medium",
+    "enabled": null,
+    "why_not": null,
+    "options": {
+      "seconds": {
+        "min": 5,
+        "max": 120,
+        "default": 30
+      },
+      "min_ms": {
+        "min": 1,
+        "max": 5000,
+        "default": 10
+      }
+    }
+  },
+  {
+    "id": "tcp_sessions",
+    "title": "TCP sessions on the MySQL port",
+    "question": "How much inbound and outbound connection churn occurs per client?",
+    "scope": null,
+    "kind": "table",
+    "overhead": "low",
+    "enabled": null,
+    "why_not": null,
+    "options": {
+      "seconds": {
+        "min": 5,
+        "max": 600,
+        "default": 30
+      },
+      "port": {
+        "min": 1,
+        "max": 65535,
+        "default": 3306
+      }
+    }
+  },
+  {
+    "id": "tcp_retransmits_drops",
+    "title": "TCP retransmits and drops",
+    "question": "Are there TCP retransmits or server-context packet drops?",
+    "scope": "Drop reason labels are unavailable.",
+    "kind": "table",
+    "overhead": "low",
+    "enabled": null,
+    "why_not": null,
+    "options": {
+      "seconds": {
+        "min": 5,
+        "max": 600,
+        "default": 30
+      },
+      "port": {
+        "min": 1,
+        "max": 65535,
+        "default": 3306
+      }
+    }
+  },
+  {
+    "id": "syscalls",
+    "title": "Syscall summary",
+    "question": "Which syscalls do mysqld threads make, and how slow are they?",
+    "scope": null,
+    "kind": "table",
+    "overhead": "high",
+    "enabled": null,
+    "why_not": null,
+    "options": {
+      "seconds": {
+        "min": 5,
+        "max": 30,
+        "default": 10
+      },
+      "acknowledge_overhead": {
+        "type": "bool",
+        "required": true
+      }
+    }
+  },
+  {
+    "id": "page_faults_oom",
+    "title": "Page faults and OOM",
+    "question": "Is mysqld hitting major page faults or OOM kills?",
+    "scope": "Victims not observed running as mysqld are reported as unclassified host victims.",
+    "kind": "events",
+    "overhead": "low",
+    "enabled": null,
+    "why_not": null,
+    "options": {
+      "seconds": {
+        "min": 5,
+        "max": 600,
+        "default": 30
+      }
+    }
+  }
+]
