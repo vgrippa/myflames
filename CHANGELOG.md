@@ -6,6 +6,16 @@ This file lists the changes merged since the last release. Add an entry under [U
 
 ## [Unreleased]
 
+### New features
+
+- Adds Start/Stop host collections to **Workload > OS and eBPF**. Tick any mix of **OS statistics** (**CPU**, **Memory and swap**, **Pressure**, **Disks**, **Network**, **mysqld threads**) and **eBPF recordings** on one timeline, set **Stop by itself after** and **Sample every**, press **Start**, watch live OS trend charts and recording progress, and press **Stop** at any time to keep the OS samples and early-stop recording results collected so far.
+
+### Improvements
+
+- Combines **Workload > Host** and **Workload > Recordings** into one **Workload > OS and eBPF** view with one checklist, one **Start** / **Stop** control, and live charts and results on the same page. Saved recordings from earlier releases continue to open there.
+- Command search (**⌘K** / **Ctrl+K**) now finds **Workload > OS and eBPF** by terms such as `ebpf`, `bpftrace`, `os stats`, `cpu`, `flame graph`, and `collect`.
+- Improves host metric reading speed over SSH and reads only the OS statistic sections you ticked so live trend charts start sooner.
+
 ### Bug fixes
 
-- **Service actions on MariaDB Galera nodes with a slow recovery**: Restart, Stop and Rolling restart no longer refuse a healthy node with "The service start time differs by more than 10 seconds from SQL time minus Uptime". MariaDB 10.6.28, 10.11.19, 11.4.13, 11.8.9, 12.3.3, 13.0.2 and 13.1.1, and later releases of each series, run Galera recovery before the server starts, inside the same service process, and a recovery longer than 10 seconds made the **Same server** check fail until the next restart. The check now accepts a server that started while its service was starting, when the process ID and the full hostname also match.
+- **Service actions on MariaDB Galera nodes with a slow recovery**: Restart, Stop and Rolling restart no longer refuse a healthy node with "The service start time differs by more than 10 seconds from SQL time minus Uptime". MariaDB 10.6.28, 10.11.19, 11.4.13, 11.8.9, 12.3.3, 13.0.2 and 13.1.1, and later releases of each series, run Galera recovery before the server starts, inside the same service process, and a recovery longer than 10 seconds made the **Same server** check fail until the next restart. The check now accepts a server that started while its service was starting, when the process ID and the full hostname also match. The same check also blocked **Host** and **Recordings** on those nodes.
