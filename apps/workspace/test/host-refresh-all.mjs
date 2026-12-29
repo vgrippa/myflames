@@ -82,6 +82,7 @@ let heldHealthBody = null;
 let healthCalls = 0;
 let configCalls = 0;
 let colSeq = 1;
+let seq = Date.now(); // The server numbers its answers.
 const collections = new Map();
 
 const h = await open("/api/remote/host", "host-refresh-all", {
@@ -111,7 +112,8 @@ const h = await open("/api/remote/host", "host-refresh-all", {
   "/api/remote/trace/list": () => ({
     status: 200,
     body: {
-      collections: [...collections.values()].reverse(),
+      collections: [...collections.values()].reverse().map(({ context, ...c }) => ({ ...c, seq: ++seq })),
+      seq,
       catalog: staticCatalog,
     },
   }),
@@ -158,7 +160,7 @@ const h = await open("/api/remote/host", "host-refresh-all", {
       audit_id: null,
       host: "db1",
     });
-    return { status: 200, body: { collection_id: id, state: "collecting" } };
+    return { status: 200, body: { collection_id: id, state: "collecting", seq: ++seq } };
   },
   "/api/remote/trace/stop": (body) => {
     const cur = collections.get(body.collection_id);
@@ -171,7 +173,7 @@ const h = await open("/api/remote/host", "host-refresh-all", {
       os: { ...cur.os, state: "done", report: hostReport, family },
     };
     collections.set(body.collection_id, done);
-    return { status: 200, body: done };
+    return { status: 200, body: { ...done, seq: ++seq } };
   },
   "/api/remote/trace/get": (body) => {
     const cur = collections.get(body.collection_id);
@@ -180,6 +182,7 @@ const h = await open("/api/remote/host", "host-refresh-all", {
       status: 200,
       body: {
         ...cur,
+        seq: ++seq,
         os: cur.os ? { ...cur.os, points: cur.os.points.slice(after), next: cur.os.points.length } : null,
       },
     };

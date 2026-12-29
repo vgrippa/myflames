@@ -498,7 +498,8 @@ export function RecordingResultView({
   entry: CatalogEntry | undefined;
 }) {
   const title = entry?.title || item.catalog_id;
-  const durationS = itemDurationSeconds(item);
+  // Under half a second there is no time to share out: counts only.
+  const durationS = itemDurationSeconds(item) || null;
   if (!result) return <p className="hint">This recording has no result.</p>;
   if ("error" in result) return <p className="form-error" role="alert">{result.error}</p>;
   const notes = result.notes && result.notes.length > 0 ? (

@@ -5041,6 +5041,7 @@ const recordingContexts = JSON.parse(await fs.readFile(path.join(root, "test/fix
 const hostFamily = { family: "host", status: "ok", diagnostics: [], metrics: [] };
 let recordingProfile = "";
 const collectionsState = new Map();
+let seq = Date.now(); // The server numbers its answers.
 GUIDE_MOCKS.set("host-recordings", () => {
   collectionsState.clear();
   return {
@@ -5106,7 +5107,7 @@ GUIDE_MOCKS.set("host-recordings", () => {
         audit_id: 1,
         host: "db1",
       });
-      return ok({ collection_id: id, state: "collecting" });
+      return ok({ collection_id: id, state: "collecting", seq: ++seq });
     },
     "/api/remote/trace/stop": (body) => {
       const cur = collectionsState.get(body.collection_id);
@@ -5121,19 +5122,20 @@ GUIDE_MOCKS.set("host-recordings", () => {
         context: recordingContexts.partial,
       };
       collectionsState.set(body.collection_id, done);
-      return ok(done);
+      return ok({ ...done, seq: ++seq });
     },
     "/api/remote/trace/get": (body) => {
       const cur = collectionsState.get(body.collection_id);
       const after = Number(body.after || 0);
       return ok({
         ...cur,
+        seq: ++seq,
         os: cur.os ? { ...cur.os, points: cur.os.points.slice(after), next: cur.os.points.length } : null,
       });
     },
     "/api/remote/trace/result": () => ok({ catalog_id: "cpu_profile", result: cpuRecording.result, message: null }),
-    "/api/remote/trace/list": () => ok({ collections: [...collectionsState.values()], catalog: hostCatalog }),
-    "/api/remote/trace/save": (body) => ok({ collection_id: body.collection_id, saved: true }),
+    "/api/remote/trace/list": () => ok({ collections: [...collectionsState.values()].map(({ context, ...c }) => ({ ...c, seq: ++seq })), seq, catalog: hostCatalog }),
+    "/api/remote/trace/save": (body) => ok({ ...collectionsState.get(body.collection_id), saved: true, seq: ++seq }),
   };
 });
 GUIDES.push(

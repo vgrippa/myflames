@@ -275,6 +275,10 @@ export type CollectionItem = {
 
 export type CollectionView = {
   collection_id: string;
+  /** The server's order of its answers: a higher one describes a later state. */
+  seq: number;
+  /** Set here, not by the server: the answer that brought points, reports and context. */
+  detail_seq?: number;
   state: CollectionState;
   ended_by: CollectionEndedBy;
   created_at: string;
@@ -294,6 +298,7 @@ export type CollectionView = {
 export type TraceRunResult = {
   collection_id: string;
   state: CollectionState;
+  seq: number;
 };
 
 export type TraceResultResponse = {
@@ -304,6 +309,7 @@ export type TraceResultResponse = {
 
 export type TraceListResponse = {
   collections: CollectionView[];
+  seq: number;
   catalog: CatalogEntry[];
 };
 

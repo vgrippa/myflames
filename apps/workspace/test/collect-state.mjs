@@ -35,8 +35,7 @@ const {
   itemDurationSeconds,
   collectionStatus,
   mergeSeriesPoints,
-  mergeCollectionView,
-  mergeCollectionSummary,
+  mergeCollection,
   downsampleSeries,
   collectionCursor,
   reconcileCollectionList,
@@ -237,22 +236,20 @@ assert.deepEqual(merged, { points: [p0, p1, p2], next: 3 });
 const stale = mergeSeriesPoints(merged.points, [p1], 1, 2);
 assert.deepEqual(stale, { points: [p0, p1, p2], next: 3 });
 
-const existingView = {
-  ...baseCol,
-  os: { state: "sampling", sections: ["cpu"], points: [p0, p1], next: 2, report: null, family: null, message: null, late_samples: 0 },
+// `seq` is the server's order of its answers. A detail has a context key, a list entry does not.
+const osPart = { state: "sampling", sections: ["cpu"], points: [p0, p1], next: 2, report: null, family: null, message: null, late_samples: 0 };
+const listed = (view, seq, change = {}) => {
+  const { context, detail_seq, os, ...rest } = view;
+  const { points, report, family, ...part } = os ?? {};
+  return { ...rest, os: os && part, ...change, seq };
 };
-const updatedView = mergeCollectionView(existingView, {
-  ...baseCol,
-  os: { state: "sampling", sections: ["cpu"], points: [p2], next: 3, report: null, family: null, message: null, late_samples: 0 },
-}, 2);
+const existingView = mergeCollection(undefined, { ...baseCol, seq: 10, context: null, os: osPart });
+assert.deepEqual([existingView.os.points, existingView.detail_seq], [[p0, p1], 10]);
+const updatedView = mergeCollection(existingView, { ...baseCol, seq: 20, context: null, os: { ...osPart, points: [p2], next: 3 } }, 2);
 assert.equal(updatedView.os.points.length, 3);
 assert.equal(updatedView.os.next, 3);
 // List summary without points preserves already fetched points.
-const fromSummary = mergeCollectionSummary(updatedView, {
-  ...baseCol,
-  saved: true,
-  os: { state: "sampling", sections: ["cpu"] },
-});
+const fromSummary = mergeCollection(updatedView, listed(updatedView, 30, { saved: true }));
 assert.equal(fromSummary.saved, true);
 assert.equal(fromSummary.os.points.length, 3);
 
@@ -293,29 +290,44 @@ const noon = new Date(2026, 11, 29, 12, 0, 0);
 assert.equal(whenLabel(noon.toISOString(), noon.getTime()), noon.toLocaleTimeString(), "today shows the time only");
 assert.equal(whenLabel(noon.toISOString(), noon.getTime() + 86400000), `${noon.toLocaleDateString()} ${noon.toLocaleTimeString()}`);
 
-// ---- 9. List snapshots protect only entries learned or updated in flight ----
-const old = { ...baseCol, collection_id: "old", state: "done" };
-const started = { ...existingView, collection_id: "started" };
-assert.deepEqual(reconcileCollectionList([old], [old, started], []), [started],
-  "an empty late list drops its old entries but keeps Start");
-assert.deepEqual(reconcileCollectionList([existingView], [existingView], []), [],
-  "an unchanged active collection known before the request can expire");
-assert.deepEqual(reconcileCollectionList([existingView], [updatedView], []), [updatedView],
-  "an active collection observed again after the request survives");
-const terminal = { ...updatedView, state: "done", finished_at: "2026-12-29T10:00:15Z" };
-assert.deepEqual(reconcileCollectionList([existingView], [terminal], []), [terminal],
-  "finishing during the request does not erase the collection");
-assert.equal(reconcileCollectionList([existingView], [terminal], [existingView])[0], terminal);
-assert.equal(mergeCollectionSummary(terminal, existingView), terminal,
-  "an active summary never replaces a terminal detail, even before the request");
-assert.equal(mergeCollectionSummary(updatedView, existingView), updatedView,
-  "a smaller summary cursor cannot roll back a newer detail");
-assert.equal(reconcileCollectionList([existingView], [updatedView], [{ ...existingView, saved: true }])[0], updatedView);
-assert.equal(reconcileCollectionList([updatedView], [updatedView], [{ ...updatedView, saved: true }])[0].saved, true,
-  "a fresh summary updates an unchanged entry");
+// ---- 9. Answers apply in the order the server made them, whatever order they arrive in ----
+const none = new Set();
+const ids = (list) => list.map((c) => c.collection_id);
+const old = { ...baseCol, collection_id: "old", state: "done", seq: 5 };
+const started = { ...existingView, collection_id: "started", seq: 12 };
+assert.deepEqual(ids(reconcileCollectionList([old, started], { seq: 11, collections: [] }, none)), ["started"],
+  "a list made before Start drops what expired and keeps the new collection");
+assert.deepEqual(reconcileCollectionList([started], { seq: 13, collections: [] }, none), [],
+  "a list made later than our last answer is right about what is gone");
+assert.deepEqual(reconcileCollectionList([], { seq: 13, collections: [listed(existingView, 13)] }, new Set([existingView.collection_id])), [],
+  "a deleted collection never comes back with an older list");
+
+const report = { interval_s: 5 }, family = { diagnostics: [] };
+const item = (state) => ({ catalog_id: "cpu_profile", state, has_result: state === "done" });
+const stopInfo = (signal) => ({ requested_at: signal && "2026-12-29T10:00:14Z", signal, message: null, ends_by: null });
+const stopping = mergeCollection(updatedView, { ...baseCol, seq: 40, state: "stopping", stop: stopInfo("failed"), items: [item("done")],
+  context: { queries: [] }, os: { ...osPart, state: "done", points: [], next: 3, report, family } }, 3);
+const late = { ...baseCol, seq: 35, state: "collecting", stop: stopInfo(null), items: [item("running")], context: null, os: { ...osPart, points: [p2], next: 3 } };
+for (const [name, answer] of [["detail", late], ["list entry", listed(late, 35)]]) {
+  const after = mergeCollection(stopping, answer, 2);
+  assert.deepEqual(after, stopping, `an older ${name} changes nothing: state, stop, items, report and context stay`);
+}
+const done = mergeCollection(stopping, { ...stopping, seq: 50, state: "done", os: { ...stopping.os, points: [] } }, 3);
+assert.deepEqual([done.state, done.os.points.length, done.os.report], ["done", 3, report]);
+const kept = mergeCollection(done, { ...done, seq: 60, saved: true }, 0);
+assert.equal(mergeCollection(kept, { ...done, seq: 55 }, 0).saved, true, "a read sent before Keep does not undo it");
+// The list can overtake the detail: its newer summary stays, and the detail still brings its half.
+const listFirst = mergeCollection(updatedView, listed(done, 70, { saved: true }));
+assert.deepEqual([listFirst.state, listFirst.os.report], ["done", null]);
+const both = mergeCollection(listFirst, { ...done, seq: 65, os: { ...done.os, points: [] } }, 3);
+assert.deepEqual([both.state, both.saved, both.os.points.length, both.os.report, both.context], ["done", true, 3, report, { queries: [] }]);
+// Two reads of one running collection, answered in the other order.
+const second = mergeCollection(existingView, { ...baseCol, seq: 22, context: null, os: { ...osPart, points: [p2], next: 3 } }, 2);
+assert.deepEqual(mergeCollection(second, { ...baseCol, seq: 21, context: null, os: { ...osPart, points: [], next: 2 } }, 2), second);
+assert.equal(mergeCollection(undefined, { ...baseCol, seq: 1, context: null, os: null }).os, null);
 
 // ---- 10. First read failure never advances the local cursor ------------------
-const summaryOnly = { ...existingView, os: { ...existingView.os, points: undefined, next: 99 } };
+const summaryOnly = mergeCollection(undefined, listed({ ...existingView, os: { ...osPart, next: 99 } }, 10));
 assert.equal(collectionCursor(summaryOnly), 0);
 assert.equal(collectionCursor(undefined), 0);
 assert.equal(collectionCursor(baseCol), 0);
@@ -326,7 +338,7 @@ for (let attempt = 0; attempt < 2; attempt++) {
   cursors.push(after);
   try {
     if (attempt === 0) throw new Error("first read failed");
-    reopened = mergeCollectionView(reopened, updatedView, after);
+    reopened = mergeCollection(reopened, updatedView, after);
   } catch (error) {
     assert.equal(error.message, "first read failed");
   }
@@ -406,7 +418,5 @@ for (const missing of [
   "SQL context: 1 top statement changed; 1 wait event changed.");
 assert.equal(contextNote(null).text, "");
 assert.match(contextNote(contexts.unavailable).text, /^No SQL context/);
-assert.equal(mergeCollectionView(terminal, existingView), terminal,
-  "an older active detail racing Stop cannot revive the terminal collection");
 
 console.log("collect-state: ok");

@@ -92,6 +92,8 @@ const pendingPlans = new Map();
 const profileOf = (conn) => conn?.profile_id || "p-db1";
 const keys = (obj) => Object.keys(obj).sort();
 
+// The server numbers every answer about a collection when it makes it.
+let seq = Date.now();
 const h = await open("/api/remote/host", "host-collect", {
   "/api/profiles/list": () => ({
     status: 200,
@@ -113,14 +115,16 @@ const h = await open("/api/remote/host", "host-collect", {
     calls.list.push(body);
     assert.deepEqual(keys(body), ["connection"]);
     const pid = profileOf(body.connection);
+    const listSeq = ++seq;
     const list = [...(colsByProfile[pid]?.values() || [])]
       .reverse()
       .map((entry) => ({
         ...entry.view,
+        seq: ++seq,
         os: entry.view.os ? { state: entry.view.os.state, sections: entry.view.os.sections, next: entry.view.os.points.length } : null,
         context: undefined,
       }));
-    const answer = { collections: list, catalog: staticCatalog };
+    const answer = { collections: list, seq: listSeq, catalog: staticCatalog };
     if (holdNextList) {
       holdNextList = false;
       heldList = { request, body: structuredClone(answer) };
@@ -213,7 +217,7 @@ const h = await open("/api/remote/host", "host-collect", {
     const rec = { profileId, view, results: {} };
     allCols.set(id, rec);
     colsByProfile[profileId].set(id, rec);
-    return { status: 200, body: { collection_id: id, state: "collecting" } };
+    return { status: 200, body: { collection_id: id, state: "collecting", seq: ++seq } };
   },
   "/api/remote/trace/stop": (body) => {
     calls.stop.push(body);
@@ -231,7 +235,7 @@ const h = await open("/api/remote/host", "host-collect", {
       os: rec.view.os ? { ...rec.view.os, state: "done", report, family } : null,
       items: rec.view.items.map((i) => ({ ...i, state: "done", ended_at: finished, has_result: true })),
     };
-    return { status: 200, body: rec.view };
+    return { status: 200, body: { ...rec.view, seq: ++seq } };
   },
   "/api/remote/trace/get": (body) => {
     calls.get.push(body);
@@ -248,6 +252,7 @@ const h = await open("/api/remote/host", "host-collect", {
       delay: detailDelay,
       body: {
         ...rec.view,
+        seq: ++seq,
         os: rec.view.os
           ? { ...rec.view.os, points: rec.view.os.points.slice(after), next: rec.view.os.points.length }
           : null,
@@ -266,7 +271,7 @@ const h = await open("/api/remote/host", "host-collect", {
     assert.deepEqual(keys(body), ["collection_id"]);
     const rec = allCols.get(body.collection_id);
     rec.view = { ...rec.view, saved: true };
-    return { status: 200, body: { collection_id: body.collection_id, saved: true } };
+    return { status: 200, body: { ...rec.view, seq: ++seq } };
   },
   "/api/remote/trace/delete": (body) => {
     calls.del.push(body);
@@ -841,7 +846,7 @@ try {
         state: "stopping",
         stop: { requested_at: new Date().toISOString(), signal: "failed", message: "SSH timed out sending kill -0.", ends_by: new Date(Date.now() + 60000).toISOString() },
       };
-      return { status: 200, body: rec.view };
+      return { status: 200, body: { ...rec.view, seq: ++seq } };
     }
     const itemStart = "2026-12-29T18:01:00+00:00";
     const itemEnd = "2026-12-29T18:01:41+00:00";
@@ -857,7 +862,7 @@ try {
     };
     rec.results.fsync_by_file = histRec.result;
     rec.results.cpu_profile = stacksRec.result;
-    return { status: 200, body: rec.view };
+    return { status: 200, body: { ...rec.view, seq: ++seq } };
   };
 
   await clickAt(`${view("host")} [data-action="collect-stop"]`);
@@ -991,6 +996,19 @@ try {
   await page.waitForSelector(`${view("host")} [data-trend-card="cpu"] [data-series-line="busy"] path`, { visible: true });
   assert.equal(await text(`${view("host")} [data-setup-summary] > span`), "Collecting: OS: CPU, Memory and swap, Pressure, Disks, mysqld threads",
     "after a reload the line names what is running, not the default choice");
+  // The last reading can be opened meanwhile; the locked checklist stays closed.
+  await h.view("top");
+  await openRefreshMenu(page);
+  await page.click('.view-refresh-menu [data-action="refresh-all"]');
+  await h.view("host");
+  await page.waitForSelector(`${view("host")} [data-last-reading-row]`, { visible: true });
+  await waitFor(async () => !(await page.$(".server-place .refresh-all-stop")), "Refresh every view finished");
+  await clickAt(`${view("host")} [data-last-reading-row]`);
+  await page.waitForSelector(`${view("host")} [data-collect-live]`, { hidden: true });
+  assert.equal(await page.$(`${view("host")} [data-collect-setup]`), null, "the checklist stays closed while a collection runs");
+  assert.match(await text(`${view("host")} [data-setup-summary]`), /^Collecting: /);
+  await clickAt(`${view("host")} [data-collection-row="${runningId}"]`);
+  await page.waitForSelector(`${view("host")} [data-collect-live="${runningId}"]`, { visible: true });
   // The backend no longer knows the collection (deleted elsewhere, app restarted): stop asking, offer Start.
   allCols.delete(runningId);
   await page.waitForSelector(`${view("host")} [data-action="collect-start"]`, { visible: true, timeout: 8000 });
@@ -1027,6 +1045,25 @@ try {
   assert.ok(await page.$(`${view("host")} [data-trend-card="cpu"] [data-series-line="busy"] path`), "retry loaded the earlier points");
   assert.equal(await text(`${view("host")} [data-recording-context]`),
     "SQL context: 1 top statement changed; 1 wait event changed. Open Top statements", "missing context times name no window");
+
+  // Deleting a collection while it is still being read: the late answer does not bring it back.
+  const goneId = "deleted-while-read";
+  allCols.set(goneId, { profileId: "p-db1", results: {}, view: { ...structuredClone(col1.view), collection_id: goneId, saved: false } });
+  colsByProfile["p-db1"].set(goneId, allCols.get(goneId));
+  await h.view("top");
+  await h.view("host");
+  await page.waitForSelector(`${view("host")} [data-collection-row="${goneId}"]`, { visible: true });
+  detailDelay = 900;
+  const goneRead = page.waitForResponse((response) => response.url().endsWith("/api/remote/trace/get"));
+  await clickAt(`${view("host")} [data-collection-row="${goneId}"]`);
+  await page.waitForSelector(`${view("host")} [data-detail-loading]`, { visible: true });
+  await clickAt(`${view("host")} [data-action="delete-collection"]`);
+  await page.waitForSelector(`${view("host")} [data-collection-row="${goneId}"]`, { hidden: true });
+  await goneRead;
+  detailDelay = 0;
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(calls.get.at(-1).collection_id, goneId);
+  assert.equal(await page.$(`${view("host")} [data-collection-row="${goneId}"]`), null, "a deleted collection stays deleted");
 
   // F7: legacy stack results expose samples in text, tooltips and aria labels.
   const legacyId = "legacy-samples";

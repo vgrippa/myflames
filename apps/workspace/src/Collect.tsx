@@ -3,7 +3,7 @@
 // the same page. Keeps running collections alive across view and place switches
 // (mounted in Server.tsx keptViews). SSH opens only when Start or Check this
 // host is pressed.
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ApiError,
   traceDelete,
@@ -42,7 +42,7 @@ import {
   collectionCursor,
   reconcileCollectionList,
   rankDisks,
-  mergeCollectionView,
+  mergeCollection,
   newestFirst,
   pruneDisabledRecordings,
   collectionSelection,
@@ -151,13 +151,13 @@ function LiveOsCharts({ sections, points, running }: { sections: readonly OsSect
   const diskNames = rankedDisks.slice(0, 3);
   // Retain a device's slot as ranking changes. Read and write use the same
   // device color, with different dashes. Both charts share this assignment.
-  const diskSlots = useRef(new Map<string, number>());
-  const slots = diskSlots.current;
-  for (const name of slots.keys()) if (!diskNames.includes(name)) slots.delete(name);
+  const diskSlots = useRef<ReadonlyMap<string, number>>(new Map());
+  const slots = new Map([...diskSlots.current].filter(([name]) => diskNames.includes(name)));
   for (const name of diskNames) if (!slots.has(name)) {
     const used = new Set(slots.values());
     slots.set(name, [0, 1, 2].find((slot) => !used.has(slot)) ?? 0);
   }
+  useLayoutEffect(() => { diskSlots.current = slots; });
   const diskNote = rankedDisks.length > diskNames.length
     ? `Shows the ${diskNames.length} busiest of ${rankedDisks.length} disks. ${running ? "The report after Stop" : "The report below"} lists every disk.`
     : undefined;
@@ -570,6 +570,8 @@ function CollectFor({
   const pollInFlight = useRef(false);
   const fetchedResults = useRef(new Set<string>());
   const fetchedDetails = useRef(new Set<string>());
+  const finalDetails = useRef(new Set<string>());
+  const removed = useRef(new Set<string>());
   const notifiedCollected = useRef(new Set<string>());
   const collectionsRef = useRef(collections);
   collectionsRef.current = collections;
@@ -597,16 +599,27 @@ function CollectFor({
   }, [onHostCollected, connKey]);
 
   const upsertDetail = useCallback((incoming: CollectionView, after: number) => {
-    if (isTerminalCollection(incoming.state)) fetchedDetails.current.add(incoming.collection_id);
+    const cid = incoming.collection_id;
+    if (removed.current.has(cid)) return;
+    if (isTerminalCollection(incoming.state)) {
+      fetchedDetails.current.add(cid);
+      finalDetails.current.add(cid);
+      setDetailReads((prev) => (prev[cid] ? { ...prev, [cid]: { loading: false, error: "" } } : prev));
+    }
     setCollections((prev) => {
-      const idx = prev.findIndex((c) => c.collection_id === incoming.collection_id);
-      if (idx < 0) return [mergeCollectionView(undefined, incoming, after), ...prev];
+      const idx = prev.findIndex((c) => c.collection_id === cid);
+      if (idx < 0) return [mergeCollection(undefined, incoming, after), ...prev];
       const next = [...prev];
-      next[idx] = mergeCollectionView(prev[idx], incoming, after);
+      next[idx] = mergeCollection(prev[idx], incoming, after);
       return next;
     });
     notifyCollectedIfNeeded(incoming);
   }, [notifyCollectedIfNeeded]);
+
+  const forget = useCallback((cid: string) => {
+    removed.current.add(cid);
+    setCollections((prev) => prev.filter((c) => c.collection_id !== cid));
+  }, []);
 
   // Every get uses the number of points actually loaded in this view.
   const readDetail = useCallback(async (cid: string) => {
@@ -618,14 +631,12 @@ function CollectFor({
 
   // Listing collections and the static catalog never opens SSH.
   const loadList = useCallback(async () => {
-    const before = collectionsRef.current;
     try {
       const answer = await traceList(connection);
       if (!mounted.current) return;
       if (Array.isArray(answer.catalog)) setStaticCatalog(answer.catalog);
-      const list = Array.isArray(answer.collections) ? answer.collections : [];
-      const merged = reconcileCollectionList(before, collectionsRef.current, list);
-      setCollections((prev) => reconcileCollectionList(before, prev, list));
+      const merged = reconcileCollectionList(collectionsRef.current, answer, removed.current);
+      setCollections((prev) => reconcileCollectionList(prev, answer, removed.current));
       for (const c of merged) notifyCollectedIfNeeded(c);
       const running = merged.find(isActiveCollection);
       if (running) {
@@ -668,7 +679,7 @@ function CollectFor({
       } catch (e) {
         if (!mounted.current) return;
         if (e instanceof ApiError && e.code === "not_found") {
-          setCollections((prev) => prev.filter((c) => c.collection_id !== activeId));
+          forget(activeId);
           setPollWarning("");
         } else {
           setPollWarning("Could not read the collection. Trying again.");
@@ -679,7 +690,7 @@ function CollectFor({
     };
     const timer = window.setInterval(() => { void pollOnce(); }, POLL_MS);
     return () => window.clearInterval(timer);
-  }, [activeId, readDetail]);
+  }, [activeId, readDetail, forget]);
 
   // One-second clock tick while collecting or while any item is running.
   const needsClock = !!activeCollection && (
@@ -701,7 +712,8 @@ function CollectFor({
       await readDetail(cid);
       if (mounted.current) setDetailReads((prev) => ({ ...prev, [cid]: { loading: false, error: "" } }));
     } catch (e) {
-      if (mounted.current) setDetailReads((prev) => ({ ...prev, [cid]: {
+      // Another read may have brought the finished collection meanwhile.
+      if (mounted.current && !finalDetails.current.has(cid)) setDetailReads((prev) => ({ ...prev, [cid]: {
         loading: false, error: toCollectError(e, "The collection could not be read.").message,
       } }));
     }
@@ -814,6 +826,7 @@ function CollectFor({
     const nowIso = new Date().toISOString();
     const initial: CollectionView = {
       collection_id: started.collection_id,
+      seq: started.seq,
       state: started.state,
       ended_by: null,
       created_at: nowIso,
@@ -902,11 +915,8 @@ function CollectFor({
     setStoppingReq(true);
     setActionError("");
     try {
-      const after = collectionCursor(activeCollection);
       const updated = await traceStop(activeCollection.collection_id);
-      if (!mounted.current) return;
-      // traceStop returns the view; preserve previously fetched points if omitted.
-      upsertDetail(updated, updated.os?.points?.length ? 0 : after);
+      if (mounted.current) upsertDetail(updated, 0);
     } catch (e) {
       if (mounted.current) setActionError(e instanceof Error && e.message ? e.message : "Could not send Stop to the server.");
     } finally {
@@ -917,9 +927,8 @@ function CollectFor({
   async function handleKeep(c: CollectionView) {
     setActionError("");
     try {
-      await traceSave(c.collection_id);
-      if (!mounted.current) return;
-      setCollections((prev) => prev.map((x) => (x.collection_id === c.collection_id ? { ...x, saved: true } : x)));
+      const kept = await traceSave(c.collection_id);
+      if (mounted.current) upsertDetail(kept, 0);
     } catch (e) {
       if (mounted.current) setActionError(e instanceof Error && e.message ? e.message : "Could not keep the collection.");
     }
@@ -931,7 +940,7 @@ function CollectFor({
     try {
       await traceDelete(c.collection_id);
       if (!mounted.current) return;
-      setCollections((prev) => prev.filter((x) => x.collection_id !== c.collection_id));
+      forget(c.collection_id);
       if (selectedId === c.collection_id) onSelectId("");
       setDeleteTarget(null);
     } catch (e) {
@@ -967,7 +976,7 @@ function CollectFor({
     nowMs,
   });
 
-  const setupCollapsed = setupExpandedFor === "" ||
+  const setupCollapsed = isRunning || setupExpandedFor === "" ||
     (!!shownCollection && setupExpandedFor !== shownCollection.collection_id);
   const notReady = readiness && readiness.state !== "ready";
 
@@ -1206,7 +1215,7 @@ function CollectFor({
             </p>
           )}
           {shownCollection.os && (
-            <LiveOsCharts sections={shownCollection.os.sections} points={shownCollection.os.points || []}
+            <LiveOsCharts key={shownCollection.collection_id} sections={shownCollection.os.sections} points={shownCollection.os.points || []}
               running={isActiveCollection(shownCollection)} />
           )}
           {shownCollection.items.length > 0 && (

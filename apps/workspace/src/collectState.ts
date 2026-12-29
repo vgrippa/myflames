@@ -424,25 +424,21 @@ export function collectionCursor(collection: Pick<CollectionView, "os"> | undefi
   return collection?.os?.points?.length ?? 0;
 }
 
-/** Reconcile a list with the immutable snapshot taken before requesting it.
- * Missing old entries expire. Entries discovered, or seen active again, while
- * the request was pending survive even when absent from its older answer. */
+/** The list as the server gave it, plus the collections learned about after it
+ * was made. `removed` holds what this view deleted or found gone: an older
+ * answer never brings it back. */
 export function reconcileCollectionList(
-  before: readonly CollectionView[],
   current: readonly CollectionView[],
-  summaries: readonly CollectionView[],
+  answer: { seq: number; collections: readonly CollectionView[] },
+  removed: ReadonlySet<string>,
 ): CollectionView[] {
-  const known = new Map(before.map((c) => [c.collection_id, c]));
   const held = new Map(current.map((c) => [c.collection_id, c]));
-  const returned = new Set(summaries.map((c) => c.collection_id));
-  const changed = (c: CollectionView) => known.get(c.collection_id) !== c;
-  const merged = summaries.map((summary) => {
-    const c = held.get(summary.collection_id);
-    return c && changed(c) ? c : mergeCollectionSummary(c, summary);
-  });
-  return [...merged, ...current.filter((c) => !returned.has(c.collection_id) &&
-    (!known.has(c.collection_id) || (changed(c) &&
-      (isActiveCollection(c) || isActiveCollection(known.get(c.collection_id)!)))))];
+  const returned = new Set(answer.collections.map((c) => c.collection_id));
+  return [
+    ...answer.collections.filter((c) => !removed.has(c.collection_id))
+      .map((c) => mergeCollection(held.get(c.collection_id), c)),
+    ...current.filter((c) => !returned.has(c.collection_id) && c.seq > answer.seq),
+  ];
 }
 
 /** Peak utilization over the whole window, then peak combined throughput,
@@ -558,72 +554,34 @@ export function mergeSeriesPoints(
   return { points: merged, next };
 }
 
-/** Merge a `/api/remote/trace/get` or `/stop` view into an existing local view,
- * preserving previously fetched series points and final report when omitted. */
-export function mergeCollectionView(
+/** Merge a server answer into the local view. Answers can arrive in another
+ * order than the server made them, so each half changes only with a newer one:
+ * the summary every answer carries, and the points, reports and context only a
+ * detail carries (a list never does). `after` is the first point asked for. */
+export function mergeCollection(
   existing: CollectionView | undefined,
   incoming: CollectionView,
   after = 0,
 ): CollectionView {
-  if (!existing) {
-    if (!incoming.os) return incoming;
-    const pts = incoming.os.points ?? [];
-    const next = Math.max(pts.length, incoming.os.next ?? 0);
-    return { ...incoming, os: { ...incoming.os, points: pts, next } };
-  }
-  if (isTerminalCollection(existing.state) && !isTerminalCollection(incoming.state)) return existing;
-  let os = incoming.os;
-  if (incoming.os) {
-    const prevPoints = existing.os?.points ?? [];
-    const hasIncomingPoints = Array.isArray(incoming.os.points);
-    const merged = hasIncomingPoints
-      ? mergeSeriesPoints(prevPoints, incoming.os.points, after, incoming.os.next)
-      : { points: [...prevPoints], next: Math.max(prevPoints.length, incoming.os.next ?? existing.os?.next ?? 0) };
-    os = {
-      ...existing.os,
-      ...incoming.os,
-      points: merged.points,
-      next: merged.next,
-      report: incoming.os.report !== undefined ? incoming.os.report : existing.os?.report ?? null,
-      family: incoming.os.family !== undefined ? incoming.os.family : existing.os?.family ?? null,
-    };
-  } else if (existing.os && incoming.os === undefined) {
-    os = existing.os;
-  }
-  return {
-    ...existing,
-    ...incoming,
-    os,
-    context: incoming.context !== undefined ? incoming.context : existing.context,
-  };
-}
-
-/** Merge a `/api/remote/trace/list` summary into a locally held view without
- * wiping points, reports, or context already fetched by `/get`. */
-export function mergeCollectionSummary(
-  existing: CollectionView | undefined,
-  summary: CollectionView,
-): CollectionView {
-  if (!existing) return summary;
-  // A stale active summary must not revive a completed detail, move Stop back
-  // to Collecting, or hide samples already fetched from a newer detail.
-  const phase = { planned: 0, collecting: 1, stopping: 2, done: 3, failed: 3 };
-  if (phase[existing.state] > phase[summary.state] ||
-      collectionCursor(existing) > (summary.os?.next ?? collectionCursor(existing))) return existing;
-  const os = summary.os
-    ? {
-        ...summary.os,
-        points: summary.os.points !== undefined ? summary.os.points : existing.os?.points,
-        next: summary.os.next !== undefined ? summary.os.next : existing.os?.next,
-        report: summary.os.report !== undefined ? summary.os.report : existing.os?.report,
-        family: summary.os.family !== undefined ? summary.os.family : existing.os?.family,
-      }
-    : summary.os;
+  const summary = existing && existing.seq > incoming.seq ? existing : incoming;
+  const isDetail = incoming.context !== undefined;
+  const takeDetail = isDetail && incoming.seq >= (existing?.detail_seq ?? 0);
+  const detail = takeDetail ? incoming : existing;
+  const points = takeDetail
+    ? mergeSeriesPoints(existing?.os?.points ?? [], incoming.os?.points, after).points
+    : existing?.os?.points;
   return {
     ...existing,
     ...summary,
-    os,
-    context: summary.context !== undefined && summary.context !== null ? summary.context : existing.context,
+    detail_seq: takeDetail ? incoming.seq : existing?.detail_seq,
+    context: detail?.context ?? null,
+    os: summary.os && {
+      ...summary.os,
+      points,
+      next: Math.max(points?.length ?? 0, summary.os.next ?? 0),
+      report: detail?.os?.report ?? null,
+      family: detail?.os?.family ?? null,
+    },
   };
 }
 

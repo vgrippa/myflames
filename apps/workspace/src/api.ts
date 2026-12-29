@@ -2997,7 +2997,7 @@ export const traceGet = (collection_id: string, after = 0, signal?: AbortSignal)
 export const traceResult = (collection_id: string, catalog_id: string, signal?: AbortSignal) =>
   api<TraceResultResponse>("remote/trace/result", { collection_id, catalog_id }, signal);
 export const traceSave = (collection_id: string, signal?: AbortSignal) =>
-  api<{ collection_id: string; saved?: boolean }>("remote/trace/save", { collection_id }, signal);
+  api<CollectionView>("remote/trace/save", { collection_id }, signal);
 export const traceDelete = (collection_id: string, signal?: AbortSignal) =>
   api<{ collection_id: string; deleted?: boolean }>("remote/trace/delete", { collection_id }, signal);
 /** Whether a server runs DuckDB and through which route (connection/test `duckdb`; absent for other servers). */

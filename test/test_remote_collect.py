@@ -1796,7 +1796,7 @@ class CollectionTests(CollectHarness):
             self.finish(started)
         snap_mock.assert_not_called()
 
-        # 2. When 'threads' is ticked, read one snapshot per sample (after take_sample,
+        # 2. When 'threads' is ticked, read one snapshot per sample (beside take_sample,
         # before trailing check, same cancel scope); points and final report use the kinds.
         self.metrics.compare.side_effect = real_metrics.compare
         snapshots = [
@@ -1850,9 +1850,9 @@ class CollectionTests(CollectHarness):
         self.assertEqual(view['os']['state'], 'done')
         self.assertGreaterEqual(len(scopes), 2)
         self.assertTrue(all(sc is job['stop_event'] for sc in scopes))
-        # Each sample runs take_sample -> _thread_snapshot -> trailing _check_process.
+        # Both reads of a sample end before its trailing _check_process.
         for n in (1, 2):
-            self.assertLess(events.index(('take_sample', n)), events.index(('thread_snapshot', n)))
+            self.assertLess(events.index(('take_sample', n)), events.index(('trailing_check', n)))
             self.assertLess(events.index(('thread_snapshot', n)), events.index(('trailing_check', n)))
         point_kinds = set(view['os']['points'][-1]['threads'])
         report_kinds = {row['name'] for row in view['os']['report']['threads_by_name']}
@@ -1886,7 +1886,7 @@ class CollectionTests(CollectHarness):
         self.assertEqual(len(scopes), 2)
         self.assertIs(scopes[0], job['stop_event'])
         self.assertIs(scopes[1], job['event'])
-        self.assertLess(events.index(('take_sample', 2)), events.index(('thread_snapshot', 2)))
+        self.assertLess(events.index(('take_sample', 2)), events.index(('trailing_check', 2)))
         self.assertLess(events.index(('thread_snapshot', 2)), events.index(('trailing_check', 2)))
         self.assertEqual(set(view['os']['points'][0]['threads']), {'connection', 'InnoDB purge'})
         self.assertEqual({row['name'] for row in view['os']['report']['threads_by_name']},

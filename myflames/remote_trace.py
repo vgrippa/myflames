@@ -10,6 +10,7 @@ import contextlib
 import copy
 import datetime
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -1134,9 +1135,16 @@ def plan(payload, workspace):
             'memory': memory, 'expires_at': _iso(time.time() + tokens.ttl)}
 
 
+# Orders the answers a view receives: they can arrive in another order than they
+# were made. It starts at the clock so that a restarted app stays ahead.
+_ANSWERS = itertools.count(int(time.time() * 1000))
+
+
 def _view(job, after=0, summary=False):
+    # A running collection's caller holds _LOCK, so a higher seq is a later state.
     public = job['public']
     view = copy.deepcopy({key: value for key, value in public.items() if key not in ('items', 'os')})
+    view['seq'] = next(_ANSWERS)
     view['items'] = [copy.deepcopy({key: value for key, value in item.items() if key != 'result'})
                      for item in public['items']]
     part = public['os']
@@ -1270,7 +1278,7 @@ def run(payload, workspace):
                 _refuse('The workspace is closing.', 'closed')
             job['worker'] = worker
             worker.start()
-        return {'collection_id': key, 'state': 'planned'}
+        return {'collection_id': key, 'state': 'planned', 'seq': next(_ANSWERS)}
     except Exception as exc:
         if job is not None:
             with _LOCK:
@@ -1741,13 +1749,52 @@ def _append_os_point(job, point):
         part['next'] = len(part['points'])
 
 
-def _sample_threads(conn, details):
-    if 'threads' not in details['os']:
-        return None
+def _both(cancel, call, beside):
+    """Two reads that do not need each other, at the same time.
+
+    Every SQL statement is a client sign-in of its own (0.3 s on a server a few
+    milliseconds away), so one after the other they would not fit a short
+    interval. The helper thread never outlives this call.
+    """
+    answer = {}
+
+    def work():
+        try:
+            with read_cancel.scope(cancel):
+                answer['value'] = beside()
+        except (Exception, read_cancel.CancelledRead) as exc:
+            answer['error'] = exc
+
+    worker = threading.Thread(target=work, name='host-collection-read', daemon=True)
+    worker.start()
     try:
-        return _thread_snapshot(conn, details['pid'])
-    except Exception:
-        return {'threads': {}, 'note': 'Thread kinds come from OS thread names only: Performance Schema read failed.'}
+        value = call()
+    finally:
+        worker.join()
+    if 'error' in answer:
+        raise answer['error']
+    return value, answer['value']
+
+
+def _read_os(remote, conn, details, paths, cancel):
+    """One host sample and, when thread CPU is ticked, the names of its threads."""
+    from . import host_metrics
+
+    def sample():
+        return host_metrics.take_sample(remote, details['pid'], paths=paths, sections=details['os'])
+
+    def names():
+        try:
+            return _thread_snapshot(conn, details['pid'])
+        except Exception:
+            return {'threads': {}, 'note': 'Thread kinds come from OS thread names only: Performance Schema read failed.'}
+
+    return _both(cancel, sample, names) if 'threads' in details['os'] else (sample(), None)
+
+
+def _os_window(first, last, names):
+    from . import host_metrics
+    return host_metrics.compare(first, last, **({'threads': names['threads'], 'thread_note': names['note']} if names else {}))
 
 
 def _sample_os(workspace, job, remote, conn, samples):
@@ -1767,8 +1814,7 @@ def _sample_os(workspace, job, remote, conn, samples):
                 _check_process(workspace, job, remote, conn)
             if 'paths' not in samples:
                 samples['paths'] = _paths(conn)
-            current = host_metrics.take_sample(remote, details['pid'], paths=samples['paths'], sections=details['os'])
-            thread_snapshot = _sample_threads(conn, details)
+            current, names = _read_os(remote, conn, details, samples['paths'], job['stop_event'])
         with read_cancel.scope(job['event']):
             _check_process(workspace, job, remote, conn, cancel=job['event'])
         previous = samples.get('last')
@@ -1776,24 +1822,19 @@ def _sample_os(workspace, job, remote, conn, samples):
         samples.setdefault('first', current)
         samples['last'] = current
         samples['count'] = samples.get('count', 0) + 1
-        if thread_snapshot is not None:
-            samples['threads'] = thread_snapshot
+        samples['threads'] = names
+        point = host_metrics.series_point(_os_window(previous, current, names), first['t']) if previous else None
+        _mark_started(workspace, job)
+        with _LOCK:
+            part['state'] = 'sampling'
         if first_sample:
             job['first_os_done'].set()
             try:
                 with read_cancel.scope(job['stop_event']):
-                    samples['variables'] = _sql_variables(conn)
-                    samples['sql_first'] = health.take_sample(conn)
+                    samples['sql_first'], samples['variables'] = _both(
+                        job['stop_event'], lambda: health.take_sample(conn), lambda: _sql_variables(conn))
             except (Exception, read_cancel.CancelledRead):
-                samples.pop('variables', None)
-                samples.pop('sql_first', None)
-        compare_kwargs = ({'threads': thread_snapshot['threads'], 'thread_note': thread_snapshot['note']}
-                          if thread_snapshot is not None else {})
-        point = (host_metrics.series_point(host_metrics.compare(previous, current, **compare_kwargs), first['t'])
-                 if previous else None)
-        _mark_started(workspace, job)
-        with _LOCK:
-            part['state'] = 'sampling'
+                pass  # Only the SQL cross-checks are lost.
         if point is not None:
             _append_os_point(job, point)
         with _LOCK:
@@ -1828,14 +1869,10 @@ def _finish_os(workspace, job, remote, conn, samples):
         try:
             with read_cancel.scope(job['event']):
                 _check_process(workspace, job, remote, conn, cancel=job['event'])
-                current = host_metrics.take_sample(remote, details['pid'], paths=samples['paths'], sections=details['os'])
-                thread_snapshot = _sample_threads(conn, details)
+                current, names = _read_os(remote, conn, details, samples['paths'], job['event'])
                 _check_process(workspace, job, remote, conn, cancel=job['event'])
-            if thread_snapshot is not None:
-                samples['threads'] = thread_snapshot
-            compare_kwargs = ({'threads': thread_snapshot['threads'], 'thread_note': thread_snapshot['note']}
-                              if thread_snapshot is not None else {})
-            closing_report = host_metrics.compare(samples['first'], current, **compare_kwargs)
+            samples['threads'] = names
+            closing_report = _os_window(samples['first'], current, names)
             point = host_metrics.series_point(closing_report, samples['first']['t'])
             samples['last'] = current
             samples['count'] = 2
@@ -1845,11 +1882,8 @@ def _finish_os(workspace, job, remote, conn, samples):
                 samples['restarted'] = True
             closing_report = None
     try:
-        thread_snapshot = samples.get('threads')
-        compare_kwargs = ({'threads': thread_snapshot['threads'], 'thread_note': thread_snapshot['note']}
-                          if thread_snapshot is not None else {})
         report = (closing_report if closing_report is not None else
-                  host_metrics.compare(samples['first'], samples['last'], **compare_kwargs))
+                  _os_window(samples['first'], samples['last'], samples.get('threads')))
         # Optional SQL and diagnostics cannot erase a successfully parsed OS
         # window. Keep it even when a later step fails.
         with _LOCK:
@@ -2112,7 +2146,7 @@ def list_collections(payload, workspace):
     target = _target(workspace, payload['connection'])
     with _LOCK:
         jobs = _registry(workspace)['jobs']
-        in_memory = set(jobs)
+        in_memory, seq = set(jobs), next(_ANSWERS)
         summaries = [_view(job, summary=True) for job in jobs.values()
                      if job['pre']['target']['identity'] == target['identity']]
     # Files are read without the lock: a running collection keeps going.
@@ -2140,7 +2174,7 @@ def list_collections(payload, workspace):
     catalog = copy.deepcopy(ebpf_catalog.entries(None))
     for entry in catalog:
         entry.update(enabled=None, why_not=None)
-    return {'collections': summaries, 'catalog': catalog}
+    return {'collections': summaries, 'seq': seq, 'catalog': catalog}
 
 
 def get(payload, workspace):

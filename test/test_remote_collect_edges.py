@@ -4,11 +4,12 @@
 import json
 import os
 import threading
+import time
 import types
 import unittest
 from unittest import mock
 
-from myflames import host_metrics, remote_actions, remote_trace
+from myflames import health, host_metrics, read_cancel, remote_actions, remote_trace
 from test_remote_collect import CollectHarness
 
 
@@ -51,6 +52,78 @@ class SavedFileEdgeTests(CollectHarness):
         for number, name in enumerate(names):
             self.write(name, self.saved_recording(name, identity), 4000000000 + number)
         self.assertEqual(self.listed()[1:], names[:5:-1])
+
+    def test_every_answer_carries_a_higher_number_than_the_one_before(self):
+        # The view drops an answer that is older than the one it shows.
+        payload = {'connection': self._conn_dict()}
+        first = remote_trace.list_collections(payload, self.workspace)
+        self.assertGreater(first['seq'], (time.time() - 3600) * 1000)  # Ahead of a page an earlier app served.
+        with self.quick_samples():
+            started = self.start(self.planned(sections=('cpu',)))
+            self.wait_for(lambda: self.get(started)['os']['next'] >= 1 and self.get(started)['items'][0]['has_result'])
+            running = self.get(started)
+            listing = remote_trace.list_collections(payload, self.workspace)
+            stopping = self.stop(started)
+            self.finish(started)
+        finished = self.get(started)
+        kept = remote_trace.save({'collection_id': started['collection_id']}, self.workspace)
+        again = remote_trace.save({'collection_id': started['collection_id']}, self.workspace)
+        self.workspace.remote_traces['jobs'].pop(started['collection_id'])
+        reopened = self.get(started)
+        last = remote_trace.list_collections(payload, self.workspace)
+        numbers = [answer['seq'] for answer in (first, started, running, listing, listing['collections'][0], stopping,
+                                                finished, kept, again, reopened, last, last['collections'][0])]
+        self.assertEqual(numbers, sorted(set(numbers)))
+        path = remote_trace._save_path(self.workspace, started['collection_id'])
+        self.assertNotIn('seq', json.loads(path.read_text())['collection'])
+
+    def test_the_reads_of_one_sample_overlap(self):
+        # Each one waits for the other: one after the other would break the barrier.
+        sample, first = threading.Barrier(2), threading.Barrier(2)
+        met = []
+
+        def beside(barrier, name, real):
+            def read(*args, **kwargs):
+                barrier.wait(5)
+                met.append(name)
+                return real(*args, **kwargs)
+            return read
+
+        with self.quick_samples(), \
+                mock.patch.object(self.metrics, 'take_sample',
+                                  side_effect=beside(sample, 'host', self.metrics.take_sample.side_effect)), \
+                mock.patch.object(remote_trace, '_thread_snapshot',
+                                  side_effect=beside(sample, 'names', lambda conn, pid: {'threads': {}, 'note': None})), \
+                mock.patch.object(health, 'take_sample',
+                                  side_effect=beside(first, 'status', lambda conn: {'t': 1.0, 'status': {}})), \
+                mock.patch.object(remote_trace, '_sql_variables',
+                                  side_effect=beside(first, 'variables', lambda conn: {})):
+            started = self.start(self.planned(ids=(), sections=('threads',)))
+            self.wait_for(lambda: self.get(started)['os']['next'] >= 1)
+            first.reset()
+            view = self.get(started)
+        self.assertEqual(view['os']['late_samples'], 0)
+        self.assertLessEqual({'host', 'names', 'status', 'variables'}, set(met))
+
+    def test_a_failed_or_cancelled_read_waits_for_the_one_beside_it(self):
+        cancel, ended = threading.Event(), []
+
+        def slow():
+            ended.append(cancel.wait(.05))
+            return 'names'
+
+        def broken():
+            raise ValueError('The host read failed.')
+
+        with self.assertRaisesRegex(ValueError, 'host read failed'):
+            remote_trace._both(cancel, broken, slow)
+        self.assertEqual(ended, [False])
+        self.assertEqual(remote_trace._both(cancel, lambda: 'host', slow), ('host', 'names'))
+        cancel.set()
+        with self.assertRaises(read_cancel.CancelledRead):
+            remote_trace._both(cancel, lambda: 'host', slow)
+        self.assertEqual(len(ended), 2)  # The cancelled read never began.
+        self.assertFalse([t for t in threading.enumerate() if t.name == 'host-collection-read'])
 
     def test_a_full_hour_at_two_seconds_can_be_kept_with_a_late_timer(self):
         with self.quick_samples():
