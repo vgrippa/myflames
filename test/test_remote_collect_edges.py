@@ -8,7 +8,7 @@ import types
 import unittest
 from unittest import mock
 
-from myflames import galera_host, host_metrics, remote_trace
+from myflames import host_metrics, remote_actions, remote_trace
 from test_remote_collect import CollectHarness
 
 
@@ -66,6 +66,161 @@ class SavedFileEdgeTests(CollectHarness):
         bad['os'] = dict(part, points=part['points'][:1] * (remote_trace.MAX_SAVED_POINTS + 1))
         with self.assertRaises(ValueError):
             remote_trace._validate_saved_public(bad, started['collection_id'])
+
+    def kept(self):
+        with self.quick_samples():
+            started = self.start(self.planned(sections=('cpu',)))
+            self.wait_for(lambda: self.get(started)['os']['next'] >= 1 and self.get(started)['items'][0]['has_result'])
+            self.stop(started)
+            self.finish(started)
+        key = started['collection_id']
+        remote_trace.save({'collection_id': key}, self.workspace)
+        self.workspace.remote_traces['jobs'].pop(key)
+        return key, json.loads(remote_trace._save_path(self.workspace, key).read_text())
+
+    def test_a_kept_collection_with_a_wrong_field_type_is_refused(self):
+        key, value = self.kept()
+        remote_trace._read_saved(self.workspace, key)
+
+        def change(path, new):
+            copy = json.loads(json.dumps(value))
+            part = copy['collection']
+            for name in path[:-1]:
+                part = part[name]
+            self.assertIn(path[-1], part if isinstance(part, dict) else range(len(part)))
+            part[path[-1]] = new
+            return copy
+
+        cases = [(('os', 'message'), {'bad': 1}), (('os', 'sections'), ['cpu', 'cpu']), (('os', 'next'), 'x'),
+                 (('os', 'late_samples'), -1), (('items', 0, 'message'), ['bad']),
+                 (('items', 0, 'catalog_id'), 'cpu"]'), (('items', 0, 'options'), 'bad'),
+                 (('items', 0, 'seconds'), True), (('items', 0, 'started_at'), {'bad': 1}),
+                 (('stop', 'message'), {'bad': 1}), (('stop', 'signal'), 'a b'), (('ended_by',), {'bad': 1}),
+                 (('created_at',), '<b>now</b>'), (('limit_s',), 'x'), (('interval_s',), [2])]
+        for path, new in cases:
+            with self.subTest(path=path):
+                self.write(key, change(path, new), 4000000000)
+                with self.assertRaises(ValueError):
+                    remote_trace._read_saved(self.workspace, key)
+        self.write(key, value, 4000000000)
+        self.assertEqual(remote_trace._read_saved(self.workspace, key)['public']['state'], 'done')
+
+    def test_names_in_a_kept_file_are_made_safe_when_it_is_opened(self):
+        key, value = self.kept()
+        point = value['collection']['os']['points'][0]
+        point['threads'] = {'conn\x1b[31m\u202e': 1}
+        point['disks'] = {'sda\x1b]0;x\x07': {'read': 1}}
+        self.write(key, value, 4000000000)
+        opened = remote_trace._read_saved(self.workspace, key)['public']['os']['points'][0]
+        for group in ('threads', 'disks'):
+            name, = opened[group]
+            for character in '\x1b\x07\u202e':
+                self.assertNotIn(character, name)
+
+    def test_an_older_kept_recording_with_a_wrong_name_or_time_is_refused(self):
+        self.kept()  # Creates the private folder.
+        name = '%032x' % 7
+        good = self.saved_recording(name, 'other')
+        self.write(name, good, 4000000000)
+        self.assertEqual(remote_trace._read_saved(self.workspace, name)['public']['items'][0]['catalog_id'], 'cpu_profile')
+        for field, bad in (('catalog_id', 'cpu"]'), ('catalog_id', 'x\x1b[31m'), ('created_at', 'x\u202e'), ('created_at', 5)):
+            with self.subTest(field=field, bad=bad):
+                self.write(name, dict(good, **{field: bad}), 4000000000)
+                with self.assertRaises(ValueError):
+                    remote_trace._read_saved(self.workspace, name)
+
+    def test_a_deeply_nested_file_is_refused_and_does_not_break_the_list(self):
+        key, _value = self.kept()
+        name = '%032x' % 9
+        self.write(name, '[' * 200000 + ']' * 200000, 4000000000)
+        with self.assertRaises(ValueError):
+            remote_trace._read_saved(self.workspace, name)
+        self.assertEqual(self.listed(), [key])
+
+
+class StartEdgeTests(CollectHarness):
+    def test_start_never_uses_the_workspace_database_while_it_holds_the_lock(self):
+        # A spawning recording holds the database's write lock and then waits for _LOCK.
+        plan, held, real = self.planned(), [], remote_trace._current
+
+        def current(*args):
+            free = remote_trace._LOCK.acquire(blocking=False)
+            if free:
+                remote_trace._LOCK.release()
+            held.append(not free)
+            return real(*args)
+
+        caller = threading.current_thread()
+        with mock.patch.object(remote_trace, '_current', side_effect=lambda *a: (
+                current(*a) if threading.current_thread() is caller else real(*a))):
+            started = self.start(plan)
+        self.finish(started)
+        self.assertTrue(held)
+        self.assertFalse(any(held))
+
+    def test_two_clicks_on_start_run_one_collection(self):
+        plan, real, meet = self.planned(), remote_trace._current, threading.Barrier(2)
+        starts, refusals = [], []
+
+        def current(*args):
+            if threading.current_thread().name.startswith('click'):
+                meet.wait(5)
+            return real(*args)
+
+        def click():
+            try:
+                starts.append(self.start(plan))
+            except ValueError as exc:
+                refusals.append(str(exc))
+
+        with mock.patch.object(remote_trace, '_current', side_effect=current):
+            clicks = [threading.Thread(target=click, name='click%d' % n) for n in range(2)]
+            for thread in clicks:
+                thread.start()
+            for thread in clicks:
+                thread.join(10)
+        self.assertEqual((len(starts), len(refusals)), (1, 1))
+        self.finish(starts[0])
+
+    def test_closing_during_start_leaves_no_worker_and_no_open_claim(self):
+        real = remote_actions._claim_attempt
+
+        def claim(*args, **kwargs):
+            real(*args, **kwargs)
+            self.workspace.remote_traces['closed'] = True  # shutdown() saw no worker to join.
+
+        plan = self.planned()
+        with mock.patch.object(remote_actions, '_claim_attempt', side_effect=claim):
+            with self.assertRaises(remote_actions.RemoteActionRefusal) as caught:
+                self.start(plan)
+        self.assertEqual(caught.exception.code, 'closed')
+        self.assertFalse(self.spawned.is_set())
+        self.assertEqual(self.workspace.remote_traces['jobs'], {})
+        self.assertNotIn('pending', [row['status'] for row in self.workspace.store.audit_records(limit=10)])
+
+    def test_another_ssh_sign_in_than_the_reviewed_one_is_refused(self):
+        self.trace_release.clear()
+        started = self.start(self.planned())
+        self.assertTrue(self.spawned.wait(5))
+        job = self.job(started)
+        remote_trace._verify_material(job)
+        ssh = job['pre']['target']['ssh']
+        for name in ('user', 'id', 'host'):
+            with self.subTest(name=name), mock.patch.dict(ssh, {name: 'other'}):
+                with self.assertRaises(remote_actions.RemoteActionRefusal):
+                    remote_trace._verify_material(job)
+        self.trace_release.set()
+        self.finish(started)
+
+    def test_a_failed_start_never_shows_a_password(self):
+        plan = self.planned()
+        password = 'Sup3r-s3cret-value'
+        with mock.patch.object(remote_trace, '_collection_secrets', return_value=[password]), \
+                mock.patch.object(remote_actions, '_claim_attempt', side_effect=ValueError('vault: ' + password)):
+            with self.assertRaises(ValueError) as caught:
+                self.start(plan)
+        self.assertNotIn(password, str(caught.exception))
+        self.assertIn('vault', str(caught.exception))
 
 
 class StopEdgeTests(CollectHarness):

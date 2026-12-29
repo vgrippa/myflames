@@ -1096,7 +1096,7 @@ def plan(payload, workspace):
                    'stop_argv': stop_argv, 'stop_command': stop_command,
                    'pid': ready['proof']['pid'], 'pid_start_time': ready['proof']['start_time'],
                    'host_key_fingerprint': target['trust']['fingerprint'], 'link_revision': target['link']['revision'],
-                   'proof': ready['proof'], 'version': version, 'arch': ready.get('ebpf', {}).get('arch'),
+                   'sign_in': _sign_in(target), 'proof': ready['proof'], 'version': version, 'arch': ready.get('ebpf', {}).get('arch'),
                    'kill_budget_s': min(660, max((item['kill_budget_s'] for item in items), default=0) + SPAWN_WINDOW_S)}
         _current(workspace, target)
         # Programs and commands are shown exactly as the token authorizes them.
@@ -1175,9 +1175,16 @@ def _new_public(key, details):
             'context': None, 'saved': False, 'audit_id': None}
 
 
+def _sign_in(target):
+    """Who signs in, and where: part of what the review token covers."""
+    return dict({name: target['ssh'].get(name) for name in ('id', 'host', 'port', 'user', 'auth', 'key_path')},
+                profile_id=target['profile_id'])
+
+
 def _verify_material(job):
     details, target = job['pre']['details'], job['pre']['target']
-    if review_tokens.ReviewTokens.fingerprint(OPERATION, target['identity'], details) != job['fingerprint']:
+    if (review_tokens.ReviewTokens.fingerprint(OPERATION, target['identity'], details) != job['fingerprint']
+            or details['sign_in'] != _sign_in(target)):
         _refuse('The reviewed collection changed; nothing further was run.')
     programs = job['pre']['programs']
     if set(programs) != {item['catalog_id'] for item in details['recordings']}:
@@ -1196,23 +1203,35 @@ def _verify_material(job):
 
 def run(payload, workspace):
     _check(payload, 'run')
-    registry, token, audit, job = _registry(workspace), payload['token'], None, None
+    registry, token, audit, job, target = _registry(workspace), payload['token'], None, None, None
+
+    def reviewed():
+        # Caller holds _LOCK.
+        pre = registry['plans'].get(token) if isinstance(token, str) and len(token) <= 128 else None
+        if pre is None or registry['closed']:
+            _refuse('This review expired or was already used. Review again; nothing was run.')
+        target, details = pre['target'], pre['details']
+        try:
+            registry['tokens'].check(token, OPERATION, target['identity'], details)
+        except ValueError as exc:
+            _refuse(str(exc))
+        _connection_available(target)
+        if details['recordings'] and (_busy_until(target['host_key'], target['trust']['fingerprint']) is not None or len(_BUSY) >= 2):
+            _refuse('A recording is already active on this host, or two hosts are active.', 'busy')
+        if len(registry['jobs']) >= MAX_RESULTS:
+            _refuse('Delete an old collection before starting another.', 'capacity')
+        return pre
+
     try:
         with _LOCK:
-            pre = registry['plans'].get(token) if isinstance(token, str) and len(token) <= 128 else None
-            if pre is None or registry['closed']:
-                _refuse('This review expired or was already used. Review again; nothing was run.')
+            pre = reviewed()
             target, details = pre['target'], pre['details']
-            try:
-                registry['tokens'].check(token, OPERATION, target['identity'], details)
-            except ValueError as exc:
-                _refuse(str(exc))
-            _connection_available(target)
-            if details['recordings'] and (_busy_until(target['host_key'], target['trust']['fingerprint']) is not None or len(_BUSY) >= 2):
-                _refuse('A recording is already active on this host, or two hosts are active.', 'busy')
-            if len(registry['jobs']) >= MAX_RESULTS:
-                _refuse('Delete an old collection before starting another.', 'capacity')
-            _current(workspace, target)
+        # Reads, and may write, the workspace database. A spawning recording
+        # holds that database's write lock while it waits for _LOCK.
+        _current(workspace, target)
+        with _LOCK:
+            if reviewed() is not pre:
+                _refuse('This review expired or was already used. Review again; nothing was run.')
             registry['tokens'].check(token, OPERATION, target['identity'], details, consume=True)
             registry['plans'].pop(token)
             pre = copy.deepcopy(pre)
@@ -1239,15 +1258,20 @@ def run(payload, workspace):
             audit.connection = {k: v for k, v in target['ctx']['route'].items() if k != 'password'}
             audit.safety = target['ctx']['safety']
             audit.password = remote_service._secret(target['ssh'])
+            reviewed_details = {name: value for name, value in details.items() if name != 'sign_in'}
             remote_actions._claim_attempt(audit, target['profile_id'], target['ssh']['id'], details['proof']['unit'],
-                workspace, pre['command'], dict(details, profile_id=target['profile_id'], ssh_id=target['ssh']['id'],
+                workspace, pre['command'], dict(reviewed_details, profile_id=target['profile_id'], ssh_id=target['ssh']['id'],
                     unit=details['proof']['unit'], spawned_at=None, version=pre['audit_version']), {'proof': details['proof']})
             job['public']['audit_id'] = audit.id
         worker = threading.Thread(target=_execute, args=(workspace, job, audit), name='host-collection', daemon=True)
-        job['worker'] = worker
-        worker.start()
+        with _LOCK:
+            # shutdown() joins the workers it sees; it must see this one.
+            if registry['closed']:
+                _refuse('The workspace is closing.', 'closed')
+            job['worker'] = worker
+            worker.start()
         return {'collection_id': key, 'state': 'planned'}
-    except Exception:
+    except Exception as exc:
         if job is not None:
             with _LOCK:
                 key, target = job['public']['collection_id'], job['pre']['target']
@@ -1259,6 +1283,9 @@ def run(payload, workspace):
                 registry['jobs'].pop(key, None)
         if audit is not None and audit.id is not None:
             audit.complete('refused', outcome='not_sent', message='Collection refused before spawn.')
+        if target is not None and isinstance(exc, (ValueError, ConnectorError)):
+            known = _collection_secrets(workspace, target)
+            _reraise_redacted(exc, known + list(_secrets_tuple(audit.password if audit is not None else None)))
         raise
 
 
@@ -1682,12 +1709,16 @@ def _run_item(workspace, job, runner, audit, remote, conn):
         job['wake'].set()
 
 
-def _append_os_point(job, point):
-    point = _redact_value(point, job['known'])
+def _safe_point(point, secrets):
     # Device and thread names are data keys, unlike schema keys.
     for group in ('disks', 'threads'):
         if isinstance(point.get(group), dict):
-            point[group] = {_redact_text(k, job['known']): v for k, v in point[group].items()}
+            point[group] = {_redact_text(k, secrets): v for k, v in point[group].items()}
+    return point
+
+
+def _append_os_point(job, point):
+    point = _safe_point(_redact_value(point, job['known']), job['known'])
     with _LOCK:
         part = job['public']['os']
         part['points'].append(point)
@@ -2090,14 +2121,18 @@ def _read_saved(workspace, key):
         data = stream.read(OUTPUT_CAP + 1)
     if len(data) > OUTPUT_CAP:
         raise ValueError('The saved collection exceeds the %d MiB limit.' % (OUTPUT_CAP >> 20))
-    value = json.loads(data.decode('utf-8'))
+    try:
+        value = json.loads(data.decode('utf-8'))
+    except RecursionError:
+        raise ValueError('The saved collection has an invalid format.') from None
     if not isinstance(value, dict):
         raise ValueError('The saved collection has an invalid format.')
     legacy = {'recording_id', 'catalog_id', 'created_at', 'result', 'profile_id',
               'connection_identity', 'host_key_fingerprint'}
     if set(value) == legacy:
         if (value['recording_id'] != key or any(not isinstance(value[k], str) for k in legacy - {'result'})
-                or not isinstance(value['result'], dict)):
+                or not isinstance(value['result'], dict) or not _saved_word(value['catalog_id'])
+                or not _saved_time(value['created_at'])):
             raise ValueError('The saved recording has an invalid format.')
         public = _new_public(key, {'limit_s': None, 'interval_s': None, 'os': [], 'recordings': []})
         public.update(state='done', ended_by='finished', created_at=value['created_at'], saved=True)
@@ -2108,6 +2143,8 @@ def _read_saved(workspace, key):
           and value.get('format') == 'collection-1.0'):
         public = _safe_result(value['collection'], None)
         _validate_saved_public(public, key)
+        if public['os'] is not None:
+            public['os']['points'] = [_safe_point(point, None) for point in public['os']['points']]
         public['saved'] = True
     else:
         raise ValueError('The saved collection has an invalid format.')
@@ -2117,21 +2154,49 @@ def _read_saved(workspace, key):
                                'trust': {'fingerprint': value['host_key_fingerprint']}}}, 'public': public}
 
 
+def _saved_word(value):
+    """An identifier of this module or its catalog. The view builds selectors from it."""
+    return isinstance(value, str) and re.fullmatch('[a-z][a-z0-9_]{0,63}', value) is not None
+
+
+def _saved_time(value):
+    return isinstance(value, str) and re.fullmatch(
+        r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]{5,15}(?:Z|[+-][0-9]{2}:[0-9]{2})', value) is not None
+
+
+def _saved_count(value):
+    return type(value) is int and 0 <= value <= 1 << 31
+
+
+def _saved_fields(value, **checks):
+    """Every named field is None or passes its check."""
+    return all(value[name] is None or check(value[name]) for name, check in checks.items())
+
+
 def _validate_saved_public(public, key):
     from . import host_metrics
+    def text(value):
+        return isinstance(value, str)
     prototype = _new_public(key, {'limit_s': None, 'interval_s': None, 'os': [], 'recordings': []})
     if (not isinstance(public, dict) or set(public) != set(prototype) or public.get('collection_id') != key
             or public.get('state') != 'done' or public.get('context') is not None
             or not isinstance(public.get('items'), list) or len(public['items']) > 10
-            or not isinstance(public.get('stop'), dict) or set(public['stop']) != set(prototype['stop'])):
+            or not isinstance(public.get('stop'), dict) or set(public['stop']) != set(prototype['stop'])
+            or not _saved_fields(public, ended_by=_saved_word, created_at=_saved_time, started_at=_saved_time,
+                                 finished_at=_saved_time, limit_s=_saved_count, interval_s=_saved_count,
+                                 audit_id=lambda value: text(value) or _saved_count(value))
+            or not _saved_fields(public['stop'], requested_at=_saved_time, signal=_saved_word, message=text,
+                                 ends_by=_saved_time)):
         raise ValueError('The saved collection has an invalid format.')
     seen = set()
     fields = {'catalog_id', 'options', 'seconds', 'state', 'started_at', 'ended_at', 'message', 'has_result', 'result'}
     for item in public['items']:
-        if (not isinstance(item, dict) or set(item) != fields or not isinstance(item['catalog_id'], str)
+        if (not isinstance(item, dict) or set(item) != fields or not _saved_word(item['catalog_id'])
                 or item['catalog_id'] in seen or item['state'] not in ('done', 'failed', 'cancelled')
                 or (item['result'] is not None and not isinstance(item['result'], dict))
-                or item['has_result'] is not (item['result'] is not None)):
+                or item['has_result'] is not (item['result'] is not None)
+                or not _saved_fields(item, options=lambda value: isinstance(value, dict), seconds=_saved_count,
+                                     started_at=_saved_time, ended_at=_saved_time, message=text)):
             raise ValueError('The saved recording item has an invalid format.')
         seen.add(item['catalog_id'])
     part = public['os']
@@ -2140,6 +2205,9 @@ def _validate_saved_public(public, key):
                 or part['state'] not in ('done', 'failed') or not isinstance(part['points'], list) or len(part['points']) > MAX_SAVED_POINTS
                 or not isinstance(part['sections'], list) or not part['sections']
                 or any(not isinstance(v, str) or v not in host_metrics.SECTIONS for v in part['sections'])
+                or len(set(part['sections'])) != len(part['sections'])
+                or not _saved_count(part['next']) or not _saved_count(part['late_samples'])
+                or not _saved_fields(part, message=text)
                 or any(not isinstance(v, dict) for v in part['points'])
                 or any(part[k] is not None and not isinstance(part[k], dict) for k in ('report', 'family'))):
             raise ValueError('The saved OS statistics have an invalid format.')
@@ -2164,7 +2232,8 @@ def save(payload, workspace):
         if len(data) > OUTPUT_CAP:
             _refuse('The parsed collection exceeds the saved-result limit.', 'too_large')
         path = _save_path(workspace, public['collection_id'])
-        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+                     | getattr(os, 'O_BINARY', 0), 0o600)
         try:
             with os.fdopen(fd, 'wb') as stream:
                 stream.write(data)
