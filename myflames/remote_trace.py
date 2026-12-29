@@ -25,23 +25,25 @@ from .connector import ConnectorError
 OPERATION = 'remote_trace'
 OUTPUT_CAP = galera_host.TRACE_OUTPUT_CAP
 MAX_RESULTS = 64
-CANCEL_MESSAGE = ('The local SSH process was stopped. The host recording ends by itself '
-                  'within its duration and symbol-resolution budget; this host stays busy '
-                  'until that time passes.')
+SPAWN_WINDOW_S = 30
+TERMINAL = frozenset(('done', 'failed'))
 FIELDS = {
     '/api/remote/host': frozenset(('connection', 'interval', 'open')),
     '/api/remote/trace/readiness': frozenset(('connection', 'open')),
-    '/api/remote/trace/plan': frozenset(('connection', 'catalog_id', 'options')),
+    '/api/remote/trace/plan': frozenset(('connection', 'os', 'recordings', 'limit_s', 'interval_s')),
     '/api/remote/trace/run': frozenset(('token',)),
     '/api/remote/trace/list': frozenset(('connection',)),
 }
-for _operation in ('cancel', 'get', 'save', 'delete'):
-    FIELDS['/api/remote/trace/' + _operation] = frozenset(('recording_id',))
+for _operation in ('stop', 'save', 'delete'):
+    FIELDS['/api/remote/trace/' + _operation] = frozenset(('collection_id',))
+FIELDS['/api/remote/trace/get'] = frozenset(('collection_id', 'after'))
+FIELDS['/api/remote/trace/result'] = frozenset(('collection_id', 'catalog_id'))
 PATHS = tuple(FIELDS)
 OPTIONAL_FIELDS = {'/api/remote/trace/readiness': frozenset(('open',))}
 _LOCK = threading.RLock()
 # Across workspaces in this process as well as across profiles on one host.
 _BUSY = {}
+_CONNECTION_BUSY = {}
 
 
 def _iso(value=None):
@@ -624,7 +626,7 @@ def _same_proof(planned, current):
     return abs(a - b) <= 2
 
 
-def _readiness(workspace, target, remote, conn, secret, extra_secrets=(), shown=True):
+def _readiness(workspace, target, remote, conn, secret, extra_secrets=(), shown=True, capabilities_optional=False):
     """Prove the process and read eBPF readiness. The shown answer (default)
     is redacted for display; plan passes shown=False to use the validated
     facts (bpftrace version) that display text may hide, never to show them."""
@@ -634,7 +636,15 @@ def _readiness(workspace, target, remote, conn, secret, extra_secrets=(), shown=
                                    hide=all_secrets),
                             all_secrets)
     _current(workspace, target)
-    raw_ebpf = host_metrics.readiness(remote, _runner(workspace, target, secret), user=target['ssh'].get('user'))
+    try:
+        raw_ebpf = host_metrics.readiness(remote, _runner(workspace, target, secret), user=target['ssh'].get('user'))
+    except (ValueError, ConnectorError) as exc:
+        if not capabilities_optional:
+            raise
+        # The proof above is mandatory. Optional eBPF capabilities never gate
+        # an OS-only collection, including a failed capability command.
+        raw_ebpf = {'bpftrace': {'path': None, 'version': None},
+                    'notes': [_redact_text('eBPF readiness could not be read: ' + str(exc), all_secrets)]}
     ebpf = _redact_value(raw_ebpf, all_secrets)
     _restore_bpftrace_facts(ebpf, raw_ebpf)
     root = target['ssh'].get('user') == 'root'
@@ -929,201 +939,318 @@ def _look_session(workspace, target):
         _refuse(str(exc), 'ssh_changed')
 
 
+def _selection(payload):
+    """Reject malformed selections before credentials, SQL or SSH are touched."""
+    from . import ebpf_catalog, host_metrics
+    sections, recordings = payload['os'], payload['recordings']
+    if (not isinstance(sections, list) or any(not isinstance(v, str) or v not in host_metrics.SECTIONS
+                                             for v in sections) or len(set(sections)) != len(sections)):
+        _refuse('Choose each OS statistics section at most once.', 'invalid_request')
+    if type(payload['limit_s']) is not int or not 10 <= payload['limit_s'] <= 3600:
+        _refuse('The collection limit must be an integer from 10 to 3600 seconds.', 'invalid_request')
+    if type(payload['interval_s']) is not int or payload['interval_s'] not in (2, 5, 10, 30):
+        _refuse('The sample interval must be 2, 5, 10 or 30 seconds.', 'invalid_request')
+    if not isinstance(recordings, list) or len(recordings) > 10 or not (sections or recordings):
+        _refuse('Choose OS statistics or one to ten recordings.', 'invalid_request')
+    entries = {entry['id']: entry for entry in ebpf_catalog.entries(None)}
+    selected = []
+    seen = set()
+    for item in recordings:
+        if not isinstance(item, dict) or set(item) != {'catalog_id', 'options'}:
+            _refuse('Each recording needs catalog_id and options.', 'invalid_request')
+        ident = item['catalog_id']
+        if not isinstance(ident, str) or ident not in entries or ident in seen:
+            _refuse('Choose each catalog recording at most once.', 'invalid_catalog')
+        if not isinstance(item['options'], dict) or 'seconds' in item['options']:
+            _refuse('Recording seconds come from the collection limit, not options.', 'invalid_options')
+        entry = entries[ident]
+        seconds = min(payload['limit_s'], entry['options']['seconds']['max'])
+        options = _options(entry, dict(item['options'], seconds=seconds))
+        selected.append({'catalog_id': ident, 'options': options, 'seconds': seconds})
+        seen.add(ident)
+    return [name for name in host_metrics.SECTIONS if name in sections], selected
+
+
+def _memory_check(remote, count):
+    from . import host_metrics
+    if not count:
+        return None
+    needed = count * (64 << 20)
+    try:
+        raw = remote.read_pseudo('/proc/meminfo', limit=65536)
+        text = raw.decode('utf-8', 'replace') if isinstance(raw, bytes) else raw
+        info = host_metrics.parse_meminfo(text)
+        available, total = info.get('MemAvailable'), info.get('MemTotal')
+        if type(available) not in (int, float) or type(total) not in (int, float) or total <= 0:
+            available = None
+    except (ValueError, OSError, ConnectorError):
+        available, total = None, None
+    if available is None:
+        if count > 3:
+            _refuse('These recordings need %d MiB; available memory could not be read. '
+                    'Untick some recordings to select at most three.' % (needed >> 20), 'memory')
+    elif available - needed < max(256 << 20, total * .05):
+        _refuse('These recordings need %d MiB; only %.1f MiB is available before reserving '
+                '256 MiB or 5 percent of total memory. Untick some recordings.'
+                % (needed >> 20, available / (1 << 20)), 'memory')
+    return {'needed_bytes': needed, 'available_bytes': available}
+
+
+def _recording_plan(entry, selection, ready, stop_number):
+    from . import ebpf_catalog
+    if entry is None or entry.get('enabled') is not True:
+        sudo = (ready.get('ebpf') or {}).get('sudo') or {}
+        raise remote_actions.RemoteActionRefusal(
+            (entry or {}).get('why_not') or 'This recording is unavailable.', code='unavailable',
+            sudoers_line=sudo.get('defaults_line') if (entry or {}).get('kind') == 'stacks' else None)
+    version = ready['ebpf']['bpftrace']['version']
+    path = ready['ebpf']['bpftrace']['path']
+    env_names, note = galera_host.trace_env_names(version), None
+    if env_names and not ready['ssh']['root']:
+        sudo = ready['ebpf'].get('sudo') or {}
+        if sudo.get('env_keep') != 'present':
+            defaults = sudo.get('defaults_line') or galera_host.trace_defaults_line(path, version)
+            if entry.get('kind') == 'stacks' or entry['id'] in ('cpu_profile', 'off_cpu'):
+                raise remote_actions.RemoteActionRefusal(
+                    'Stack recordings under sudo require sudoers env_keep. Add %s and check this host again.'
+                    % defaults, code='unavailable', sudoers_line=defaults)
+            note = ('sudoers does not confirm env_keep for %s, so maps are limited to 4096 keys '
+                    'and symbols resolve slowly until you add %s.' % (' and '.join(env_names), defaults))
+    early = ebpf_catalog.supports_early_stop(version, ready['ebpf'].get('btf'))
+    program = ebpf_catalog.program(entry['id'], selection['options'], version, ready['proof']['pid'],
+                                   stop_number=stop_number if early else None)
+    if not isinstance(program, str) or _utf8_exceeds(program, galera_host.TRACE_STDIN_CAP):
+        _refuse('The catalog program exceeds the stdin limit.', 'invalid_program')
+    argv = galera_host.trace_argv(path, version=version, sudo=not ready['ssh']['root'])
+    command = galera_host._command(argv, trace=True)
+    budget = ebpf_catalog.kill_budget(entry['id'], selection['options'], version)
+    if type(budget) not in (int, float) or not math.isfinite(budget) or not selection['seconds'] <= budget <= 660:
+        _refuse('The catalog returned an invalid timeout.', 'invalid_program')
+    if not early:
+        note = ((note + ' ') if note else '') + 'This recording cannot stop early on this host; its timer will end it.'
+    details = dict(selection, program_sha256=hashlib.sha256(program.encode('utf-8')).hexdigest(),
+                   argv=argv, early_stop=early, kill_budget_s=budget)
+    view = {'catalog_id': entry['id'], 'title': entry.get('title', entry['id']), 'program': program,
+            'command': command, 'seconds': selection['seconds'], 'kill_budget_s': budget,
+            'overhead': entry['overhead'], 'early_stop': early, 'note': note}
+    return details, view
+
+
+def _connection_available(target):
+    if target['identity'] in _CONNECTION_BUSY:
+        _refuse('A collection is already active for this connection.', 'busy')
+
+
+def _collection_secrets(workspace, target):
+    """Include the saved password even when a session password overrides it."""
+    known = list(_secrets_tuple(target['connection'].get('password')))
+    try:
+        saved = workspace.store.connection_with_saved_password(target['ctx']['route']).get('password')
+        if isinstance(saved, str) and saved and saved not in known:
+            known.append(saved)
+    except (ValueError, OSError):
+        pass  # The SQL opener still reports a missing credential if it needs it.
+    return known
+
+
 def plan(payload, workspace):
     from . import ebpf_catalog
     _check(payload, 'plan')
-    # Validate the catalog id before any SQL/SSH access. Entries are immutable
-    # named tuples per SPEC; options are validated again using public bounds.
-    if not isinstance(payload['catalog_id'], str) or payload['catalog_id'] not in {e.id for e in ebpf_catalog.CATALOG}:
-        _refuse('Unknown recording catalog id.', 'invalid_catalog')
+    sections, selections = _selection(payload)
     registry = _registry(workspace)
-    known = []
-    if isinstance(payload.get('connection'), dict):
-        session_pw = payload['connection'].get('password')
-        if isinstance(session_pw, str) and session_pw:
-            known.append(session_pw)
+    known = list(_secrets_tuple((payload.get('connection') or {}).get('password'))) if isinstance(payload.get('connection'), dict) else []
     try:
         target = _target(workspace, payload['connection'])
+        known.extend(value for value in _collection_secrets(workspace, target) if value not in known)
+        with _LOCK:
+            _connection_available(target)
         secret = remote_service._secret(target['ssh'])
         if secret:
             known.append(secret)
         with _plan_session(workspace, target) as remote, \
                 _sql(workspace, target, secrets_out=known, extra_secrets=known) as conn:
-            # Internal facts: every refusal below is redacted on the way out
-            # (_reraise_redacted) and the plan view carries no host version text.
-            ready = _readiness(workspace, target, remote, conn, secret, known, shown=False)
-        if ready['state'] != 'ready':
-            _refuse(ready['reason'], ready['state'])
-        entry = next((e for e in ready['catalog'] if e['id'] == payload['catalog_id']), None)
-        if entry is None or entry.get('enabled') is not True:
-            sudo_info = (ready.get('ebpf') or {}).get('sudo') or {}
-            if (entry is not None and entry.get('kind') == 'stacks' and not ready['ssh']['root']
-                    and sudo_info.get('env_keep') in ('missing', 'unknown') and sudo_info.get('defaults_line')):
-                # The catalog disabled a stack recording for the missing
-                # env_keep line: return that line with the refusal.
-                raise remote_actions.RemoteActionRefusal(
-                    entry.get('why_not') or 'This recording is unavailable.', code='unavailable',
-                    sudoers_line=sudo_info['defaults_line'])
-            _refuse((entry or {}).get('why_not') or 'This recording is unavailable.', 'unavailable')
-        options = _options(entry, payload['options'])
-        version = ready['ebpf']['bpftrace']['version']
-        bpftrace_path = ready['ebpf']['bpftrace']['path']
-        env_names = galera_host.trace_env_names(version)
-        env_note = None
-        if env_names and not ready['ssh']['root']:
-            sudo_info = ready['ebpf'].get('sudo') or {}
-            if sudo_info.get('env_keep') != 'present':
-                defaults_line = (sudo_info.get('defaults_line')
-                                 or galera_host.trace_defaults_line(bpftrace_path, version))
-                catalog_entry = next((e for e in ebpf_catalog.CATALOG if e.id == entry['id']), None)
-                kind = entry.get('kind')
-                if kind is None and catalog_entry is not None:
-                    kind = getattr(catalog_entry, 'kind', None)
-                is_stack = (kind == 'stacks') if isinstance(kind, str) else entry['id'] in ('cpu_profile', 'off_cpu')
-                if is_stack:
-                    raise remote_actions.RemoteActionRefusal(
-                        'Stack recordings on bpftrace %s under sudo require sudoers env_keep. '
-                        'Add %s to sudoers and check this host again.' % (version, defaults_line),
-                        code='unavailable',
-                        sudoers_line=defaults_line,
-                    )
-                env_note = (
-                    'sudoers does not confirm env_keep for %s, so bpftrace maps are limited to 4096 keys '
-                    'and symbols resolve slowly until you add %s.'
-                    % (' and '.join(env_names), defaults_line)
-                )
-        raw_arch = ready['ebpf'].get('arch')
-        arch = raw_arch if isinstance(raw_arch, str) else None
-        program = ebpf_catalog.program(entry['id'], options, version, ready['proof']['pid'])
-        if not isinstance(program, str) or len(program.encode('utf-8')) > galera_host.TRACE_STDIN_CAP:
-            _refuse('The catalog program exceeds the stdin limit.', 'invalid_program')
-        # Before 0.20 there is no config block (BPFTRACE_MAP_KEYS_MAX sizes maps
-        # and stack maps, v0.17.0 man_adoc_bpftrace.adoc:196-202) and before
-        # 0.19 BPFTRACE_CACHE_USER_SYMBOLS defaults to 0 under ASLR (CHANGELOG
-        # "Improve user symbol resolution", #2386; v0.17.0 man:211-218).
-        # With sudo, /usr/bin/env always runs before sudo -n -- (never as root).
-        argv = galera_host.trace_argv(
-            bpftrace_path,
-            version=version,
-            sudo=not ready['ssh']['root'],
-        )
-        command = galera_host._command(argv, trace=True)
-        duration = options['seconds']
-        budget = ebpf_catalog.kill_budget(entry['id'], options, version)
-        if type(budget) not in (int, float) or not math.isfinite(budget) or not duration <= budget <= 600:
-            _refuse('The catalog returned an invalid timeout.', 'invalid_program')
-        details = {'catalog_id': entry['id'], 'options': options,
-                   'program_sha256': hashlib.sha256(program.encode('utf-8')).hexdigest(), 'argv': argv,
+            ready = _readiness(workspace, target, remote, conn, secret, known, shown=False,
+                               capabilities_optional=not selections)
+            if selections and ready['state'] != 'ready':
+                _refuse(ready['reason'] or 'Recordings are unavailable on this host.', ready['state'])
+            memory = _memory_check(remote, len(selections))
+        stop_number = secrets.randbelow(ebpf_catalog.STOP_MAX - ebpf_catalog.STOP_MIN + 1) + ebpf_catalog.STOP_MIN if selections else None
+        items, views = [], []
+        for selection in selections:
+            entry = next((entry for entry in ready['catalog'] if entry['id'] == selection['catalog_id']), None)
+            item, view = _recording_plan(entry, selection, ready, stop_number)
+            items.append(item)
+            views.append(view)
+        stop_argv = galera_host.STOP_ARGV(stop_number) if any(item['early_stop'] for item in items) else None
+        stop_command = galera_host._command(stop_argv, trace_stop=True) if stop_argv else None
+        version = (ready.get('ebpf', {}).get('bpftrace') or {}).get('version') if selections else None
+        details = {'recordings': items, 'os': sections, 'limit_s': payload['limit_s'],
+                   'interval_s': payload['interval_s'], 'stop_number': stop_number,
+                   'stop_argv': stop_argv, 'stop_command': stop_command,
                    'pid': ready['proof']['pid'], 'pid_start_time': ready['proof']['start_time'],
-                   'host_key_fingerprint': target['trust']['fingerprint'],
-                   'link_revision': target['link']['revision'], 'proof': ready['proof'],
-                   'version': version, 'arch': arch, 'duration_s': duration, 'kill_budget_s': budget}
+                   'host_key_fingerprint': target['trust']['fingerprint'], 'link_revision': target['link']['revision'],
+                   'proof': ready['proof'], 'version': version, 'arch': ready.get('ebpf', {}).get('arch'),
+                   'kill_budget_s': min(660, max((item['kill_budget_s'] for item in items), default=0) + SPAWN_WINDOW_S)}
         _current(workspace, target)
+        # Refuse a secret collision in executable review text rather than showing
+        # redacted bytes that would differ from what the token authorizes.
+        for view in views:
+            if any(_holds_secret(view[key], known) for key in ('program', 'command')):
+                _refuse('A credential overlaps the generated program or command. Change the credential before reviewing.', 'invalid_program')
+        if stop_command and _holds_secret(stop_command, known):
+            _refuse('A credential overlaps the stop command. Change the credential before reviewing.', 'invalid_program')
     except (remote_actions.RemoteActionRefusal, ValueError, ConnectorError) as exc:
         _reraise_redacted(exc, known)
     with _LOCK:
         if registry['closed']:
             _refuse('The workspace is closing.', 'closed')
+        _connection_available(target)
         tokens = registry['tokens']
-        # Bound private plan storage by the same capacity and expiry as tokens.
         tokens._prune()
         for old in tuple(registry['plans']):
             if old not in tokens.entries:
                 registry['plans'].pop(old)
         while len(registry['plans']) >= tokens.capacity:
-            tokens.revoke(next(iter(registry['plans'])))
-            registry['plans'].pop(next(iter(registry['plans'])))
+            old = next(iter(registry['plans']))
+            tokens.revoke(old)
+            registry['plans'].pop(old)
         token = tokens.issue(OPERATION, target['identity'], details)
-        # details keep the validated version for the token and the parser;
-        # the audit row gets it redacted with every secret known here (the
-        # SQL passwords too, which run() no longer has).
-        registry['plans'][token] = {'target': target, 'details': details, 'program': program,
-                                   'command': command, 'overhead': entry['overhead'],
+        registry['plans'][token] = {'target': target, 'details': details,
+                                   'programs': {v['catalog_id']: v['program'] for v in views},
+                                   'command': '\n'.join(v['command'] for v in views),
                                    'audit_version': _redact_text(version, known)}
-    plan_view = {'token': token, 'catalog_id': entry['id'], 'program': program, 'command': command,
-                 'duration_s': duration, 'kill_budget_s': budget, 'overhead': entry['overhead'],
-                 'expires_at': _iso(time.time() + tokens.ttl)}
-    if env_note is not None:
-        plan_view['note'] = env_note
-    return plan_view
+    shown_views = []
+    for view in views:
+        shown = dict(view)
+        for key in ('title', 'note'):
+            shown[key] = _redact_text(shown[key], known)
+        shown_views.append(shown)
+    return {'token': token, 'os': sections, 'limit_s': details['limit_s'], 'interval_s': details['interval_s'],
+            'needs_review': bool(items), 'recordings': shown_views, 'stop_command': stop_command,
+            'memory': memory, 'expires_at': _iso(time.time() + tokens.ttl)}
 
 
-def _view(job):
-    return copy.deepcopy(job['public'])
+def _view(job, after=0, summary=False):
+    public = job['public']
+    view = copy.deepcopy({key: value for key, value in public.items() if key not in ('items', 'os')})
+    view['items'] = [copy.deepcopy({key: value for key, value in item.items() if key != 'result'})
+                     for item in public['items']]
+    part = public['os']
+    view['os'] = None if part is None else copy.deepcopy({key: value for key, value in part.items() if key != 'points'})
+    if part is not None and not summary:
+        view['os']['points'] = copy.deepcopy(part['points'][after:])
+    if summary:
+        view.pop('context', None)
+        if view['os'] is not None:
+            view['os'].pop('report', None)
+            view['os'].pop('family', None)
+    return view
 
 
 def _job(payload, workspace, operation):
     _check(payload, operation)
-    key = payload['recording_id']
+    key = payload['collection_id']
     if not isinstance(key, str) or re.fullmatch('[0-9a-f]{32}', key) is None:
-        _refuse('No such recording.', 'not_found')
+        _refuse('No such collection.', 'not_found')
     registry = _registry(workspace)
     job = registry['jobs'].get(key) or _read_saved(workspace, key)
     if job is None:
-        _refuse('No such recording.', 'not_found')
+        _refuse('No such collection.', 'not_found')
     return job
+
+
+def _new_public(key, details):
+    return {'collection_id': key, 'state': 'planned', 'ended_by': None, 'created_at': _iso(),
+            'started_at': None, 'finished_at': None, 'limit_s': details['limit_s'], 'interval_s': details['interval_s'],
+            'stop': {'requested_at': None, 'signal': None, 'message': None, 'ends_by': None},
+            'os': ({'state': 'waiting', 'sections': list(details['os']), 'points': [], 'next': 0,
+                    'report': None, 'family': None, 'message': None, 'late_samples': 0} if details['os'] else None),
+            'items': [{'catalog_id': item['catalog_id'], 'options': {k: v for k, v in item['options'].items() if k != 'seconds'},
+                       'seconds': item['seconds'], 'state': 'planned', 'started_at': None, 'ended_at': None,
+                       'message': None, 'has_result': False, 'result': None} for item in details['recordings']],
+            'context': None, 'saved': False, 'audit_id': None}
+
+
+def _verify_material(job):
+    details, target = job['pre']['details'], job['pre']['target']
+    if review_tokens.ReviewTokens.fingerprint(OPERATION, target['identity'], details) != job['fingerprint']:
+        _refuse('The reviewed collection changed; nothing further was run.')
+    programs = job['pre']['programs']
+    if set(programs) != {item['catalog_id'] for item in details['recordings']}:
+        _refuse('The reviewed programs changed; nothing further was run.')
+    for item in details['recordings']:
+        program = programs[item['catalog_id']]
+        if (not isinstance(program, str) or _utf8_exceeds(program, galera_host.TRACE_STDIN_CAP)
+                or hashlib.sha256(program.encode('utf-8')).hexdigest() != item['program_sha256']):
+            _refuse('The reviewed program changed; nothing further was run.')
+        galera_host._command(item['argv'], trace=True)
+    if details['stop_command'] is not None:
+        argv = galera_host.STOP_ARGV(details['stop_number'])
+        if tuple(details['stop_argv']) != argv or galera_host._command(argv, trace_stop=True) != details['stop_command']:
+            _refuse('The reviewed stop command changed; nothing was sent.')
 
 
 def run(payload, workspace):
     _check(payload, 'run')
-    registry = _registry(workspace)
-    token = payload['token']
-    audit = dbops.AuditTrail(workspace.store, OPERATION, 'ui')
-    job = None
+    registry, token, audit, job = _registry(workspace), payload['token'], None, None
     try:
         with _LOCK:
             pre = registry['plans'].get(token) if isinstance(token, str) and len(token) <= 128 else None
             if pre is None or registry['closed']:
                 _refuse('This review expired or was already used. Review again; nothing was run.')
-            target = pre['target']
+            target, details = pre['target'], pre['details']
+            try:
+                registry['tokens'].check(token, OPERATION, target['identity'], details)
+            except ValueError as exc:
+                _refuse(str(exc))
+            _connection_available(target)
+            if details['recordings'] and (_busy_until(target['host_key'], target['trust']['fingerprint']) is not None or len(_BUSY) >= 2):
+                _refuse('A recording is already active on this host, or two hosts are active.', 'busy')
+            if len(registry['jobs']) >= MAX_RESULTS:
+                _refuse('Delete an old collection before starting another.', 'capacity')
+            _current(workspace, target)
+            registry['tokens'].check(token, OPERATION, target['identity'], details, consume=True)
+            registry['plans'].pop(token)
+            pre = copy.deepcopy(pre)
+            key = secrets.token_hex(16)
+            job = {'pre': pre, 'event': threading.Event(), 'stop_event': threading.Event(),
+                   'wake': threading.Event(), 'spawn_lock': threading.Lock(), 'signal_lock': threading.Lock(),
+                   'io_lock': threading.Lock(), 'spawned': False, 'runners': [], 'timer': None,
+                   'first_spawn': None, 'clock_started': None, 'known': [], 'secret': None,
+                   'fingerprint': review_tokens.ReviewTokens.fingerprint(OPERATION, target['identity'], details),
+                   'public': _new_public(key, details)}
+            _verify_material(job)
+            if details['recordings']:
+                _BUSY[target['host_key']] = {'active': True, 'until': 0, 'wall_until': time.time(),
+                    'owner': key, 'fingerprint': target['trust']['fingerprint'],
+                    'host_key_claims': remote_actions._host_key_claims(target['trust']['fingerprint'])}
+            _CONNECTION_BUSY[target['identity']] = key
+            registry['jobs'][key] = job
+        if details['recordings']:
+            audit = dbops.AuditTrail(workspace.store, OPERATION, 'ui')
             audit.connection = {k: v for k, v in target['ctx']['route'].items() if k != 'password'}
             audit.safety = target['ctx']['safety']
-            registry['tokens'].check(token, OPERATION, target['identity'], pre['details'])
-            if _busy_until(target['host_key'], target['trust']['fingerprint']) is not None or len(_BUSY) >= 2:
-                _refuse('A recording is already active on this host, or two recordings are active.', 'busy')
-            if len(registry['jobs']) >= MAX_RESULTS:
-                _refuse('Delete an old recording before starting another.', 'capacity')
-            _current(workspace, target)
-            # Replay must fail even when the later identity check refuses.
-            registry['tokens'].check(token, OPERATION, target['identity'], pre['details'], consume=True)
-            registry['plans'].pop(token)
-            key = secrets.token_hex(16)
-            job = {'pre': pre, 'event': threading.Event(), 'spawned': False,
-                   'public': {'recording_id': key, 'state': 'planned', 'catalog_id': pre['details']['catalog_id'],
-                              'options': pre['details']['options'], 'created_at': _iso(), 'started_at': None,
-                              'finished_at': None, 'result': None, 'context': None, 'message': None,
-                              'saved': False, 'audit_id': None}}
-            _BUSY[target['host_key']] = {
-                'active': True, 'until': 0, 'wall_until': time.time(),
-                'fingerprint': target['trust']['fingerprint'],
-                'host_key_claims': remote_actions._host_key_claims(target['trust']['fingerprint']),
-            }
-            registry['jobs'][key] = job
-        # Use the existing remote-action audit claim, including pending-command
-        # exclusion. An audit failure refuses before launching the worker.
-        audit.password = remote_service._secret(target['ssh'])
-        remote_actions._claim_attempt(audit, target['profile_id'], target['ssh']['id'],
-                                      pre['details']['proof']['unit'], workspace, pre['command'],
-                                      dict(pre['details'], profile_id=target['profile_id'], ssh_id=target['ssh']['id'],
-                                           unit=pre['details']['proof']['unit'], spawned_at=None,
-                                           version=pre.get('audit_version', dbops.REDACTED)),
-                                      {'proof': pre['details']['proof']})
-        job['public']['audit_id'] = audit.id
-        worker = threading.Thread(target=_execute, args=(workspace, job, audit), name='host-recording', daemon=True)
+            audit.password = remote_service._secret(target['ssh'])
+            remote_actions._claim_attempt(audit, target['profile_id'], target['ssh']['id'], details['proof']['unit'],
+                workspace, pre['command'], dict(details, profile_id=target['profile_id'], ssh_id=target['ssh']['id'],
+                    unit=details['proof']['unit'], spawned_at=None, version=pre['audit_version']), {'proof': details['proof']})
+            job['public']['audit_id'] = audit.id
+        worker = threading.Thread(target=_execute, args=(workspace, job, audit), name='host-collection', daemon=True)
         job['worker'] = worker
         worker.start()
-        return {'recording_id': key, 'state': 'planned'}
-    except Exception as exc:
-        # Release the reservation even when the audit store itself failed.
+        return {'collection_id': key, 'state': 'planned'}
+    except Exception:
         if job is not None:
             with _LOCK:
-                _BUSY.pop(job['pre']['target']['host_key'], None)
-                registry['jobs'].pop(job['public']['recording_id'], None)
-        if audit.id is None:
-            audit.outcome([], 'refused', outcome=getattr(exc, 'code', 'error'),
-                          message='Recording refused before spawn.', target={})
-        else:
-            audit.complete('refused', outcome='not_sent', message='Recording refused before spawn.')
+                key, target = job['public']['collection_id'], job['pre']['target']
+                claim = _BUSY.get(target['host_key'])
+                if claim and claim.get('owner') == key:
+                    _BUSY.pop(target['host_key'], None)
+                if _CONNECTION_BUSY.get(target['identity']) == key:
+                    _CONNECTION_BUSY.pop(target['identity'], None)
+                registry['jobs'].pop(key, None)
+        if audit is not None and audit.id is not None:
+            audit.complete('refused', outcome='not_sent', message='Collection refused before spawn.')
         raise
 
 
@@ -1170,278 +1297,513 @@ def _safe_result(value, secret, depth=0):
     return _redact_value(value, secret, depth=depth, strict=True, truncated_caps=_PARSER_TRUNCATED_CAPS)
 
 
-def _execute(workspace, job, audit):
-    from . import ebpf_catalog
-    pre, event = job['pre'], job['event']
-    target, details = pre['target'], pre['details']
-    timer = None
-    secret = None
-    known = []
-    session_pw = target['connection'].get('password')
-    if isinstance(session_pw, str) and session_pw:
-        known.append(session_pw)
-    context_samples = {}
-    confirmed_exit = False
-    cancelled_at_exit = None
-    spawn_claim = None
+def _prepare_collection_spawn(audit, already_spawned):
+    if not already_spawned:
+        # Keep the existing guard, but bound contention while the spawn gate
+        # excludes Stop. A busy audit store must refuse rather than stall Stop.
+        bounded = copy.copy(audit)
+        bounded.store = copy.copy(audit.store)
+        bounded.store._transaction = lambda: audit.store._transaction(timeout=1)
+        return remote_actions._trace_prepare_spawn(bounded)
+    # Later programs use the same pending lease and its original spawn anchor.
+    # Do not call _trace_record_spawn again: that would extend the review lease.
+    conn = audit.store._transaction(timeout=1)
+    try:
+        raw = conn.execute('SELECT attempted_at, target FROM audit WHERE id = ? AND status = ? AND operation = ?',
+                           (audit.id, 'pending', OPERATION)).fetchone()
+        row = {'operation': OPERATION, 'attempted_at': raw[0], 'target': json.loads(raw[1])} if raw else None
+        if row is None or row['target'].get('spawned_at') is None or remote_actions._trace_claim_expired(row):
+            _refuse('The collection lease expired; this recording was not started.')
+        return conn
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute('ROLLBACK')
+        conn.close()
+        raise
 
-    def release_spawn_claim():
-        nonlocal spawn_claim
-        if spawn_claim is not None:
-            if spawn_claim.in_transaction:
-                spawn_claim.execute('ROLLBACK')
-            spawn_claim.close()
-            spawn_claim = None
+
+def _arm_limit(workspace, job):
+    # Caller holds _LOCK. Timer never uses the SQL/SFTP lock.
+    if job['clock_started'] is not None:
+        return
+    job['clock_started'] = time.monotonic()
+    timer = threading.Timer(job['pre']['details']['limit_s'], _request_stop, args=(workspace, job, 'limit'))
+    timer.daemon = True
+    try:
+        timer.start()
+    except Exception:
+        job['clock_started'] = None
+        raise
+    job['timer'] = timer
+
+
+def _mark_started(workspace, job):
+    with _LOCK:
+        _arm_limit(workspace, job)
+        if job['public']['started_at'] is None:
+            job['public']['started_at'] = _iso()
+        if job['public']['state'] == 'planned':
+            job['public']['state'] = 'collecting'
+
+
+def _request_stop(workspace, job, ended_by='user', timeout_s=3):
+    """Stop only sampling and future spawns. SSH readers keep their results.
+
+    Lock order: io_lock (SQL/SFTP) -> spawn_lock -> SQLite claim -> _LOCK.
+    Stop never takes io_lock. No caller holds _LOCK while taking spawn_lock,
+    joining a worker, or performing network I/O. The spawn gate spans only
+    the final local checks, SQLite lease, Popen and on_spawn, never a host read.
+    """
+    if 'stop_event' not in job:
+        return
+    with job['spawn_lock']:
+        with _LOCK:
+            public = job['public']
+            if public['state'] in TERMINAL:
+                return
+            job['stop_event'].set()
+            job['wake'].set()
+            public['state'] = 'stopping'
+            if public['ended_by'] is None:
+                public['ended_by'] = ended_by
+            stop_info = public['stop']
+            if stop_info['requested_at'] is None:
+                stop_info['requested_at'] = _iso()
+            for item in public['items']:
+                if item['state'] == 'planned':
+                    item.update(state='cancelled', ended_at=_iso(), message=_redact_text(
+                        'Stopped before this recording started.', job['known']))
+            live = [r for r in job['runners'] if r['spawned'] and not r['exited'].is_set()]
+            stop_info['ends_by'] = _iso(max(r['ends_at'] for r in live)) if live else None
+            if stop_info['signal'] == 'sent':
+                return
+            if not live:
+                stop_info.update(signal='not_needed', message=None)
+                return
+            if not any(r['details']['early_stop'] for r in live):
+                stop_info.update(signal='not_needed', message=_redact_text(
+                    'These recordings cannot stop early on this host. Their timers will end them.', job['known']))
+                return
+    # Concurrent Stop clicks share one request. A failed attempt may be retried
+    # by the next click; a sent signal is never treated as confirmed exit.
+    if not job['signal_lock'].acquire(False):
+        return
+    try:
+        with _LOCK:
+            if public['stop']['signal'] == 'sent':
+                return
+            known, secret = tuple(job['known']), job['secret']
+        target = job['pre']['target']
+        def before_login():
+            _verify_material(job)
+            _current(workspace, target)
+        before_login()
+        result = galera_host.run(tuple(job['pre']['details']['stop_argv']), target['ssh'], secret, timeout_s,
+                                 trace_stop=True, cap=65536,
+                                 host_key_alias=remote_service._host_key_alias(target['ssh']), before_login=before_login)
+        sent = (type(result.get('exit_code')) is int and result.get('exit_code') in (0, 1)
+                and result.get('outcome') in ('ok', 'error')
+                and not result.get('truncated'))
+        message = None if sent else (result.get('reason') or 'The SSH stop signal could not be confirmed.')
+        if message:
+            message += ' The recordings keep running until their timers. Press Stop to retry.'
+        with _LOCK:
+            public['stop'].update(signal='sent' if sent else 'failed', message=_redact_text(message, known))
+            if sent:
+                for runner in live:
+                    item = runner['public']
+                    if runner['details']['early_stop'] and item['state'] == 'running':
+                        item['state'] = 'resolving'
+    except Exception as exc:
+        with _LOCK:
+            public['stop'].update(signal='failed', message=_redact_text(
+                str(exc) + ' The recordings keep running until their timers. Press Stop to retry.', known))
+    finally:
+        job['signal_lock'].release()
+        job['wake'].set()
+
+
+def stop(payload, workspace):
+    with _LOCK:
+        job = _job(payload, workspace, 'stop')
+    _request_stop(workspace, job)
+    with _LOCK:
+        return _view(job)
+
+
+def _check_process(workspace, job, remote, conn, full=False):
+    target, details = job['pre']['target'], job['pre']['details']
+    if job['stop_event'].is_set():
+        raise read_cancel.CancelledRead()
+    _current(workspace, target)
+    if full:
+        proof = _redacted_proof(_prove(workspace, target, remote, conn,
+            _runner(workspace, target, job['secret'], job['stop_event']), hide=job['known']), job['known'])
+        valid = _same_proof(details['proof'], proof)
+    else:
+        valid = (_refresh_pid(conn, details['proof']) == details['pid']
+                 and _start_time(remote, details['pid']) == details['pid_start_time'])
+    if not valid:
+        _refuse('The database process restarted or its identity changed during collection.', 'pid_changed')
+    _current(workspace, target)
+
+
+def _run_item(workspace, job, runner, audit, remote, conn, context):
+    from . import ebpf_catalog
+    details, target = job['pre']['details'], job['pre']['target']
+    item, public = runner['details'], runner['public']
+    claim, gate, timer = None, False, None
+
+    def release_claim():
+        nonlocal claim, gate
+        if claim is not None:
+            try:
+                if claim.in_transaction:
+                    claim.execute('ROLLBACK')
+            finally:
+                claim.close()
+                claim = None
+        if gate:
+            gate = False
+            job['spawn_lock'].release()
+
+    def before_spawn():
+        nonlocal claim, gate
+        with job['io_lock'], read_cancel.scope(job['stop_event']):
+            if not job['spawned'] and 'first' not in context:
+                try:
+                    context['first'] = _context_sample(conn)
+                except (ValueError, ConnectorError):
+                    context['first'] = None
+            _check_process(workspace, job, remote, conn, full=True)
+            job['spawn_lock'].acquire()
+            gate = True
+            if job['stop_event'].is_set():
+                raise read_cancel.CancelledRead()
+            _verify_material(job)
+            _current(workspace, target)
+            if job['first_spawn'] is not None and time.monotonic() - job['first_spawn'] > SPAWN_WINDOW_S:
+                _refuse('This recording did not start within the 30-second spawn window.', 'spawn_window')
+            claim = _prepare_collection_spawn(audit, job['spawned'])
+            if job['first_spawn'] is not None and time.monotonic() - job['first_spawn'] > SPAWN_WINDOW_S:
+                _refuse('This recording did not start within the 30-second spawn window.', 'spawn_window')
+
+    def resolving():
+        with _LOCK:
+            if public['state'] == 'running':
+                public['state'] = 'resolving'
+        job['wake'].set()
+
+    def spawned():
+        nonlocal timer
+        now = time.monotonic()
+        runner['spawned'], runner['started'], runner['ends_at'] = True, now, time.time() + item['kill_budget_s']
+        first = not job['spawned']
+        job['spawned'] = True
+        if first:
+            job['first_spawn'] = now
+        try:
+            with _LOCK:
+                busy = _BUSY[target['host_key']]
+                busy.update(until=max(busy['until'], now + item['kill_budget_s']),
+                            wall_until=max(busy['wall_until'], runner['ends_at']))
+                public.update(state='running', started_at=_iso())
+            if first:
+                remote_actions._trace_record_spawn(audit, claim)
+            else:
+                claim.execute('COMMIT')
+            _mark_started(workspace, job)
+            window_timer = threading.Timer(item['seconds'], resolving)
+            window_timer.daemon = True
+            window_timer.start()
+            timer = window_timer
+        finally:
+            release_claim()
+            runner['ready'].set()
+            job['wake'].set()
 
     try:
-        _current(workspace, target)
-        secret = remote_service._secret(target['ssh'])
-        if secret:
-            known.append(secret)
-        audit.password = secret
-        # The run owns a fresh pinned SFTP connection. A cached Files session
-        # may use a different SSH HostKeyAlias or global known_hosts policy.
-        with read_cancel.scope(event), sftp.SftpSession(
-                secret=secret, before_login=lambda: _current(workspace, target),
-                host_key_alias=remote_service._host_key_alias(target['ssh']), pin_known_hosts=True,
-                packet_timeout=2, **ssh_connections.session_spec(target['ssh'])) as remote, \
-                _sql(workspace, target, secrets_out=known, extra_secrets=known) as conn:
-            def check():
-                if event.is_set():
-                    _refuse('Cancelled before SSH started; nothing was run.', 'cancelled')
-                _current(workspace, target)
-                proof = _redacted_proof(_prove(workspace, target, remote, conn,
-                                               _runner(workspace, target, secret, event), hide=known),
-                                        known)
-                if not _same_proof(details['proof'], proof):
-                    _refuse('The PID or its start time changed. Review again; nothing was run.', 'pid_changed')
-                if hashlib.sha256(pre['program'].encode('utf-8')).hexdigest() != details['program_sha256']:
-                    _refuse('The reviewed program changed; nothing was run.')
-                _current(workspace, target)
-
-            check()
-
-            def context_sample(which):
-                try:
-                    with read_cancel.scope(event):
-                        if which == 'second' and 'threads' not in context_samples:
-                            context_samples['threads'] = _thread_snapshot(conn, details['pid'])
-                        context_samples[which] = _context_sample(conn)
-                except (ValueError, ConnectorError, read_cancel.CancelledRead):
-                    pass  # Missing optional context never changes trace authorization.
-
-            def resolving():
-                with _LOCK:
-                    if job['public']['state'] == 'running':
-                        job['public']['state'] = 'resolving'
-                # Capture the SQL end sample at the recording duration, before
-                # potentially slow exit-time symbol resolution finishes.
-                context_sample('second')
-
-            def before_spawn():
-                nonlocal spawn_claim
-                # Sample baseline SQL context before the final proof check and
-                # spawn claim so on_spawn stays local before stdin delivery.
-                context_sample('first')
-                check()
-                spawn_claim = remote_actions._trace_prepare_spawn(audit)
-
-            def spawned():
-                nonlocal timer, spawn_claim
-                job['spawned'] = True
-                budget = details['kill_budget_s']
-                with _LOCK:
-                    _BUSY[target['host_key']].update(until=time.monotonic() + budget,
-                                                    wall_until=time.time() + budget)
-                    job['public'].update(state='running', started_at=_iso())
-                try:
-                    remote_actions._trace_record_spawn(audit, spawn_claim)
-                finally:
-                    release_spawn_claim()
-                timer = threading.Timer(details['duration_s'], resolving)
-                timer.daemon = True
-                timer.start()
-
+        result = galera_host.run(item['argv'], target['ssh'], job['secret'], item['kill_budget_s'],
+            trace=True, parse_only=True, stdin_bytes=job['pre']['programs'][item['catalog_id']].encode('utf-8'),
+            cap=OUTPUT_CAP, cancel=job['event'], host_key_alias=remote_service._host_key_alias(target['ssh']),
+            before_login=before_spawn, on_spawn=spawned)
+        release_claim()
+        # Confirm transport exit before any optional SQL or parsing can fail.
+        code = result.get('exit_code')
+        runner['confirmed'] = (type(code) is int and code >= 0 and code != 255
+                               and result.get('outcome') in ('ok', 'error') and not result.get('truncated'))
+        runner['exited'].set()
+        with _LOCK:
+            if runner['spawned']:
+                public['state'] = 'resolving'
+        raw = galera_host.parse_text(result)
+        if result.get('truncated') or _utf8_exceeds(raw, OUTPUT_CAP) or _utf8_exceeds(result.get('output') or '', OUTPUT_CAP):
+            raise ValueError('Recording output exceeded the %d MiB limit. Choose a shorter collection limit.' % (OUTPUT_CAP >> 20))
+        if not runner['spawned'] or not runner['confirmed']:
+            raise ValueError(result.get('reason') or 'The recording exit could not be confirmed; its timer will end it.')
+        thread_snapshot = {'threads': {}, 'note': None}
+        if result.get('outcome') == 'ok' and not job['event'].is_set():
             try:
-                result = galera_host.run(details['argv'], target['ssh'], secret, details['kill_budget_s'],
-                                         trace=True, parse_only=True,
-                                         stdin_bytes=pre['program'].encode('utf-8'), cap=OUTPUT_CAP,
-                                         cancel=event, host_key_alias=remote_service._host_key_alias(target['ssh']),
-                                         before_login=before_spawn, on_spawn=spawned)
-                # Freeze the transport result before waiting for optional SQL.
-                # Stop during that wait must not discard a completed recording.
-                cancelled_at_exit = event.is_set()
-                outcome = result.get('outcome')
-                truncated = bool(result.get('truncated'))
-                reason = result.get('reason')
-                display_output = result.get('output') or ''
-                # A clean transport exit remains conclusive even if extracting
-                # or parsing output, optional reads, or timer cleanup raises.
-                confirmed_exit = (outcome == 'ok' or (outcome == 'error' and bool(display_output)))
-                # Popen failure returns without on_spawn. Release its transaction
-                # before audit completion opens another SQLite writer.
-                release_spawn_claim()
-                raw_output = galera_host.parse_text(result)
-                confirmed_exit = confirmed_exit or (outcome == 'error' and bool(raw_output))
-                truncated = (truncated or _utf8_exceeds(raw_output, OUTPUT_CAP)
-                             or (bool(display_output) and display_output is not raw_output
-                                 and _utf8_exceeds(display_output, OUTPUT_CAP)))
-                del result
-            finally:
-                # The timer samples at the window's end, before symbol resolution.
-                # Drain it while SQL is still open, including when run/parse_text
-                # raises, so no callback can use a closed connection.
-                if timer is not None:
-                    try:
-                        timer.cancel()
-                    finally:
-                        timer.join()
-            # An early exit needs a fallback only when its output will be parsed.
-            # Failed, truncated or unspawned runs need no optional SQL end sample.
-            will_parse = (job['spawned'] and not cancelled_at_exit and not truncated
-                          and (outcome == 'ok' or (outcome == 'error' and bool(raw_output))))
-            if will_parse and 'threads' not in context_samples:
-                context_sample('second')
-            thread_snapshot = context_samples.get('threads') or {'threads': {}, 'note': None}
-            if cancelled_at_exit:
-                state, message, parsed = 'cancelled', (CANCEL_MESSAGE if job['spawned'] else
-                                                       'Cancelled before SSH started; nothing was run.'), None
-            elif truncated:
-                state, message, parsed = 'failed', ('Recording output exceeded the %d MiB limit. Record for fewer '
-                                                    'seconds.' % (OUTPUT_CAP >> 20)), None
-            elif outcome != 'ok':
-                state, message, parsed = 'failed', _redact_text(reason or 'Recording failed.', known), None
-                if outcome == 'error' and raw_output:
-                    # bpftrace exited non-zero: its own compile or attach
-                    # error (stderr, merged by the transport) says why.
-                    # Parse the unredacted transport text so JSON is decoded
-                    # before secrets are redacted longest-first; _safe_result
-                    # remains a second pass over every parsed field.
-                    confirmed_exit = True
-                    del display_output
-                    detail = ebpf_catalog.parse(details['catalog_id'], raw_output,
-                                                details['version'],
-                                                threads=thread_snapshot['threads'],
-                                                arch=details.get('arch'),
-                                                hide=known)
-                    del raw_output
-                    detail = _safe_result(detail, known)
-                    if isinstance(detail, dict) and isinstance(detail.get('error'), str) and detail['error']:
-                        message = detail['error']
-            else:
-                del display_output
-                parsed = ebpf_catalog.parse(details['catalog_id'], raw_output,
-                                            details['version'],
-                                            threads=thread_snapshot['threads'],
-                                            arch=details.get('arch'),
-                                            hide=known)
-                del raw_output
-                thread_note = thread_snapshot['note']
-                if thread_snapshot['threads']:
-                    reuse_note = ("Thread kinds come from one Performance Schema read at the end of the window; "
-                                  "a thread that ended and whose ID was reused during the window can show "
-                                  "the newer thread's kind.")
-                    thread_note = (thread_note + ' ' if thread_note else '') + reuse_note
-                parsed['thread_kinds_note'] = thread_note
-                if thread_note:
-                    parsed.setdefault('notes', []).append(thread_note)
-                parsed = _safe_result(parsed, known)
-                # No raw output or transport object survives parsing.
-                state, message = ('failed', parsed.get('error')) if parsed.get('error') else ('done', None)
-                if state == 'done':
-                    confirmed_exit = True
-            context = {'state': 'unavailable', 'reason': 'SQL context could not be sampled.'}
-            if 'first' in context_samples and state == 'done':
-                if 'second' not in context_samples:
-                    context_sample('second')
-                if 'second' in context_samples:
-                    context = _context_compare(context_samples['first'], context_samples['second'], details['duration_s'])
-            context = _redact_value(context, known)
-            if message is not None:
-                message = _redact_text(message, known)
-            with _LOCK:
-                job['public'].update(state=state, message=message, result=parsed, context=context)
-            audit_status = ('refused' if not job['spawned'] else
-                            'unknown' if not confirmed_exit else
-                            'ok' if state == 'done' else 'error')
-            audit.complete(audit_status, outcome=state, message=message)
+                with job['io_lock'], read_cancel.scope(job['event']):
+                    thread_snapshot = _thread_snapshot(conn, details['pid'])
+            except read_cancel.CancelledRead:
+                pass  # Shutdown cancels optional SQL, not a confirmed result.
+        parsed = ebpf_catalog.parse(item['catalog_id'], raw, details['version'], threads=thread_snapshot['threads'],
+                                    arch=details.get('arch'), hide=job['known'])
+        del raw
+        parsed = _safe_result(parsed, job['known'])
+        if result.get('outcome') != 'ok' or parsed.get('error'):
+            raise ValueError(parsed.get('error') or result.get('reason') or 'Recording failed.')
+        note = thread_snapshot['note']
+        if thread_snapshot['threads']:
+            note = ((note + ' ') if note else '') + ('Thread kinds come from one Performance Schema read at the end of the window; '
+                "a thread that ended and whose ID was reused during the window can show the newer thread's kind.")
+        parsed['thread_kinds_note'] = _redact_text(note, job['known'])
+        if note:
+            parsed.setdefault('notes', []).append(_redact_text(note, job['known']))
+        with _LOCK:
+            public.update(state='done', result=parsed, has_result=True, message=None)
     except (Exception, read_cancel.CancelledRead) as exc:
-        release_spawn_claim()
-        try:
-            saved_pw = workspace.store.connection_with_saved_password(target['ctx']['route']).get('password')
-            if isinstance(saved_pw, str) and saved_pw and saved_pw not in known:
-                known.append(saved_pw)
-        except Exception:
-            pass
-        try:
-            ssh_secret = remote_service._secret(target['ssh'])
-            if isinstance(ssh_secret, str) and ssh_secret and ssh_secret not in known:
-                known.append(ssh_secret)
-        except Exception:
-            pass
-        cancelled = event.is_set() if cancelled_at_exit is None else cancelled_at_exit
-        state = 'cancelled' if cancelled else 'failed'
-        message = (CANCEL_MESSAGE if job['spawned'] else 'Cancelled before SSH started; nothing was run.') \
-            if cancelled else _redact_text(str(exc), known)
         with _LOCK:
-            job['public'].update(state=state, message=message)
-        audit.complete(('error' if confirmed_exit else 'unknown') if job['spawned'] else 'refused',
-                       outcome=state, message=message)
+            cancelled = job['stop_event'].is_set() and not runner['spawned']
+            public.update(state='cancelled' if cancelled else 'failed',
+                          message=_redact_text('Stopped before this recording started.' if cancelled else str(exc), job['known']))
     finally:
-        release_spawn_claim()
+        release_claim()
+        if timer is not None:
+            timer.cancel()
+            timer.join()
         with _LOCK:
-            job['public']['finished_at'] = _iso()
-            claim = _BUSY.get(target['host_key'])
-            if claim:
-                claim['active'] = False
-                if confirmed_exit or not job['spawned']:
-                    claim['until'] = 0
-                _busy_until(target['host_key'])
-            # Credentials were needed only for this invocation, never results.
-            target['connection'].pop('password', None)
+            public['ended_at'] = _iso()
+        runner['exited'].set()
+        runner['ready'].set()
+        runner['done'].set()
+        job['wake'].set()
 
 
-def cancel(payload, workspace):
-    job = _job(payload, workspace, 'cancel')
-    with _LOCK:
-        target = job['pre']['target']
-        fp = (target.get('trust') or {}).get('fingerprint')
-        if job['public']['state'] not in ('planned', 'running', 'resolving'):
-            result = _view(job)
-            busy = _busy_until(target['host_key'], fp) if job.get('spawned') else None
-            result['busy_until'] = _iso(busy) if busy is not None else None
-            return result
-        job['event'].set()
-    worker = job.get('worker')
-    if worker is not None:
-        worker.join(3)
-    with _LOCK:
-        target = job['pre']['target']
-        fp = (target.get('trust') or {}).get('fingerprint')
-        result = _view(job)
-        busy = _busy_until(target['host_key'], fp) if job['spawned'] else None
-        result['busy_until'] = _iso(busy) if busy is not None else None
-        if worker is None or worker.is_alive():
-            result['message'] = 'Stop requested; waiting for the local SSH process to end.'
-        elif result.get('state') == 'cancelled':
-            result['message'] = CANCEL_MESSAGE if job['spawned'] else 'Cancelled before SSH started; nothing was run.'
-        # A recording that finished before Stop took effect keeps its own
-        # state and message: Stop never claims a cancellation it did not make.
-        return result
+def _sample_os(workspace, job, remote, conn, samples):
+    from . import health, host_metrics
+    part, details = job['public']['os'], job['pre']['details']
+    started = time.monotonic()
+    try:
+        with job['io_lock'], read_cancel.scope(job['stop_event']):
+            _check_process(workspace, job, remote, conn)
+            if 'paths' not in samples:
+                samples['paths'] = _paths(conn)
+                samples['variables'] = _sql_variables(conn)
+                samples['sql_first'] = health.take_sample(conn)
+            current = host_metrics.take_sample(remote, details['pid'], paths=samples['paths'], sections=details['os'])
+            _check_process(workspace, job, remote, conn)
+        previous = samples.get('last')
+        first = samples.get('first', current)
+        point = host_metrics.series_point(host_metrics.compare(previous, current), first['t']) if previous else None
+        samples.setdefault('first', current)
+        samples['last'] = current
+        _mark_started(workspace, job)
+        with _LOCK:
+            part['state'] = 'sampling'
+            if point is not None:
+                point = _redact_value(point, job['known'])
+                # Device and thread names are data keys, unlike schema keys.
+                for group in ('disks', 'threads'):
+                    if isinstance(point.get(group), dict):
+                        point[group] = {_redact_text(k, job['known']): v for k, v in point[group].items()}
+                part['points'].append(point)
+                part['next'] = len(part['points'])
+            if time.monotonic() - started > details['interval_s']:
+                part['late_samples'] += 1
+    except read_cancel.CancelledRead:
+        pass
+    except Exception as exc:
+        if getattr(exc, 'code', None) == 'pid_changed':
+            samples['restarted'] = True
+        with _LOCK:
+            part.update(state='failed', message=_redact_text(str(exc), job['known']))
+    return started + details['interval_s']
 
 
-def list_recordings(payload, workspace):
+def _finish_os(job, conn, samples):
+    from . import health, host_metrics, host_rules
+    part = job['public']['os']
+    if part is None:
+        return
+    if 'first' not in samples:
+        with _LOCK:
+            if part['state'] != 'failed':
+                part.update(state='failed', message=_redact_text('No OS sample was completed.', job['known']))
+        return
+    try:
+        report = host_metrics.compare(samples['first'], samples['last'])
+        # Optional SQL and diagnostics cannot erase a successfully parsed OS
+        # window. Keep it even when a later step fails.
+        with _LOCK:
+            part['report'] = _redact_value(report, job['known'])
+        sql = None
+        try:
+            with read_cancel.scope(job['event']):
+                second = health.take_sample(conn)
+            if not samples.get('restarted'):
+                sql = {'variables': samples['variables'], 'status': second['status'],
+                       'status_rates': _status_rates(samples['sql_first'], second)}
+        except (ValueError, ConnectorError, read_cancel.CancelledRead):
+            pass
+        family = host_rules.host_family(report, sql)
+        shown = _redact_value(family, job['known'])
+        _restore_host_family_facts(shown, family)
+        with _LOCK:
+            part['family'] = shown
+            if part['state'] != 'failed':
+                part['state'] = 'done'
+    except Exception as exc:
+        with _LOCK:
+            part.update(state='failed', message=_redact_text(str(exc), job['known']))
+
+
+def _execute(workspace, job, audit):
+    target, details = job['pre']['target'], job['pre']['details']
+    samples, context = {}, {}
+    try:
+        job['known'] = _collection_secrets(workspace, target)
+        _verify_material(job)
+        if job['stop_event'].is_set():
+            raise read_cancel.CancelledRead()
+        job['secret'] = remote_service._secret(target['ssh'])
+        if job['secret']:
+            job['known'].append(job['secret'])
+        _current(workspace, target)
+        if audit is not None:
+            audit.password = job['secret']
+        # One owned, pinned SFTP session and one SQL connection for the whole
+        # collection. Only this worker closes them, after every item is joined.
+        with contextlib.ExitStack() as stack:
+            with read_cancel.scope(job['stop_event']):
+                remote = stack.enter_context(sftp.SftpSession(
+                    secret=job['secret'], before_login=lambda: _current(workspace, target),
+                    host_key_alias=remote_service._host_key_alias(target['ssh']), pin_known_hosts=True,
+                    packet_timeout=2, **ssh_connections.session_spec(target['ssh'])))
+                conn = stack.enter_context(_sql(workspace, target, secrets_out=job['known'], extra_secrets=job['known']))
+            try:
+                with job['io_lock'], read_cancel.scope(job['stop_event']):
+                    _check_process(workspace, job, remote, conn, full=True)
+                for details_item, public_item in zip(details['recordings'], job['public']['items']):
+                    with _LOCK:
+                        if job['stop_event'].is_set():
+                            break
+                        runner = {'details': details_item, 'public': public_item, 'spawned': False, 'confirmed': False,
+                                  'ready': threading.Event(), 'exited': threading.Event(), 'done': threading.Event(),
+                                  'started': None, 'ends_at': None}
+                        job['runners'].append(runner)
+                    thread = threading.Thread(target=_run_item, args=(workspace, job, runner, audit, remote, conn, context),
+                                              name='collection-' + details_item['catalog_id'], daemon=True)
+                    thread.start()
+                    runner['worker'] = thread
+                    # The next spawn cannot overtake before_login/on_spawn.
+                    while not runner['ready'].wait(.05):
+                        if job['event'].is_set():
+                            break
+                next_sample = time.monotonic()
+                if job['public']['os'] is not None:
+                    with _LOCK:
+                        _arm_limit(workspace, job)
+                while True:
+                    job['wake'].clear()
+                    now = time.monotonic()
+                    with _LOCK:
+                        for runner in job['runners']:
+                            if runner['spawned'] and now - runner['started'] >= runner['details']['seconds']:
+                                if runner['public']['state'] == 'running':
+                                    runner['public']['state'] = 'resolving'
+                        part = job['public']['os']
+                        sampling = part is not None and part['state'] in ('waiting', 'sampling') and not job['stop_event'].is_set()
+                        pending = any(not runner['done'].is_set() for runner in job['runners'])
+                    if sampling and now >= next_sample:
+                        next_sample = _sample_os(workspace, job, remote, conn, samples)
+                        continue
+                    if not sampling and not pending:
+                        break
+                    job['wake'].wait(min(.1, max(0, next_sample - now)) if sampling else .1)
+            finally:
+                # No SQL or SFTP context closes while a recording uses it.
+                for runner in job['runners']:
+                    worker = runner.get('worker')
+                    if worker is not None:
+                        worker.join()
+                with _LOCK:
+                    job['public']['state'] = 'stopping'
+                    if job['public']['ended_by'] is None:
+                        good = bool(samples.get('first')) or any(item['has_result'] for item in job['public']['items'])
+                        os_failed = job['public']['os'] is not None and job['public']['os']['state'] == 'failed'
+                        job['public']['ended_by'] = 'finished' if good and not os_failed else 'error'
+                _finish_os(job, conn, samples)
+                if details['recordings']:
+                    value = {'state': 'unavailable', 'reason': 'SQL context could not be sampled.'}
+                    if context.get('first') is not None and job['spawned'] and not job['event'].is_set():
+                        try:
+                            duration = max(.001, time.monotonic() - job['first_spawn'])
+                            with read_cancel.scope(job['event']):
+                                value = _context_compare(context['first'], _context_sample(conn), duration)
+                        except (ValueError, ConnectorError, read_cancel.CancelledRead):
+                            pass
+                    with _LOCK:
+                        job['public']['context'] = _redact_value(value, job['known'])
+    except (Exception, read_cancel.CancelledRead) as exc:
+        with _LOCK:
+            cancelled = job['stop_event'].is_set()
+            for item in job['public']['items']:
+                if item['state'] == 'planned':
+                    item.update(state='cancelled' if cancelled else 'failed', ended_at=_iso(),
+                                message=_redact_text('Stopped before this recording started.' if cancelled else str(exc), job['known']))
+            part = job['public']['os']
+            if part is not None and part['state'] in ('waiting', 'sampling'):
+                part.update(state='failed', message=_redact_text('No OS sample was completed.' if cancelled else str(exc), job['known']))
+            if job['public']['ended_by'] is None:
+                job['public']['ended_by'] = 'error'
+    finally:
+        timer = job['timer']
+        if timer is not None:
+            timer.cancel()
+            timer.join()
+        all_exits = all(r['confirmed'] for r in job['runners'] if r['spawned'])
+        with _LOCK:
+            public = job['public']
+            for item in public['items']:
+                if item['state'] == 'planned':
+                    item.update(state='cancelled', ended_at=_iso(), message=_redact_text('Stopped before this recording started.', job['known']))
+            has_os = public['os'] is not None and (public['os']['report'] is not None or bool(public['os']['points']))
+            public.update(state='done' if has_os or any(item['has_result'] for item in public['items']) else 'failed', finished_at=_iso())
+            if public['ended_by'] is None:
+                public['ended_by'] = 'error'
+        try:
+            if audit is not None:
+                status = 'refused' if not job['spawned'] else 'unknown' if not all_exits else 'ok' if public['state'] == 'done' else 'error'
+                audit.complete(status, outcome=public['state'], message='Collection finished.')
+        finally:
+            with _LOCK:
+                key = public['collection_id']
+                busy = _BUSY.get(target['host_key'])
+                if busy and busy.get('owner') == key:
+                    busy['active'] = False
+                    if all_exits:
+                        busy['until'] = 0
+                    _busy_until(target['host_key'])
+                if _CONNECTION_BUSY.get(target['identity']) == key:
+                    _CONNECTION_BUSY.pop(target['identity'], None)
+                target['connection'].pop('password', None)
+                job['secret'] = None
+                job['known'] = []
+                # Programs and transport material are not results and are never
+                # retained after the worker and limit timer have finished.
+                job['pre']['programs'].clear()
+
+
+def list_collections(payload, workspace):
+    from . import ebpf_catalog
     _check(payload, 'list')
     target = _target(workspace, payload['connection'])
     with _LOCK:
         jobs = _registry(workspace)['jobs']
-        summaries = []
-        def add(job):
-            if job['pre']['target']['identity'] == target['identity']:
-                summaries.append({k: copy.deepcopy(v) for k, v in job['public'].items()
-                                  if k not in ('result', 'context')})
-        for job in jobs.values():
-            add(job)
+        summaries = [_view(job, summary=True) for job in jobs.values()
+                     if job['pre']['target']['identity'] == target['identity']]
         folder = workspace.store.path.parent / 'recordings'
         if folder.exists():
             secret_store._ensure_private_directory(folder)
@@ -1453,24 +1815,43 @@ def list_recordings(payload, workspace):
                 if seen > MAX_RESULTS:
                     break
                 saved = _read_saved(workspace, path.stem)
-                if saved is not None:
-                    add(saved)
-        return {'recordings': summaries}
+                if saved is not None and saved['pre']['target']['identity'] == target['identity']:
+                    summaries.append(_view(saved, summary=True))
+        catalog = copy.deepcopy(ebpf_catalog.entries(None))
+        for entry in catalog:
+            entry.update(enabled=None, why_not=None)
+        return {'collections': summaries, 'catalog': catalog}
 
 
 def get(payload, workspace):
     with _LOCK:
-        return _view(_job(payload, workspace, 'get'))
+        job = _job(payload, workspace, 'get')
+        after = payload['after']
+        if type(after) is not int or after < 0:
+            _refuse('after must be a non-negative point index.', 'invalid_request')
+        return _view(job, after=after)
+
+
+def result(payload, workspace):
+    with _LOCK:
+        job = _job(payload, workspace, 'result')
+        ident = payload['catalog_id']
+        item = next((item for item in job['public']['items'] if item['catalog_id'] == ident), None) if isinstance(ident, str) else None
+        if item is None:
+            _refuse('No such recording in this collection.', 'not_found')
+        return {'catalog_id': ident, 'result': copy.deepcopy(item['result']), 'message': item['message']}
 
 
 def _save_path(workspace, key):
+    if not isinstance(key, str) or re.fullmatch('[0-9a-f]{32}', key) is None:
+        _refuse('No such collection.', 'not_found')
     folder = workspace.store.path.parent / 'recordings'
     secret_store._ensure_private_directory(folder)
     return folder / (key + '.json')
 
 
 def _read_saved(workspace, key):
-    """Read only generated IDs under the private application data folder."""
+    """Private generated filenames only; the old single-result format is read-only."""
     folder = workspace.store.path.parent / 'recordings'
     if not folder.exists():
         return None
@@ -1482,41 +1863,81 @@ def _read_saved(workspace, key):
     with os.fdopen(fd, 'rb') as stream:
         data = stream.read(OUTPUT_CAP + 1)
     if len(data) > OUTPUT_CAP:
-        raise ValueError('The saved recording exceeds the %d MiB limit.' % (OUTPUT_CAP >> 20))
+        raise ValueError('The saved collection exceeds the %d MiB limit.' % (OUTPUT_CAP >> 20))
     value = json.loads(data.decode('utf-8'))
-    required = {'recording_id', 'catalog_id', 'created_at', 'result', 'profile_id',
-                'connection_identity', 'host_key_fingerprint'}
-    if (not isinstance(value, dict) or set(value) != required or value['recording_id'] != key
-            or any(not isinstance(value[k], str) for k in required - {'result'})
-            or not isinstance(value['result'], dict)):
-        raise ValueError('The saved recording has an invalid format.')
-    result = _safe_result(value['result'], None)
-    return {'pre': {'target': {'identity': value['connection_identity']}},
-            'public': {'recording_id': key, 'state': 'done', 'catalog_id': value['catalog_id'],
-                       'options': None, 'created_at': value['created_at'], 'started_at': None,
-                       'finished_at': None, 'result': result, 'context': None, 'message': None,
-                       'saved': True, 'audit_id': None}}
+    if not isinstance(value, dict):
+        raise ValueError('The saved collection has an invalid format.')
+    legacy = {'recording_id', 'catalog_id', 'created_at', 'result', 'profile_id',
+              'connection_identity', 'host_key_fingerprint'}
+    if set(value) == legacy:
+        if (value['recording_id'] != key or any(not isinstance(value[k], str) for k in legacy - {'result'})
+                or not isinstance(value['result'], dict)):
+            raise ValueError('The saved recording has an invalid format.')
+        public = _new_public(key, {'limit_s': None, 'interval_s': None, 'os': [], 'recordings': []})
+        public.update(state='done', ended_by='finished', created_at=value['created_at'], saved=True)
+        public['items'] = [{'catalog_id': value['catalog_id'], 'options': None, 'seconds': None, 'state': 'done',
+                            'started_at': None, 'ended_at': None, 'message': None, 'has_result': True,
+                            'result': _safe_result(value['result'], None)}]
+    elif (set(value) == {'format', 'collection', 'profile_id', 'connection_identity', 'host_key_fingerprint'}
+          and value.get('format') == 'collection-1.0'):
+        public = _safe_result(value['collection'], None)
+        _validate_saved_public(public, key)
+        public['saved'] = True
+    else:
+        raise ValueError('The saved collection has an invalid format.')
+    if any(not isinstance(value.get(k), str) for k in ('profile_id', 'connection_identity', 'host_key_fingerprint')):
+        raise ValueError('The saved collection identity is invalid.')
+    return {'pre': {'target': {'identity': value['connection_identity'], 'profile_id': value['profile_id'],
+                               'trust': {'fingerprint': value['host_key_fingerprint']}}}, 'public': public}
+
+
+def _validate_saved_public(public, key):
+    from . import host_metrics
+    prototype = _new_public(key, {'limit_s': None, 'interval_s': None, 'os': [], 'recordings': []})
+    if (not isinstance(public, dict) or set(public) != set(prototype) or public.get('collection_id') != key
+            or public.get('state') != 'done' or public.get('context') is not None
+            or not isinstance(public.get('items'), list) or len(public['items']) > 10
+            or not isinstance(public.get('stop'), dict) or set(public['stop']) != set(prototype['stop'])):
+        raise ValueError('The saved collection has an invalid format.')
+    seen = set()
+    fields = {'catalog_id', 'options', 'seconds', 'state', 'started_at', 'ended_at', 'message', 'has_result', 'result'}
+    for item in public['items']:
+        if (not isinstance(item, dict) or set(item) != fields or not isinstance(item['catalog_id'], str)
+                or item['catalog_id'] in seen or item['state'] not in ('done', 'failed', 'cancelled')
+                or (item['result'] is not None and not isinstance(item['result'], dict))
+                or item['has_result'] is not (item['result'] is not None)):
+            raise ValueError('The saved recording item has an invalid format.')
+        seen.add(item['catalog_id'])
+    part = public['os']
+    if part is not None:
+        if (not isinstance(part, dict) or set(part) != {'state', 'sections', 'points', 'next', 'report', 'family', 'message', 'late_samples'}
+                or part['state'] not in ('done', 'failed') or not isinstance(part['points'], list) or len(part['points']) > 1801
+                or not isinstance(part['sections'], list) or not part['sections']
+                or any(not isinstance(v, str) or v not in host_metrics.SECTIONS for v in part['sections'])
+                or any(not isinstance(v, dict) for v in part['points'])
+                or any(part[k] is not None and not isinstance(part[k], dict) for k in ('report', 'family'))):
+            raise ValueError('The saved OS statistics have an invalid format.')
 
 
 def save(payload, workspace):
     with _LOCK:
         job = _job(payload, workspace, 'save')
         public = job['public']
-        if public['state'] != 'done' or public['result'] is None:
-            _refuse('Only a completed parsed recording can be saved.', 'not_finished')
+        if public['state'] != 'done' or (job.get('worker') is not None and job['worker'].is_alive()):
+            _refuse('Only a finished collection with parsed results can be saved.', 'not_finished')
         if public['saved']:
             return _view(job)
-        # Neither program, raw transport output, credentials nor SQL text is
-        # written to disk. The generated ID is the only path component.
-        data = json.dumps({'recording_id': public['recording_id'], 'catalog_id': public['catalog_id'],
-                           'created_at': public['created_at'], 'result': public['result'],
-                           'profile_id': job['pre']['target']['profile_id'],
-                           'connection_identity': job['pre']['target']['identity'],
-                           'host_key_fingerprint': job['pre']['target']['trust']['fingerprint']},
-                          allow_nan=False).encode('utf-8')
+        saved = copy.deepcopy(public)
+        saved['context'] = None  # SQL context is in-memory only, never an export.
+        saved['saved'] = True
+        _validate_saved_public(saved, public['collection_id'])
+        target = job['pre']['target']
+        data = json.dumps({'format': 'collection-1.0', 'collection': saved,
+                           'profile_id': target['profile_id'], 'connection_identity': target['identity'],
+                           'host_key_fingerprint': target['trust']['fingerprint']}, allow_nan=False).encode('utf-8')
         if len(data) > OUTPUT_CAP:
-            _refuse('The parsed recording exceeds the saved-result limit.', 'too_large')
-        path = _save_path(workspace, public['recording_id'])
+            _refuse('The parsed collection exceeds the saved-result limit.', 'too_large')
+        path = _save_path(workspace, public['collection_id'])
         fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
         try:
             with os.fdopen(fd, 'wb') as stream:
@@ -1524,7 +1945,7 @@ def save(payload, workspace):
                 stream.flush()
                 os.fsync(stream.fileno())
         except BaseException:
-            path.unlink()  # Only the new, exclusive file created above.
+            path.unlink()
             raise
         public['saved'] = True
         return _view(job)
@@ -1533,14 +1954,15 @@ def save(payload, workspace):
 def delete(payload, workspace):
     with _LOCK:
         job = _job(payload, workspace, 'delete')
-        if job['public']['state'] in ('planned', 'running', 'resolving') or job.get('worker') and job['worker'].is_alive():
-            _refuse('Stop this recording before deleting it.', 'busy')
+        if job['public']['state'] not in TERMINAL or job.get('worker') and job['worker'].is_alive():
+            _refuse('Stop this collection before deleting it.', 'busy')
+        key = job['public']['collection_id']
         if job['public']['saved']:
-            path = _save_path(workspace, job['public']['recording_id'])
+            path = _save_path(workspace, key)
             fd, _ = secret_store._open_private_file(path, os.O_RDONLY)
             os.close(fd)
             path.unlink()
-        _registry(workspace)['jobs'].pop(job['public']['recording_id'], None)
+        _registry(workspace)['jobs'].pop(key, None)
         return {'deleted': True}
 
 
@@ -1550,9 +1972,13 @@ def shutdown(workspace):
         return
     with _LOCK:
         registry['closed'] = True
+        registry['plans'].clear()
         jobs = tuple(registry['jobs'].values())
-        for job in jobs:
-            job['event'].set()
+    for job in jobs:
+        _request_stop(workspace, job, ended_by='closed', timeout_s=3)
+        job['stop_event'].set()
+        job['event'].set()  # Local cleanup only on shutdown, never ordinary Stop.
+        job['wake'].set()
     for job in jobs:
         worker = job.get('worker')
         if worker is not None:
@@ -1561,6 +1987,6 @@ def shutdown(workspace):
 
 def response(path, payload, workspace):
     operation = path.rsplit('/', 1)[-1]
-    handlers = {'host': host, 'readiness': readiness, 'plan': plan, 'run': run, 'cancel': cancel,
-                'list': list_recordings, 'get': get, 'save': save, 'delete': delete}
+    handlers = {'host': host, 'readiness': readiness, 'plan': plan, 'run': run, 'stop': stop,
+                'list': list_collections, 'get': get, 'result': result, 'save': save, 'delete': delete}
     return handlers[operation](payload, workspace)

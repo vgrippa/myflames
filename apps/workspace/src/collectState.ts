@@ -280,7 +280,7 @@ export function startBlocker({
 }
 
 /** One-line summary of what is ticked (for the collapsed checklist summary). */
-export function selectionSummary(draft: CollectDraft, catalog: readonly CatalogEntry[]): string {
+export function selectionSummary(draft: Pick<CollectDraft, "os" | "recordings">, catalog: readonly CatalogEntry[]): string {
   const parts: string[] = [];
   if (draft.os.length === OS_SECTIONS.length) parts.push("All OS statistics");
   else if (draft.os.length > 0) parts.push(`OS: ${draft.os.map((s) => OS_SECTION_LABELS[s]).join(", ")}`);
@@ -290,6 +290,11 @@ export function selectionSummary(draft: CollectDraft, catalog: readonly CatalogE
     parts.push(names.length <= 2 ? names.join(", ") : `${names.length} recordings`);
   }
   return parts.length ? parts.join("; ") : "Nothing selected";
+}
+
+/** What one collection was started with, which can differ from the current ticks. */
+export function collectionSelection(c: Pick<CollectionView, "os" | "items">): Pick<CollectDraft, "os" | "recordings"> {
+  return { os: c.os?.sections ?? [], recordings: c.items.map((item) => item.catalog_id) };
 }
 
 /** Duration of a collection in seconds from its started_at and finished_at (or nowMs while active). */

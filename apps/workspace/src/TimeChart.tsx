@@ -123,22 +123,29 @@ export function TimeChart({
       ? Math.min(yCeilingHint, niceCeiling(maxVal, yCeilingHint === 100 ? 10 : 1))
       : niceCeiling(maxVal, yCeilingHint === 100 ? 10 : 1);
 
-    const xMin = count > 0 ? times[0] : 0;
-    const xMax = count > 1 ? times[count - 1] : xMin + 1;
-    const xSpan = Math.max(0.1, xMax - xMin);
+    // Start at elapsed zero, even when the first sample arrives several seconds
+    // later. Round the domain up so ticks stay evenly spaced between samples.
+    const elapsed = Math.max(1, times[count - 1] || 0);
+    const targetStep = elapsed / 4;
+    const steps = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600];
+    const xStep = steps.find((step) => step >= targetStep) ?? Math.ceil(targetStep / 3600) * 3600;
+    const xMin = 0;
+    const xMax = Math.ceil(elapsed / xStep) * xStep;
+    const xSpan = xMax;
+    const xTicks = Array.from({ length: Math.round(xMax / xStep) + 1 }, (_, i) => i * xStep);
 
-    // Summary stats come from the primary series (or all series combined when primary has no values).
+    // A large latest number is meaningful only for a single series. Multi-line
+    // cards put latest values in their legend and extrema under table headers.
     const primary = series[summarySeriesIndex] || series[0];
     const primaryNums = (primary?.values || []).filter((v): v is number => typeof v === "number" && Number.isFinite(v));
     const latest = primaryNums.length ? primaryNums[primaryNums.length - 1] : null;
     const lowest = primaryNums.length ? Math.min(...primaryNums) : null;
     const highest = primaryNums.length ? Math.max(...primaryNums) : null;
 
-    return { prepared, ceil, hasValue, xMin, xMax, xSpan, latest, lowest, highest };
+    return { prepared, ceil, hasValue, xMin, xMax, xSpan, xTicks, latest, lowest, highest };
   }, [series, times, count, yCeilingHint, summarySeriesIndex]);
 
   const xPos = (t: number) => {
-    if (count <= 1) return PAD_L + PLOT_W / 2;
     return PAD_L + ((t - computed.xMin) / computed.xSpan) * PLOT_W;
   };
   const yPos = (v: number) => PAD_T + PLOT_H * (1 - Math.max(0, v) / computed.ceil);
@@ -203,11 +210,7 @@ export function TimeChart({
     setAnnouncement(readoutText(next));
   }
 
-  const xTicks = count === 0
-    ? []
-    : count === 1
-      ? [times[0]]
-      : [times[0], times[Math.floor((count - 1) / 2)], times[count - 1]];
+  const xTicks = computed.xTicks;
   const yTicks = [0, computed.ceil / 2, computed.ceil];
   const titleId = `trend-${id}-title`;
 
@@ -219,19 +222,20 @@ export function TimeChart({
           <InfoPopover label={`How to read it: ${title}`}>
             <p className="trend-help-title"><strong>How to read it</strong></p>
             {help}
+            <p>Hover or use arrow keys to inspect samples.</p>
           </InfoPopover>
         </div>
-        <span className="trend-card-latest" data-trend-latest>
+        {series.length === 1 && <span className="trend-card-latest" data-trend-latest>
           {computed.latest !== null ? formatValue(computed.latest) : "—"}
-        </span>
+        </span>}
       </div>
 
       <div className="trend-card-stats" data-trend-stats>
-        {computed.lowest !== null && computed.highest !== null ? (
+        {series.length === 1 && computed.lowest !== null && computed.highest !== null ? (
           <span>Lowest {formatValue(computed.lowest)} · Highest {formatValue(computed.highest)}</span>
-        ) : (
+        ) : !computed.hasValue ? (
           <span className="hint">{emptyText}</span>
-        )}
+        ) : null}
         <span className="hint trend-axis-unit">{yAxisLabel}</span>
       </div>
 
@@ -239,6 +243,7 @@ export function TimeChart({
         <ul className="time-chart-legend" aria-label={`${title} legend`}>
           {series.map((s, idx) => {
             const st = SERIES_STYLES[idx % SERIES_STYLES.length];
+            const latest = s.values[count - 1];
             return (
               <li key={s.id} className="time-chart-legend-item">
                 <svg width={18} height={10} viewBox="0 0 18 10" aria-hidden="true">
@@ -254,6 +259,9 @@ export function TimeChart({
                   />
                 </svg>
                 <span>{s.label}</span>
+                {series.length > 1 && <span data-trend-latest data-series-latest={s.id}>
+                  {typeof latest === "number" && Number.isFinite(latest) ? formatValue(latest) : "—"}
+                </span>}
               </li>
             );
           })}
@@ -301,7 +309,7 @@ export function TimeChart({
             const x = xPos(t);
             const anchor = idx === 0 && xTicks.length > 1 ? "start" : idx === xTicks.length - 1 && xTicks.length > 1 ? "end" : "middle";
             return (
-              <text key={`${idx}-${t}`} className="time-chart-tick" x={x} y={SVG_H - 8} textAnchor={anchor}>
+              <text key={`${idx}-${t}`} className="time-chart-tick" data-time-tick={t} x={x} y={SVG_H - 8} textAnchor={anchor}>
                 {formatClockDuration(t)}
               </text>
             );
@@ -379,7 +387,7 @@ export function TimeChart({
 
       {/* Reserved height readout so hovering or moving keys causes zero layout shift */}
       <p className="time-chart-readout" data-chart-readout>
-        {activeIndex !== null ? readoutText(activeIndex) : "Time (m:ss). Hover or use arrow keys to inspect samples."}
+        {activeIndex !== null ? readoutText(activeIndex) : "Time (m:ss)"}
       </p>
       {/* Live region updated ONLY on keyboard sample moves */}
       <span className="visually-hidden" role="status" aria-live="polite" data-chart-live>
@@ -417,6 +425,18 @@ export function TimeChart({
                     </tr>
                   ))}
                 </tbody>
+                {series.length > 1 && <tfoot>
+                  {(["Lowest", "Highest"] as const).map((label) => (
+                    <tr key={label}>
+                      <th scope="row">{label}</th>
+                      {series.map((s) => {
+                        const values = s.values.filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+                        const value = values.length ? (label === "Lowest" ? Math.min(...values) : Math.max(...values)) : null;
+                        return <td key={s.id}>{value === null ? "—" : formatValue(value)}</td>;
+                      })}
+                    </tr>
+                  ))}
+                </tfoot>}
               </table>
             </div>
           )}

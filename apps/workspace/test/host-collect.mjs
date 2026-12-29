@@ -19,6 +19,13 @@ import { load, open, pause } from "./perf-harness.mjs";
 const hostReport = await load("host-report.json");
 const baseReadiness = await load("trace-readiness.json");
 const staticCatalog = await load("trace-collection-catalog.json");
+// The captured catalog has seven entries. Exercise ten rows without changing
+// the fixture or depending on which programs a particular host supports.
+for (const [id, title] of [
+  ["layout_block_io", "Block I/O latency"],
+  ["layout_run_queue", "Run queue latency"],
+  ["layout_tcp_retransmits", "TCP retransmissions"],
+]) staticCatalog.push({ ...staticCatalog[0], id, title });
 const osSeries = await load("trace-collection-os.json");
 const stacksRec = await load("trace-recording-stacks.json");
 const histRec = await load("trace-recording-histogram.json");
@@ -81,6 +88,7 @@ let planHandler = null;
 let runHandler = null;
 let stopHandler = null;
 let failNextPoll = false;
+let planDelay = 0;
 const pendingPlans = new Map();
 
 const profileOf = (conn) => conn?.profile_id || "p-db1";
@@ -149,7 +157,7 @@ const h = await open("/api/remote/host", "host-collect", {
       expires_at: new Date(Date.now() + 300000).toISOString(),
     };
     pendingPlans.set(token, { plan, profileId: profileOf(body.connection) });
-    return { status: 200, body: plan };
+    return { status: 200, body: plan, delay: planDelay };
   },
   "/api/remote/trace/run": (body) => {
     calls.run.push(body);
@@ -287,19 +295,76 @@ async function waitFor(check, what, timeout = 15000) {
 const noOverflow = (what) =>
   page.evaluate(() => document.documentElement.scrollWidth <= innerWidth).then((ok) => assert.ok(ok, `${what}: no horizontal page overflow`));
 
-async function shoot(name) {
+async function firstScreen(what) {
+  const layout = await page.evaluate(() => {
+    const root = document.querySelector('.server-view[data-view="host"]');
+    const rect = (selector) => {
+      const r = root.querySelector(selector)?.getBoundingClientRect();
+      return r ? { top: r.top, bottom: r.bottom } : null;
+    };
+    return {
+      height: innerHeight,
+      statusOnTop: (() => {
+        const el = root.querySelector("[data-collect-status]");
+        const r = el.getBoundingClientRect();
+        const hit = document.elementFromPoint(r.left + 4, r.top + r.height / 2);
+        return !!hit && (el === hit || el.contains(hit));
+      })(),
+      status: rect("[data-collect-status]"),
+      summary: rect("[data-setup-summary]"),
+      live: rect("#collect-live-h"),
+      chartTitle: rect(".trend-card h4"),
+    };
+  });
+  assert.ok(layout.statusOnTop, `${what}: no sticky bar covers the status line`);
+  for (const key of ["status", "summary", "live", "chartTitle"]) {
+    assert.ok(layout[key] && layout[key].top >= 0 && layout[key].bottom <= layout.height,
+      `${what}: ${key} visible on first screen: ${JSON.stringify(layout)}`);
+  }
+  assert.ok(layout.status.bottom <= layout.summary.top && layout.summary.bottom <= layout.live.top && layout.live.bottom <= layout.chartTitle.top,
+    `${what}: status, summary, Live, first chart appear in order`);
+}
+
+async function wholeChecklist(what) {
+  const layout = await page.evaluate(() => {
+    const root = document.querySelector('.server-view[data-view="host"]');
+    const visible = (el) => {
+      const r = el.getBoundingClientRect();
+      return r.top >= 0 && r.bottom <= innerHeight && r.left >= 0 && r.right <= innerWidth;
+    };
+    return {
+      os: visible(root.querySelector('[data-group="os"]')),
+      recordings: visible(root.querySelector('[data-group="recordings"]')),
+      rows: [...root.querySelectorAll("[data-catalog]")].map((el) => ({ id: el.dataset.catalog, visible: visible(el) })),
+      aligned: [...root.querySelectorAll(".collect-rec-main")].every((el) => {
+        const title = el.querySelector(".collect-rec-title").getBoundingClientRect();
+        const meta = el.querySelector(".collect-rec-meta").getBoundingClientRect();
+        return Math.abs(title.top - meta.top) < 8 && title.right <= meta.left;
+      }),
+    };
+  });
+  assert.equal(layout.rows.length, 10, `${what}: all ten recordings`);
+  assert.ok(layout.os && layout.recordings && layout.rows.every((row) => row.visible),
+    `${what}: entire checklist visible without scrolling: ${JSON.stringify(layout)}`);
+  assert.ok(layout.aligned, `${what}: title, overhead and limit share one line`);
+}
+
+async function shoot(name, { live = false, checklist = false } = {}) {
   for (const theme of ["light", "dark"]) {
     for (const width of [1440, 720]) {
       await page.evaluate((t) => { document.documentElement.dataset.theme = t; }, theme);
-      await page.setViewport({ width, height: width === 720 ? 560 : 1000 });
+      await page.setViewport({ width, height: width === 720 ? 560 : 900 });
+      if (live || checklist) await page.$eval(`${view("host")} .view-main`, (el) => { el.scrollTo({ top: 0, behavior: "instant" }); window.scrollTo({ top: 0, behavior: "instant" }); });
       await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
       await pause(250);
       await noOverflow(`${name} ${theme} ${width}`);
+      if (live) await firstScreen(`${name} ${theme} ${width}`);
+      if (checklist && width === 1440) await wholeChecklist(`${name} ${theme} ${width}`);
       await page.screenshot({ path: path.join(shots, `collect-${name}-${theme}-${width}.png`) });
     }
   }
   await page.evaluate(() => { delete document.documentElement.dataset.theme; });
-  await page.setViewport({ width: 1440, height: 1000 });
+  await page.setViewport({ width: 1440, height: 900 });
   await pause(200);
 }
 
@@ -354,6 +419,14 @@ try {
   assert.equal(await text(`${view("host")} [data-collect-status]`), "Nothing is being collected on this host.");
   assert.match(await text(`${view("host")} [data-readiness-pending]`), /bpftrace and sudo are checked when you press Start/);
   assert.equal(await page.$(`${view("host")} [data-action="refresh"]`), null, "generic ViewLayout Refresh button is not shown");
+  await shoot("checklist", { checklist: true });
+
+  // The question is part of the checkbox's native label, not a separate hint.
+  await page.click(`${view("host")} [data-catalog="cpu_profile"] .collect-rec-question`);
+  assert.equal(await page.$eval(`${view("host")} [data-catalog="cpu_profile"] input`, (e) => e.checked), true);
+  await page.click(`${view("host")} [data-catalog="cpu_profile"] .collect-rec-question`);
+  assert.equal(await page.$eval(`${view("host")} [data-catalog="cpu_profile"] input`, (e) => e.checked), false);
+  assert.equal(await page.$(`${view("host")} [data-catalog="tcp_sessions"] .collect-rec-options`), null, "unticked options stay hidden");
 
   // Keyboard toggle on OS statistics: untick CPU -> parent "All" becomes indeterminate.
   const cpuBox = `${view("host")} [data-os-section="cpu"] input[type="checkbox"]`;
@@ -424,15 +497,21 @@ try {
   currentReadiness = structuredClone(readiness);
   await page.click(`${view("host")} [data-action="check-host"]`);
   await page.waitForSelector(`${view("host")} [data-recordings-env-keep]`, { hidden: true });
-  await shoot("setup");
+  await shoot("setup", { checklist: true });
 
   // ---- 4. OS-only Start (no sheet), live points, zero layout shift, chart keys, Stop ----
   const startRect = await page.$eval(`${view("host")} [data-action="collect-start"]`, (b) => {
     const r = b.getBoundingClientRect();
     return { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width) };
   });
+  planDelay = 500;
   await page.click(`${view("host")} [data-action="collect-start"]`);
+  await page.waitForSelector(`${view("host")} [data-setup-summary]`, { visible: true });
+  assert.equal(await page.$(`${view("host")} [data-collect-setup]`), null, "Start collapses the checklist before planning finishes");
+  assert.match(await text(`${view("host")} [data-setup-summary]`), /^What to collect:/, "nothing is collected while the host is being checked");
   await page.waitForSelector(`${view("host")} [data-action="collect-stop"]`, { visible: true });
+  assert.match(await text(`${view("host")} [data-setup-summary]`), /^Collecting: All OS statistics/);
+  planDelay = 0;
   assert.equal(await page.$("dialog.collect-confirm"), null, "OS-only collection runs with no ConfirmSheet");
   const stopRect = await page.$eval(`${view("host")} [data-action="collect-stop"]`, (b) => {
     const r = b.getBoundingClientRect();
@@ -444,6 +523,7 @@ try {
   assert.ok(await page.$(`${view("host")} [data-collect-status] span[aria-hidden="true"]`), "ticking clock is aria-hidden");
 
   await page.waitForSelector(`${view("host")} [data-trend-card="cpu"] [data-series-line="busy"] path`, { visible: true });
+  await firstScreen("Start at 1440 x 900");
   // Measure card geometry BEFORE new points arrive (including null gap point 3 and point 4).
   const beforeBoxes = await page.$$eval(`${view("host")} .trend-card`, (cards) =>
     cards.map((c) => {
@@ -458,7 +538,7 @@ try {
   // Append points 3 (null CPU gap) and 4 so next poll picks them up.
   const col1Id = [...allCols.keys()][0];
   const col1 = allCols.get(col1Id);
-  col1.view.os.points = osSeries.points;
+  col1.view.os.points = [...osSeries.points];
   col1.view.os.next = osSeries.points.length;
   await waitFor(
     async () => (await text(`${view("host")} [data-trend-card="cpu"] [data-trend-latest]`)) === "52%",
@@ -471,6 +551,20 @@ try {
     }),
   );
   assert.deepEqual(afterBoxes, beforeBoxes, "zero layout shift when new points arrive");
+  const cpuCard = `${view("host")} [data-trend-card="cpu"]`;
+  assert.equal(await page.$(`${cpuCard} .trend-card-head [data-trend-latest]`), null, "multi-series chart has no ambiguous headline value");
+  assert.deepEqual(await page.$$eval(`${cpuCard} .time-chart-legend-item`, (els) => els.map((el) => [el.querySelector("span").textContent, el.querySelector("[data-trend-latest]").textContent.trim()])),
+    [["Busy", "52%"], ["Waiting for disk", "8.4%"], ["Steal", "0.4%"]], "every CPU series names its latest value");
+  assert.ok(await page.$$eval(`${view("host")} .trend-card`, (cards) => cards.every((card) => {
+    const labels = card.querySelectorAll(".time-chart-legend-item");
+    return labels.length <= 1 || [...labels].every((label) => label.querySelector("[data-trend-latest]"));
+  })), "all multi-series legends pair each label with a latest value");
+  assert.ok(await page.$(`${view("host")} [data-trend-card="memory"] .trend-card-latest`), "single-series chart keeps the large latest value");
+  assert.doesNotMatch(await text(`${cpuCard} [data-trend-stats]`), /Lowest|Highest/, "multi-series extrema go in the table under series names");
+  assert.deepEqual(await page.$$eval(`${cpuCard} [data-time-tick]`, (els) => els.map((el) => el.textContent)),
+    ["0:00", "0:05", "0:10", "0:15", "0:20"], "round ticks begin at zero instead of the first sample");
+  assert.doesNotMatch(await text(`${cpuCard} [data-chart-readout]`), /Hover|arrow keys/);
+  assert.match(await h.popover("How to read it: CPU"), /Hover or use arrow keys to inspect samples/);
   // Point 3 has null CPU: point 4 must be an isolated dot (circle), NOT bridged across the gap!
   assert.equal(await page.$$eval(`${view("host")} [data-trend-card="cpu"] [data-series-line="busy"] circle`, (els) => els.length), 1, "null gap breaks line leaving isolated dot");
 
@@ -489,15 +583,33 @@ try {
   const cpuRows = await page.$$eval(`${view("host")} [data-trend-card="cpu"] .time-chart-table tbody tr`, (rows) => rows.map((r) => r.textContent));
   assert.equal(cpuRows.length, 4);
   assert.match(cpuRows[2], /0:15———/, "null row shows em-dash placeholder, never 0");
+  assert.deepEqual(await page.$$eval(`${cpuCard} tfoot tr`, (rows) => rows.map((row) => row.textContent)),
+    ["Lowest38%4.2%0.2%", "Highest52%8.4%0.4%"], "extrema are aligned with named series columns");
   await page.click(`${view("host")} [data-trend-card="cpu"] .time-chart-table-disclosure summary`);
 
-  await shoot("live-os");
+  await shoot("live-os", { live: true });
+
+  // Irregular sample times and longer windows still get a bounded, evenly
+  // spaced time scale. Appending points exercises the real incremental merge.
+  for (const [seconds, expected] of [
+    [[27, 41, 59], ["0:00", "0:15", "0:30", "0:45", "1:00"]],
+    [[61, 119, 181, 239], ["0:00", "1:00", "2:00", "3:00", "4:00"]],
+  ]) {
+    col1.view.os.points.push(...seconds.map((s) => ({ ...osSeries.points.at(-1), s })));
+    col1.view.os.next = col1.view.os.points.length;
+    await waitFor(async () => (await page.$$eval(`${cpuCard} [data-time-tick]`, (els) => els.at(-1)?.textContent)) === expected.at(-1), "round tick scale after irregular samples");
+    const ticks = await page.$$eval(`${cpuCard} [data-time-tick]`, (els) => els.map((el) => ({ text: el.textContent, x: Number(el.getAttribute("x")) })));
+    assert.deepEqual(ticks.map((tick) => tick.text), expected);
+    const step = ticks[1].x - ticks[0].x;
+    assert.ok(ticks.slice(1).every((tick, i) => Math.abs(tick.x - ticks[i].x - step) < 0.01), "ticks have equal spatial spacing independent of sample times");
+  }
 
   // Stop the OS-only collection.
   await page.click(`${view("host")} [data-action="collect-stop"]`);
   await page.waitForSelector(`${view("host")} [data-action="collect-start"]`, { visible: true });
   assert.match(await text(`${view("host")} [data-collect-status]`), /Collected 0:20 on db1, stopped by you\./);
   assert.ok(await page.$(`${view("host")} [data-setup-summary]`), "checklist collapses behind summary once results arrive");
+  assert.match(await text(`${view("host")} [data-setup-summary]`), /^What to collect:/, "after the end the line names what the next Start collects");
   await page.waitForSelector(`${view("host")} [data-host-report] .tile-grid`, { visible: true });
   assert.deepEqual(
     await page.$$eval(`${view("host")} .host-checks [data-diagnostic]`, (els) => els.map((e) => e.dataset.diagnostic)),
@@ -505,6 +617,21 @@ try {
   );
   assert.equal((await text(view("host"))).includes("— "), false, "no em dash joins phrases");
   await shoot("results-os");
+
+  // Start again directly from the finished summary at minimum window size.
+  // No Change click or checklist reopening is needed to reuse this choice.
+  const lastChoice = structuredClone(calls.plan.at(-1));
+  await page.setViewport({ width: 720, height: 560 });
+  await page.click(`${view("host")} [data-action="collect-start"]`);
+  await page.waitForSelector(`${view("host")} [data-action="collect-stop"]`, { visible: true });
+  await page.waitForSelector(`${view("host")} [data-trend-card="cpu"] [data-series-line="busy"] path`, { visible: true });
+  await firstScreen("Start again at 720 x 560");
+  assert.deepEqual(calls.plan.at(-1), lastChoice, "Start reuses the choice shown in the summary");
+  assert.equal(await page.$(`${view("host")} [data-collect-setup]`), null, "starting again keeps the checklist collapsed");
+  await shoot("live-reused-choice", { live: true });
+  await page.click(`${view("host")} [data-action="collect-stop"]`);
+  await page.waitForSelector(`${view("host")} [data-action="collect-start"]`, { visible: true });
+  await page.waitForSelector(`${view("host")} [data-host-report] .tile-grid`, { visible: true });
 
   // Diagnostic inspector opens on click.
   await h.select(`${view("host")} [data-diagnostic="host_io_pressure"]`);
@@ -649,6 +776,11 @@ try {
   assert.match(await text(`${view("host")} [data-item="page_faults_oom"] [data-item-error]`), /bpftrace exited with status 1/);
   // fsync_by_file is already done (first result -> opens automatically, histogram renders while cpu_profile still resolves!).
   await page.waitForSelector(`${view("host")} .rec-hist[data-series="redo log"] .rec-hist-row`, { visible: true });
+  const resultSizes = await page.$$eval(`${view("host")} .rec-hist-label, ${view("host")} .rec-hist-count, ${view("host")} .rec-notes li`, (els) => els.map((el) => ({
+    size: getComputedStyle(el).fontSize,
+    base: getComputedStyle(el).getPropertyValue("--text-base").trim(),
+  })));
+  assert.ok(resultSizes.length > 0 && resultSizes.every(({ size, base }) => size === base), "histogram labels, counts and notes use workspace text size");
   assert.deepEqual(
     await page.$$eval(`${view("host")} .rec-notes li`, (els) => els.map((e) => e.textContent)),
     histRec.result.notes,
@@ -721,6 +853,7 @@ try {
   }
   await clickAt(`${view("host")} [data-catalog="page_faults_oom"] input[type="checkbox"]`); // untick
   await clickAt(`${view("host")} [data-group="os"] input[aria-label="All OS statistics"]`); // tick all OS
+  await clickAt(`${view("host")} [data-os-section="network"] input[type="checkbox"]`); // differs from the default choice after a reload
   await clickAt(`${view("host")} [data-action="collect-start"]`);
   await page.waitForSelector(`${view("host")} [data-action="collect-stop"]`, { visible: true });
   const runningId = [...allCols.keys()].at(-1);
@@ -755,6 +888,8 @@ try {
   await h.view("host");
   await page.waitForSelector(`${view("host")} [data-action="collect-stop"]`, { visible: true });
   await page.waitForSelector(`${view("host")} [data-trend-card="cpu"] [data-series-line="busy"] path`, { visible: true });
+  assert.equal(await text(`${view("host")} [data-setup-summary] > span`), "Collecting: OS: CPU, Memory and swap, Pressure, Disks, mysqld threads",
+    "after a reload the line names what is running, not the default choice");
 
   // ---- 11. Health's "Open OS and eBPF" button navigates without opening SSH ----
   healthBody = { ...health, host: { state: "no_session", reason: "The Remote management SSH session is not open.", link: null } };

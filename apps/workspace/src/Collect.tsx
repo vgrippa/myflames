@@ -42,6 +42,8 @@ import {
   mergeCollectionSummary,
   mergeCollectionView,
   pruneDisabledRecordings,
+  collectionSelection,
+  selectionSummary,
   startBlocker,
   toggleAllOs,
   toggleAllRecordings,
@@ -524,13 +526,16 @@ function CollectFor({
   const { link, recheck } = useHostLink(connection);
   const onScreen = useViewOnScreen();
   const intervalReasonId = useId();
+  const statusRef = useRef<HTMLDivElement>(null);
 
   const [staticCatalog, setStaticCatalog] = useState<CatalogEntry[]>([]);
   const [collections, setCollections] = useState<CollectionView[]>([]);
   const [resultsCache, setResultsCache] = useState<Record<string, Record<string, RecordingResult>>>({});
   const [loadingResults, setLoadingResults] = useState<Record<string, boolean>>({});
   const [openParts, setOpenParts] = useState<Record<string, Record<string, boolean>>>({});
-  const [setupExpandedFor, setSetupExpandedFor] = useState<string>("");
+  // null is the untouched checklist; an empty string means Start collapsed it.
+  // Keep that choice through planning errors and cancelled confirmation sheets.
+  const [setupExpandedFor, setSetupExpandedFor] = useState<string | null>(null);
 
   const [planning, setPlanning] = useState(false);
   const [planError, setPlanError] = useState<CollectError | null>(null);
@@ -822,6 +827,8 @@ function CollectFor({
 
   async function handleStart() {
     if (planning || blocker) return;
+    setSetupExpandedFor("");
+    statusRef.current?.scrollIntoView({ block: "start", behavior: "instant" });
     setPlanning(true);
     setPlanError(null);
     setActionError("");
@@ -926,8 +933,8 @@ function CollectFor({
     nowMs,
   });
 
-  const shownHasResults = !!shownCollection && readyResultKeys.length > 0;
-  const setupCollapsed = shownHasResults && !isRunning && setupExpandedFor !== shownCollection.collection_id;
+  const setupCollapsed = setupExpandedFor === "" ||
+    (!!shownCollection && setupExpandedFor !== shownCollection.collection_id);
   const notReady = readiness && readiness.state !== "ready";
 
   const linkButton = (
@@ -1052,7 +1059,7 @@ function CollectFor({
       }
     >
       {/* Status line (always mounted; ticking clock is aria-hidden so screen readers hear state changes only) */}
-      <div className="collect-status-bar">
+      <div className="collect-status-bar" ref={statusRef}>
         <p className="collect-status" role="status" data-collect-status data-phase={statusParts.phase}>
           {statusParts.before}
           {statusParts.clock && <span aria-hidden="true">{statusParts.clock}</span>}
@@ -1128,9 +1135,11 @@ function CollectFor({
           connectionPort={connection.port}
           locked={locked}
           collapsed={setupCollapsed}
+          summaryLabel={activeCollection ? "Collecting" : "What to collect"}
+          summaryText={selectionSummary(activeCollection ? collectionSelection(activeCollection) : draft, catalog)}
           checkingHost={checkingHost}
           checkDisabled={disabled || gateLink}
-          onExpand={() => setSetupExpandedFor(shownCollection?.collection_id || "")}
+          onExpand={() => setSetupExpandedFor(shownCollection?.collection_id || "draft")}
           onToggleAllOs={() => onDraftChange({ ...draft, os: toggleAllOs(draft.os) })}
           onToggleOs={(s) => onDraftChange({ ...draft, os: toggleOsSection(draft.os, s) })}
           onToggleAllRecordings={() => onDraftChange({ ...draft, recordings: toggleAllRecordings(draft.recordings, catalog) })}

@@ -22,6 +22,8 @@ const {
   toggleAllRecordings,
   toggleRecording,
   pruneDisabledRecordings,
+  collectionSelection,
+  selectionSummary,
   visibleOptions,
   optionValue,
   buildPlanRequest,
@@ -268,5 +270,10 @@ assert.ok(down.some((p) => p.y === null && p.x >= 1000 && p.x <= 1040), "null ga
 assert.ok(drawnNumeric.every((p) => p.y !== 0), "null never turned into zero");
 // Strictly non-decreasing x order.
 for (let i = 1; i < down.length; i++) assert.ok(down[i].x >= down[i - 1].x, "x order preserved");
+
+// ---- 7. The summary line describes the running collection, not the ticks -------
+const running = { os: { sections: ["cpu", "disks"] }, items: [{ catalog_id: "cpu_profile" }] };
+assert.equal(selectionSummary(collectionSelection(running), [{ id: "cpu_profile", title: "CPU profile" }]), "OS: CPU, Disks; CPU profile");
+assert.equal(selectionSummary(collectionSelection({ os: null, items: [{ catalog_id: "cpu_profile" }] }), []), "cpu_profile");
 
 console.log("collect-state: ok");

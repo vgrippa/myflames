@@ -5117,7 +5117,7 @@ _SQL_OUTCOME_PATHS = _WRITE_PATHS + ("/api/table-data/apply", "/api/table-data/c
                                      "/api/editor/rollback", "/api/editor/stop", "/api/editor/close",
                                      "/api/editor/use", "/api/lifecycle/cancel", "/api/live/cancel",
                                      "/api/live/cluster/recovery/cancel", "/api/remote/action/cancel",
-                                     "/api/import/csv/stop", "/api/remote/trace/cancel")
+                                     "/api/import/csv/stop", "/api/remote/trace/stop")
 
 
 def _unexpected_error_message(path):

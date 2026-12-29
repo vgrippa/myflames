@@ -4,6 +4,15 @@
 
 /* Toolbar: Start/Stop stays anchored on the leading edge of .toolbar-controls
    with a fixed minimum width so hiding the idle selects never shifts it. */
+.collect-view {
+  font-size: var(--text-base);
+}
+/* The page scrolls under the top bar and the view toolbar (two rows when
+   compact): stop below them, or the target hides behind the controls. */
+.collect-status-bar,
+.collect-view [data-result-section] {
+  scroll-margin-top: calc(var(--topbar-height) + 3 * var(--toolbar-h));
+}
 .collect-view .toolbar-controls {
   justify-content: flex-start;
 }
@@ -84,23 +93,28 @@
 /* Setup checklist and collapsed summary */
 .collect-setup-summary {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
-  padding: var(--space-2) var(--space-3);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-md);
-  background: var(--surface-subtle);
-  font-size: var(--text-sm);
+  min-width: 0;
+  font-size: var(--text-base);
+}
+.collect-setup-summary > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.collect-setup-summary > button {
+  flex-shrink: 0;
 }
 .collect-setup {
   display: grid;
-  gap: var(--space-3);
+  gap: var(--space-2);
 }
 .collect-group {
   margin: 0;
-  padding: var(--space-3);
+  padding: var(--space-2) var(--space-3);
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
   background: var(--surface);
@@ -133,7 +147,7 @@
 .collect-readiness {
   display: grid;
   gap: var(--space-2);
-  margin-bottom: var(--space-3);
+  margin-bottom: var(--space-2);
 }
 .collect-readiness-bar {
   display: flex;
@@ -156,29 +170,39 @@
   margin: 0;
   padding: 0;
   display: grid;
-  gap: var(--space-2);
+  /* A single column leaves room for every title, overhead and limit. */
+  grid-template-columns: minmax(0, 1fr);
 }
 .collect-rec-row {
   display: grid;
   gap: var(--space-1);
-  padding: var(--space-2) var(--space-3);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: var(--surface);
+  padding: var(--space-1) 0;
+  border-top: 1px solid var(--line);
   min-width: 0;
 }
 .collect-rec-row[data-enabled="false"] {
   background: var(--surface-subtle);
 }
 .collect-rec-main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-2);
+}
+.collect-rec-main > .checkbox {
+  min-width: 0;
+  white-space: normal;
+}
+.collect-rec-main > .checkbox > span {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
+  align-items: baseline;
+  gap: 0 var(--space-2);
+  min-width: 0;
 }
 .collect-rec-title {
   font-weight: 500;
+  white-space: nowrap;
 }
 .collect-rec-meta {
   display: inline-flex;
@@ -190,10 +214,20 @@
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
-.collect-rec-question,
 .collect-rec-why {
   margin: 0;
   padding-left: var(--space-4);
+}
+.collect-rec-question {
+  margin: 0;
+}
+@media (max-width: 780px) {
+  .collect-rec-main {
+    align-items: start;
+  }
+  .collect-rec-title {
+    white-space: normal;
+  }
 }
 .collect-rec-options {
   display: flex;
@@ -309,6 +343,12 @@
   gap: var(--space-1);
   font-size: var(--text-sm);
   color: var(--ink-secondary);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.time-chart-legend-item [data-trend-latest] {
+  font-weight: 600;
+  color: var(--ink);
 }
 
 /* Fixed plot height avoids layout shift as points stream in */
@@ -425,6 +465,7 @@
 .collect-results {
   display: grid;
   gap: var(--space-2);
+  font-size: var(--text-base);
 }
 .collect-result-part {
   min-width: 0;
@@ -440,6 +481,9 @@
   margin: var(--space-1) 0 0;
 }
 
+.host-report {
+  font-size: var(--text-base);
+}
 .host-report .host-section {
   margin-top: var(--space-4);
 }
@@ -460,6 +504,7 @@
   display: grid;
   gap: var(--space-2);
   min-width: 0;
+  font-size: var(--text-base);
 }
 .rec-result > *,
 .rec-fault-summary {

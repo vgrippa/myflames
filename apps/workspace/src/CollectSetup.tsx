@@ -10,7 +10,6 @@ import {
   osAllState,
   recordingMaxSeconds,
   recordingsAllState,
-  selectionSummary,
   visibleOptions,
   type CollectDraft,
 } from "./collectState";
@@ -26,6 +25,8 @@ export function CollectSetup({
   connectionPort,
   locked,
   collapsed,
+  summaryLabel,
+  summaryText,
   checkingHost,
   checkDisabled,
   onExpand,
@@ -42,8 +43,11 @@ export function CollectSetup({
   connectionPort?: number | null;
   /** True while planning, collecting, or stopping: disables every setup control. */
   locked: boolean;
-  /** Collapsed behind a one-line summary once a collection has results. */
+  /** Collapsed from Start until the user opens the checklist again. */
   collapsed: boolean;
+  summaryLabel: string;
+  /** The running collection's own parts, or the ticks the next Start uses. */
+  summaryText: string;
   checkingHost: boolean;
   checkDisabled: boolean;
   onExpand: () => void;
@@ -57,8 +61,8 @@ export function CollectSetup({
   if (collapsed) {
     return (
       <div className="collect-setup-summary" data-setup-summary>
-        <span>
-          <strong>What to collect:</strong> {selectionSummary(draft, catalog)}
+        <span title={summaryText}>
+          <strong>{summaryLabel}:</strong> {summaryText}
         </span>
         <button type="button" className="button" data-action="change-setup" disabled={locked} onClick={onExpand}>
           Change
@@ -201,6 +205,7 @@ export function CollectSetup({
                       onChange={() => onToggleRecording(entry.id)}
                     >
                       <span className="collect-rec-title">{entry.title}</span>
+                      <span className="hint collect-rec-question">{entry.question}</span>
                     </Checkbox>
                     <div className="collect-rec-meta">
                       <Pill tone={entry.overhead === "high" ? "danger" : entry.overhead === "medium" ? "warn" : "ok"}>
@@ -209,7 +214,6 @@ export function CollectSetup({
                       <span className="hint collect-rec-max">{formatMaxDuration(recordingMaxSeconds(entry))}</span>
                     </div>
                   </div>
-                  <p className="hint collect-rec-question">{entry.question}</p>
                   {unavailable && (
                     <p className="hint collect-rec-why" data-why>
                       {entry.why_not || "Not available on this host."}
