@@ -23,6 +23,9 @@ const {
   toggleRecording,
   pruneDisabledRecordings,
   collectionSelection,
+  collectionDurationSeconds,
+  newestFirst,
+  whenLabel,
   selectionSummary,
   visibleOptions,
   optionValue,
@@ -275,5 +278,16 @@ for (let i = 1; i < down.length; i++) assert.ok(down[i].x >= down[i - 1].x, "x o
 const running = { os: { sections: ["cpu", "disks"] }, items: [{ catalog_id: "cpu_profile" }] };
 assert.equal(selectionSummary(collectionSelection(running), [{ id: "cpu_profile", title: "CPU profile" }]), "OS: CPU, Disks; CPU profile");
 assert.equal(selectionSummary(collectionSelection({ os: null, items: [{ catalog_id: "cpu_profile" }] }), []), "cpu_profile");
+
+// ---- 8. A recording saved by 3.8.0 or 3.8.1 has no times: never counted up to now
+const legacy = { ...baseCol, state: "done", ended_by: "finished", created_at: "2026-12-20T10:00:00+00:00",
+  started_at: null, finished_at: null, limit_s: null, interval_s: null, os: null, saved: true, host: "db1" };
+assert.equal(collectionDurationSeconds(legacy), null);
+assert.equal(collectionStatus({ collection: legacy }).before, "Saved recording from db1.");
+assert.deepEqual(newestFirst([{ created_at: "2026-12-01T00:00:00Z" }, { created_at: "2026-12-03T00:00:00Z" }, { created_at: "2026-12-02T00:00:00Z" }])
+  .map((c) => c.created_at.slice(8, 10)), ["03", "02", "01"]);
+const noon = new Date(2026, 11, 29, 12, 0, 0);
+assert.equal(whenLabel(noon.toISOString(), noon.getTime()), noon.toLocaleTimeString(), "today shows the time only");
+assert.equal(whenLabel(noon.toISOString(), noon.getTime() + 86400000), `${noon.toLocaleDateString()} ${noon.toLocaleTimeString()}`);
 
 console.log("collect-state: ok");

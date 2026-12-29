@@ -41,6 +41,7 @@ import {
   itemDurationSeconds,
   mergeCollectionSummary,
   mergeCollectionView,
+  newestFirst,
   pruneDisabledRecordings,
   collectionSelection,
   selectionSummary,
@@ -49,6 +50,7 @@ import {
   toggleAllRecordings,
   toggleOsSection,
   toggleRecording,
+  whenLabel,
   type CollectDraft,
 } from "./collectState";
 import { Commands } from "./Commands";
@@ -645,7 +647,7 @@ function CollectFor({
         upsertDetail(next, after);
       } catch (e) {
         if (!mounted.current) return;
-        if (e instanceof ApiError && e.status === 404) {
+        if (e instanceof ApiError && e.code === "not_found") {
           setCollections((prev) => prev.filter((c) => c.collection_id !== activeId));
           setPollWarning("");
         } else {
@@ -1179,7 +1181,7 @@ function CollectFor({
                     <span className="collect-item-detail">
                       {item.state === "running" && (
                         <span>
-                          {formatClockDuration(Math.min(elapsed, item.seconds))} of up to {formatClockDuration(item.seconds)}
+                          {formatClockDuration(Math.min(elapsed ?? 0, item.seconds ?? 0))} of up to {formatClockDuration(item.seconds)}
                         </span>
                       )}
                       {item.state === "planned" && <span className="hint">Starting...</span>}
@@ -1318,10 +1320,10 @@ function CollectFor({
         <section className="collect-section" aria-labelledby="collect-history-h" data-collections-list>
           <h3 id="collect-history-h">Collections</h3>
           <ul className="collect-history-list">
-            {collections.map((c) => {
+            {newestFirst(collections).map((c) => {
               const current = shownCollection?.collection_id === c.collection_id;
-              const dur = formatClockDuration(collectionDurationSeconds(c, nowMs));
-              const when = clock(c.started_at || c.created_at);
+              const seconds = collectionDurationSeconds(c, nowMs);
+              const when = whenLabel(c.started_at || c.created_at, nowMs);
               return (
                 <li key={c.collection_id}>
                   <button
@@ -1335,7 +1337,7 @@ function CollectFor({
                     }}
                   >
                     <span className="collect-history-when">{when}</span>
-                    <span className="collect-history-dur">{dur}</span>
+                    <span className="collect-history-dur">{seconds === null ? "" : formatClockDuration(seconds)}</span>
                     <span className="collect-history-what">{collectionPartsSummary(c, catalog)}</span>
                     <span className="collect-history-meta">
                       {c.saved ? "Saved" : isActiveCollection(c) ? "Running" : "Not saved"}

@@ -69,6 +69,20 @@ export function defaultDraft(): CollectDraft {
   };
 }
 
+/** Newest first, whatever order the server listed them in. */
+export function newestFirst<T extends Pick<CollectionView, "created_at">>(list: readonly T[]): T[] {
+  return [...list].sort((a, b) => (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0));
+}
+
+/** Time of day, with the date in front when it was not today. */
+export function whenLabel(iso: string | null | undefined, nowMs = Date.now()): string {
+  const t = iso ? Date.parse(iso) : NaN;
+  if (!Number.isFinite(t)) return "";
+  const at = new Date(t);
+  const time = at.toLocaleTimeString();
+  return at.toDateString() === new Date(nowMs).toDateString() ? time : `${at.toLocaleDateString()} ${time}`;
+}
+
 export function isTerminalCollection(state: CollectionState): boolean {
   return state === "done" || state === "failed";
 }
@@ -174,8 +188,8 @@ export function formatMaxDuration(seconds: number): string {
 }
 
 /** Clock duration as m:ss (for example "0:42", "5:00", "60:00"). */
-export function formatClockDuration(seconds: number): string {
-  const total = Number.isFinite(seconds) ? Math.max(0, Math.floor(seconds)) : 0;
+export function formatClockDuration(seconds: number | null): string {
+  const total = seconds !== null && Number.isFinite(seconds) ? Math.max(0, Math.floor(seconds)) : 0;
   const mins = Math.floor(total / 60);
   const secs = total % 60;
   return `${mins}:${String(secs).padStart(2, "0")}`;
@@ -297,8 +311,10 @@ export function collectionSelection(c: Pick<CollectionView, "os" | "items">): Pi
   return { os: c.os?.sections ?? [], recordings: c.items.map((item) => item.catalog_id) };
 }
 
-/** Duration of a collection in seconds from its started_at and finished_at (or nowMs while active). */
-export function collectionDurationSeconds(c: Pick<CollectionView, "created_at" | "started_at" | "finished_at">, nowMs = Date.now()): number {
+/** Duration of a collection in seconds from its started_at and finished_at (or
+ * nowMs while active); null when it ended and nothing says how long it took. */
+export function collectionDurationSeconds(c: Pick<CollectionView, "state" | "created_at" | "started_at" | "finished_at">, nowMs = Date.now()): number | null {
+  if (isTerminalCollection(c.state) && !c.finished_at) return null;
   const start = Date.parse(c.started_at || c.created_at);
   const end = c.finished_at ? Date.parse(c.finished_at) : nowMs;
   if (!Number.isFinite(start) || !Number.isFinite(end)) return 0;
@@ -306,7 +322,7 @@ export function collectionDurationSeconds(c: Pick<CollectionView, "created_at" |
 }
 
 /** Elapsed seconds for one recording item using its own started_at and ended_at. */
-export function itemDurationSeconds(item: Pick<CollectionItem, "started_at" | "ended_at" | "seconds">, nowMs?: number): number {
+export function itemDurationSeconds(item: Pick<CollectionItem, "started_at" | "ended_at" | "seconds">, nowMs?: number): number | null {
   const start = item.started_at ? Date.parse(item.started_at) : NaN;
   const end = item.ended_at ? Date.parse(item.ended_at) : (nowMs ?? NaN);
   if (Number.isFinite(start) && Number.isFinite(end)) {
@@ -379,7 +395,12 @@ export function collectionStatus({
     };
   }
   const host = collection.os?.report?.host?.hostname || collection.host || hostName || "this host";
-  const dur = formatClockDuration(collectionDurationSeconds(collection, nowMs));
+  const seconds = collectionDurationSeconds(collection, nowMs);
+  if (seconds === null) {
+    const text = `Saved recording from ${host}.`;
+    return { phase: "done", before: text, announce: text };
+  }
+  const dur = formatClockDuration(seconds);
   if (collection.state === "failed") {
     const text = `Collection failed on ${host} after ${dur}.`;
     return { phase: "failed", before: text, announce: text };

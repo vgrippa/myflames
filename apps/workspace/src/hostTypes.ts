@@ -261,8 +261,9 @@ export type CollectionOsPart = {
 
 export type CollectionItem = {
   catalog_id: string;
-  options: Record<string, number | boolean>;
-  seconds: number;
+  /** Null in a recording saved by 3.8.0 or 3.8.1, which kept only the result. */
+  options: Record<string, number | boolean> | null;
+  seconds: number | null;
   state: RecordingItemState;
   started_at: string | null;
   ended_at: string | null;
@@ -277,8 +278,8 @@ export type CollectionView = {
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
-  limit_s: number;
-  interval_s: number;
+  limit_s: number | null;
+  interval_s: number | null;
   stop: CollectionStop;
   os: CollectionOsPart | null;
   items: CollectionItem[];

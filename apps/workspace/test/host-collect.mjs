@@ -235,7 +235,7 @@ const h = await open("/api/remote/host", "host-collect", {
       return { status: 500, body: { error: "Temporary connection drop" } };
     }
     const rec = allCols.get(body.collection_id);
-    if (!rec) return { status: 404, body: { error: "Collection not found." } };
+    if (!rec) return { status: 400, body: { error: "No such collection.", code: "not_found" } };
     const after = Number(body.after || 0);
     return {
       status: 200,
@@ -894,6 +894,10 @@ try {
   await page.waitForSelector(`${view("host")} [data-trend-card="cpu"] [data-series-line="busy"] path`, { visible: true });
   assert.equal(await text(`${view("host")} [data-setup-summary] > span`), "Collecting: OS: CPU, Memory and swap, Pressure, Disks, mysqld threads",
     "after a reload the line names what is running, not the default choice");
+  // The backend no longer knows the collection (deleted elsewhere, app restarted): stop asking, offer Start.
+  allCols.delete(runningId);
+  await page.waitForSelector(`${view("host")} [data-action="collect-start"]`, { visible: true, timeout: 8000 });
+  assert.equal(await text(`${view("host")} [data-poll-warning]`), "", "a missing collection is not a lost connection");
 
   // ---- 11. Health's "Open OS and eBPF" button navigates without opening SSH ----
   healthBody = { ...health, host: { state: "no_session", reason: "The Remote management SSH session is not open.", link: null } };
