@@ -10,6 +10,7 @@ import os
 import stat
 import struct
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -379,6 +380,158 @@ class BatchProtocolTests(Isolated):
                     session.read_pseudo_many(['/proc/a'])
                 self.assertTrue(session._closed.is_set())
                 self.assertIsNotNone(peer.poll())
+
+    def test_packet_wait_honors_cancel_keeps_session_and_isolates_late_reply(self):
+        # 1. Sign-in wait honors read_cancel promptly and closes the half-open peer.
+        init_seen = threading.Event()
+        peer = PipeServer(stall=True)
+        self.addCleanup(self.check_server, peer)
+        orig_read_exact = peer.read_exact
+
+        def spy_read(stream, size):
+            data = orig_read_exact(stream, size)
+            if size > 4 and data[:1] == bytes([sftp.INIT]):
+                init_seen.set()
+            return data
+
+        peer.read_exact = spy_read
+        cancel = threading.Event()
+
+        def trigger_signin_cancel():
+            if init_seen.wait(2):
+                cancel.set()
+
+        canceller = threading.Thread(target=trigger_signin_cancel, daemon=True)
+        canceller.start()
+        started = time.monotonic()
+        with self.assertRaises(read_cancel.CancelledRead), read_cancel.scope(cancel):
+            sftp.SftpSession(SPEC, _process=peer, packet_timeout=1.5)
+        elapsed = time.monotonic() - started
+        canceller.join(2)
+        self.assertFalse(canceller.is_alive())
+        self.assertTrue(init_seen.is_set())
+        self.assertLess(elapsed, 1.0)
+        self.assertIsNotNone(peer.poll())
+
+        # 2. Mid-request cancel wakes promptly without closing; abandoned reply
+        # stays tracked in _waiting, lands in _pending, and never breaks a later
+        # stat or read_pseudo_many call.
+        in_flight = threading.Event()
+        abandoned = []
+        emit_late = [None]
+
+        def hook(srv, kind, rid, packet):
+            at = packet.data.tell()
+            if kind == sftp.LSTAT:
+                path = packet.string().decode()
+                if path == '/proc/a':
+                    abandoned.append(rid)
+                    in_flight.set()
+                    return True
+                if emit_late[0] is not None and path in ('/proc/b', '/proc/c'):
+                    late_rid = emit_late[0]
+                    emit_late[0] = None
+                    srv.packet(bytes([sftp.ATTRS]) + number(late_rid) + srv.attrs('/proc/a'))
+            packet.data.seek(at)
+            return False
+
+        files = {'/proc/a': b'aaa', '/proc/b': b'bbbbbb', '/proc/c': b'cc'}
+        session, peer2 = self.session(files=files, request_hook=hook)
+        session.packet_timeout = 1.5
+        cancel2 = threading.Event()
+
+        def cancel_when_sent():
+            if in_flight.wait(2):
+                cancel2.set()
+
+        t = threading.Thread(target=cancel_when_sent, daemon=True)
+        t.start()
+        started = time.monotonic()
+        with self.assertRaises(read_cancel.CancelledRead), read_cancel.scope(cancel2):
+            session.lstat('/proc/a')
+        elapsed = time.monotonic() - started
+        t.join(2)
+        self.assertFalse(t.is_alive())
+        self.assertLess(elapsed, 1.0)
+        self.assertFalse(session._closed.is_set())
+        rid1 = abandoned[0]
+        self.assertIn(rid1, session._waiting)
+        self.assertNotIn(rid1, session._pending)
+
+        emit_late[0] = rid1
+        attrs = session.lstat('/proc/b')
+        self.assertEqual(attrs['size'], len(b'bbbbbb'))
+        self.assertIn(rid1, session._waiting)
+        self.assertIn(rid1, session._pending)
+        self.assertFalse(session._closed.is_set())
+
+        # Late reply arriving during a subsequent read_pseudo_many must not break arrived().
+        in_flight.clear()
+        cancel3 = threading.Event()
+        t2 = threading.Thread(target=lambda: in_flight.wait(2) and cancel3.set(), daemon=True)
+        t2.start()
+        with self.assertRaises(read_cancel.CancelledRead), read_cancel.scope(cancel3):
+            session.lstat('/proc/a')
+        t2.join(2)
+        self.assertFalse(t2.is_alive())
+        rid2 = abandoned[1]
+        emit_late[0] = rid2
+        batch = session.read_pseudo_many(['/proc/c'])
+        self.assertEqual(batch, {'/proc/c': b'cc'})
+        self.assertIn(rid2, session._waiting)
+        self.assertIn(rid2, session._pending)
+        self.assertFalse(session._closed.is_set())
+
+        # 3. read_pseudo_many cancelled while waiting in _packet still drains and closes handles.
+        open_seen, in_open_wait, release_open = threading.Event(), threading.Event(), threading.Event()
+
+        def hold_open(srv, kind, rid, packet):
+            if kind == sftp.OPEN:
+                open_seen.set()
+                release_open.wait(2)
+            return False
+
+        session3, peer3 = self.session(files={'/proc/x': b'xx', '/proc/ok': b'ok'}, request_hook=hold_open)
+        session3.packet_timeout = 1.5
+        cancel4 = threading.Event()
+        orig_response = session3._response
+        seen_open_rids = set()
+
+        def spy_response(rid, expected, **kwargs):
+            if expected == sftp.HANDLE:
+                if rid in seen_open_rids:
+                    # Second call for the same rid is cleanup draining after cancel.
+                    release_open.set()
+                else:
+                    seen_open_rids.add(rid)
+                    in_open_wait.set()
+            return orig_response(rid, expected, **kwargs)
+
+        t3 = threading.Thread(target=lambda: open_seen.wait(2) and in_open_wait.wait(2) and cancel4.set(), daemon=True)
+        t3.start()
+        with mock.patch.object(session3, '_response', side_effect=spy_response):
+            with self.assertRaises(read_cancel.CancelledRead), read_cancel.scope(cancel4):
+                session3.read_pseudo_many(['/proc/x'])
+        t3.join(2)
+        self.assertFalse(t3.is_alive())
+        self.assertTrue(release_open.is_set())
+        self.assertEqual(peer3.handles, {})
+        self.assertEqual(session3._waiting, set())
+        self.assertEqual(session3._pending, {})
+        self.assertFalse(session3._closed.is_set())
+        self.assertEqual(session3.read_pseudo('/proc/ok'), b'ok')
+
+        # 4. Total packet_timeout stays the same when an unset cancel scope is active.
+        session4, peer4 = self.session(files={'/proc/a': b'a'},
+                                       request_hook=lambda srv, kind, rid, pkt: kind == sftp.LSTAT)
+        session4.packet_timeout = 0.12
+        started = time.monotonic()
+        with self.assertRaisesRegex(sftp.SftpError, 'timed out'), read_cancel.scope(threading.Event()):
+            session4.lstat('/proc/a')
+        elapsed = time.monotonic() - started
+        self.assertGreaterEqual(elapsed, 0.10)
+        self.assertLess(elapsed, 0.5)
+        self.assertTrue(session4._closed.is_set())
 
 
 class BatchRemote(FakeRemote):

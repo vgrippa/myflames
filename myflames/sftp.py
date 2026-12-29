@@ -895,10 +895,25 @@ class SftpSession(object):
             raise error
 
     def _packet(self, timeout=None):
-        try:
-            packet = self._incoming.get(timeout=self.packet_timeout if timeout is None else max(0, timeout))
-        except queue.Empty:
-            self._timeout()
+        total = self.packet_timeout if timeout is None else max(0, timeout)
+        if read_cancel.current() is None:
+            try:
+                packet = self._incoming.get(timeout=total)
+            except queue.Empty:
+                self._timeout()
+        else:
+            deadline = time.monotonic() + total
+            while True:
+                read_cancel.check()
+                remaining = deadline - time.monotonic()
+                slice_wait = min(0.05, max(0, remaining))
+                try:
+                    packet = self._incoming.get(timeout=slice_wait)
+                    break
+                except queue.Empty:
+                    read_cancel.check()
+                    if remaining <= 0.05 or time.monotonic() >= deadline:
+                        self._timeout()
         if isinstance(packet, BaseException):
             error = packet if isinstance(packet, SftpError) else self._failure()
             self.close()
@@ -955,13 +970,14 @@ class SftpSession(object):
         # not leave replies to poison the next operation on a cached session.
         if self._closed.is_set():
             return
-        for rid in list(self._waiting):
-            try:
-                self._response(rid, self._pending.get(rid, (STATUS,))[0])
-            except SftpError:
-                if self._closed.is_set():
-                    return
-        self._request(CLOSE, _string(handle))
+        with read_cancel.scope(None):
+            for rid in list(self._waiting):
+                try:
+                    self._response(rid, self._pending.get(rid, (STATUS,))[0])
+                except SftpError:
+                    if self._closed.is_set():
+                        return
+            self._request(CLOSE, _string(handle))
 
     def stat(self, path, follow_symlinks=True):
         with self.lock:
@@ -1033,9 +1049,9 @@ class SftpSession(object):
                 self.packet_timeout = min(packet_timeout, remaining) if cleanup else packet_timeout
 
             def arrived(rid, when):
-                state, kind = pending[rid]
-                if kind == READ:
-                    result.read_times.setdefault(state['path'], when)
+                item = pending.get(rid)
+                if item is not None and item[1] == READ:
+                    result.read_times.setdefault(item[0]['path'], when)
 
             def consume(state, kind, packet):
                 if kind in (LSTAT, FSTAT):
@@ -1139,8 +1155,9 @@ class SftpSession(object):
                 cleanup_deadline = time.monotonic() + packet_timeout
                 if not self._closed.is_set():
                     try:
-                        receive(cleanup=True)
-                        phase(CLOSE, [s for s in states if s['handle'] is not None], cleanup=True)
+                        with read_cancel.scope(None):
+                            receive(cleanup=True)
+                            phase(CLOSE, [s for s in states if s['handle'] is not None], cleanup=True)
                         if self._waiting or self._pending:
                             self.close()
                     except BaseException:

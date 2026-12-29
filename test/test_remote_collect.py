@@ -1743,3 +1743,396 @@ class CollectionTests(CollectHarness):
         self.assertEqual(self.sample_calls, 1)
         self.assertEqual(view['ended_by'], 'closed')
         self.assertIsNotNone(view['os']['report'])
+
+    def test_sftp_session_uses_default_packet_timeout_and_stop_cancels_slow_signin(self):
+        # 1. Collection SFTP session uses the default 30 s packet timeout, not 2 s.
+        started = self.start(self.planned(ids=(), sections=('cpu',)))
+        self.wait_for(lambda: self.get(started)['os']['state'] == 'sampling')
+        self.stop(started)
+        self.finish(started)
+        self.assertNotIn('packet_timeout', self.pinned_opener.call_args.kwargs)
+
+        # 2. Stop cancels a slow sign-in at once even with the default 30 s timeout.
+        from myflames import sftp
+        from test_sftp import PipeServer
+        from test_remote_trace import _REAL_SFTP_SESSION
+        init_seen = threading.Event()
+        peer = PipeServer(stall=True)
+        orig_read_exact = peer.read_exact
+
+        def spy_read(stream, size):
+            data = orig_read_exact(stream, size)
+            if size > 4 and data[:1] == bytes([sftp.INIT]):
+                init_seen.set()
+            return data
+
+        peer.read_exact = spy_read
+
+        def open_real(**kwargs):
+            self.assertNotIn('packet_timeout', kwargs)
+            return _REAL_SFTP_SESSION(kwargs['spec'], _process=peer)
+
+        self.pinned_opener.side_effect = open_real
+        started2 = self.start(self.planned(ids=(), sections=('cpu',)))
+        try:
+            self.assertTrue(init_seen.wait(5))
+            before = time.monotonic()
+            self.stop(started2)
+            view = self.finish(started2)
+            elapsed = time.monotonic() - before
+        finally:
+            peer.kill()
+            peer.wait(2)
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(view['state'], 'failed')
+        self.assertEqual(view['ended_by'], 'user')
+
+    def test_os_thread_kinds_per_sample_report_best_effort_and_closing_sample(self):
+        # 1. When 'threads' is not ticked, _thread_snapshot is not read.
+        with mock.patch.object(remote_trace, '_thread_snapshot') as snap_mock, self.quick_samples():
+            started = self.start(self.planned(ids=(), sections=('cpu',)))
+            self.wait_for(lambda: self.get(started)['os']['next'] >= 1)
+            self.stop(started)
+            self.finish(started)
+        snap_mock.assert_not_called()
+
+        # 2. When 'threads' is ticked, read one snapshot per sample (after take_sample,
+        # before trailing check, same cancel scope); points and final report use the kinds.
+        self.metrics.compare.side_effect = real_metrics.compare
+        snapshots = [
+            {'threads': {'1001': {'NAME': 'thread/sql/one_connection', 'TYPE': 'FOREGROUND', 'PROCESSLIST_ID': '7'},
+                         '1002': {'NAME': 'thread/innodb/io_read_thread', 'TYPE': 'BACKGROUND', 'PROCESSLIST_ID': None}},
+             'note': None},
+            {'threads': {'1001': {'NAME': 'thread/sql/one_connection', 'TYPE': 'FOREGROUND', 'PROCESSLIST_ID': '7'},
+                         '1002': {'NAME': 'thread/innodb/srv_purge_thread', 'TYPE': 'BACKGROUND', 'PROCESSLIST_ID': None}},
+             'note': 'latest snapshot note'},
+        ]
+        events, scopes = [], []
+        sample_no = [0]
+        base_t = 1700000000.0
+
+        def thread_sample(remote, pid, paths=None, sections=None, **unused):
+            sample_no[0] += 1
+            n = sample_no[0]
+            events.append(('take_sample', n))
+            return {
+                'schema': real_metrics.SAMPLE_SCHEMA, 'pid': pid, 't': base_t + n * 2.0,
+                'sections': list(sections), 'times': {}, 'notes': [], 'unreadable': [],
+                'proc': {'starttime': self.proc_start, 'comm': 'mariadbd', 'num_threads': 2},
+                'threads': {
+                    '1001': {'name': 'mariadbd', 'starttime': 10, 'ticks': n * 40, 'vol': n * 5, 'invol': n, 'majflt': 0},
+                    '1002': {'name': 'mariadbd', 'starttime': 10, 'ticks': n * 20, 'vol': n * 2, 'invol': n, 'majflt': 0},
+                },
+            }
+
+        def read_snap(conn, pid):
+            idx = len(scopes)
+            events.append(('thread_snapshot', idx + 1))
+            scopes.append(read_cancel.current())
+            return snapshots[min(idx, len(snapshots) - 1)]
+
+        orig_check = remote_trace._check_process
+
+        def spy_check(workspace, job, remote, conn, full=False, cancel=None):
+            if cancel is job['event']:
+                events.append(('trailing_check', sample_no[0]))
+            return orig_check(workspace, job, remote, conn, full=full, cancel=cancel)
+
+        self.metrics.take_sample.side_effect = thread_sample
+        with mock.patch.object(remote_trace, '_thread_snapshot', side_effect=read_snap), \
+                mock.patch.object(remote_trace, '_check_process', side_effect=spy_check), \
+                self.quick_samples():
+            started = self.start(self.planned(ids=(), sections=('threads',)))
+            self.wait_for(lambda: self.get(started)['os']['next'] >= 1)
+            self.stop(started)
+            view = self.finish(started)
+        job = self.job(started)
+        self.assertEqual(view['os']['state'], 'done')
+        self.assertGreaterEqual(len(scopes), 2)
+        self.assertTrue(all(sc is job['stop_event'] for sc in scopes))
+        # Each sample runs take_sample -> _thread_snapshot -> trailing _check_process.
+        for n in (1, 2):
+            self.assertLess(events.index(('take_sample', n)), events.index(('thread_snapshot', n)))
+            self.assertLess(events.index(('thread_snapshot', n)), events.index(('trailing_check', n)))
+        point_kinds = set(view['os']['points'][-1]['threads'])
+        report_kinds = {row['name'] for row in view['os']['report']['threads_by_name']}
+        self.assertEqual(point_kinds, {'connection', 'InnoDB purge'})
+        self.assertEqual(report_kinds, point_kinds)
+        self.assertEqual(view['os']['report']['thread_kinds_note'], 'latest snapshot note')
+
+        # 3. Best effort: _thread_snapshot errors fall back to OS names without failing sampling.
+        sample_no[0] = 0
+        with mock.patch.object(remote_trace, '_thread_snapshot', side_effect=RuntimeError('ps failed')), \
+                self.quick_samples():
+            started = self.start(self.planned(ids=(), sections=('threads',)))
+            self.wait_for(lambda: self.get(started)['os']['next'] >= 1)
+            self.stop(started)
+            view = self.finish(started)
+        self.assertEqual(view['os']['state'], 'done')
+        self.assertEqual(set(view['os']['points'][-1]['threads']), {'mariadbd'})
+        self.assertEqual({row['name'] for row in view['os']['report']['threads_by_name']}, {'mariadbd'})
+
+        # 4. Closing sample after Stop reads a thread snapshot in job['event'] scope.
+        sample_no[0] = 0
+        events.clear()
+        scopes.clear()
+        with mock.patch.object(remote_trace, '_thread_snapshot', side_effect=read_snap), \
+                mock.patch.object(remote_trace, '_check_process', side_effect=spy_check):
+            started = self.start(self.planned(ids=(), sections=('threads',), interval_s=10))
+            self.wait_for(lambda: self.get(started)['os']['state'] == 'sampling')
+            self.stop(started)
+            view = self.finish(started)
+        job = self.job(started)
+        self.assertEqual(len(scopes), 2)
+        self.assertIs(scopes[0], job['stop_event'])
+        self.assertIs(scopes[1], job['event'])
+        self.assertLess(events.index(('take_sample', 2)), events.index(('thread_snapshot', 2)))
+        self.assertLess(events.index(('thread_snapshot', 2)), events.index(('trailing_check', 2)))
+        self.assertEqual(set(view['os']['points'][0]['threads']), {'connection', 'InnoDB purge'})
+        self.assertEqual({row['name'] for row in view['os']['report']['threads_by_name']},
+                         {'connection', 'InnoDB purge'})
+
+    def test_os_finishes_as_soon_as_sampling_ends_without_delaying_stop_repeats(self):
+        # 1. On Stop, _finish_os runs right away (closing sample + SQL cross-checks +
+        # readable report) while the recording is still running/resolving, without
+        # breaking scheduled Stop repeats or running twice.
+        finish_calls = [0]
+        orig_finish = remote_trace._finish_os
+
+        def spy_finish(*args, **kwargs):
+            finish_calls[0] += 1
+            return orig_finish(*args, **kwargs)
+
+        health_calls = [0]
+
+        def spy_health(conn):
+            health_calls[0] += 1
+            return {'t': time.time(), 'status': {}}
+
+        repeat_sent = threading.Event()
+
+        def stop_hook(number, argv, kwargs, timeout):
+            if number >= 2:
+                repeat_sent.set()
+            return {'exit_code': 1, 'outcome': 'error', 'reason': None}
+
+        self.trace_release.clear()
+        self.stop_hook = stop_hook
+        with mock.patch.object(remote_trace, '_finish_os', side_effect=spy_finish), \
+                mock.patch.object(health, 'take_sample', side_effect=spy_health), \
+                mock.patch.object(remote_trace, 'STOP_REPEAT_DELAYS_S', (.02, .02)):
+            started = self.start(self.planned(ids=('cpu_profile',), sections=('cpu',), interval_s=10))
+            try:
+                self.assertTrue(self.spawned.wait(5))
+                self.wait_for(lambda: self.get(started)['os']['state'] == 'sampling')
+                self.stop(started)
+                self.wait_for(lambda: self.get(started)['os']['state'] == 'done')
+                mid = self.get(started)
+                self.assertFalse(self.job(started)['runners'][0]['exited'].is_set())
+                self.assertIsNotNone(mid['os']['report'])
+                self.assertEqual(len(mid['os']['points']), 1)
+                self.assertEqual(health_calls[0], 2)
+                self.assertTrue(repeat_sent.wait(2))
+                self.assertFalse(self.job(started)['runners'][0]['exited'].is_set())
+            finally:
+                self.trace_release.set()
+                view = self.finish(started)
+        self.assertEqual(view['state'], 'done')
+        self.assertEqual(view['ended_by'], 'user')
+        self.assertEqual(view['os']['state'], 'done')
+        self.assertEqual(finish_calls[0], 1)
+
+        # 2. On PID change / failure, OS report finishes before the recording exits,
+        # keeping os.state == 'failed' and ended_by == 'error'.
+        finish_calls[0] = 0
+        self.spawned.clear()
+        self.trace_release.clear()
+        self.stop_hook = None
+        self.sample_calls = 0
+
+        restarted = [False]
+
+        def restart_after_spawn(number):
+            if not restarted[0] and number >= 2 and self.spawned.is_set():
+                restarted[0] = True
+                self.proc_start += 1
+
+        self.sample_hook = restart_after_spawn
+        with mock.patch.object(remote_trace, '_finish_os', side_effect=spy_finish), self.quick_samples():
+            started = self.start(self.planned(ids=('cpu_profile',), sections=('cpu',)))
+            try:
+                self.assertTrue(self.spawned.wait(5))
+                self.wait_for(lambda: self.get(started)['os']['report'] is not None)
+                self.assertEqual(self.get(started)['os']['state'], 'failed')
+                self.assertFalse(self.job(started)['runners'][0]['exited'].is_set())
+            finally:
+                self.trace_release.set()
+                view = self.finish(started)
+        self.assertEqual(view['state'], 'done')
+        self.assertEqual(view['ended_by'], 'error')
+        self.assertEqual(view['os']['state'], 'failed')
+        self.assertEqual(finish_calls[0], 1)
+
+        # 3. Fallback: early exit from the loop still runs _finish_os once.
+        finish_calls[0] = 0
+        self.sample_hook = None
+        self.sample_calls = 0
+        orig_execute = remote_trace._execute
+
+        def abort_wait(workspace, job, audit):
+            def fail_wait(timeout):
+                raise RuntimeError('loop exited early')
+            job['wake'].wait = fail_wait
+            orig_execute(workspace, job, audit)
+
+        with mock.patch.object(remote_trace, '_finish_os', side_effect=spy_finish), \
+                mock.patch.object(remote_trace, '_execute', side_effect=abort_wait):
+            started = self.start(self.planned(ids=(), sections=('cpu',), interval_s=10))
+            view = self.finish(started)
+        self.assertEqual(finish_calls[0], 1)
+        self.assertIsNotNone(view['os']['report'])
+        self.assertEqual(view['state'], 'done')
+
+    def test_context_waits_for_recordings_unless_stop_signal_sent_or_shutdown(self):
+        orig_execute = remote_trace._execute
+
+        def run_case(btf, stop_hook, repeat_delays, mode):
+            self.ebpf['btf'] = btf
+            self.spawned.clear()
+            self.trace_release.clear()
+            self.stop_commands.clear()
+            self.stop_hook = stop_hook
+            baseline = threading.Event()
+            waited_after_stop = threading.Event()
+            second = threading.Event()
+            calls = [0]
+
+            def observe(workspace, job, audit):
+                wait = job['context_wake'].wait
+
+                def spy_wait(timeout):
+                    baseline.set()
+                    if job['stop_event'].is_set():
+                        waited_after_stop.set()
+                    return wait(timeout)
+
+                job['context_wake'].wait = spy_wait
+                orig_execute(workspace, job, audit)
+
+            def context(conn):
+                calls[0] += 1
+                if calls[0] == 1:
+                    return {'t': 10, 'at': 't1'}
+                second.set()
+                return {'t': 20, 'at': 't2'}
+
+            self.context_reader.side_effect = context
+            with mock.patch.object(remote_trace, '_context_compare', return_value={'top': {}}), \
+                    mock.patch.object(remote_trace, '_execute', side_effect=observe), \
+                    mock.patch.object(remote_trace, 'STOP_REPEAT_DELAYS_S', repeat_delays):
+                started = self.start()
+                try:
+                    self.assertTrue(self.spawned.wait(5))
+                    self.assertTrue(baseline.wait(5))
+                    if mode == 'shutdown':
+                        remote_trace.shutdown(self.workspace)
+                        view = self.finish(started)
+                        self.assertFalse(second.is_set())
+                        self.assertEqual(view['context']['state'], 'unavailable')
+                        return
+                    self.stop(started)
+                    self.assertTrue(waited_after_stop.wait(5),
+                                    'context must stay in wait loop when stop signal is not sent')
+                    self.assertFalse(second.is_set())
+                    if mode == 'repeat_succeeds':
+                        allow_repeat.set()
+                        self.assertTrue(second.wait(5))
+                        self.assertFalse(self.job(started)['runners'][0]['exited'].is_set())
+                    else:
+                        self.trace_release.set()
+                        self.assertTrue(second.wait(5))
+                        self.assertTrue(self.job(started)['runners'][0]['exited'].is_set())
+                finally:
+                    self.trace_release.set()
+                    if mode != 'shutdown':
+                        view = self.finish(started)
+            self.assertEqual(view['context'], {'top': {}, 'started_at': 't1', 'ended_at': 't2'})
+
+        # 1. Recording cannot stop early (signal == 'not_needed'): wait for exit.
+        run_case(False, None, (60,), 'not_needed')
+
+        # 2. First Stop fails (signal == 'failed'), repeat later sends ('sent'): ends early on repeat.
+        allow_repeat = threading.Event()
+
+        def fail_then_send(number, argv, kwargs, timeout):
+            if number == 1:
+                return {'exit_code': 255, 'outcome': 'unknown', 'reason': 'SSH lost.'}
+            allow_repeat.wait(5)
+            return {'exit_code': 1, 'outcome': 'error', 'reason': None}
+
+        run_case(True, fail_then_send, (.01, 60), 'repeat_succeeds')
+
+        # 3. Stop fails and never succeeds before recording exits: wait for exit.
+        run_case(True, lambda *a: {'exit_code': 255, 'outcome': 'unknown', 'reason': 'SSH lost.'},
+                 (60,), 'failed_until_exit')
+
+        # 4. Shutdown ends context at once even when recording cannot stop early.
+        run_case(False, None, (60,), 'shutdown')
+
+    def test_os_sampling_does_not_drift_past_limit_when_timer_is_late(self):
+        orig_execute = remote_trace._execute
+
+        for ids in ((), ('cpu_profile',)):
+            with self.subTest(ids=ids):
+                self.sample_calls = 0
+                self.spawned.clear()
+                self.stop_commands.clear()
+                self.stop_hook = None
+                if ids:
+                    self.trace_release.clear()
+                else:
+                    self.trace_release.set()
+                job_holder = []
+                shifted_at = [None]
+                overrun = threading.Event()
+
+                def capture_job(workspace, job, audit):
+                    job_holder.append(job)
+                    orig_execute(workspace, job, audit)
+
+                def shift_clock(number):
+                    if shifted_at[0] is not None:
+                        overrun.set()
+                        job_holder[0]['stop_event'].set()
+                        self.trace_release.set()
+                    elif number >= 2 and (not ids or self.spawned.is_set()):
+                        shifted_at[0] = number
+                        with remote_trace._LOCK:
+                            job_holder[0]['clock_started'] -= 10
+
+                self.sample_hook = shift_clock
+                with mock.patch.object(remote_trace, '_execute', side_effect=capture_job), \
+                        self.quick_samples():
+                    started = self.start(self.planned(ids=ids, sections=('cpu',), limit_s=10, interval_s=2))
+                    view = self.finish(started)
+                self.assertIsNotNone(shifted_at[0])
+                self.assertFalse(overrun.is_set(), 'sampling drifted past limit_s before the limit timer fired')
+                self.assertEqual(self.sample_calls, shifted_at[0])
+                self.assertEqual(view['state'], 'done')
+                self.assertEqual(view['ended_by'], 'limit')
+                self.assertEqual(view['os']['state'], 'done')
+                self.assertEqual(len(view['os']['points']), shifted_at[0] - 1)
+                self.assertIsNotNone(view['os']['report'])
+
+        # Direct _sample_os call refuses a new sample once limit_s has elapsed.
+        self.sample_calls = 0
+        self.sample_hook = None
+        job = job_holder[0]
+        samples = {'first': {'t': 1.0}, 'last': {'t': 2.0}, 'count': 2, 'paths': {}}
+        with remote_trace._LOCK:
+            job['stop_event'].clear()
+            job['public']['os']['state'] = 'sampling'
+            job['clock_started'] = time.monotonic() - 10
+        remote_trace._sample_os(self.workspace, job, self.remote, mock.Mock(), samples)
+        self.assertEqual(self.sample_calls, 0)
+        self.assertEqual(job['public']['os']['state'], 'sampling')

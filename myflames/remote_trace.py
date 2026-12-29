@@ -1311,26 +1311,39 @@ def _collect_context(job, conn, starter_done, finishing):
             first = _context_sample(conn)
             read_cancel.check(job['stop_event'])
         baseline_ready = True
-        while not job['stop_event'].is_set() and not finishing.is_set():
+        while not finishing.is_set():
             job['context_wake'].clear()
             read_cancel.check(job['event'])
             with _LOCK:
+                closing = job['closing']
                 ended = starter_done.is_set() and all(r['exited'].is_set() for r in job['runners'])
-            if ended or job['stop_event'].is_set():
+                signalled = job['public']['stop']['signal'] == 'sent'
+            if closing:
+                raise read_cancel.CancelledRead()
+            if ended or signalled or finishing.is_set():
                 break
             job['context_wake'].wait(.05)
+        read_cancel.check(job['event'])
+        with _LOCK:
+            closing = job['closing']
+        if closing:
+            raise read_cancel.CancelledRead()
         if job['spawned']:
             with read_cancel.scope(job['event']):
                 second = _context_sample(conn)
-                value = dict(_context_compare(first, second, max(.001, second['t'] - first['t'])),
-                             # The recordings can end long before the collection does.
-                             started_at=first.get('at'), ended_at=second.get('at'))
+                value = _context_value(first, second)
     except (Exception, read_cancel.CancelledRead):
         if not baseline_ready and job['stop_event'].is_set() and not job['event'].is_set():
             value['reason'] = 'Collection stopped before the first SQL context sample completed.'
     finally:
         with _LOCK:
             job['public']['context'] = _redact_value(value, job['known'])
+
+
+def _context_value(first, second):
+    """Its own times: recordings can end long before the collection does."""
+    return dict(_context_compare(first, second, max(.001, second['t'] - first['t'])),
+                started_at=first['at'], ended_at=second['at'])
 
 
 def _context_compare(first, second, duration):
@@ -1356,8 +1369,7 @@ def _context_compare(first, second, duration):
                 reset = True
             else:
                 rows.append(dict(counts, digest=item.get('digest'), schema=item.get('schema')))
-    return {'started_at': first['at'], 'ended_at': second['at'],
-            'top': {'state': 'reset' if reset else 'partial' if valid else 'unknown',
+    return {'top': {'state': 'reset' if reset else 'partial' if valid else 'unknown',
                     'statements': [] if reset else rows,
                     'note': 'Deltas include only digests present in both top-200 samples.'},
             'waits': waits.compute_waits(second['server'], first['waits'], second['waits'], None, None,
@@ -1519,7 +1531,10 @@ def _request_stop(workspace, job, ended_by='user', timeout_s=STOP_TIMEOUT_S):
     # for the one in flight, since nothing repeats after it.
     acquired = job['signal_lock'].acquire(True, timeout_s) if ended_by == 'closed' else job['signal_lock'].acquire(False)
     if acquired:
-        _send_stop_signal(workspace, job, timeout_s=timeout_s)
+        try:
+            _send_stop_signal(workspace, job, timeout_s=timeout_s)
+        finally:
+            job['context_wake'].set()
 
 
 def stop(payload, workspace):
@@ -1726,12 +1741,25 @@ def _append_os_point(job, point):
         part['next'] = len(part['points'])
 
 
+def _sample_threads(conn, details):
+    if 'threads' not in details['os']:
+        return None
+    try:
+        return _thread_snapshot(conn, details['pid'])
+    except Exception:
+        return {'threads': {}, 'note': 'Thread kinds come from OS thread names only: Performance Schema read failed.'}
+
+
 def _sample_os(workspace, job, remote, conn, samples):
     from . import health, host_metrics
     part, details = job['public']['os'], job['pre']['details']
     started = time.monotonic()
     first_sample = 'first' not in samples
     step = min(details['interval_s'], 2) if first_sample else details['interval_s']
+    with _LOCK:
+        clock_started = job['clock_started']
+    if clock_started is not None and started - clock_started >= details['limit_s']:
+        return started + step
     try:
         with read_cancel.scope(job['stop_event']):
             # The coordinator checked before starting any helper thread.
@@ -1740,6 +1768,7 @@ def _sample_os(workspace, job, remote, conn, samples):
             if 'paths' not in samples:
                 samples['paths'] = _paths(conn)
             current = host_metrics.take_sample(remote, details['pid'], paths=samples['paths'], sections=details['os'])
+            thread_snapshot = _sample_threads(conn, details)
         with read_cancel.scope(job['event']):
             _check_process(workspace, job, remote, conn, cancel=job['event'])
         previous = samples.get('last')
@@ -1747,6 +1776,8 @@ def _sample_os(workspace, job, remote, conn, samples):
         samples.setdefault('first', current)
         samples['last'] = current
         samples['count'] = samples.get('count', 0) + 1
+        if thread_snapshot is not None:
+            samples['threads'] = thread_snapshot
         if first_sample:
             job['first_os_done'].set()
             try:
@@ -1756,7 +1787,10 @@ def _sample_os(workspace, job, remote, conn, samples):
             except (Exception, read_cancel.CancelledRead):
                 samples.pop('variables', None)
                 samples.pop('sql_first', None)
-        point = host_metrics.series_point(host_metrics.compare(previous, current), first['t']) if previous else None
+        compare_kwargs = ({'threads': thread_snapshot['threads'], 'thread_note': thread_snapshot['note']}
+                          if thread_snapshot is not None else {})
+        point = (host_metrics.series_point(host_metrics.compare(previous, current, **compare_kwargs), first['t'])
+                 if previous else None)
         _mark_started(workspace, job)
         with _LOCK:
             part['state'] = 'sampling'
@@ -1778,22 +1812,30 @@ def _sample_os(workspace, job, remote, conn, samples):
 def _finish_os(workspace, job, remote, conn, samples):
     from . import health, host_metrics, host_rules
     part = job['public']['os']
-    if part is None:
+    if part is None or samples.get('finished'):
         return
+    samples['finished'] = True
     if 'first' not in samples:
         with _LOCK:
             if part['state'] != 'failed':
                 part.update(state='failed', message=_redact_text('No OS sample was completed.', job['known']))
         return
+    with _LOCK:
+        closing = job['closing']
     closing_report = None
-    if samples.get('count') == 1 and not samples.get('restarted') and not job['event'].is_set():
+    if samples.get('count') == 1 and not samples.get('restarted') and not job['event'].is_set() and not closing:
         details = job['pre']['details']
         try:
             with read_cancel.scope(job['event']):
                 _check_process(workspace, job, remote, conn, cancel=job['event'])
                 current = host_metrics.take_sample(remote, details['pid'], paths=samples['paths'], sections=details['os'])
+                thread_snapshot = _sample_threads(conn, details)
                 _check_process(workspace, job, remote, conn, cancel=job['event'])
-            closing_report = host_metrics.compare(samples['first'], current)
+            if thread_snapshot is not None:
+                samples['threads'] = thread_snapshot
+            compare_kwargs = ({'threads': thread_snapshot['threads'], 'thread_note': thread_snapshot['note']}
+                              if thread_snapshot is not None else {})
+            closing_report = host_metrics.compare(samples['first'], current, **compare_kwargs)
             point = host_metrics.series_point(closing_report, samples['first']['t'])
             samples['last'] = current
             samples['count'] = 2
@@ -1803,13 +1845,20 @@ def _finish_os(workspace, job, remote, conn, samples):
                 samples['restarted'] = True
             closing_report = None
     try:
-        report = closing_report if closing_report is not None else host_metrics.compare(samples['first'], samples['last'])
+        thread_snapshot = samples.get('threads')
+        compare_kwargs = ({'threads': thread_snapshot['threads'], 'thread_note': thread_snapshot['note']}
+                          if thread_snapshot is not None else {})
+        report = (closing_report if closing_report is not None else
+                  host_metrics.compare(samples['first'], samples['last'], **compare_kwargs))
         # Optional SQL and diagnostics cannot erase a successfully parsed OS
         # window. Keep it even when a later step fails.
         with _LOCK:
             part['report'] = _redact_value(report, job['known'])
         sql = None
-        if not samples.get('restarted') and 'variables' in samples and 'sql_first' in samples:
+        with _LOCK:
+            closing = job['closing']
+        if (not samples.get('restarted') and not job['event'].is_set() and not closing
+                and 'variables' in samples and 'sql_first' in samples):
             try:
                 with read_cancel.scope(job['event']):
                     second = health.take_sample(conn)
@@ -1850,7 +1899,7 @@ def _execute(workspace, job, audit):
                 remote = stack.enter_context(sftp.SftpSession(
                     secret=job['secret'], before_login=lambda: _current(workspace, target),
                     host_key_alias=remote_service._host_key_alias(target['ssh']), pin_known_hosts=True,
-                    packet_timeout=2, **ssh_connections.session_spec(target['ssh'])))
+                    **ssh_connections.session_spec(target['ssh'])))
                 conn = stack.enter_context(_sql(workspace, target, secrets_out=job['known'], extra_secrets=job['known']))
             # Warm the SQL connection on the coordinator before sharing it.
             # Each query owns its client process/options; SFTP locks itself.
@@ -1944,18 +1993,30 @@ def _execute(workspace, job, audit):
                                 if runner['public']['state'] == 'running':
                                     runner['public']['state'] = 'resolving'
                         part = job['public']['os']
-                        sampling = part is not None and part['state'] in ('waiting', 'sampling') and not job['stop_event'].is_set()
+                        limit_reached = (job['clock_started'] is not None
+                                         and now - job['clock_started'] >= details['limit_s'])
+                        sampling = (part is not None and part['state'] in ('waiting', 'sampling')
+                                    and not job['stop_event'].is_set() and not limit_reached)
                         pending = (not starter_done.is_set()) or any(not runner['done'].is_set() for runner in job['runners'])
                         next_repeat = None
                         if (job['stop_event'].is_set() and not job['event'].is_set() and not job['closing']
                                 and job['stop_tried_at'] is not None and _live_early_runners(job)):
                             next_repeat = job['stop_tried_at'] + STOP_REPEAT_DELAYS_S[min(repeats, len(STOP_REPEAT_DELAYS_S) - 1)]
+                    if limit_reached and not job['stop_event'].is_set():
+                        _request_stop(workspace, job, 'limit')
+                        continue
                     if sampling and now >= next_sample:
                         next_sample = _sample_os(workspace, job, remote, conn, samples)
                         continue
+                    if part is not None and not sampling and not samples.get('finished'):
+                        _finish_os(workspace, job, remote, conn, samples)
+                        continue
                     if next_repeat is not None and now >= next_repeat and job['signal_lock'].acquire(False):
                         repeats += 1
-                        _send_stop_signal(workspace, job, repeat=True)
+                        try:
+                            _send_stop_signal(workspace, job, repeat=True)
+                        finally:
+                            job['context_wake'].set()
                         continue
                     if not sampling and not pending:
                         break
@@ -1987,7 +2048,8 @@ def _execute(workspace, job, audit):
                         os_failed = job['public']['os'] is not None and job['public']['os']['state'] == 'failed'
                         job['public']['ended_by'] = 'finished' if good and not os_failed else 'error'
                 try:
-                    _finish_os(workspace, job, remote, conn, samples)
+                    if not samples.get('finished'):
+                        _finish_os(workspace, job, remote, conn, samples)
                 finally:
                     if context_worker is not None:
                         context_worker.join()

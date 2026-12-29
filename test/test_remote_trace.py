@@ -1065,7 +1065,7 @@ class TraceTests(TraceHarness):
     def test_collection_context_end_snapshot_runs_after_item_resolution(self):
         from myflames import waits
         sample = {'top': {'reading_server': {'verified': True, 'server_key': 'x'},
-                         'coverage': {'uptime_s': 100}, 'statements': []}, 'waits': {}, 'server': object(), 't': 10}
+                         'coverage': {'uptime_s': 100}, 'statements': []}, 'waits': {}, 'server': object(), 't': 10, 'at': '2026-01-01T00:00:10+00:00'}
         baseline = threading.Event()
         exited = threading.Event()
         timers = []
