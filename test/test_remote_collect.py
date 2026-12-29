@@ -33,6 +33,7 @@ class CollectHarness(TraceHarness):
         self.samples_ready = threading.Event()
         self.trace_release = threading.Event()
         self.trace_release.set()
+        self.stop_arrived = threading.Event()
         self.stop_commands = []
         self.stop_results = []
         self.stop_hook = None
@@ -42,6 +43,7 @@ class CollectHarness(TraceHarness):
         self.metrics.take_sample.side_effect = self.sample
         self.metrics.compare.side_effect = self.compare
         self.catalog.parse.return_value = {'kind': 'stacks', 'total': 5, 'stacks': [], 'truncated': False}
+        self.patch(mock.patch.object(remote_trace, '_send_stop_signal', side_effect=self.sent(remote_trace._send_stop_signal)))
         self.patch(mock.patch.object(remote_trace, '_sql_variables', return_value={}))
         self.patch(mock.patch.object(remote_trace, '_paths', return_value={}))
         self.patch(mock.patch.object(health, 'take_sample', side_effect=lambda conn: {'t': time.time(), 'status': {}}))
@@ -51,6 +53,18 @@ class CollectHarness(TraceHarness):
         value = patcher.start()
         self.addCleanup(patcher.stop)
         return value
+
+    def sent(self, send):
+        # As on a real host: the recordings end after the signal, and the stop
+        # command has answered by then.
+        def stop(*args, **kwargs):
+            try:
+                return send(*args, **kwargs)
+            finally:
+                if self.stop_arrived.is_set():
+                    self.stop_arrived.clear()
+                    self.trace_release.set()
+        return stop
 
     def cleanup_traces(self):
         self.trace_release.set()
@@ -132,8 +146,9 @@ class CollectHarness(TraceHarness):
             result = self.stop_results.pop(0) if self.stop_results else {'exit_code': 1, 'outcome': 'error', 'reason': None}
             if isinstance(result, Exception):
                 raise result
-            if result.get('exit_code') in (0, 1) and result.get('outcome') in ('ok', 'error'):
-                self.trace_release.set()
+            if (result.get('exit_code') in (0, 1) and result.get('outcome') in ('ok', 'error')
+                    and not result.get('truncated')):
+                self.stop_arrived.set()
             return result
         if not kwargs.get('trace'):
             return self._fake_host_run(argv, ssh, secret, timeout, **kwargs)
@@ -335,12 +350,15 @@ class CollectionTests(CollectHarness):
         self.assertEqual([i['state'] for i in view['items']], ['done', 'cancelled', 'cancelled'])
         self.assertEqual(len(self.trace_commands), 1)
 
+    @mock.patch.object(remote_trace, 'STOP_REPEAT_DELAYS_S', (60,))
     def test_stop_while_running_twice_preserves_partial_results(self):
         self.trace_release.clear()
         review = self.planned()
         started = self.start(review)
         self.assertTrue(self.spawned.wait(5))
         self.stop(started)
+        # Until the recording has ended, a second click may send the signal again.
+        self.assertTrue(self.job(started)['runners'][0]['exited'].wait(5))
         self.stop(started)
         view = self.finish(started)
         self.assertEqual(view['stop']['signal'], 'sent')
@@ -1071,13 +1089,17 @@ class CollectionTests(CollectHarness):
                 if exc.code == 'host_key_changed':
                     refused.set()
                 raise
-        self.stop_hook = lambda number, argv, kwargs, timeout: {'exit_code': 1, 'outcome': 'error', 'reason': None}
+
+        def sent_then_key_changes(number, argv, kwargs, timeout):
+            self.kh_path.write_text(self.kh_line + '\n')
+            return {'exit_code': 1, 'outcome': 'error', 'reason': None}
+
+        self.stop_hook = sent_then_key_changes
         with mock.patch.object(remote_trace, 'STOP_REPEAT_DELAYS_S', (.01, .01)), \
                 mock.patch.object(remote_trace, '_current', side_effect=spy_current):
             started = self.start()
             self.assertTrue(self.spawned.wait(5))
             self.stop(started)
-            self.kh_path.write_text(self.kh_line + '\n')
             self.assertTrue(refused.wait(5))
             self.trace_release.set()
             view = self.finish(started)
@@ -1109,7 +1131,6 @@ class CollectionTests(CollectHarness):
                 self.spawned.clear()
                 self.trace_release.clear()
                 in_repeat, release_repeat = threading.Event(), threading.Event()
-                started_holder = []
                 lock = threading.Lock()
                 in_flight = [0]
                 max_in_flight = [0]
@@ -1124,8 +1145,6 @@ class CollectionTests(CollectHarness):
                             in_repeat.set()
                             self.assertTrue(release_repeat.wait(5))
                             return {'exit_code': 255, 'outcome': 'unknown', 'reason': 'Repeat failed.'}
-                        self.trace_release.set()
-                        self.assertTrue(self.job(started_holder[0])['runners'][0]['exited'].wait(5))
                         return {'exit_code': 1, 'outcome': 'error', 'reason': None}
                     finally:
                         with lock:
@@ -1134,7 +1153,6 @@ class CollectionTests(CollectHarness):
                 # The second scheduled delay is 60 s: only a click after the repeat ended can send #3 now.
                 with mock.patch.object(remote_trace, 'STOP_REPEAT_DELAYS_S', (.01, 60)):
                     started = self.start()
-                    started_holder.append(started)
                     self.assertTrue(self.spawned.wait(5))
                     self.stop(started)
                     self.assertTrue(in_repeat.wait(5))
@@ -1146,7 +1164,8 @@ class CollectionTests(CollectHarness):
                     self.assertTrue(job['signal_lock'].acquire(True, 5), 'the repeat ends')
                     job['signal_lock'].release()
                     self.assertEqual(len(self.stop_commands), 2, 'a click during a send adds none')
-                    self.stop(started)
+                    self.assertEqual(self.stop(started)['stop']['signal'], 'sent')
+                    self.trace_release.set()
                     view = self.finish(started)
                 self.assertEqual(view['state'], 'done')
                 self.assertEqual(view['stop']['signal'], 'sent')
@@ -1997,7 +2016,9 @@ class CollectionTests(CollectHarness):
         orig_execute = remote_trace._execute
 
         def run_case(btf, stop_hook, repeat_delays, mode):
+            # bpftrace 0.25 and later cannot stop early on a host without BTF.
             self.ebpf['btf'] = btf
+            self.ebpf['bpftrace']['version'] = '0.20.2' if btf else '0.26.0'
             self.spawned.clear()
             self.trace_release.clear()
             self.stop_commands.clear()
@@ -2040,7 +2061,8 @@ class CollectionTests(CollectHarness):
                         self.assertFalse(second.is_set())
                         self.assertEqual(view['context']['state'], 'unavailable')
                         return
-                    self.stop(started)
+                    signal = self.stop(started)['stop']['signal']
+                    self.assertEqual(signal, 'not_needed' if mode == 'not_needed' else 'failed')
                     self.assertTrue(waited_after_stop.wait(5),
                                     'context must stay in wait loop when stop signal is not sent')
                     self.assertFalse(second.is_set())
