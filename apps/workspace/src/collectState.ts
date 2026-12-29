@@ -10,9 +10,12 @@ import {
   type CollectionView,
   type OsSection,
   type RecordingItemState,
+  type RecordingContext,
   type SeriesPoint,
+  type StacksResult,
   type TracePlanRequest,
 } from "./hostTypes";
+import { foldStacks } from "./hostFold";
 
 export const OS_SECTION_LIST: readonly { id: OsSection; label: string }[] = [
   { id: "cpu", label: "CPU" },
@@ -416,6 +419,123 @@ export function collectionStatus({
   return { phase: "done", before: text, announce: text };
 }
 
+/** A summary's server cursor says nothing about points loaded in this view. */
+export function collectionCursor(collection: Pick<CollectionView, "os"> | undefined): number {
+  return collection?.os?.points?.length ?? 0;
+}
+
+/** Reconcile a list with the immutable snapshot taken before requesting it.
+ * Missing old entries expire. Entries discovered, or seen active again, while
+ * the request was pending survive even when absent from its older answer. */
+export function reconcileCollectionList(
+  before: readonly CollectionView[],
+  current: readonly CollectionView[],
+  summaries: readonly CollectionView[],
+): CollectionView[] {
+  const known = new Map(before.map((c) => [c.collection_id, c]));
+  const held = new Map(current.map((c) => [c.collection_id, c]));
+  const returned = new Set(summaries.map((c) => c.collection_id));
+  const changed = (c: CollectionView) => known.get(c.collection_id) !== c;
+  const merged = summaries.map((summary) => {
+    const c = held.get(summary.collection_id);
+    return c && changed(c) ? c : mergeCollectionSummary(c, summary);
+  });
+  return [...merged, ...current.filter((c) => !returned.has(c.collection_id) &&
+    (!known.has(c.collection_id) || (changed(c) &&
+      (isActiveCollection(c) || isActiveCollection(known.get(c.collection_id)!)))))];
+}
+
+/** Peak utilization over the whole window, then peak combined throughput,
+ * then device name. Missing readings rank below measured idle devices. */
+export function rankDisks(points: readonly SeriesPoint[]): string[] {
+  const peaks = new Map<string, { util: number; throughput: number }>();
+  const finite = (v: number | null) => typeof v === "number" && Number.isFinite(v) ? v : null;
+  for (const point of points) for (const [name, disk] of Object.entries(point.disks ?? {})) {
+    const prior = peaks.get(name) ?? { util: -1, throughput: -1 };
+    const read = finite(disk.read_kib_per_s);
+    const write = finite(disk.write_kib_per_s);
+    peaks.set(name, {
+      util: Math.max(prior.util, finite(disk.util_pct) ?? -1),
+      throughput: Math.max(prior.throughput, read === null && write === null ? -1 : (read ?? 0) + (write ?? 0)),
+    });
+  }
+  return [...peaks.keys()].sort((a, b) => peaks.get(b)!.util - peaks.get(a)!.util ||
+    peaks.get(b)!.throughput - peaks.get(a)!.throughput || (a < b ? -1 : a > b ? 1 : 0));
+}
+
+const clock = (iso: string | null | undefined) => {
+  const t = iso ? Date.parse(iso) : NaN;
+  return Number.isFinite(t) ? new Date(t).toLocaleTimeString() : "";
+};
+
+/** The sentence under a finished collection about its SQL context. Server-derived:
+ * read every field as optional and never throw on a missing or malformed one. */
+export function contextNote(
+  context: RecordingContext | null | undefined,
+): { text: string; title?: string; link: boolean } {
+  if (!context || typeof context !== "object") return { text: "", link: false };
+  if (context.state === "unavailable") {
+    const reason = typeof context.reason === "string" && context.reason ? context.reason : "SQL context could not be sampled.";
+    return { text: `No SQL context for this collection. ${reason}`, link: false };
+  }
+  const top = context.top && typeof context.top === "object" ? context.top : null;
+  // Rows are digests present in both samples; a zero delta is not a change.
+  const statements = Array.isArray(top?.statements)
+    ? top.statements.filter((s) => !!s && typeof s === "object" && (Number(s.count) > 0 || Number(s.total_ms) > 0)).length
+    : null;
+  const waits = context.waits && typeof context.waits === "object" ? context.waits : null;
+  const waitsWindow = waits?.window && typeof waits.window === "object" ? waits.window : null;
+  const from = clock(context.started_at);
+  const to = clock(context.ended_at);
+  const span = from && to ? ` (${from} to ${to})` : "";
+  const parts: string[] = [];
+  if (top?.state === "reset") parts.push("Top statements could not be compared because the server's counters were reset");
+  else if (top?.state === "unknown" || statements === null) parts.push("Top statements could not be compared because the two samples are not from the same running server");
+  else parts.push(`${statements} top ${statements === 1 ? "statement" : "statements"} changed`);
+  if (!waitsWindow) {
+    parts.push("no wait events were compared");
+  } else if (waitsWindow.status === "reset") {
+    parts.push("wait events could not be compared because the server's wait counters were reset");
+  } else if (waitsWindow.status === "restarted") {
+    parts.push("wait events could not be compared because the server restarted");
+  } else if (waitsWindow.status !== "ok") {
+    parts.push("wait events could not be compared");
+  } else if (Array.isArray(waitsWindow.events)) {
+    const more = typeof waitsWindow.more === "number" && Number.isFinite(waitsWindow.more) && waitsWindow.more > 0
+      ? Math.floor(waitsWindow.more) : 0;
+    const untimed = Array.isArray(waitsWindow.untimed) ? waitsWindow.untimed.length : 0;
+    const events = waitsWindow.events.length + more + untimed;
+    parts.push(`${events} wait ${events === 1 ? "event" : "events"} changed`);
+  } else {
+    parts.push("no wait events were compared");
+  }
+  const note = typeof top?.note === "string" ? top.note.slice(0, 300) : "";
+  return { text: `SQL context${span}: ${parts.join("; ")}.`, title: note || undefined, link: true };
+}
+
+/** Null is an explicit sample-only recording. The renderer uses thousandths
+ * internally for widths; these coordinates represent counts, never duration. */
+export function recordingFlameData(result: StacksResult, durationS: number | null, title: string) {
+  const data = foldStacks(result, durationS ?? 0, title);
+  if (durationS !== null) return data;
+  const total = result.stacks.reduce((sum, stack) => sum +
+    (Number.isFinite(stack.count) && stack.count > 0 ? stack.count : 0), 0);
+  data.display_unit = "samples";
+  data.timing_available = false;
+  data.metrics_meta.self_time.unit = "samples";
+  data.metrics_meta.total_time.unit = "samples";
+  for (const node of data.nodes) {
+    node.self_ms = (node.self_ms ?? 0) * total / 1_000_000;
+    node.total_ms = (node.total_ms ?? 0) * total / 1_000_000;
+  }
+  return data;
+}
+
+/** Text for the sample-only chart, including its accessible frame labels. */
+export function sampleFrameLabel(label: string, samples: number, total: number): string {
+  return `${label} (${Math.round(samples).toLocaleString("en-US")} samples, ${total > 0 ? (100 * samples / total).toFixed(2) : "0.00"}%)`;
+}
+
 /** Merge incremental OS series points received for request `after`. */
 export function mergeSeriesPoints(
   existing: readonly SeriesPoint[],
@@ -451,6 +571,7 @@ export function mergeCollectionView(
     const next = Math.max(pts.length, incoming.os.next ?? 0);
     return { ...incoming, os: { ...incoming.os, points: pts, next } };
   }
+  if (isTerminalCollection(existing.state) && !isTerminalCollection(incoming.state)) return existing;
   let os = incoming.os;
   if (incoming.os) {
     const prevPoints = existing.os?.points ?? [];
@@ -484,6 +605,11 @@ export function mergeCollectionSummary(
   summary: CollectionView,
 ): CollectionView {
   if (!existing) return summary;
+  // A stale active summary must not revive a completed detail, move Stop back
+  // to Collecting, or hide samples already fetched from a newer detail.
+  const phase = { planned: 0, collecting: 1, stopping: 2, done: 3, failed: 3 };
+  if (phase[existing.state] > phase[summary.state] ||
+      collectionCursor(existing) > (summary.os?.next ?? collectionCursor(existing))) return existing;
   const os = summary.os
     ? {
         ...summary.os,
@@ -503,69 +629,41 @@ export function mergeCollectionSummary(
 
 export type SamplePoint = { x: number; y: number | null; index: number };
 
-/** Min/max bucket downsampling for line charts: keeps at most `maxPoints`
- * drawn points while preserving every bucket's min and max peaks in x-order
- * and never bridging null gaps (nor turning null into 0). */
+/** Min/max buckets with a budget for gap markers. At most two numeric
+ * points per bucket need two separators, plus a possible leading separator.
+ * Scanning selected indexes in input order also preserves cross-bucket gaps.
+ * Budgets below five cannot represent two extrema and all three possible
+ * gaps; in that case return only a gap, never a misleading connecting line. */
 export function downsampleSeries(points: readonly SamplePoint[], maxPoints = 300): SamplePoint[] {
-  const limit = Math.max(4, Math.floor(maxPoints));
+  const limit = Number.isFinite(maxPoints) ? Math.max(0, Math.floor(maxPoints)) : 300;
+  if (limit === 0) return [];
   if (points.length <= limit) return [...points];
-  // Reserve 2 points per bucket (min and max) so output stays at or below limit.
-  const buckets = Math.max(2, Math.floor(limit / 2));
-  const out: SamplePoint[] = [];
+  const gap = (p: SamplePoint) => p.y === null || !Number.isFinite(p.y);
+  const buckets = Math.max(1, Math.floor((limit - 1) / 4));
+  const kept = new Set<number>();
   for (let b = 0; b < buckets; b++) {
-    const start = Math.floor((b * points.length) / buckets);
-    const end = Math.floor(((b + 1) * points.length) / buckets);
-    if (start >= end) continue;
-    let minPt: SamplePoint | null = null;
-    let maxPt: SamplePoint | null = null;
-    let minPos = -1;
-    let maxPos = -1;
-    let leadingNull: SamplePoint | null = null;
-    let trailingNull: SamplePoint | null = null;
+    const start = Math.floor(b * points.length / buckets);
+    const end = Math.floor((b + 1) * points.length / buckets);
+    let min = -1;
+    let max = -1;
     for (let i = start; i < end; i++) {
-      const p = points[i];
-      if (p.y === null || !Number.isFinite(p.y)) {
-        if (!minPt) leadingNull = p;
-        else trailingNull = p;
-        continue;
-      }
-      if (!minPt || p.y < (minPt.y as number)) { minPt = p; minPos = i; }
-      if (!maxPt || p.y > (maxPt.y as number)) { maxPt = p; maxPos = i; }
+      if (gap(points[i])) continue;
+      if (min < 0 || points[i].y! < points[min].y!) min = i;
+      if (max < 0 || points[i].y! > points[max].y!) max = i;
     }
-    if (!minPt || !maxPt) {
-      // Whole bucket is null: emit one gap marker.
-      if (out.length === 0 || out[out.length - 1].y !== null) {
-        out.push({ x: points[start].x, y: null, index: points[start].index });
-      }
-      continue;
-    }
-    if (leadingNull && out.length > 0 && out[out.length - 1].y !== null) {
-      out.push({ x: leadingNull.x, y: null, index: leadingNull.index });
-    }
-    const ordered: [SamplePoint, number][] = minPos === maxPos
-      ? [[minPt, minPos]]
-      : minPos < maxPos
-        ? [[minPt, minPos], [maxPt, maxPos]]
-        : [[maxPt, maxPos], [minPt, minPos]];
-    // If there is a null strictly between the two chosen points, preserve the break.
-    if (ordered.length === 2) {
-      let gapBetween: SamplePoint | null = null;
-      for (let i = ordered[0][1] + 1; i < ordered[1][1]; i++) {
-        const candidate = points[i];
-        if (candidate.y === null || !Number.isFinite(candidate.y)) {
-          gapBetween = candidate;
-          break;
-        }
-      }
-      out.push(ordered[0][0]);
-      if (gapBetween) out.push({ x: gapBetween.x, y: null, index: gapBetween.index });
-      out.push(ordered[1][0]);
-    } else {
-      out.push(ordered[0][0]);
-    }
-    if (trailingNull && b + 1 < buckets) {
-      out.push({ x: trailingNull.x, y: null, index: trailingNull.index });
-    }
+    if (min >= 0) kept.add(min);
+    if (max >= 0) kept.add(max);
   }
-  return out;
+  const out: SamplePoint[] = [];
+  let pendingGap: SamplePoint | null = null;
+  for (let i = 0; i < points.length; i++) {
+    if (gap(points[i]) && !pendingGap) pendingGap = { ...points[i], y: null };
+    if (!kept.has(i)) continue;
+    if (pendingGap) { out.push(pendingGap); pendingGap = null; }
+    out.push(points[i]);
+  }
+  if (pendingGap) out.push(pendingGap);
+  if (out.length <= limit) return out;
+  // Only possible for tiny budgets. A marker is safer than losing a break.
+  return out.filter(gap).slice(0, 1);
 }

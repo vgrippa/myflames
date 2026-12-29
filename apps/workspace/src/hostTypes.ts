@@ -65,11 +65,11 @@ export type HostDisk = {
   free_inodes: Num;
 };
 
-/** host-1.0, two samples of the host over interval_s. */
+/** host-1.0, two samples of the host over interval_s (null: one sample only, so no rates). */
 export type HostReport = {
   schema: "host-1.0";
   read_at: string;
-  interval_s: number;
+  interval_s: Num;
   /** Selected OS sections when collected as part of a partial collection. */
   sections?: OsSection[];
   host: {
@@ -97,7 +97,7 @@ export type HostReport = {
   cpu: {
     user_pct: Num; nice_pct: Num; system_pct: Num; idle_pct: Num; iowait_pct: Num; irq_pct: Num;
     softirq_pct: Num; steal_pct: Num; context_switches_per_s: Num; procs_running: Num; procs_blocked: Num;
-    loadavg: Num[];
+    loadavg: Num[] | null;
   };
   pressure: { cpu: HostPressure | null; memory: HostPressure | null; io: HostPressure | null };
   memory: {
@@ -122,7 +122,7 @@ export type HostReport = {
     listen: { port: Num; queue: Num; backlog_limit: Num };
   };
   kernel: Record<string, Num>;
-  ebpf: HostEbpf;
+  ebpf: HostEbpf | null;
   unreadable: { path: string; reason: string }[];
   notes: string[];
 };
@@ -342,6 +342,8 @@ export type EventsResult = {
 export type RecordingResult = StacksResult | HistogramResult | TableResult | EventsResult | { error: string; retryable?: boolean };
 
 export type RecordingContext = {
+  started_at?: string | null;
+  ended_at?: string | null;
   state?: "unavailable";
   reason?: string;
   top?: { state?: "partial" | "reset" | "unknown"; statements?: Record<string, unknown>[]; note?: string } | null;

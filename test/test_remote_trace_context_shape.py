@@ -1,5 +1,5 @@
-"""The SQL context of a finished recording has one shape: the Recordings view
-reads it and apps/workspace/test/host-recordings.mjs mocks it from the same
+"""The SQL context of a finished recording has one shape: the OS and eBPF view
+reads it and apps/workspace/test/host-collect.mjs mocks it from the same
 committed fixture, so the backend and the browser suite cannot drift apart."""
 import json
 import os
@@ -21,7 +21,7 @@ def _server():
 def _sample(uptime, statements, rows, taken_at):
     return {'top': {'reading_server': IDENTITY, 'coverage': {'uptime_s': uptime}, 'statements': statements},
             'waits': {'uptime': uptime, 'rows': rows, 't': float(uptime), 'taken_at': taken_at},
-            'server': _server()}
+            'server': _server(), 'at': taken_at}
 
 
 def build_partial():

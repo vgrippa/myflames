@@ -14,6 +14,8 @@ export type TimeSeries = {
   id: string;
   label: string;
   values: (number | null)[];
+  styleIndex?: number;
+  dash?: string;
 };
 
 type SeriesStyle = { stroke: string; dash?: string };
@@ -85,6 +87,7 @@ export function TimeChart({
   yCeilingHint,
   byteAxis = false,
   summarySeriesIndex = 0,
+  note,
   emptyText = "Waiting for the first sample...",
 }: {
   id: string;
@@ -102,6 +105,7 @@ export function TimeChart({
   byteAxis?: boolean;
   summarySeriesIndex?: number;
   emptyText?: string;
+  note?: string;
 }) {
   const svgRef = useRef<SVGSVGElement>(null);
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
@@ -149,7 +153,8 @@ export function TimeChart({
     // cards put latest values in their legend and extrema under table headers.
     const primary = series[summarySeriesIndex] || series[0];
     const primaryNums = (primary?.values || []).filter((v): v is number => typeof v === "number" && Number.isFinite(v));
-    const latest = primaryNums.length ? primaryNums[primaryNums.length - 1] : null;
+    const last = primary?.values[count - 1];
+    const latest = typeof last === "number" && Number.isFinite(last) ? last : null;
     const lowest = primaryNums.length ? Math.min(...primaryNums) : null;
     const highest = primaryNums.length ? Math.max(...primaryNums) : null;
 
@@ -239,7 +244,7 @@ export function TimeChart({
           </InfoPopover>
         </div>
         {series.length === 1 && <span className="trend-card-latest" data-trend-latest>
-          {computed.latest !== null ? formatValue(computed.latest) : "—"}
+          {computed.latest !== null ? formatValue(computed.latest) : "not available"}
         </span>}
       </div>
 
@@ -255,7 +260,7 @@ export function TimeChart({
       {series.length > 0 && (
         <ul className="time-chart-legend" aria-label={`${title} legend`}>
           {series.map((s, idx) => {
-            const st = SERIES_STYLES[idx % SERIES_STYLES.length];
+            const st = SERIES_STYLES[(s.styleIndex ?? idx) % SERIES_STYLES.length];
             const latest = s.values[count - 1];
             return (
               <li key={s.id} className="time-chart-legend-item">
@@ -267,13 +272,13 @@ export function TimeChart({
                     y2={5}
                     stroke={st.stroke}
                     strokeWidth={2}
-                    strokeDasharray={st.dash}
+                    strokeDasharray={s.dash ?? st.dash}
                     strokeLinecap="round"
                   />
                 </svg>
                 <span>{s.label}</span>
                 {series.length > 1 && <span data-trend-latest data-series-latest={s.id}>
-                  {typeof latest === "number" && Number.isFinite(latest) ? formatValue(latest) : "—"}
+                  {typeof latest === "number" && Number.isFinite(latest) ? formatValue(latest) : "not available"}
                 </span>}
               </li>
             );
@@ -335,7 +340,7 @@ export function TimeChart({
 
           {/* Data paths and isolated single points (gaps preserved for nulls) */}
           {computed.prepared.map(({ series: s, segments }, idx) => {
-            const st = SERIES_STYLES[idx % SERIES_STYLES.length];
+            const st = SERIES_STYLES[(s.styleIndex ?? idx) % SERIES_STYLES.length];
             return (
               <g key={s.id} data-series-line={s.id}>
                 {segments.lines.map((seg, sIdx) => {
@@ -348,7 +353,7 @@ export function TimeChart({
                       fill="none"
                       stroke={st.stroke}
                       strokeWidth={2}
-                      strokeDasharray={st.dash}
+                      strokeDasharray={s.dash ?? st.dash}
                       strokeLinecap="round"
                       strokeLinejoin="round"
                     />
@@ -380,7 +385,7 @@ export function TimeChart({
               {series.map((s, idx) => {
                 const v = s.values[activeIndex];
                 if (typeof v !== "number" || !Number.isFinite(v)) return null;
-                const st = SERIES_STYLES[idx % SERIES_STYLES.length];
+                const st = SERIES_STYLES[(s.styleIndex ?? idx) % SERIES_STYLES.length];
                 return (
                   <circle
                     key={s.id}
@@ -408,6 +413,7 @@ export function TimeChart({
       </span>
 
       <div className="trend-card-foot">
+        {note && <p className="hint" data-chart-note>{note}</p>}
         <p className="hint time-chart-direction" data-direction>{direction}</p>
         <Disclosure title="Show as table" className="time-chart-table-disclosure">
           {count === 0 ? (

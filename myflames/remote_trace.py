@@ -1356,7 +1356,8 @@ def _context_compare(first, second, duration):
                 reset = True
             else:
                 rows.append(dict(counts, digest=item.get('digest'), schema=item.get('schema')))
-    return {'top': {'state': 'reset' if reset else 'partial' if valid else 'unknown',
+    return {'started_at': first['at'], 'ended_at': second['at'],
+            'top': {'state': 'reset' if reset else 'partial' if valid else 'unknown',
                     'statements': [] if reset else rows,
                     'note': 'Deltas include only digests present in both top-200 samples.'},
             'waits': waits.compute_waits(second['server'], first['waits'], second['waits'], None, None,

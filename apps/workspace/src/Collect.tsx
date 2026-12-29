@@ -23,7 +23,6 @@ import {
   HostReportSection,
   MAX_NOTE_CHARS,
   RecordingResultView,
-  contextNote,
   diagnosticInspector,
 } from "./CollectResults";
 import {
@@ -33,13 +32,16 @@ import {
   buildPlanRequest,
   collectionDurationSeconds,
   collectionStatus,
+  contextNote,
   defaultDraft,
   formatClockDuration,
   formatMaxDuration,
   isActiveCollection,
   isTerminalCollection,
   itemDurationSeconds,
-  mergeCollectionSummary,
+  collectionCursor,
+  reconcileCollectionList,
+  rankDisks,
   mergeCollectionView,
   newestFirst,
   pruneDisabledRecordings,
@@ -87,6 +89,7 @@ import { useViewOnScreen } from "./viewOnScreen";
 
 const POLL_MS = 2000;
 const TICK_MS = 1000;
+const LAST_READING = "last-reading";
 
 const OVERHEAD_WORDS = { low: "Low overhead", medium: "Medium overhead", high: "High overhead" } as const;
 const ITEM_WORDS: Record<RecordingItemState, string> = {
@@ -141,19 +144,23 @@ function collectionPartsSummary(c: CollectionView, catalog: readonly CatalogEntr
   return parts.join(", ") || "Collection";
 }
 
-function LiveOsCharts({ sections, points }: { sections: readonly OsSection[]; points: readonly SeriesPoint[] }) {
+function LiveOsCharts({ sections, points, running }: { sections: readonly OsSection[]; points: readonly SeriesPoint[]; running: boolean }) {
   const times = useMemo(() => points.map((p) => p.s), [points]);
 
-  const diskNames = useMemo(() => {
-    const names: string[] = [];
-    for (const p of points) {
-      if (!p.disks) continue;
-      for (const name of Object.keys(p.disks)) {
-        if (!names.includes(name)) names.push(name);
-      }
-    }
-    return names.slice(0, 6);
-  }, [points]);
+  const rankedDisks = useMemo(() => rankDisks(points), [points]);
+  const diskNames = rankedDisks.slice(0, 3);
+  // Retain a device's slot as ranking changes. Read and write use the same
+  // device color, with different dashes. Both charts share this assignment.
+  const diskSlots = useRef(new Map<string, number>());
+  const slots = diskSlots.current;
+  for (const name of slots.keys()) if (!diskNames.includes(name)) slots.delete(name);
+  for (const name of diskNames) if (!slots.has(name)) {
+    const used = new Set(slots.values());
+    slots.set(name, [0, 1, 2].find((slot) => !used.has(slot)) ?? 0);
+  }
+  const diskNote = rankedDisks.length > diskNames.length
+    ? `Shows the ${diskNames.length} busiest of ${rankedDisks.length} disks. ${running ? "The report after Stop" : "The report below"} lists every disk.`
+    : undefined;
 
   const threadSeries = useMemo<TimeSeries[]>(() => {
     const peaks = new Map<string, number>();
@@ -301,6 +308,7 @@ function LiveOsCharts({ sections, points }: { sections: readonly OsSection[]; po
       ? diskNames.map((name) => ({
           id: name,
           label: name,
+          styleIndex: slots.get(name),
           values: points.map((p) => p.disks?.[name]?.util_pct ?? null),
         }))
       : [{ id: "disk", label: "Disk", values: points.map(() => null) }];
@@ -311,6 +319,7 @@ function LiveOsCharts({ sections, points }: { sections: readonly OsSection[]; po
         title="Disk busy"
         times={times}
         series={busySeries}
+        note={diskNote}
         formatValue={fmtPct}
         formatTick={fmtPctTick}
         yAxisLabel="Busy (%)"
@@ -325,11 +334,11 @@ function LiveOsCharts({ sections, points }: { sections: readonly OsSection[]; po
       />,
     );
 
-    const waitDisks = diskNames.slice(0, 3);
+    const waitDisks = diskNames;
     const waitSeries: TimeSeries[] = waitDisks.length
       ? waitDisks.flatMap((name) => [
-          { id: `${name}-write`, label: `${name} write`, values: points.map((p) => p.disks?.[name]?.write_await_ms ?? null) },
-          { id: `${name}-read`, label: `${name} read`, values: points.map((p) => p.disks?.[name]?.read_await_ms ?? null) },
+          { id: `${name}-write`, label: `${name} write`, styleIndex: slots.get(name), dash: "6 3", values: points.map((p) => p.disks?.[name]?.write_await_ms ?? null) },
+          { id: `${name}-read`, label: `${name} read`, styleIndex: slots.get(name), dash: "2 2.5", values: points.map((p) => p.disks?.[name]?.read_await_ms ?? null) },
         ])
       : [
           { id: "write", label: "Write wait", values: points.map(() => null) },
@@ -342,6 +351,7 @@ function LiveOsCharts({ sections, points }: { sections: readonly OsSection[]; po
         title="Disk wait"
         times={times}
         series={waitSeries}
+        note={diskNote}
         formatValue={fmtMs}
         yAxisLabel="Wait (ms)"
         direction="Lower is better."
@@ -536,6 +546,7 @@ function CollectFor({
   const [staticCatalog, setStaticCatalog] = useState<CatalogEntry[]>([]);
   const [collections, setCollections] = useState<CollectionView[]>([]);
   const [resultsCache, setResultsCache] = useState<Record<string, Record<string, RecordingResult>>>({});
+  const [detailReads, setDetailReads] = useState<Record<string, { loading: boolean; error: string }>>({});
   const [loadingResults, setLoadingResults] = useState<Record<string, boolean>>({});
   const [openParts, setOpenParts] = useState<Record<string, Record<string, boolean>>>({});
   // null is the untouched checklist; an empty string means a started
@@ -562,10 +573,15 @@ function CollectFor({
   const notifiedCollected = useRef(new Set<string>());
   const collectionsRef = useRef(collections);
   collectionsRef.current = collections;
+  const selectedRef = useRef(selectedId);
+  selectedRef.current = selectedId;
   const draftRef = useRef(draft);
   draftRef.current = draft;
 
-  useEffect(() => () => { mounted.current = false; }, []);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
 
   const gateLink = link === "unsaved" || link === "none" || link === "stale";
   const catalog = readiness?.catalog?.length ? readiness.catalog : staticCatalog;
@@ -581,6 +597,7 @@ function CollectFor({
   }, [onHostCollected, connKey]);
 
   const upsertDetail = useCallback((incoming: CollectionView, after: number) => {
+    if (isTerminalCollection(incoming.state)) fetchedDetails.current.add(incoming.collection_id);
     setCollections((prev) => {
       const idx = prev.findIndex((c) => c.collection_id === incoming.collection_id);
       if (idx < 0) return [mergeCollectionView(undefined, incoming, after), ...prev];
@@ -591,29 +608,30 @@ function CollectFor({
     notifyCollectedIfNeeded(incoming);
   }, [notifyCollectedIfNeeded]);
 
+  // Every get uses the number of points actually loaded in this view.
+  const readDetail = useCallback(async (cid: string) => {
+    const after = collectionCursor(collectionsRef.current.find((c) => c.collection_id === cid));
+    const detail = await traceGet(cid, after);
+    if (mounted.current) upsertDetail(detail, after);
+    return detail;
+  }, [upsertDetail]);
+
   // Listing collections and the static catalog never opens SSH.
   const loadList = useCallback(async () => {
+    const before = collectionsRef.current;
     try {
       const answer = await traceList(connection);
       if (!mounted.current) return;
       if (Array.isArray(answer.catalog)) setStaticCatalog(answer.catalog);
       const list = Array.isArray(answer.collections) ? answer.collections : [];
-      setCollections((prev) => {
-        const byId = new Map(prev.map((c) => [c.collection_id, c]));
-        return list.map((summary) => mergeCollectionSummary(byId.get(summary.collection_id), summary));
-      });
-      for (const c of list) notifyCollectedIfNeeded(c);
-      const running = list.find(isActiveCollection);
+      const merged = reconcileCollectionList(before, collectionsRef.current, list);
+      setCollections((prev) => reconcileCollectionList(before, prev, list));
+      for (const c of merged) notifyCollectedIfNeeded(c);
+      const running = merged.find(isActiveCollection);
       if (running) {
-        onSelectId(running.collection_id);
-        const existing = collectionsRef.current.find((c) => c.collection_id === running.collection_id);
-        const after = existing?.os?.next ?? 0;
-        void traceGet(running.collection_id, after)
-          .then((detail) => {
-            if (!mounted.current) return;
-            setPollWarning("");
-            upsertDetail(detail, after);
-          })
+        if (!selectedRef.current) onSelectId(running.collection_id);
+        void readDetail(running.collection_id)
+          .then(() => { if (mounted.current) setPollWarning(""); })
           .catch(() => {
             if (mounted.current) setPollWarning("Could not read the collection. Trying again.");
           });
@@ -621,7 +639,7 @@ function CollectFor({
     } catch (e) {
       if (mounted.current) setActionError(e instanceof Error && e.message ? e.message : "Could not list collections.");
     }
-  }, [connection, notifyCollectedIfNeeded, onSelectId, upsertDetail]);
+  }, [connection, notifyCollectedIfNeeded, onSelectId, readDetail]);
 
   useEffect(() => {
     if (onScreen && link === "linked") void loadList();
@@ -630,8 +648,9 @@ function CollectFor({
   const activeCollection = useMemo(() => collections.find(isActiveCollection) || null, [collections]);
   const activeId = activeCollection?.collection_id || "";
   const shownCollection = useMemo(
-    () => collections.find((c) => c.collection_id === selectedId) || activeCollection || null,
-    [collections, selectedId, activeCollection],
+    () => selectedId === LAST_READING && lastReading?.host ? null
+      : collections.find((c) => c.collection_id === selectedId) || activeCollection || null,
+    [collections, selectedId, activeCollection, lastReading],
   );
 
   // Poll active collection every 2 s; keep everything on screen during poll loss.
@@ -641,13 +660,11 @@ function CollectFor({
       if (pollInFlight.current) return;
       const cur = collectionsRef.current.find((c) => c.collection_id === activeId);
       if (!cur || isTerminalCollection(cur.state)) return;
-      const after = cur.os?.next ?? 0;
       pollInFlight.current = true;
       try {
-        const next = await traceGet(activeId, after);
+        await readDetail(activeId);
         if (!mounted.current) return;
         setPollWarning("");
-        upsertDetail(next, after);
       } catch (e) {
         if (!mounted.current) return;
         if (e instanceof ApiError && e.code === "not_found") {
@@ -662,7 +679,7 @@ function CollectFor({
     };
     const timer = window.setInterval(() => { void pollOnce(); }, POLL_MS);
     return () => window.clearInterval(timer);
-  }, [activeId, upsertDetail]);
+  }, [activeId, readDetail]);
 
   // One-second clock tick while collecting or while any item is running.
   const needsClock = !!activeCollection && (
@@ -676,17 +693,26 @@ function CollectFor({
     return () => window.clearInterval(id);
   }, [needsClock]);
 
-  // Fetch full details when selecting a past collection that has no OS points/report yet.
-  useEffect(() => {
-    if (!shownCollection) return;
-    const cid = shownCollection.collection_id;
-    const needsDetail = !!shownCollection.os && shownCollection.os.points === undefined && !fetchedDetails.current.has(cid);
-    if (!needsDetail) return;
+  const loadPastDetail = useCallback(async (cid: string) => {
+    // Keep the attempted marker after failure: only Try again retries it.
     fetchedDetails.current.add(cid);
-    void traceGet(cid, 0)
-      .then((detail) => { if (mounted.current) upsertDetail(detail, 0); })
-      .catch(() => { fetchedDetails.current.delete(cid); });
-  }, [shownCollection, upsertDetail]);
+    setDetailReads((prev) => ({ ...prev, [cid]: { loading: true, error: "" } }));
+    try {
+      await readDetail(cid);
+      if (mounted.current) setDetailReads((prev) => ({ ...prev, [cid]: { loading: false, error: "" } }));
+    } catch (e) {
+      if (mounted.current) setDetailReads((prev) => ({ ...prev, [cid]: {
+        loading: false, error: toCollectError(e, "The collection could not be read.").message,
+      } }));
+    }
+  }, [readDetail]);
+
+  // Terminal summaries omit context as well as OS points and reports.
+  useEffect(() => {
+    if (!shownCollection || !isTerminalCollection(shownCollection.state)) return;
+    const cid = shownCollection.collection_id;
+    if (!fetchedDetails.current.has(cid)) void loadPastDetail(cid);
+  }, [shownCollection, loadPastDetail]);
 
   const fetchItemResult = useCallback(async (collectionId: string, catalogId: string) => {
     const cacheKey = `${collectionId}:${catalogId}`;
@@ -822,11 +848,10 @@ function CollectFor({
     statusRef.current?.scrollIntoView({ block: "start", behavior: "instant" });
     setPollWarning("");
     // Immediately read once so points / collecting state show without waiting 2 s.
-    void traceGet(started.collection_id, 0)
-      .then((detail) => {
+    void readDetail(started.collection_id)
+      .then(() => {
         if (!mounted.current) return;
         setPollWarning("");
-        upsertDetail(detail, 0);
       })
       .catch(() => {
         if (mounted.current) setPollWarning("Could not read the collection. Trying again.");
@@ -877,7 +902,7 @@ function CollectFor({
     setStoppingReq(true);
     setActionError("");
     try {
-      const after = activeCollection.os?.next ?? 0;
+      const after = collectionCursor(activeCollection);
       const updated = await traceStop(activeCollection.collection_id);
       if (!mounted.current) return;
       // traceStop returns the view; preserve previously fetched points if omitted.
@@ -935,7 +960,7 @@ function CollectFor({
   const checkingHost = !!reads.loading;
 
   const statusParts = collectionStatus({
-    collection: shownCollection,
+    collection: shownCollection || activeCollection,
     planning,
     stopping: stoppingReq,
     hostName: activeReport?.host?.hostname || connection.host || connection.name,
@@ -1161,16 +1186,28 @@ function CollectFor({
       )}
 
       {/* Live section: trend cards + recording progress rows */}
-      {shownCollection && (shownCollection.os || shownCollection.items.length > 0) && (
+      {shownCollection && (
         <section className="collect-section" aria-labelledby="collect-live-h" data-collect-live={shownCollection.collection_id}>
           <h3 id="collect-live-h">{isActiveCollection(shownCollection) ? "Live" : "Over time"}</h3>
+          {detailReads[shownCollection.collection_id]?.loading && (
+            <p className="hint" role="status" data-detail-loading>Reading collection...</p>
+          )}
+          {detailReads[shownCollection.collection_id]?.error && (
+            <div className="collect-error-box" role="alert" data-detail-error>
+              <p>Could not read this collection.</p>
+              <p className="form-error">{detailReads[shownCollection.collection_id].error}</p>
+              <button type="button" className="button" data-action="retry-detail"
+                onClick={() => void loadPastDetail(shownCollection.collection_id)}>Try again</button>
+            </div>
+          )}
           {shownCollection.os?.message && (
             <p className="hint collect-os-note" role="status" data-os-message>
               {shownCollection.os.message}
             </p>
           )}
           {shownCollection.os && (
-            <LiveOsCharts sections={shownCollection.os.sections} points={shownCollection.os.points || []} />
+            <LiveOsCharts sections={shownCollection.os.sections} points={shownCollection.os.points || []}
+              running={isActiveCollection(shownCollection)} />
           )}
           {shownCollection.items.length > 0 && (
             <ul className="collect-items" aria-label="Recordings in this collection">
@@ -1264,7 +1301,7 @@ function CollectFor({
             })}
 
           {isTerminalCollection(shownCollection.state) && shownCollection.context && (() => {
-            const note = contextNote(shownCollection.context, shownCollection.started_at, shownCollection.finished_at);
+            const note = contextNote(shownCollection.context);
             return (
               <p className="hint collect-context" data-recording-context title={note.title}>
                 {note.text}{" "}
@@ -1319,10 +1356,21 @@ function CollectFor({
       )}
 
       {/* Collections list (this session's and saved ones, newest first) */}
-      {collections.length > 0 && (
+      {(collections.length > 0 || lastReading?.host) && (
         <section className="collect-section" aria-labelledby="collect-history-h" data-collections-list>
           <h3 id="collect-history-h">Collections</h3>
           <ul className="collect-history-list">
+            {lastReading?.host && (
+              <li>
+                <button type="button" className={`button collect-history-row${!shownCollection ? " is-current" : ""}`}
+                  data-last-reading-row aria-current={!shownCollection ? "true" : undefined}
+                  onClick={() => onSelectId(LAST_READING)}>
+                  <span className="collect-history-when">{whenLabel(lastReading.host.read_at, nowMs)}</span>
+                  <span className="collect-history-dur" />
+                  <span className="collect-history-what">Last reading (Refresh every view)</span>
+                </button>
+              </li>
+            )}
             {newestFirst(collections).map((c) => {
               const current = shownCollection?.collection_id === c.collection_id;
               const seconds = collectionDurationSeconds(c, nowMs);

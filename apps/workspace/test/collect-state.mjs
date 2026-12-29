@@ -2,16 +2,15 @@
 // defaults and validation, point merging, bucket downsampling). Run: node test/collect-state.mjs
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
-import { transformWithEsbuild } from "vite";
+import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
 
-// Bundle hostTypes + collectState in memory (no browser or build needed).
-const hostTypesSrc = await fs.readFile(new URL("../src/hostTypes.ts", import.meta.url), "utf8");
-const stateSrc = await fs.readFile(new URL("../src/collectState.ts", import.meta.url), "utf8");
-const typesJs = (await transformWithEsbuild(hostTypesSrc, "hostTypes.ts", { loader: "ts", format: "esm", target: "es2020" })).code;
-const typesUrl = "data:text/javascript;base64," + Buffer.from(typesJs).toString("base64");
-const patchedStateSrc = stateSrc.replace(/from\s+"\.\/hostTypes"/, `from "${typesUrl}"`);
-const stateJs = (await transformWithEsbuild(patchedStateSrc, "collectState.ts", { loader: "ts", format: "esm", target: "es2020" })).code;
-const mod = await import("data:text/javascript;base64," + Buffer.from(stateJs).toString("base64"));
+// Bundle collectState with its imports in memory (no browser or workspace build needed).
+const { outputFiles } = await build({
+  entryPoints: [fileURLToPath(new URL("../src/collectState.ts", import.meta.url))],
+  bundle: true, write: false, format: "esm", target: "es2020",
+});
+const mod = await import("data:text/javascript;base64," + Buffer.from(outputFiles[0].contents).toString("base64"));
 
 const {
   defaultDraft,
@@ -39,6 +38,10 @@ const {
   mergeCollectionView,
   mergeCollectionSummary,
   downsampleSeries,
+  collectionCursor,
+  reconcileCollectionList,
+  rankDisks,
+  contextNote,
 } = mod;
 
 const catalog = [
@@ -289,5 +292,121 @@ assert.deepEqual(newestFirst([{ created_at: "2026-12-01T00:00:00Z" }, { created_
 const noon = new Date(2026, 11, 29, 12, 0, 0);
 assert.equal(whenLabel(noon.toISOString(), noon.getTime()), noon.toLocaleTimeString(), "today shows the time only");
 assert.equal(whenLabel(noon.toISOString(), noon.getTime() + 86400000), `${noon.toLocaleDateString()} ${noon.toLocaleTimeString()}`);
+
+// ---- 9. List snapshots protect only entries learned or updated in flight ----
+const old = { ...baseCol, collection_id: "old", state: "done" };
+const started = { ...existingView, collection_id: "started" };
+assert.deepEqual(reconcileCollectionList([old], [old, started], []), [started],
+  "an empty late list drops its old entries but keeps Start");
+assert.deepEqual(reconcileCollectionList([existingView], [existingView], []), [],
+  "an unchanged active collection known before the request can expire");
+assert.deepEqual(reconcileCollectionList([existingView], [updatedView], []), [updatedView],
+  "an active collection observed again after the request survives");
+const terminal = { ...updatedView, state: "done", finished_at: "2026-12-29T10:00:15Z" };
+assert.deepEqual(reconcileCollectionList([existingView], [terminal], []), [terminal],
+  "finishing during the request does not erase the collection");
+assert.equal(reconcileCollectionList([existingView], [terminal], [existingView])[0], terminal);
+assert.equal(mergeCollectionSummary(terminal, existingView), terminal,
+  "an active summary never replaces a terminal detail, even before the request");
+assert.equal(mergeCollectionSummary(updatedView, existingView), updatedView,
+  "a smaller summary cursor cannot roll back a newer detail");
+assert.equal(reconcileCollectionList([existingView], [updatedView], [{ ...existingView, saved: true }])[0], updatedView);
+assert.equal(reconcileCollectionList([updatedView], [updatedView], [{ ...updatedView, saved: true }])[0].saved, true,
+  "a fresh summary updates an unchanged entry");
+
+// ---- 10. First read failure never advances the local cursor ------------------
+const summaryOnly = { ...existingView, os: { ...existingView.os, points: undefined, next: 99 } };
+assert.equal(collectionCursor(summaryOnly), 0);
+assert.equal(collectionCursor(undefined), 0);
+assert.equal(collectionCursor(baseCol), 0);
+let reopened = summaryOnly;
+const cursors = [];
+for (let attempt = 0; attempt < 2; attempt++) {
+  const after = collectionCursor(reopened);
+  cursors.push(after);
+  try {
+    if (attempt === 0) throw new Error("first read failed");
+    reopened = mergeCollectionView(reopened, updatedView, after);
+  } catch (error) {
+    assert.equal(error.message, "first read failed");
+  }
+}
+assert.deepEqual(cursors, [0, 0]);
+assert.deepEqual(reopened.os.points, [p0, p1, p2]);
+assert.equal(collectionCursor({ ...reopened, os: { ...reopened.os, next: 999 } }), 3);
+
+// ---- 11. Disk order uses the entire window, throughput ties, then name -------
+const disk = (util, read = 0, write = 0) => ({ util_pct: util, read_kib_per_s: read,
+  write_kib_per_s: write, read_await_ms: null, write_await_ms: null });
+const diskPoints = [
+  { ...p0, disks: { first: disk(1), z: disk(90, 4, 6), a: disk(90, 9, 1), busy: disk(99), unknown: disk(null, null, null) } },
+  { ...p1, disks: { busy: disk(2), throughput: disk(90, 6, 5), z: disk(1), idle: disk(0) } },
+];
+assert.deepEqual(rankDisks(diskPoints), ["busy", "throughput", "a", "z", "first", "idle", "unknown"]);
+assert.deepEqual(rankDisks([]), []);
+assert.deepEqual(rankDisks([{ ...p0, disks: { nan: disk(NaN), idle: disk(0) } }]), ["idle", "nan"]);
+
+// ---- 12. Regression: a null before both extrema must not be emitted after them
+const regression = Array.from({ length: 600 }, (_, i) => ({ x: i, index: i, y: 2 }));
+[2, null, 1, 3].forEach((y, i) => { regression[i + 4].y = y; });
+const regressionDown = downsampleSeries(regression, 300);
+for (let i = 1; i < regressionDown.length; i++) assert.ok(regressionDown[i - 1].index < regressionDown[i].index);
+assert.ok(regressionDown.some((p) => p.index === 6));
+assert.ok(regressionDown.some((p) => p.index === 7));
+assert.ok(regressionDown.some((p) => p.index === 5 && p.y === null));
+
+// Deterministic property-style coverage of limits, input order, every bucket's
+// extrema and gaps, including leading/trailing nulls and cross-bucket gaps.
+let seed = 20261229;
+const random = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 2 ** 32; };
+for (let trial = 0; trial < 250; trial++) {
+  const size = 20 + Math.floor(random() * 1800);
+  const limit = 5 + Math.floor(random() * 320);
+  const input = Array.from({ length: size }, (_, index) => ({ index, x: index * 2,
+    y: random() < 0.35 ? null : Math.floor(random() * 1000) - 300 }));
+  const output = downsampleSeries(input, limit);
+  assert.ok(output.length <= limit, `trial ${trial}: total point budget`);
+  for (let i = 1; i < output.length; i++) assert.ok(output[i].index > output[i - 1].index, `trial ${trial}: order`);
+  for (const point of output) assert.deepEqual(point, input[point.index]);
+  const numeric = output.filter((p) => p.y !== null);
+  for (let i = 1; i < numeric.length; i++) {
+    const left = numeric[i - 1].index, right = numeric[i].index;
+    if (input.slice(left + 1, right).some((p) => p.y === null)) {
+      assert.ok(output.some((p) => p.y === null && p.index > left && p.index < right), `trial ${trial}: gap`);
+    }
+  }
+  if (numeric.length) {
+    if (input.slice(0, numeric[0].index).some((p) => p.y === null)) assert.equal(output[0].y, null);
+    if (input.slice(numeric.at(-1).index + 1).some((p) => p.y === null)) assert.equal(output.at(-1).y, null);
+  }
+  const buckets = size <= limit ? size : Math.max(1, Math.floor((limit - 1) / 4));
+  for (let b = 0; b < buckets; b++) {
+    const bucket = input.slice(Math.floor(b * size / buckets), Math.floor((b + 1) * size / buckets)).filter((p) => p.y !== null);
+    if (!bucket.length) continue;
+    const min = bucket.reduce((a, p) => p.y < a.y ? p : a);
+    const max = bucket.reduce((a, p) => p.y > a.y ? p : a);
+    assert.ok(output.some((p) => p.index === min.index), `trial ${trial}: bucket min`);
+    assert.ok(output.some((p) => p.index === max.index), `trial ${trial}: bucket max`);
+  }
+}
+for (const limit of [0, 1, 2, 3, 4]) assert.ok(downsampleSeries(regression, limit).length <= limit);
+assert.deepEqual(downsampleSeries(Array.from({ length: 600 }, (_, index) => ({ x: index, index, y: null })), 300),
+  [{ x: 0, index: 0, y: null }]);
+
+// ---- 13. SQL context uses only its own optional sampling window -------------
+const contexts = JSON.parse(await fs.readFile(new URL("../../../test/fixtures/host/recording-context.json", import.meta.url), "utf8"));
+const contextFrom = new Date(contexts.partial.started_at).toLocaleTimeString();
+const contextTo = new Date(contexts.partial.ended_at).toLocaleTimeString();
+assert.equal(contextNote(contexts.partial).text,
+  `SQL context (${contextFrom} to ${contextTo}): 1 top statement changed; 1 wait event changed.`);
+for (const missing of [
+  { started_at: undefined, ended_at: undefined }, { started_at: undefined }, { ended_at: undefined },
+  { started_at: "bad" }, { ended_at: "bad" },
+]) assert.equal(contextNote({ ...contexts.partial, ...missing }).text,
+  "SQL context: 1 top statement changed; 1 wait event changed.");
+assert.equal(contextNote(null).text, "");
+assert.match(contextNote(contexts.unavailable).text, /^No SQL context/);
+assert.equal(mergeCollectionView(terminal, existingView), terminal,
+  "an older active detail racing Stop cannot revive the terminal collection");
 
 console.log("collect-state: ok");

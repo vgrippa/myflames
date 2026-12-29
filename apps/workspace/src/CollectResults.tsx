@@ -5,8 +5,8 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { HealthDiagnostic } from "./api";
 import { mount, type ChartHandle } from "./charts";
-import { itemDurationSeconds } from "./collectState";
-import { foldStacks, percent, seriesBins } from "./hostFold";
+import { itemDurationSeconds, recordingFlameData, sampleFrameLabel } from "./collectState";
+import { percent, seriesBins } from "./hostFold";
 import type {
   CatalogEntry,
   CollectionItem,
@@ -16,7 +16,6 @@ import type {
   HostFamily,
   HostReport,
   OsSection,
-  RecordingContext,
   RecordingResult,
   StacksResult,
   TableResult,
@@ -51,10 +50,6 @@ const rate = (v: number | null | undefined) =>
 const msText = (v: number | null | undefined) =>
   typeof v === "number" && Number.isFinite(v) ? `${v < 10 ? v.toFixed(1) : Math.round(v)} ms` : "—";
 
-const clock = (iso: string | null | undefined) => {
-  const t = iso ? Date.parse(iso) : NaN;
-  return Number.isFinite(t) ? new Date(t).toLocaleTimeString() : "";
-};
 
 const errorText = (e: unknown, fallback: string) => (e instanceof Error && e.message ? e.message : fallback);
 
@@ -206,7 +201,7 @@ export function HostReportSection({
 
   const unreadable = host.unreadable ?? [];
   const summaryTone: Tone | undefined = family ? family.status : undefined;
-  const summaryText = `${host.host.hostname || "Host"} over ${Math.round(host.interval_s)} s, read at ${new Date(host.read_at).toLocaleTimeString()}. ${diagnostics.length ? `${diagnostics.filter((d) => d.status === "problem").length} problems, ${diagnostics.filter((d) => d.status === "watch").length} to watch.` : ""}`;
+  const summaryText = `${host.host.hostname || "Host"}${host.interval_s === null ? ", one sample" : ` over ${Math.round(host.interval_s)} s`}, read at ${new Date(host.read_at).toLocaleTimeString()}. ${diagnostics.length ? `${diagnostics.filter((d) => d.status === "problem").length} problems, ${diagnostics.filter((d) => d.status === "watch").length} to watch.` : ""}`;
 
   const showTiles = has("cpu") || has("memory") || has("disks");
 
@@ -323,57 +318,10 @@ export function HostReportSection({
   );
 }
 
-/** The sentence under a finished collection about its SQL context. Server-derived:
- * read every field as optional and never throw on a missing or malformed one. */
-export function contextNote(
-  context: RecordingContext | null | undefined,
-  startedAt?: string | null,
-  finishedAt?: string | null,
-): { text: string; title?: string; link: boolean } {
-  if (!context || typeof context !== "object") return { text: "", link: false };
-  if (context.state === "unavailable") {
-    const reason = typeof context.reason === "string" && context.reason ? context.reason : "SQL context could not be sampled.";
-    return { text: `No SQL context for this collection. ${reason}`, link: false };
-  }
-  const top = context.top && typeof context.top === "object" ? context.top : null;
-  // Rows are digests present in both samples; a zero delta is not a change.
-  const statements = Array.isArray(top?.statements)
-    ? top.statements.filter((s) => !!s && typeof s === "object" && (Number(s.count) > 0 || Number(s.total_ms) > 0)).length
-    : null;
-  const waits = context.waits && typeof context.waits === "object" ? context.waits : null;
-  const waitsWindow = waits?.window && typeof waits.window === "object" ? waits.window : null;
-  const from = clock(startedAt);
-  const to = clock(finishedAt);
-  const span = from && to ? ` (${from} to ${to})` : "";
-  const parts: string[] = [];
-  if (top?.state === "reset") parts.push("Top statements could not be compared because the server's counters were reset");
-  else if (top?.state === "unknown" || statements === null) parts.push("Top statements could not be compared because the two samples are not from the same running server");
-  else parts.push(`${statements} top ${statements === 1 ? "statement" : "statements"} changed`);
-  if (!waitsWindow) {
-    parts.push("no wait events were compared");
-  } else if (waitsWindow.status === "reset") {
-    parts.push("wait events could not be compared because the server's wait counters were reset");
-  } else if (waitsWindow.status === "restarted") {
-    parts.push("wait events could not be compared because the server restarted");
-  } else if (waitsWindow.status !== "ok") {
-    parts.push("wait events could not be compared");
-  } else if (Array.isArray(waitsWindow.events)) {
-    const more = typeof waitsWindow.more === "number" && Number.isFinite(waitsWindow.more) && waitsWindow.more > 0
-      ? Math.floor(waitsWindow.more) : 0;
-    const untimed = Array.isArray(waitsWindow.untimed) ? waitsWindow.untimed.length : 0;
-    const events = waitsWindow.events.length + more + untimed;
-    parts.push(`${events} wait ${events === 1 ? "event" : "events"} changed`);
-  } else {
-    parts.push("no wait events were compared");
-  }
-  const note = typeof top?.note === "string" ? top.note.slice(0, 300) : "";
-  return { text: `Over the same window${span}: ${parts.join("; ")}.`, title: note || undefined, link: true };
-}
-
 /** The flame graph of a stacks result, drawn by the shared chart runtime. */
-function FlameChart({ result, durationS, title }: { result: StacksResult; durationS: number; title: string }) {
+function FlameChart({ result, durationS, title }: { result: StacksResult; durationS: number | null; title: string }) {
   const host = useRef<HTMLDivElement>(null);
-  const data = useMemo(() => foldStacks(result, durationS, title), [result, durationS, title]);
+  const data = useMemo(() => recordingFlameData(result, durationS, title), [result, durationS, title]);
   const [failed, setFailed] = useState("");
   useLayoutEffect(() => {
     const element = host.current;
@@ -387,6 +335,26 @@ function FlameChart({ result, durationS, title }: { result: StacksResult; durati
       try {
         setFailed("");
         chart = mount(element, data, { view: "flamegraph", width, bridge: false, options: { workspace: true } });
+        if (!data.timing_available) {
+          // The shared plan renderer interprets width coordinates as time.
+          // In workspace mode it has no dynamic details line, so replace its
+          // static titles and accessible labels with sample counts and shares.
+          const nodes = new Map(data.nodes.map((node) => [node.id, node]));
+          const total = (nodes.get(data.root_id)?.total_ms ?? 0) * 1000;
+          element.querySelector("svg.mfc-flame")?.setAttribute("aria-label", "Flame graph of samples per frame");
+          const legend = element.querySelector(".mfc-flame-legend");
+          if (legend) legend.textContent = "Color: samples in the frame itself · pale → hot";
+          const empty = element.querySelector(".mfc-empty");
+          if (empty) empty.textContent = "No samples were recorded.";
+          for (const frame of element.querySelectorAll("g[data-node-id]")) {
+            const node = nodes.get(frame.getAttribute("data-node-id") || "");
+            if (!node) continue;
+            const header = sampleFrameLabel(node.short_label, (node.total_ms ?? 0) * 1000, total);
+            frame.setAttribute("aria-label", header);
+            const tooltip = frame.querySelector("title");
+            if (tooltip) tooltip.textContent = `${header}\n\n${node.flame_details}`;
+          }
+        }
       } catch (e) {
         setFailed(errorText(e, "The chart could not be drawn."));
       }
@@ -548,13 +516,17 @@ export function RecordingResultView({
       return (
         <div className="rec-result" data-result-item={item.catalog_id} data-kind="stacks">
           <p>
-            {result.total.toLocaleString()} samples over {durationS} s. {result.truncated ? "Only the heaviest stacks are kept. " : ""}
+            {result.total.toLocaleString()} samples{durationS === null ? "." : ` over ${durationS} s.`} {result.truncated ? "Only the heaviest stacks are kept. " : ""}
             {result.early_stop_note || (result.early_stop_ratio > 0 ? `${percent(result.early_stop_ratio)} of samples stop early.` : "")}
           </p>
-          <FlameChart result={result} durationS={durationS || 30} title={title} />
+          <FlameChart result={result} durationS={durationS} title={title} />
           <p className="hint" data-direction="flamegraph">
-            Wider means more samples, so more CPU time spent there: a wide frame near the top is where the time goes, and narrower is better. Hot color marks frames with more time of their own.
-            Times are each frame's share of the {durationS} s recording, so they are estimates; the tooltip gives the sample counts. Click a frame to zoom.
+            {durationS === null ? (
+              <>Wider frames hold a larger share of samples. Hot color marks frames with more samples of their own. The tooltip gives sample counts and shares. Click a frame to zoom.</>
+            ) : (
+              <>Wider means more samples, so more CPU time spent there: a wide frame near the top is where the time goes, and narrower is better. Hot color marks frames with more time of their own.
+                Times are each frame's share of the {durationS} s recording, so they are estimates; the tooltip gives the sample counts. Click a frame to zoom.</>
+            )}
           </p>
           {notes}
         </div>

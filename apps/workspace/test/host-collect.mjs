@@ -13,6 +13,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { openRefreshMenu } from "./chrome-helpers.mjs";
 import { connectionAction } from "./connection-helpers.mjs";
 import { load, open, pause } from "./perf-harness.mjs";
 
@@ -88,6 +89,10 @@ let planHandler = null;
 let runHandler = null;
 let stopHandler = null;
 let failNextPoll = false;
+let holdNextList = false;
+let heldList = null;
+const detailFailures = new Set();
+let detailDelay = 0;
 let planDelay = 0;
 const pendingPlans = new Map();
 
@@ -111,7 +116,7 @@ const h = await open("/api/remote/host", "host-collect", {
     assert.equal(body.open, true, "every readiness request follows an explicit click");
     return { status: 200, body: currentReadiness };
   },
-  "/api/remote/trace/list": (body) => {
+  "/api/remote/trace/list": (body, request) => {
     calls.list.push(body);
     assert.deepEqual(keys(body), ["connection"]);
     const pid = profileOf(body.connection);
@@ -119,9 +124,16 @@ const h = await open("/api/remote/host", "host-collect", {
       .reverse()
       .map((entry) => ({
         ...entry.view,
-        os: entry.view.os ? { state: entry.view.os.state, sections: entry.view.os.sections } : null,
+        os: entry.view.os ? { state: entry.view.os.state, sections: entry.view.os.sections, next: entry.view.os.points.length } : null,
+        context: undefined,
       }));
-    return { status: 200, body: { collections: list, catalog: staticCatalog } };
+    const answer = { collections: list, catalog: staticCatalog };
+    if (holdNextList) {
+      holdNextList = false;
+      heldList = { request, body: structuredClone(answer) };
+      return null;
+    }
+    return { status: 200, body: answer };
   },
   "/api/remote/trace/plan": (body) => {
     calls.plan.push(body);
@@ -231,6 +243,7 @@ const h = await open("/api/remote/host", "host-collect", {
   "/api/remote/trace/get": (body) => {
     calls.get.push(body);
     assert.deepEqual(keys(body), ["after", "collection_id"]);
+    if (detailFailures.has(body.collection_id)) return { status: 500, body: { error: "Saved file is temporarily unreadable." } };
     if (failNextPoll) {
       return { status: 500, body: { error: "Temporary connection drop" } };
     }
@@ -239,6 +252,7 @@ const h = await open("/api/remote/host", "host-collect", {
     const after = Number(body.after || 0);
     return {
       status: 200,
+      delay: detailDelay,
       body: {
         ...rec.view,
         os: rec.view.os
@@ -499,6 +513,12 @@ try {
   await page.waitForSelector(`${view("host")} [data-recordings-env-keep]`, { hidden: true });
   await shoot("setup", { checklist: true });
 
+  // F1: hold the empty list from before Start, then deliver it after Start.
+  holdNextList = true;
+  await h.view("top");
+  await h.view("host");
+  await waitFor(() => heldList !== null, "old empty list held before Start");
+
   // ---- 4. OS-only Start (no sheet), live points, zero layout shift, chart keys, Stop ----
   const startRect = await page.$eval(`${view("host")} [data-action="collect-start"]`, (b) => {
     const r = b.getBoundingClientRect();
@@ -514,6 +534,14 @@ try {
   assert.equal(await page.$(`${view("host")} [data-collect-setup]`), null, "a running collection collapses the checklist");
   assert.match(await text(`${view("host")} [data-setup-summary]`), /^Collecting: All OS statistics/);
   planDelay = 0;
+  const lateListResponse = page.waitForResponse((response) => response.url().endsWith("/api/remote/trace/list"));
+  await heldList.request.respond({ status: 200, contentType: "application/json", body: JSON.stringify(heldList.body) });
+  await lateListResponse;
+  heldList = null;
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.ok(await page.$(`${view("host")} [data-action="collect-stop"]`), "late empty list cannot hide the running collection");
+  assert.equal(await page.$$eval(`${view("host")} [data-collection-row]`, (rows) => rows.length), 1,
+    "the collection created after list began remains in history");
   assert.equal(await page.$("dialog.collect-confirm"), null, "OS-only collection runs with no ConfirmSheet");
   const stopRect = await page.$eval(`${view("host")} [data-action="collect-stop"]`, (b) => {
     const r = b.getBoundingClientRect();
@@ -597,6 +625,31 @@ try {
 
   await shoot("live-os", { live: true });
 
+  // F5/F6: a missing last sample stays missing, and late busy devices win.
+  const sevenDisks = Object.fromEntries(["sda2", "sdb", "sdc", "sdd", "sde", "sdf", "sdg"].map((name, i) => [name, {
+    util_pct: i < 4 ? i + 1 : 70 + i, read_kib_per_s: i, write_kib_per_s: i * 2,
+    read_await_ms: 1 + i, write_await_ms: 2 + i,
+  }]));
+  col1.view.os.points.push({ ...osSeries.points.at(-1), s: 21, disks: sevenDisks,
+    cpu_busy_pct: null, mem_available_bytes: null });
+  const diskBusy = `${view("host")} [data-trend-card="disks-busy"]`;
+  const diskWait = `${view("host")} [data-trend-card="disks-wait"]`;
+  await waitFor(async () => !!(await page.$(`${diskBusy} [data-series-line="sdg"]`)), "busiest disks selected");
+  assert.deepEqual(await page.$$eval(`${diskBusy} [data-series-line]`, (els) => els.map((el) => el.dataset.seriesLine)), ["sdg", "sdf", "sde"]);
+  assert.deepEqual(await page.$$eval(`${diskWait} [data-series-line]`, (els) => els.map((el) => el.dataset.seriesLine)),
+    ["sdg-write", "sdg-read", "sdf-write", "sdf-read", "sde-write", "sde-read"]);
+  for (const chart of [diskBusy, diskWait]) assert.equal(await text(`${chart} [data-chart-note]`),
+    "Shows the 3 busiest of 7 disks. The report after Stop lists every disk.");
+  assert.equal(await text(`${view("host")} [data-trend-card="memory"] .trend-card-latest`), "not available");
+  assert.equal(await text(`${cpuCard} [data-series-latest="busy"]`), "not available");
+  const diskColors = () => page.$$eval(`${diskBusy} .time-chart-legend-item`, (els) => Object.fromEntries(els.map((el) =>
+    [el.querySelector("span").textContent, el.querySelector("line").getAttribute("stroke")])));
+  const colorsBefore = await diskColors();
+  col1.view.os.points.push({ ...osSeries.points.at(-1), s: 22,
+    disks: { ...sevenDisks, sde: { ...sevenDisks.sde, util_pct: 99 } } });
+  await waitFor(async () => (await page.$$eval(`${diskBusy} [data-series-line]`, (els) => els[0]?.dataset.seriesLine)) === "sde", "disk rank changes");
+  assert.deepEqual(await diskColors(), colorsBefore, "a disk keeps its color when its rank changes");
+
   // Irregular sample times and longer windows still get a bounded, evenly
   // spaced time scale. Appending points exercises the real incremental merge.
   for (const [seconds, expected] of [
@@ -612,9 +665,21 @@ try {
     assert.ok(ticks.slice(1).every((tick, i) => Math.abs(tick.x - ticks[i].x - step) < 0.01), "ticks have equal spatial spacing independent of sample times");
   }
 
+  // F1 also covers an active list answer arriving after terminal detail.
+  holdNextList = true;
+  await h.view("top");
+  await h.view("host");
+  await waitFor(() => heldList !== null, "active summary held before Stop");
+
   // Stop the OS-only collection.
   await page.click(`${view("host")} [data-action="collect-stop"]`);
   await page.waitForSelector(`${view("host")} [data-action="collect-start"]`, { visible: true });
+  const terminalListResponse = page.waitForResponse((response) => response.url().endsWith("/api/remote/trace/list"));
+  await heldList.request.respond({ status: 200, contentType: "application/json", body: JSON.stringify(heldList.body) });
+  await terminalListResponse;
+  heldList = null;
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await page.$(`${view("host")} [data-action="collect-stop"]`), null, "late active summary never revives a completed detail");
   assert.match(await text(`${view("host")} [data-collect-status]`), /Collected 0:20 on db1, stopped by you\./);
   assert.ok(await page.$(`${view("host")} [data-setup-summary]`), "checklist collapses behind summary once results arrive");
   assert.equal(await text(`${view("host")} #collect-live-h`), "Over time", "a finished collection is not live");
@@ -626,6 +691,32 @@ try {
   );
   assert.equal((await text(view("host"))).includes("— "), false, "no em dash joins phrases");
   await shoot("results-os");
+
+  // F9: Refresh every view remains reachable after a collection is selected.
+  await h.view("top");
+  await openRefreshMenu(page);
+  await page.click('.view-refresh-menu [data-action="refresh-all"]');
+  await waitFor(() => state.seen.length > 0, "Refresh every view read the host");
+  await h.view("host");
+  await page.waitForSelector(`${view("host")} [data-last-reading-row]`, { visible: true });
+  await waitFor(async () => !(await page.$(".server-place .refresh-all-stop")), "Refresh every view finished");
+  assert.equal(await page.$eval(`${view("host")} .collect-history-list li:first-child button`, (el) => el.hasAttribute("data-last-reading-row")), true);
+  assert.match(await text(`${view("host")} [data-last-reading-row]`), /Last reading \(Refresh every view\)/);
+  const readingWhen = await page.evaluate((iso) => {
+    const at = new Date(iso), now = new Date();
+    return at.toDateString() === now.toDateString() ? at.toLocaleTimeString() : `${at.toLocaleDateString()} ${at.toLocaleTimeString()}`;
+  }, hostReport.read_at);
+  assert.equal(await text(`${view("host")} [data-last-reading-row] .collect-history-when`), readingWhen);
+  await clickAt(`${view("host")} [data-last-reading-row]`);
+  await page.waitForSelector(`${view("host")} [data-last-reading]`, { visible: true });
+  assert.equal(await page.$eval(`${view("host")} [data-last-reading-row]`, (el) => el.getAttribute("aria-current")), "true");
+  assert.equal(await page.$(`${view("host")} [data-collect-live]`), null);
+  await clickAt(`${view("host")} [data-collection-row="${col1Id}"]`);
+  await page.waitForSelector(`${view("host")} [data-collect-live="${col1Id}"]`, { visible: true });
+  assert.equal(await page.$(`${view("host")} [data-last-reading]`), null);
+  assert.equal(await page.$eval(`${view("host")} [data-collection-row="${col1Id}"]`, (el) => el.getAttribute("aria-current")), "true");
+  // A new Start still opens its live collection from Last reading.
+  await clickAt(`${view("host")} [data-last-reading-row]`);
 
   // Start again directly from the finished summary at minimum window size.
   // No Change click or checklist reopening is needed to reuse this choice.
@@ -819,6 +910,10 @@ try {
   await page.waitForSelector(`${view("host")} .rec-chart svg.mfc-flame g[data-node-id]`, { visible: true, timeout: 10000 });
   assert.match(await text(`${view("host")} [data-result-item="cpu_profile"]`), /380 samples over 41 s/, "duration uses item started_at and ended_at");
   assert.match(await text(`${view("host")} [data-recording-context]`), /1 top statement changed; 1 wait event changed\. Open Top statements$/);
+  const contextSpan = await page.evaluate((context) => `(${new Date(context.started_at).toLocaleTimeString()} to ${new Date(context.ended_at).toLocaleTimeString()})`, contexts.partial);
+  assert.ok((await text(`${view("host")} [data-recording-context]`)).includes(contextSpan), "SQL context names its own window");
+  const collectionSpan = await page.evaluate(([from, to]) => `(${new Date(from).toLocaleTimeString()} to ${new Date(to).toLocaleTimeString()})`, [doneStart, doneEnd]);
+  assert.equal((await text(`${view("host")} [data-recording-context]`)).includes(collectionSpan), false, "SQL context never borrows collection times");
   await shoot("results-ebpf");
   stopHandler = null;
 
@@ -905,6 +1000,61 @@ try {
   allCols.delete(runningId);
   await page.waitForSelector(`${view("host")} [data-action="collect-start"]`, { visible: true, timeout: 8000 });
   assert.equal(await text(`${view("host")} [data-poll-warning]`), "", "a missing collection is not a lost connection");
+
+  // F3: a failed past detail read is visible and retries only on click.
+  colsByProfile["p-db1"].delete(runningId);
+  const pastId = "past-retry";
+  const past = { profileId: "p-db1", results: {}, view: { ...structuredClone(col1.view), collection_id: pastId,
+    context: { ...contexts.partial, started_at: undefined, ended_at: undefined } } };
+  allCols.set(pastId, past);
+  colsByProfile["p-db1"].set(pastId, past);
+  detailFailures.add(pastId);
+  await h.view("top");
+  await h.view("host");
+  await clickAt(`${view("host")} [data-collection-row="${pastId}"]`);
+  await page.waitForSelector(`${view("host")} [data-detail-error]`, { visible: true });
+  assert.match(await text(`${view("host")} [data-detail-error]`), /Could not read this collection\..*Saved file is temporarily unreadable\./s);
+  assert.equal(await text(`${view("host")} [data-action="retry-detail"]`), "Try again");
+  const pastReads = () => calls.get.filter((call) => call.collection_id === pastId);
+  const readsAfterFailure = pastReads().length;
+  await h.view("top");
+  await h.view("host");
+  await pause(2200);
+  assert.equal(pastReads().length, readsAfterFailure, "no automatic retry loop for a past collection");
+  detailFailures.delete(pastId);
+  detailDelay = 500;
+  await clickAt(`${view("host")} [data-action="retry-detail"]`);
+  await page.waitForSelector(`${view("host")} [data-detail-loading]`, { visible: true });
+  await page.waitForSelector(`${view("host")} [data-detail-loading]`, { hidden: true });
+  detailDelay = 0;
+  assert.equal(await page.$(`${view("host")} [data-detail-error]`), null);
+  assert.deepEqual(pastReads().map((call) => call.after), [0, 0], "retry starts at zero despite the summary's server cursor");
+  assert.ok(await page.$(`${view("host")} [data-trend-card="cpu"] [data-series-line="busy"] path`), "retry loaded the earlier points");
+  assert.equal(await text(`${view("host")} [data-recording-context]`),
+    "SQL context: 1 top statement changed; 1 wait event changed. Open Top statements", "missing context times name no window");
+
+  // F7: legacy stack results expose samples in text, tooltips and aria labels.
+  const legacyId = "legacy-samples";
+  const legacyResult = { ...stacksRec.result, total: 33, early_stop_ratio: 0, early_stop_note: "",
+    stacks: [{ thread: "connection", count: 33, frames: ["handle_connection"] }] };
+  const legacy = { profileId: "p-db1", results: { cpu_profile: legacyResult }, view: {
+    ...structuredClone(col3.view), collection_id: legacyId, saved: true, started_at: null,
+    finished_at: null, limit_s: null, interval_s: null, context: null, os: null,
+    items: [{ ...col3.view.items[0], seconds: null, started_at: null, ended_at: null }],
+  } };
+  allCols.set(legacyId, legacy);
+  colsByProfile["p-db1"].set(legacyId, legacy);
+  await h.view("top");
+  await h.view("host");
+  await clickAt(`${view("host")} [data-collection-row="${legacyId}"]`);
+  await page.waitForSelector(`${view("host")} .rec-chart svg.mfc-flame g[data-node-id]`, { visible: true });
+  assert.match(await text(`${view("host")} [data-result-item="cpu_profile"] > p`), /^33 samples\./);
+  const legacyText = await text(`${view("host")} [data-result-item="cpu_profile"]`);
+  assert.doesNotMatch(legacyText, /samples over|\bms\b|\bµs\b|recording, so they are estimates/);
+  const legacyLabels = await page.$$eval(`${view("host")} .rec-chart g[data-node-id]`, (els) => els.map((el) => el.getAttribute("aria-label")));
+  assert.ok(legacyLabels.length > 0 && legacyLabels.every((label) => /33 samples, 100.00%/.test(label)));
+  await clickAt(`${view("host")} .rec-chart g[data-node-id]:last-child`);
+  assert.doesNotMatch(await text(`${view("host")} .rec-chart`), /\bms\b|\bµs\b/);
 
   // ---- 11. Health's "Open OS and eBPF" button navigates without opening SSH ----
   healthBody = { ...health, host: { state: "no_session", reason: "The Remote management SSH session is not open.", link: null } };
