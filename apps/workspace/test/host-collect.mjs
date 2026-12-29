@@ -20,13 +20,6 @@ import { load, open, pause } from "./perf-harness.mjs";
 const hostReport = await load("host-report.json");
 const baseReadiness = await load("trace-readiness.json");
 const staticCatalog = await load("trace-collection-catalog.json");
-// The captured catalog has seven entries. Exercise ten rows without changing
-// the fixture or depending on which programs a particular host supports.
-for (const [id, title] of [
-  ["layout_block_io", "Block I/O latency"],
-  ["layout_run_queue", "Run queue latency"],
-  ["layout_tcp_retransmits", "TCP retransmissions"],
-]) staticCatalog.push({ ...staticCatalog[0], id, title });
 const osSeries = await load("trace-collection-os.json");
 const stacksRec = await load("trace-recording-stacks.json");
 const histRec = await load("trace-recording-histogram.json");
@@ -355,12 +348,14 @@ async function wholeChecklist(what) {
         const meta = el.querySelector(".collect-rec-meta").getBoundingClientRect();
         return Math.abs(title.top - meta.top) < 8 && title.right <= meta.left;
       }),
+      oneLine: [...root.querySelectorAll(".collect-rec-main")].every((el) => el.getBoundingClientRect().height < 40),
     };
   });
   assert.equal(layout.rows.length, 10, `${what}: all ten recordings`);
   assert.ok(layout.os && layout.recordings && layout.rows.every((row) => row.visible),
     `${what}: entire checklist visible without scrolling: ${JSON.stringify(layout)}`);
   assert.ok(layout.aligned, `${what}: title, overhead and limit share one line`);
+  assert.ok(layout.oneLine, `${what}: every recording takes one line`);
 }
 
 async function shoot(name, { live = false, checklist = false } = {}) {
@@ -803,7 +798,7 @@ try {
   await page.waitForSelector("dialog.collect-confirm[open]", { visible: true });
   const sheetText = await text("dialog.collect-confirm");
   assert.match(sheetText, /Start collecting/);
-  assert.match(sheetText, /CPU profile.*fsync latency by file.*Page faults and OOM/s);
+  assert.match(sheetText, /CPU profile.*fsync by file kind.*Page faults and OOM/s);
   assert.match(sheetText, /sudo -n -- \/usr\/bin\/bpftrace -f json -/);
   assert.match(sheetText, /kill -0 1987654321/);
   assert.match(sheetText, /harmless signal to a process number that cannot exist/);

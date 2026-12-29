@@ -144,6 +144,8 @@ export type CatalogEntry = {
   id: string;
   title: string;
   question: string;
+  /** What the recording cannot see, or how it groups. */
+  scope: string | null;
   kind: CatalogKind;
   overhead: CatalogOverhead;
   /** Null in static /api/remote/trace/list before the host is checked. */

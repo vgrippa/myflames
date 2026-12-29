@@ -216,17 +216,23 @@
 }
 .collect-rec-why {
   margin: 0;
-  padding-left: var(--space-4);
+  /* Under the title: the check box and its gap. */
+  padding-left: calc(14px + var(--space-2));
 }
 .collect-rec-question {
   margin: 0;
 }
 @media (max-width: 780px) {
-  .collect-rec-main {
+  /* Title, overhead and limit on the first line, the question below it. */
+  .collect-rec-main,
+  .collect-rec-main > .checkbox {
     align-items: start;
   }
   .collect-rec-title {
     white-space: normal;
+  }
+  .collect-rec-question {
+    flex-basis: 100%;
   }
 }
 .collect-rec-options {
@@ -234,7 +240,7 @@
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-3);
-  padding-left: var(--space-4);
+  padding-left: calc(14px + var(--space-2));
   margin-top: var(--space-1);
 }
 .collect-rec-field {

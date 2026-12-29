@@ -219,6 +219,9 @@ export function CollectSetup({
                       {entry.why_not || "Not available on this host."}
                     </p>
                   )}
+                  {ticked && !unavailable && entry.scope && (
+                    <p className="hint collect-rec-why" data-scope>{entry.scope}</p>
+                  )}
                   {ticked && !unavailable && opts.length > 0 && (
                     <div className="collect-rec-options">
                       {opts.map(([name, spec]) => {

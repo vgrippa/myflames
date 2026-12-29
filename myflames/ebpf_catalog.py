@@ -35,6 +35,9 @@ class Entry(NamedTuple):
     options: Dict[str, Tuple[int, int, int]]
     min_version: Optional[str]
     needs: Tuple[str, ...]
+    #: What the recording cannot see or how it groups, apart from the question:
+    #: the checklist shows it for a ticked recording, the results always.
+    scope: Optional[str] = None
 
 
 # Linux PID_MAX_LIMIT (2^22 = 4194304 on 64-bit).
@@ -82,12 +85,13 @@ CATALOG: Tuple[Entry, ...] = (
     Entry(
         id="run_queue_latency",
         title="Run queue latency",
-        question="Do MySQL and MariaDB threads wait for a CPU? The first wakeup before a thread has run is missed.",
+        question="Do MySQL and MariaDB threads wait for a CPU?",
         kind="histogram",
         overhead="medium",
         options={"seconds": (5, 600, 30)},
         min_version=None,
         needs=(),
+        scope="The first wakeup before a thread has run is missed.",
     ),
     Entry(
         id="block_io_latency",
@@ -102,29 +106,27 @@ CATALOG: Tuple[Entry, ...] = (
     Entry(
         id="fsync_by_file",
         title="fsync by file kind",
-        question=(
-            "How long do redo, binary log, data, and doublewrite fsync and fdatasync calls take? "
-            "Calls whose file name cannot be read from the file descriptor are grouped under other."
-        ),
+        question="How long do redo, binary log, data, and doublewrite fsync and fdatasync calls take?",
         kind="histogram",
         overhead="low",
         options={"seconds": (5, 600, 30)},
         min_version=None,
         needs=("btf",),
+        scope="Calls whose file name cannot be read from the file descriptor are grouped under other.",
     ),
     Entry(
         id="slow_fs_ops",
         title="Slow filesystem ops",
-        question=(
-            "Which synchronous VFS read, write, and fsync calls exceed N ms? "
-            "Covers vfs_read, vfs_write, and vfs_fsync_range only; misses InnoDB native AIO "
-            "(io_submit), io_uring I/O, and kernels that inline vfs_fsync_range."
-        ),
+        question="Which file reads, writes, and fsyncs took longer than the limit you set?",
         kind="events",
         overhead="medium",
         options={"seconds": (5, 120, 30), "min_ms": (1, 5000, 10)},
         min_version=None,
         needs=("btf",),
+        scope=(
+            "Covers vfs_read, vfs_write, and vfs_fsync_range only. Misses InnoDB native AIO "
+            "(io_submit), io_uring I/O, and kernels that inline vfs_fsync_range."
+        ),
     ),
     Entry(
         id="tcp_sessions",
@@ -139,12 +141,13 @@ CATALOG: Tuple[Entry, ...] = (
     Entry(
         id="tcp_retransmits_drops",
         title="TCP retransmits and drops",
-        question="Are there TCP retransmits or server-context packet drops? Drop reason labels are unavailable.",
+        question="Are there TCP retransmits or server-context packet drops?",
         kind="table",
         overhead="low",
         options={"seconds": (5, 600, 30), "port": (1, 65535, 3306)},
         min_version=None,
         needs=(),
+        scope="Drop reason labels are unavailable.",
     ),
     Entry(
         id="syscalls",
@@ -159,12 +162,13 @@ CATALOG: Tuple[Entry, ...] = (
     Entry(
         id="page_faults_oom",
         title="Page faults and OOM",
-        question="Is mysqld hitting major page faults or OOM kills? Victims not observed running as mysqld are reported as unclassified host victims.",
+        question="Is mysqld hitting major page faults or OOM kills?",
         kind="events",
         overhead="low",
         options={"seconds": (5, 600, 30)},
         min_version=None,
         needs=(),
+        scope="Victims not observed running as mysqld are reported as unclassified host victims.",
     ),
 )
 
@@ -854,6 +858,7 @@ def entries(
                 "id": entry.id,
                 "title": entry.title,
                 "question": entry.question,
+                "scope": entry.scope,
                 "kind": entry.kind,
                 "overhead": entry.overhead,
                 "enabled": why_not is None,

@@ -1293,7 +1293,10 @@ function CollectFor({
                     {isLoading ? (
                       <p className="hint">Loading result...</p>
                     ) : (
-                      <RecordingResultView item={item} result={loadedResult} entry={entry} />
+                      <>
+                        <RecordingResultView item={item} result={loadedResult} entry={entry} />
+                        {entry?.scope && <p className="hint" data-result-scope>{entry.scope}</p>}
+                      </>
                     )}
                   </Disclosure>
                 </div>
