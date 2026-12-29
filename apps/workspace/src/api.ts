@@ -1,4 +1,15 @@
-import type { HostFamily, HostNoSession, HostResponse, Recording, RecordingState, TracePlan, TraceReadiness } from "./hostTypes";
+import type {
+  CollectionView,
+  HostFamily,
+  HostNoSession,
+  HostResponse,
+  TraceListResponse,
+  TracePlan,
+  TracePlanRequest,
+  TraceReadiness,
+  TraceResultResponse,
+  TraceRunResult,
+} from "./hostTypes";
 import type { ChartData } from "./charts/core/types";
 import type { SshConnection } from "./filesApi";
 
@@ -2955,11 +2966,10 @@ export type ConnectionImportResult = { items: ImportedConnection[]; found: boole
 export const previewConnections = (tool: ConnectionImportTool, choose = false) =>
   api<ConnectionImportResult>("connections/import", { tool, choose });
 
-// ---- Host and Recordings (batch ebpf-1218) -------------------------------------
-// Read host: opens SSH, only from a click. Recordings need a proved Remote
-// management link, passwordless sudo for bpftrace and a review token per run.
-/** Read the host. *open* is true only for the user's Read host click, which
- * may sign in to SSH; Refresh all sends false and gets no_session instead. */
+// ---- OS and eBPF collections (SPEC 5.5) ----------------------------------------
+// Collections read OS statistics over SFTP and run reviewed bpftrace recordings
+// over SSH. SSH opens only from an explicit user click (Start or Check this host).
+/** Read the host once (used by Refresh all with open=false). */
 export const hostRead = (connection: Connection, interval: number, open: boolean, signal?: AbortSignal) =>
   api<HostResponse>("remote/host", { connection, interval, open }, signal);
 /** Only an explicit host-check click may request an SSH sign-in. */
@@ -2967,23 +2977,29 @@ export const traceReadiness = (connection: Connection, signal?: AbortSignal, ope
   api<TraceReadiness>("remote/trace/readiness", { connection, ...(open ? { open: true } : {}) }, signal);
 export const tracePlan = (
   connection: Connection,
-  catalog_id: string,
-  options: Record<string, number | boolean>,
+  spec: TracePlanRequest,
   signal?: AbortSignal,
-) => api<TracePlan>("remote/trace/plan", { connection, catalog_id, options }, signal);
+) => api<TracePlan>("remote/trace/plan", {
+  connection,
+  os: spec.os,
+  recordings: spec.recordings,
+  limit_s: spec.limit_s,
+  interval_s: spec.interval_s,
+}, signal);
 export const traceRun = (token: string, signal?: AbortSignal) =>
-  api<{ recording_id: string; state: RecordingState }>("remote/trace/run", { token }, signal);
-export const traceCancel = (recording_id: string, signal?: AbortSignal) =>
-  api<{ recording_id: string; state?: RecordingState; message?: string; busy_until?: string | null }>(
-    "remote/trace/cancel", { recording_id }, signal);
+  api<TraceRunResult>("remote/trace/run", { token }, signal);
+export const traceStop = (collection_id: string, signal?: AbortSignal) =>
+  api<CollectionView>("remote/trace/stop", { collection_id }, signal);
 export const traceList = (connection: Connection, signal?: AbortSignal) =>
-  api<{ recordings: Recording[] }>("remote/trace/list", { connection }, signal);
-export const traceGet = (recording_id: string, signal?: AbortSignal) =>
-  api<Recording>("remote/trace/get", { recording_id }, signal);
-export const traceSave = (recording_id: string, signal?: AbortSignal) =>
-  api<{ recording_id: string; saved?: boolean }>("remote/trace/save", { recording_id }, signal);
-export const traceDelete = (recording_id: string, signal?: AbortSignal) =>
-  api<{ recording_id: string; deleted?: boolean }>("remote/trace/delete", { recording_id }, signal);
+  api<TraceListResponse>("remote/trace/list", { connection }, signal);
+export const traceGet = (collection_id: string, after = 0, signal?: AbortSignal) =>
+  api<CollectionView>("remote/trace/get", { collection_id, after }, signal);
+export const traceResult = (collection_id: string, catalog_id: string, signal?: AbortSignal) =>
+  api<TraceResultResponse>("remote/trace/result", { collection_id, catalog_id }, signal);
+export const traceSave = (collection_id: string, signal?: AbortSignal) =>
+  api<{ collection_id: string; saved?: boolean }>("remote/trace/save", { collection_id }, signal);
+export const traceDelete = (collection_id: string, signal?: AbortSignal) =>
+  api<{ collection_id: string; deleted?: boolean }>("remote/trace/delete", { collection_id }, signal);
 /** Whether a server runs DuckDB and through which route (connection/test `duckdb`; absent for other servers). */
 export type DuckDBFacet = {
   route: "mariadb-plugin" | "alisql";

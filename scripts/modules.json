@@ -1072,8 +1072,11 @@
         "myflames/remote_trace.py"
       ],
       "workspace": [
-        "apps/workspace/src/Host.tsx",
-        "apps/workspace/src/Recordings.tsx",
+        "apps/workspace/src/Collect.tsx",
+        "apps/workspace/src/CollectResults.tsx",
+        "apps/workspace/src/CollectSetup.tsx",
+        "apps/workspace/src/TimeChart.tsx",
+        "apps/workspace/src/collectState.ts",
         "apps/workspace/src/host.css",
         "apps/workspace/src/hostFold.ts",
         "apps/workspace/src/hostLink.ts"
@@ -1138,8 +1141,9 @@
         "test/test_ui_host_secfix.py"
       ],
       "suites": [
+        "collect-state.mjs",
+        "host-collect.mjs",
         "host-fold.mjs",
-        "host-recordings.mjs",
         "host-refresh-all.mjs"
       ]
     },

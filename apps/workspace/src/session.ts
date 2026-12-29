@@ -105,7 +105,6 @@ export const SERVER_KINDS = [
   "waits",
   "io",
   "host",
-  "recordings",
   "locks",
   "indexes",
   "tables",
@@ -124,6 +123,7 @@ export const LEGACY_SERVER_KINDS: ReadonlyMap<string, ServerKind> = new Map([
   ["running", "sessions"],
   ["processlist", "sessions"],
   ["configuration", "config"],
+  ["recordings", "host"],
 ]);
 /** A saved view id (current or from an earlier version), or Health. */
 export function serverKind(value: unknown): ServerKind {

@@ -1,0 +1,776 @@
+// Workload > OS and eBPF (SPEC 5.5 + FRONTEND.md):
+// gates (no SSH link, no_session), checklist and keyboard use, readiness and
+// install/sudoers/env_keep help, OS-only Start/Stop with zero confirmation and
+// live TrendCharts (no layout shift, null gaps, keyboard live-region readout,
+// Show as table), limit reached, plan refusals (memory, needs_check, sudoers),
+// one ConfirmSheet for 3 recordings (with early_stop: false and plan note),
+// poll loss and recovery, Stop failure and Try Stop again, partial item failure,
+// flame graph (item started_at/ended_at duration), histogram with capped literal
+// notes, page faults + OOM events, SQL context notes, Keep + Delete confirmation,
+// connection switch and page reload during a running collection, Health's
+// "Open OS and eBPF", and 1440/720 px light/dark layout checks.
+// Every endpoint is mocked: no SSH, no host, no database.
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { connectionAction } from "./connection-helpers.mjs";
+import { load, open, pause } from "./perf-harness.mjs";
+
+const hostReport = await load("host-report.json");
+const baseReadiness = await load("trace-readiness.json");
+const staticCatalog = await load("trace-collection-catalog.json");
+const osSeries = await load("trace-collection-os.json");
+const stacksRec = await load("trace-recording-stacks.json");
+const histRec = await load("trace-recording-histogram.json");
+const health = await load("health-mysql-8.4.json");
+const contexts = JSON.parse(await fs.readFile(
+  new URL("../../../test/fixtures/host/recording-context.json", import.meta.url), "utf8",
+));
+
+const eventsResult = {
+  kind: "events",
+  dropped: 0,
+  events: [{ at_s: 12.5, fields: { event: "oom_unclassified" } }],
+  fault_summary: [
+    { event: "major_fault", thread: "InnoDB page cleaner", comm: "ib_pg_flush_co", tid: 1201, count: 1500 },
+    { event: "major_fault", thread: "connection", comm: "connection", tid: 1250, count: 3 },
+  ],
+};
+
+// Build full readiness catalog from staticCatalog with enabled: true.
+const readyCatalog = staticCatalog.map((c) => ({ ...c, enabled: true, why_not: null }));
+const readiness = { ...baseReadiness, catalog: structuredClone(readyCatalog) };
+
+const diagnostics = [
+  {
+    key: "host_io_pressure", title: "Disk pressure", status: "watch", state: null, headline: "11.8% of the window stalled on I/O",
+    value: 11.8, unit: "%", verdict: "Tasks waited on the disk for a noticeable share of the window.",
+    why: "Time stalled on I/O is time the server did no work.", rule: "Watch above 10 percent of the window (PSI io some).",
+    numbers: [{ key: "io_some", label: "io some", value: 11.8, unit: "%", text: "11.8%" }], settings: [],
+    recommendation: { text: "Check the disk with the Disks table and the fsync recording.", caveat: "Pressure can also come from other tenants of the same disk." },
+    sources: ["/proc/pressure/io"], learn: null, link: null, trend: null,
+  },
+  {
+    key: "host_swap", title: "Swap", status: "ok", state: null, headline: "No swap traffic", value: 0, unit: "pages/s",
+    verdict: "The host is not swapping.", why: "Swapping mysqld pages makes queries stall.", rule: "Problem when pages move in and out.",
+    numbers: [], settings: [], recommendation: null, sources: ["/proc/vmstat"], learn: null, link: null, trend: null,
+  },
+];
+const family = { family: "host", status: "watch", diagnostics, metrics: [] };
+
+const profile1 = {
+  id: "p-db1", name: "db1-prod", host: "db1.example", port: 3307, user: "reader", database: "", ssl_mode: "PREFERRED", ssl_ca: "",
+  read_only: false, remember_password: true, has_saved_password: true, secret_backend: "vault",
+  secret_backend_label: "myflames encrypted vault", type: "production", group: "",
+};
+const profile2 = {
+  id: "p-db2", name: "db2-prod", host: "db2.example", port: 3306, user: "reader", database: "", ssl_mode: "PREFERRED", ssl_ca: "",
+  read_only: false, remember_password: true, has_saved_password: true, secret_backend: "vault",
+  secret_backend_label: "myflames encrypted vault", type: "production", group: "",
+};
+
+// ---- mock state ---------------------------------------------------------------
+let links = { links: [] };
+const calls = { readiness: [], plan: [], run: [], stop: [], get: [], result: [], list: [], save: [], del: [] };
+const colsByProfile = { "p-db1": new Map(), "p-db2": new Map() };
+const allCols = new Map(); // collection_id -> { profileId, view, results }
+let nextCol = 1;
+let healthBody = health;
+let currentReadiness = structuredClone(readiness);
+let planHandler = null;
+let runHandler = null;
+let stopHandler = null;
+let failNextPoll = false;
+const pendingPlans = new Map();
+
+const profileOf = (conn) => conn?.profile_id || "p-db1";
+const keys = (obj) => Object.keys(obj).sort();
+
+const h = await open("/api/remote/host", "host-collect", {
+  "/api/profiles/list": () => ({
+    status: 200,
+    body: { items: [profile1, profile2], secret_store: { backend: "vault", label: "myflames encrypted vault", available: true } },
+  }),
+  "/api/connect": () => ({
+    status: 200,
+    body: { version: "8.4.11", engine: "mysql", flavor: "mysql", product: "MySQL", databases: ["app"], schemas: ["app"] },
+  }),
+  "/api/remote/access/list": () => ({ status: 200, body: links }),
+  "/api/live/health": () => ({ status: 200, body: healthBody }),
+  "/api/remote/trace/readiness": (body) => {
+    calls.readiness.push(body);
+    assert.deepEqual(keys(body), ["connection", "open"]);
+    assert.equal(body.open, true, "every readiness request follows an explicit click");
+    return { status: 200, body: currentReadiness };
+  },
+  "/api/remote/trace/list": (body) => {
+    calls.list.push(body);
+    assert.deepEqual(keys(body), ["connection"]);
+    const pid = profileOf(body.connection);
+    const list = [...(colsByProfile[pid]?.values() || [])]
+      .reverse()
+      .map((entry) => ({
+        ...entry.view,
+        os: entry.view.os ? { state: entry.view.os.state, sections: entry.view.os.sections } : null,
+      }));
+    return { status: 200, body: { collections: list, catalog: staticCatalog } };
+  },
+  "/api/remote/trace/plan": (body) => {
+    calls.plan.push(body);
+    assert.deepEqual(keys(body), ["connection", "interval_s", "limit_s", "os", "recordings"]);
+    for (const r of body.recordings) assert.equal("seconds" in r.options, false, "seconds never sent in plan options");
+    if (planHandler) return planHandler(body);
+    const token = `tok-${nextCol}`;
+    const recs = body.recordings.map((r) => {
+      const cat = currentReadiness.catalog.find((c) => c.id === r.catalog_id) || staticCatalog.find((c) => c.id === r.catalog_id);
+      const maxS = cat?.options?.seconds?.max ?? 120;
+      const secs = Math.min(body.limit_s, maxS);
+      return {
+        catalog_id: r.catalog_id,
+        title: cat?.title || r.catalog_id,
+        program: `/* ${r.catalog_id} */\ninterval:s:${secs} { exit(); }`,
+        command: ["sudo", "-n", "--", "/usr/bin/bpftrace", "-f", "json", "-"],
+        seconds: secs,
+        kill_budget_s: secs + 20,
+        overhead: cat?.overhead || "low",
+        early_stop: r.catalog_id !== "page_faults_oom",
+        note: r.catalog_id === "fsync_by_file" ? "sudoers does not confirm env_keep, so map keys are capped at 4096." : null,
+      };
+    });
+    const plan = {
+      token,
+      os: body.os,
+      limit_s: body.limit_s,
+      interval_s: body.interval_s,
+      needs_review: recs.length > 0,
+      recordings: recs,
+      stop_command: recs.some((r) => r.early_stop) ? ["kill", "-0", "1987654321"] : null,
+      memory: recs.length > 0 ? { needed_bytes: recs.length * 64 * 1024 * 1024, available_bytes: 2147483648 } : null,
+      expires_at: new Date(Date.now() + 300000).toISOString(),
+    };
+    pendingPlans.set(token, { plan, profileId: profileOf(body.connection) });
+    return { status: 200, body: plan };
+  },
+  "/api/remote/trace/run": (body) => {
+    calls.run.push(body);
+    assert.deepEqual(keys(body), ["token"]);
+    if (runHandler) return runHandler(body);
+    const saved = pendingPlans.get(body.token);
+    assert.ok(saved, `unknown plan token ${body.token}`);
+    const { plan, profileId } = saved;
+    const id = `col-${nextCol++}`;
+    const now = new Date().toISOString();
+    const view = {
+      collection_id: id,
+      state: "collecting",
+      ended_by: null,
+      created_at: now,
+      started_at: now,
+      finished_at: null,
+      limit_s: plan.limit_s,
+      interval_s: plan.interval_s,
+      stop: { requested_at: null, signal: null, message: null, ends_by: null },
+      os: plan.os.length > 0
+        ? {
+            state: "sampling",
+            sections: plan.os,
+            points: osSeries.points.slice(0, 2),
+            next: 2,
+            report: null,
+            family: null,
+            message: null,
+            late_samples: 0,
+          }
+        : null,
+      items: plan.recordings.map((r) => ({
+        catalog_id: r.catalog_id,
+        options: {},
+        seconds: r.seconds,
+        state: "running",
+        started_at: now,
+        ended_at: null,
+        message: null,
+        has_result: false,
+      })),
+      context: null,
+      saved: false,
+      audit_id: plan.needs_review ? 100 + nextCol : null,
+      host: profileId === "p-db2" ? "db2" : "db1",
+    };
+    const rec = { profileId, view, results: {} };
+    allCols.set(id, rec);
+    colsByProfile[profileId].set(id, rec);
+    return { status: 200, body: { collection_id: id, state: "collecting" } };
+  },
+  "/api/remote/trace/stop": (body) => {
+    calls.stop.push(body);
+    assert.deepEqual(keys(body), ["collection_id"]);
+    if (stopHandler) return stopHandler(body);
+    const rec = allCols.get(body.collection_id);
+    const finished = new Date(Date.parse(rec.view.started_at) + 20000).toISOString();
+    const report = { ...hostReport, sections: rec.view.os?.sections };
+    rec.view = {
+      ...rec.view,
+      state: "done",
+      ended_by: "user",
+      finished_at: finished,
+      stop: { requested_at: finished, signal: rec.view.items.length ? "sent" : "not_needed", message: null, ends_by: null },
+      os: rec.view.os ? { ...rec.view.os, state: "done", report, family } : null,
+      items: rec.view.items.map((i) => ({ ...i, state: "done", ended_at: finished, has_result: true })),
+    };
+    return { status: 200, body: rec.view };
+  },
+  "/api/remote/trace/get": (body) => {
+    calls.get.push(body);
+    assert.deepEqual(keys(body), ["after", "collection_id"]);
+    if (failNextPoll) {
+      return { status: 500, body: { error: "Temporary connection drop" } };
+    }
+    const rec = allCols.get(body.collection_id);
+    if (!rec) return { status: 404, body: { error: "Collection not found." } };
+    const after = Number(body.after || 0);
+    return {
+      status: 200,
+      body: {
+        ...rec.view,
+        os: rec.view.os
+          ? { ...rec.view.os, points: rec.view.os.points.slice(after), next: rec.view.os.points.length }
+          : null,
+      },
+    };
+  },
+  "/api/remote/trace/result": (body) => {
+    calls.result.push(body);
+    assert.deepEqual(keys(body), ["catalog_id", "collection_id"]);
+    const rec = allCols.get(body.collection_id);
+    const result = rec?.results?.[body.catalog_id] ?? null;
+    return { status: 200, body: { catalog_id: body.catalog_id, result, message: result ? null : "No result." } };
+  },
+  "/api/remote/trace/save": (body) => {
+    calls.save.push(body);
+    assert.deepEqual(keys(body), ["collection_id"]);
+    const rec = allCols.get(body.collection_id);
+    rec.view = { ...rec.view, saved: true };
+    return { status: 200, body: { collection_id: body.collection_id, saved: true } };
+  },
+  "/api/remote/trace/delete": (body) => {
+    calls.del.push(body);
+    assert.deepEqual(keys(body), ["collection_id"]);
+    const rec = allCols.get(body.collection_id);
+    if (rec) {
+      allCols.delete(body.collection_id);
+      colsByProfile[rec.profileId].delete(body.collection_id);
+    }
+    return { status: 200, body: { collection_id: body.collection_id, deleted: true } };
+  },
+}, { list: "docked" });
+
+const { page, state } = h;
+state.fallback = { status: 200, body: { host: hostReport, family, readiness } };
+const shots = path.resolve(process.env.PERF_SHOTS || h.shots);
+await fs.mkdir(shots, { recursive: true });
+const view = (kind) => `.server-view[data-view="${kind}"]`;
+const text = (selector) => page.$eval(selector, (e) => e.textContent);
+const external = [];
+page.on("request", (r) => {
+  const host = new URL(r.url()).hostname;
+  if (host && host !== "127.0.0.1" && host !== "localhost") external.push(r.url());
+});
+
+async function waitFor(check, what, timeout = 15000) {
+  const start = Date.now();
+  while (!(await check())) {
+    if (Date.now() - start > timeout) assert.fail(`timed out waiting for ${what}`);
+    await pause(100);
+  }
+}
+const noOverflow = (what) =>
+  page.evaluate(() => document.documentElement.scrollWidth <= innerWidth).then((ok) => assert.ok(ok, `${what}: no horizontal page overflow`));
+
+async function shoot(name) {
+  for (const theme of ["light", "dark"]) {
+    for (const width of [1440, 720]) {
+      await page.evaluate((t) => { document.documentElement.dataset.theme = t; }, theme);
+      await page.setViewport({ width, height: width === 720 ? 560 : 1000 });
+      await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+      await pause(250);
+      await noOverflow(`${name} ${theme} ${width}`);
+      await page.screenshot({ path: path.join(shots, `collect-${name}-${theme}-${width}.png`) });
+    }
+  }
+  await page.evaluate(() => { delete document.documentElement.dataset.theme; });
+  await page.setViewport({ width: 1440, height: 1000 });
+  await pause(200);
+}
+
+const clickAt = async (selector) => {
+  await page.waitForSelector(selector, { visible: true });
+  await page.$eval(selector, (el) => el.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" }));
+  await page.click(selector);
+};
+
+const clickText = async (scope, label) => {
+  const buttons = await page.$$(`${scope} button`);
+  for (const b of buttons) {
+    if ((await b.evaluate((e) => e.textContent.trim())) === label && (await b.evaluate((e) => e.offsetParent !== null))) {
+      await b.click();
+      return;
+    }
+  }
+  assert.fail(`no visible button "${label}" in ${scope}`);
+};
+
+try {
+  await page.waitForSelector("#connections-table", { visible: true });
+  await connectionAction(page, "db1-prod", "Use");
+
+  // ---- 1. Gate: no SSH link, single "OS and eBPF" view -------------------------
+  await h.workload();
+  const labels = await page.$$eval(".source-list .source-group", (groups) =>
+    groups.map((g) => [g.querySelector("h3")?.textContent, [...g.querySelectorAll(".source-label")].map((e) => e.textContent)]),
+  );
+  assert.deepEqual(labels.at(-1), ["Host", ["OS and eBPF"]], "Workload has one OS and eBPF view in Host group");
+  await h.view("host");
+  await page.waitForSelector(`${view("host")} .gate`, { visible: true });
+  assert.match(await text(`${view("host")} .gate`), /database host is not linked over SSH/);
+  assert.ok(await page.$(`${view("host")} .gate button[data-action="link-ssh-host"]`), "Link SSH host offered");
+  assert.equal(calls.readiness.length, 0, "opening OS and eBPF never opens SSH");
+  assert.equal(calls.list.length, 0, "no link: list is not requested");
+  assert.equal(await page.$eval(`${view("host")} [data-action="collect-start"]`, (b) => b.disabled), true);
+  await shoot("gate");
+
+  // ---- 2. Linked: checklist, defaults, keyboard, port fill, no seconds ---------
+  links = {
+    links: [
+      { profile_id: "p-db1", ssh_connection_id: "ssh-abc", unit: "mysql.service", state: "linked" },
+      { profile_id: "p-db2", ssh_connection_id: "ssh-def", unit: "mysql.service", state: "linked" },
+    ],
+  };
+  await h.view("top");
+  await h.view("host");
+  await page.waitForSelector(`${view("host")} [data-collect-setup]`, { visible: true });
+  await waitFor(() => calls.list.length >= 1, "traceList loaded static catalog");
+  assert.equal(calls.readiness.length, 0, "opening linked view never opens SSH");
+  assert.equal(await text(`${view("host")} [data-collect-status]`), "Nothing is being collected on this host.");
+  assert.match(await text(`${view("host")} [data-readiness-pending]`), /bpftrace and sudo are checked when you press Start/);
+  assert.equal(await page.$(`${view("host")} [data-action="refresh"]`), null, "generic ViewLayout Refresh button is not shown");
+
+  // Keyboard toggle on OS statistics: untick CPU -> parent "All" becomes indeterminate.
+  const cpuBox = `${view("host")} [data-os-section="cpu"] input[type="checkbox"]`;
+  await page.focus(cpuBox);
+  await page.keyboard.press("Space");
+  assert.equal(await page.$eval(`${view("host")} [data-group="os"] input[aria-label="All OS statistics"]`, (e) => e.indeterminate), true);
+  // Click parent "All" once -> checks all 6; click again -> unchecks all 6.
+  await page.click(`${view("host")} [data-group="os"] input[aria-label="All OS statistics"]`);
+  assert.equal(await page.$eval(cpuBox, (e) => e.checked), true);
+  await page.click(`${view("host")} [data-group="os"] input[aria-label="All OS statistics"]`);
+  assert.equal(await page.$eval(`${view("host")} select[aria-label="Sample every"]`, (s) => s.disabled), true, "Sample every disabled with no OS stat ticked");
+  assert.match(await text(`${view("host")} [data-interval-reason]`), /No OS statistic ticked/);
+  assert.equal(await page.$eval(`${view("host")} [data-action="collect-start"]`, (b) => b.disabled), true);
+  assert.match(await text(`${view("host")} [data-start-blocker]`), /Tick at least one/);
+
+  // Tick tcp_sessions -> port option appears pre-filled with profile1.port (3307), never seconds.
+  const tcpBox = `${view("host")} [data-catalog="tcp_sessions"] input[type="checkbox"]`;
+  await page.focus(tcpBox);
+  await page.keyboard.press("Space");
+  const portVal = await page.$eval(`${view("host")} [data-catalog="tcp_sessions"] input[type="number"]`, (e) => e.value);
+  assert.equal(portVal, "3307", "port starts filled with connection port");
+  assert.equal(await page.$(`${view("host")} [data-catalog="tcp_sessions"] input[aria-label*="Seconds"]`), null, "seconds never shown as option");
+  await page.keyboard.press("Space"); // untick tcp_sessions
+
+  // eBPF "All" skips Syscall summary.
+  await page.click(`${view("host")} [data-group="recordings"] input[aria-label="All eBPF recordings"]`);
+  assert.equal(await page.$eval(`${view("host")} [data-catalog="cpu_profile"] input[type="checkbox"]`, (e) => e.checked), true);
+  assert.equal(await page.$eval(`${view("host")} [data-catalog="syscalls"] input[type="checkbox"]`, (e) => e.checked), false, "All skips Syscall summary");
+  await page.click(`${view("host")} [data-group="recordings"] input[aria-label="All eBPF recordings"]`); // untick all
+
+  // Re-tick all OS statistics for OS-only run.
+  await page.click(`${view("host")} [data-group="os"] input[aria-label="All OS statistics"]`);
+
+  // ---- 3. Check this host: install, sudoers, and env_keep Defaults help --------
+  const defaultsLine = 'Defaults!/usr/bin/bpftrace env_keep += "BPFTRACE_MAP_KEYS_MAX BPFTRACE_CACHE_USER_SYMBOLS"';
+  currentReadiness = structuredClone(readiness);
+  currentReadiness.ebpf.bpftrace = { path: null, version: null };
+  currentReadiness.ebpf.sudo = {
+    status: "denied",
+    detail: "sudo -n is not allowed for bpftrace.",
+    sudoers_line: "ops ALL=(root) NOPASSWD: /usr/bin/bpftrace -f json -",
+  };
+  await page.click(`${view("host")} [data-action="check-host"]`);
+  await page.waitForSelector(`${view("host")} [data-recordings-install]`, { visible: true });
+  assert.ok((await text(`${view("host")} [data-recordings-install]`)).includes("sudo apt install bpftrace"));
+  assert.ok((await text(`${view("host")} [data-recordings-sudo]`)).includes("NOPASSWD: /usr/bin/bpftrace"));
+
+  // Now bpftrace 0.17.0 with missing env_keep Defaults line and disabled cpu_profile.
+  currentReadiness = structuredClone(readiness);
+  currentReadiness.ebpf.bpftrace.version = "0.17.0";
+  currentReadiness.ebpf.sudo = {
+    status: "allowed",
+    sudoers_line: null,
+    env_keep: "missing",
+    defaults_line: defaultsLine,
+    detail: "sudo -n allows bpftrace, but the sudoers Defaults line is missing.",
+  };
+  const cpuCat = currentReadiness.catalog.find((c) => c.id === "cpu_profile");
+  cpuCat.enabled = false;
+  cpuCat.why_not = "CPU profile on bpftrace 0.17.0 needs the sudoers Defaults line shown above.";
+  await page.click(`${view("host")} [data-action="check-host"]`);
+  await page.waitForSelector(`${view("host")} [data-recordings-env-keep]`, { visible: true });
+  assert.ok((await text(`${view("host")} [data-recordings-env-keep]`)).includes(defaultsLine));
+  assert.equal(await page.$eval(`${view("host")} [data-catalog="cpu_profile"] input[type="checkbox"]`, (e) => e.disabled), true);
+  assert.match(await text(`${view("host")} [data-catalog="cpu_profile"] [data-why]`), /needs the sudoers Defaults line/);
+
+  // Restore fully ready host.
+  currentReadiness = structuredClone(readiness);
+  await page.click(`${view("host")} [data-action="check-host"]`);
+  await page.waitForSelector(`${view("host")} [data-recordings-env-keep]`, { hidden: true });
+  await shoot("setup");
+
+  // ---- 4. OS-only Start (no sheet), live points, zero layout shift, chart keys, Stop ----
+  const startRect = await page.$eval(`${view("host")} [data-action="collect-start"]`, (b) => {
+    const r = b.getBoundingClientRect();
+    return { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width) };
+  });
+  await page.click(`${view("host")} [data-action="collect-start"]`);
+  await page.waitForSelector(`${view("host")} [data-action="collect-stop"]`, { visible: true });
+  assert.equal(await page.$("dialog.collect-confirm"), null, "OS-only collection runs with no ConfirmSheet");
+  const stopRect = await page.$eval(`${view("host")} [data-action="collect-stop"]`, (b) => {
+    const r = b.getBoundingClientRect();
+    return { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width) };
+  });
+  assert.ok(Math.abs(startRect.x - stopRect.x) <= 2 && Math.abs(startRect.w - stopRect.w) <= 2,
+    `Stop stays in Start's place and width (${JSON.stringify(startRect)} vs ${JSON.stringify(stopRect)})`);
+  assert.match(await text(`${view("host")} [data-collect-status]`), /Collecting for \d+:\d\d\. Stops by itself at 5:00\./);
+  assert.ok(await page.$(`${view("host")} [data-collect-status] span[aria-hidden="true"]`), "ticking clock is aria-hidden");
+
+  await page.waitForSelector(`${view("host")} [data-trend-card="cpu"] [data-series-line="busy"] path`, { visible: true });
+  // Measure card geometry BEFORE new points arrive (including null gap point 3 and point 4).
+  const beforeBoxes = await page.$$eval(`${view("host")} .trend-card`, (cards) =>
+    cards.map((c) => {
+      const r = c.getBoundingClientRect();
+      return { id: c.dataset.trendCard, top: Math.round(r.top), height: Math.round(r.height) };
+    }),
+  );
+  assert.equal(beforeBoxes.length, 8, "all 8 trend cards shown when all 6 OS sections are ticked");
+  // Check 2-column grid at 1440 px: first two cards share the same top.
+  assert.equal(beforeBoxes[0].top, beforeBoxes[1].top, "2 columns at 1440 px");
+
+  // Append points 3 (null CPU gap) and 4 so next poll picks them up.
+  const col1Id = [...allCols.keys()][0];
+  const col1 = allCols.get(col1Id);
+  col1.view.os.points = osSeries.points;
+  col1.view.os.next = osSeries.points.length;
+  await waitFor(
+    async () => (await text(`${view("host")} [data-trend-card="cpu"] [data-trend-latest]`)) === "52%",
+    "live OS points 3 and 4 to arrive",
+  );
+  const afterBoxes = await page.$$eval(`${view("host")} .trend-card`, (cards) =>
+    cards.map((c) => {
+      const r = c.getBoundingClientRect();
+      return { id: c.dataset.trendCard, top: Math.round(r.top), height: Math.round(r.height) };
+    }),
+  );
+  assert.deepEqual(afterBoxes, beforeBoxes, "zero layout shift when new points arrive");
+  // Point 3 has null CPU: point 4 must be an isolated dot (circle), NOT bridged across the gap!
+  assert.equal(await page.$$eval(`${view("host")} [data-trend-card="cpu"] [data-series-line="busy"] circle`, (els) => els.length), 1, "null gap breaks line leaving isolated dot");
+
+  // Chart keyboard navigation updates live region; hover does not.
+  await page.focus(`${view("host")} [data-trend-card="cpu"] .time-chart-frame`);
+  await page.keyboard.press("ArrowRight");
+  const liveAfterKey = await text(`${view("host")} [data-trend-card="cpu"] [data-chart-live]`);
+  assert.match(liveAfterKey, /0:05: Busy 38%/);
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("ArrowRight");
+  const liveAtNull = await text(`${view("host")} [data-trend-card="cpu"] [data-chart-live]`);
+  assert.match(liveAtNull, /0:15: Busy no value/, "null reads as no value, never 0");
+  // Open "Show as table" disclosure.
+  await page.click(`${view("host")} [data-trend-card="cpu"] .time-chart-table-disclosure summary`);
+  await page.waitForSelector(`${view("host")} [data-trend-card="cpu"] .time-chart-table tbody tr`, { visible: true });
+  const cpuRows = await page.$$eval(`${view("host")} [data-trend-card="cpu"] .time-chart-table tbody tr`, (rows) => rows.map((r) => r.textContent));
+  assert.equal(cpuRows.length, 4);
+  assert.match(cpuRows[2], /0:15———/, "null row shows em-dash placeholder, never 0");
+  await page.click(`${view("host")} [data-trend-card="cpu"] .time-chart-table-disclosure summary`);
+
+  await shoot("live-os");
+
+  // Stop the OS-only collection.
+  await page.click(`${view("host")} [data-action="collect-stop"]`);
+  await page.waitForSelector(`${view("host")} [data-action="collect-start"]`, { visible: true });
+  assert.match(await text(`${view("host")} [data-collect-status]`), /Collected 0:20 on db1, stopped by you\./);
+  assert.ok(await page.$(`${view("host")} [data-setup-summary]`), "checklist collapses behind summary once results arrive");
+  await page.waitForSelector(`${view("host")} [data-host-report] .tile-grid`, { visible: true });
+  assert.deepEqual(
+    await page.$$eval(`${view("host")} .host-checks [data-diagnostic]`, (els) => els.map((e) => e.dataset.diagnostic)),
+    ["host_io_pressure", "host_swap"],
+  );
+  assert.equal((await text(view("host"))).includes("— "), false, "no em dash joins phrases");
+  await shoot("results-os");
+
+  // Diagnostic inspector opens on click.
+  await h.select(`${view("host")} [data-diagnostic="host_io_pressure"]`);
+  assert.match(await h.inspector(), /Tasks waited on the disk/);
+  await page.click(".detail-back");
+  await page.waitForFunction(() => !document.querySelector(".view-inspector"));
+
+  // ---- 5. Limit reached + partial OS sections ----------------------------------
+  await clickAt(`${view("host")} [data-action="change-setup"]`);
+  await clickAt(`${view("host")} [data-os-section="pressure"] input[type="checkbox"]`);
+  await clickAt(`${view("host")} [data-os-section="network"] input[type="checkbox"]`);
+  await clickAt(`${view("host")} [data-action="collect-start"]`);
+  await page.waitForSelector(`${view("host")} [data-action="collect-stop"]`, { visible: true });
+  const col2Id = [...allCols.keys()].at(-1);
+  const col2 = allCols.get(col2Id);
+  const end2 = new Date(Date.parse(col2.view.started_at) + 300000).toISOString();
+  col2.view = {
+    ...col2.view,
+    state: "done",
+    ended_by: "limit",
+    finished_at: end2,
+    os: { ...col2.view.os, state: "done", report: { ...hostReport, sections: col2.view.os.sections }, family },
+  };
+  await page.waitForSelector(`${view("host")} [data-action="collect-start"]`, { visible: true, timeout: 8000 });
+  assert.match(await text(`${view("host")} [data-collect-status]`), /Collected 5:00 on db1, at its limit\./);
+  assert.equal(await page.$(`${view("host")} [aria-labelledby="collect-os-pressure-h"]`), null, "unselected Pressure omitted from report");
+  assert.equal(await page.$(`${view("host")} [aria-labelledby="collect-os-network-h"]`), null, "unselected Network omitted from report");
+
+  // ---- 6. Plan refusals: memory, needs_check + sudoers_line --------------------
+  await clickAt(`${view("host")} [data-action="change-setup"]`);
+  await clickAt(`${view("host")} [data-catalog="cpu_profile"] input[type="checkbox"]`);
+  planHandler = () => ({
+    status: 400,
+    body: { error: "Needs 192 MiB but only 180 MiB is free. Untick some recordings.", code: "memory" },
+  });
+  await clickAt(`${view("host")} [data-action="collect-start"]`);
+  await page.waitForSelector(`${view("host")} [data-plan-error]`, { visible: true });
+  assert.match(await text(`${view("host")} [data-plan-error]`), /Needs 192 MiB.*Untick some recordings/);
+  assert.equal(await page.$("dialog.collect-confirm"), null);
+
+  const beforeRecheck = calls.readiness.length;
+  planHandler = () => ({
+    status: 400,
+    body: {
+      error: "Host state changed. Check the host again.",
+      code: "needs_check",
+      sudoers_line: "ops ALL=(root) NOPASSWD: /usr/bin/bpftrace -f json -",
+    },
+  });
+  await clickAt(`${view("host")} [data-action="collect-start"]`);
+  await page.waitForSelector(`${view("host")} [data-plan-error] [data-action="check-host-again"]`, { visible: true });
+  assert.ok((await text(`${view("host")} [data-plan-error]`)).includes("NOPASSWD: /usr/bin/bpftrace"));
+  await clickAt(`${view("host")} [data-plan-error] [data-action="check-host-again"]`);
+  await page.waitForSelector(`${view("host")} [data-plan-error]`, { hidden: true });
+  assert.equal(calls.readiness.length, beforeRecheck + 1);
+  planHandler = null;
+
+  // ---- 7. One ConfirmSheet for 3 recordings + Escape cancels cleanly -----------
+  // Untick OS so recordings open first cleanly.
+  await clickAt(`${view("host")} [data-group="os"] input[aria-label="All OS statistics"]`);
+  await clickAt(`${view("host")} [data-group="os"] input[aria-label="All OS statistics"]`);
+  // Tick fsync_by_file and page_faults_oom (cpu_profile is already ticked).
+  await clickAt(`${view("host")} [data-catalog="fsync_by_file"] input[type="checkbox"]`);
+  await clickAt(`${view("host")} [data-catalog="page_faults_oom"] input[type="checkbox"]`);
+
+  const runsBeforeConfirm = calls.run.length;
+  await clickAt(`${view("host")} [data-action="collect-start"]`);
+  await page.waitForSelector("dialog.collect-confirm[open]", { visible: true });
+  const sheetText = await text("dialog.collect-confirm");
+  assert.match(sheetText, /Start collecting/);
+  assert.match(sheetText, /CPU profile.*fsync latency by file.*Page faults and OOM/s);
+  assert.match(sheetText, /sudo -n -- \/usr\/bin\/bpftrace -f json -/);
+  assert.match(sheetText, /kill -0 1987654321/);
+  assert.match(sheetText, /harmless signal to a process number that cannot exist/);
+  assert.match(sheetText, /Ends only at its own limit/);
+  assert.match(sheetText, /sudoers does not confirm env_keep/);
+  assert.equal(await page.$$eval("dialog.collect-confirm .collect-confirm-programs details", (els) => els.length), 3, "one disclosure per program");
+  assert.equal(calls.run.length, runsBeforeConfirm, "nothing runs before confirmation");
+  await shoot("confirm");
+  await page.keyboard.press("Escape");
+  await page.waitForSelector("dialog.collect-confirm", { hidden: true });
+  assert.equal(calls.run.length, runsBeforeConfirm, "Escape starts nothing");
+
+  // ---- 8. Run 3 recordings: poll loss + recovery, stop fail + Try Stop again,
+  //         partial failure, flame graph (41 s item duration), histogram + notes cap + context ----
+  await clickAt(`${view("host")} [data-action="collect-start"]`);
+  await page.waitForSelector("dialog.collect-confirm[open]", { visible: true });
+  await clickText("dialog.collect-confirm", "Start collecting");
+  await page.waitForSelector(`${view("host")} [data-item="cpu_profile"][data-item-state="running"]`, { visible: true });
+  const col3Id = [...allCols.keys()].at(-1);
+  const col3 = allCols.get(col3Id);
+
+  // Simulate poll loss, then recovery.
+  failNextPoll = true;
+  await waitFor(
+    async () => (await text(`${view("host")} [data-poll-warning]`)) === "Could not read the collection. Trying again.",
+    "poll loss warning",
+  );
+  assert.ok(await page.$(`${view("host")} [data-item="cpu_profile"]`), "poll loss keeps everything on screen");
+  failNextPoll = false;
+  await waitFor(async () => (await text(`${view("host")} [data-poll-warning]`)) === "", "poll recovery clears warning");
+
+  // Stop fails first time -> shows backend stop.message + Try Stop again, toolbar Stop re-enabled.
+  let stopAttempts = 0;
+  stopHandler = (body) => {
+    stopAttempts += 1;
+    const rec = allCols.get(body.collection_id);
+    if (stopAttempts === 1) {
+      rec.view = {
+        ...rec.view,
+        state: "stopping",
+        stop: { requested_at: new Date().toISOString(), signal: "failed", message: "SSH timed out sending kill -0.", ends_by: new Date(Date.now() + 60000).toISOString() },
+      };
+      return { status: 200, body: rec.view };
+    }
+    const itemStart = "2026-12-29T18:01:00+00:00";
+    const itemEnd = "2026-12-29T18:01:41+00:00";
+    rec.view = {
+      ...rec.view,
+      state: "stopping",
+      stop: { requested_at: itemEnd, signal: "sent", message: null, ends_by: null },
+      items: [
+        { ...rec.view.items[0], state: "resolving", started_at: itemStart, ended_at: null, has_result: false },
+        { ...rec.view.items[1], state: "done", started_at: itemStart, ended_at: itemEnd, has_result: true },
+        { ...rec.view.items[2], state: "failed", started_at: itemStart, ended_at: itemEnd, message: "bpftrace exited with status 1.", has_result: false },
+      ],
+    };
+    rec.results.fsync_by_file = histRec.result;
+    rec.results.cpu_profile = stacksRec.result;
+    return { status: 200, body: rec.view };
+  };
+
+  await clickAt(`${view("host")} [data-action="collect-stop"]`);
+  await page.waitForSelector(`${view("host")} [data-action="retry-stop"]`, { visible: true });
+  assert.match(await text(`${view("host")} [data-collect-status]`), /SSH timed out sending kill -0\./);
+  assert.equal(await page.$eval(`${view("host")} [data-action="collect-stop"]`, (b) => b.disabled), false, "Stop re-enabled when stop signal fails");
+
+  // Click Try Stop again -> cpu resolving, fsync done, page_faults_oom failed!
+  await clickAt(`${view("host")} [data-action="retry-stop"]`);
+  await page.waitForSelector(`${view("host")} [data-item="cpu_profile"][data-item-state="resolving"]`, { visible: true });
+  assert.match(await text(`${view("host")} [data-item="cpu_profile"]`), /Resolving names/);
+  assert.match(await text(`${view("host")} [data-item="page_faults_oom"] [data-item-error]`), /bpftrace exited with status 1/);
+  // fsync_by_file is already done (first result -> opens automatically, histogram renders while cpu_profile still resolves!).
+  await page.waitForSelector(`${view("host")} .rec-hist[data-series="redo log"] .rec-hist-row`, { visible: true });
+  assert.deepEqual(
+    await page.$$eval(`${view("host")} .rec-notes li`, (els) => els.map((e) => e.textContent)),
+    histRec.result.notes,
+  );
+  assert.equal(await page.$(`${view("host")} .rec-notes img, ${view("host")} .rec-notes b`), null, "HTML-looking notes stay literal text");
+
+  // Finish cpu_profile -> collection done with SQL context.
+  const doneStart = "2026-12-29T18:01:00+00:00";
+  const doneEnd = "2026-12-29T18:01:41+00:00";
+  col3.view = {
+    ...col3.view,
+    state: "done",
+    ended_by: "user",
+    started_at: doneStart,
+    finished_at: doneEnd,
+    items: [
+      { ...col3.view.items[0], state: "done", started_at: doneStart, ended_at: doneEnd, has_result: true },
+      col3.view.items[1],
+      col3.view.items[2],
+    ],
+    context: contexts.partial,
+  };
+  await page.waitForSelector(`${view("host")} [data-action="show-result"][data-catalog="cpu_profile"]`, { visible: true, timeout: 8000 });
+  await clickAt(`${view("host")} [data-action="show-result"][data-catalog="cpu_profile"]`);
+  await page.waitForSelector(`${view("host")} .rec-chart svg.mfc-flame g[data-node-id]`, { visible: true, timeout: 10000 });
+  assert.match(await text(`${view("host")} [data-result-item="cpu_profile"]`), /380 samples over 41 s/, "duration uses item started_at and ended_at");
+  assert.match(await text(`${view("host")} [data-recording-context]`), /1 top statement changed; 1 wait event changed\. Open Top statements$/);
+  await shoot("results-ebpf");
+  stopHandler = null;
+
+  // ---- 9. Events result (page_faults_oom) + Keep + Delete confirmation ---------
+  await clickAt(`${view("host")} [data-action="change-setup"]`);
+  await clickAt(`${view("host")} [data-catalog="cpu_profile"] input[type="checkbox"]`);
+  await clickAt(`${view("host")} [data-catalog="fsync_by_file"] input[type="checkbox"]`);
+  await clickAt(`${view("host")} [data-action="collect-start"]`);
+  await page.waitForSelector("dialog.collect-confirm[open]", { visible: true });
+  await clickText("dialog.collect-confirm", "Start collecting");
+  await page.waitForSelector(`${view("host")} [data-action="collect-stop"]`, { visible: true });
+  const col4Id = [...allCols.keys()].at(-1);
+  const col4 = allCols.get(col4Id);
+  const end4 = new Date(Date.parse(col4.view.started_at) + 30000).toISOString();
+  col4.results.page_faults_oom = eventsResult;
+  col4.view = {
+    ...col4.view,
+    state: "done",
+    ended_by: "finished",
+    finished_at: end4,
+    items: [{ ...col4.view.items[0], state: "done", ended_at: end4, has_result: true }],
+    context: contexts.unavailable,
+  };
+  await page.waitForSelector(`${view("host")} .rec-fault-summary`, { visible: true, timeout: 8000 });
+  assert.match(await text(`${view("host")} [data-collect-status]`), /every recording ended\./);
+  assert.match(await text(`${view("host")} .rec-fault-summary`), /1,500/);
+  assert.match(await text(`${view("host")} [data-result-item="page_faults_oom"]`), /OOM kill of another process/);
+  assert.match(await text(`${view("host")} [data-recording-context]`), /^No SQL context for this collection\./);
+
+  // Keep, then Delete asks once via ConfirmSheet.
+  await clickAt(`${view("host")} [data-action="keep-collection"]`);
+  await page.waitForSelector(`${view("host")} [data-collection-saved]`, { visible: true });
+  assert.equal(calls.save.length, 1);
+  await clickAt(`${view("host")} [data-action="delete-collection"]`);
+  await page.waitForSelector("dialog.collect-delete-confirm[open]", { visible: true });
+  await clickText("dialog.collect-delete-confirm", "Delete");
+  await page.waitForSelector("dialog.collect-delete-confirm", { hidden: true });
+  assert.equal(calls.del.length, 1);
+
+  // ---- 10. Connection switch & Reload during a running collection --------------
+  if (await page.$(`${view("host")} [data-action="change-setup"]`)) {
+    await clickAt(`${view("host")} [data-action="change-setup"]`);
+  }
+  await clickAt(`${view("host")} [data-catalog="page_faults_oom"] input[type="checkbox"]`); // untick
+  await clickAt(`${view("host")} [data-group="os"] input[aria-label="All OS statistics"]`); // tick all OS
+  await clickAt(`${view("host")} [data-action="collect-start"]`);
+  await page.waitForSelector(`${view("host")} [data-action="collect-stop"]`, { visible: true });
+  const runningId = [...allCols.keys()].at(-1);
+
+  // Switch to db2-prod -> sees idle state for db2-prod, db1-prod keeps running.
+  await page.click('.main-nav button[data-place="home"]');
+  await page.waitForSelector("#connections-table", { visible: true });
+  await connectionAction(page, "db2-prod", "Use");
+  await h.workload();
+  await h.view("host");
+  await waitFor(
+    async () => (await text(`${view("host")} [data-collect-status]`)) === "Nothing is being collected on this host.",
+    "db2-prod shows its own idle state",
+  );
+  assert.equal(await page.$(`${view("host")} [data-action="collect-stop"]`), null);
+
+  // Switch back to db1-prod -> finds running collection again!
+  await page.click('.main-nav button[data-place="home"]');
+  await page.waitForSelector("#connections-table", { visible: true });
+  await connectionAction(page, "db1-prod", "Use");
+  await h.workload();
+  await h.view("host");
+  await page.waitForSelector(`${view("host")} [data-action="collect-stop"]`, { visible: true });
+  assert.ok(await page.$(`${view("host")} [data-collect-live="${runningId}"]`));
+
+  // Reload while collecting -> traceList finds running collection and continues with its points!
+  await page.reload({ waitUntil: "networkidle0" });
+  await page.click('.main-nav button[data-place="home"]');
+  await page.waitForSelector("#connections-table", { visible: true });
+  await connectionAction(page, "db1-prod", "Use");
+  await h.workload();
+  await h.view("host");
+  await page.waitForSelector(`${view("host")} [data-action="collect-stop"]`, { visible: true });
+  await page.waitForSelector(`${view("host")} [data-trend-card="cpu"] [data-series-line="busy"] path`, { visible: true });
+
+  // ---- 11. Health's "Open OS and eBPF" button navigates without opening SSH ----
+  healthBody = { ...health, host: { state: "no_session", reason: "The Remote management SSH session is not open.", link: null } };
+  await h.server();
+  await h.view("health");
+  await page.waitForSelector(`${view("health")} [data-action="open-host"]`, { visible: true });
+  assert.equal(await text(`${view("health")} [data-action="open-host"]`), "Open OS and eBPF");
+  const readyBefore = calls.readiness.length;
+  await page.click(`${view("health")} [data-action="open-host"]`);
+  await page.waitForSelector(view("host"), { visible: true });
+  assert.equal(calls.readiness.length, readyBefore, "Open OS and eBPF only navigates");
+} finally {
+  const errors = h.errors.filter((e) => !/Not mocked/.test(e));
+  await h.close();
+  assert.deepEqual(errors, [], "no page errors");
+  assert.deepEqual(external, [], "nothing leaves this machine");
+}
+console.log("host-collect: ok");
+console.log(`screenshots: ${shots}`);

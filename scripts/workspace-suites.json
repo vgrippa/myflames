@@ -1413,25 +1413,31 @@
       "timeout": 180,
       "reason": "Check for updates flow; the suite sets MYFLAMES_TEST_UPDATE itself so no network is used; PERF_SHOTS optional."
     },
+    "collect-state.mjs": {
+      "kind": "suite",
+      "script": "test:collect-state",
+      "timeout": 120,
+      "reason": "Unit tests for collectState.ts: status sentences, OS and eBPF selection rules, option defaults and validation, incremental point merging, and min/max bucket downsampling; no build or browser."
+    },
     "host-fold.mjs": {
       "kind": "suite",
       "script": "test:host-fold",
       "timeout": 120,
       "reason": "Unit tests for hostFold.ts: stacks folded into chart-data for the flame graph, the frame cap, histogram bins; no build or browser."
     },
-    "host-recordings.mjs": {
+    "host-collect.mjs": {
       "kind": "suite",
-      "script": "test:host-recordings",
+      "script": "test:host-collect",
       "timeout": 240,
-      "safety": "Escape on recording review, refused plans and stale-run recovery start no recording (lines 374-431); Host view and Refresh all never open SSH without explicit click (lines 203 and 318).",
-      "reason": "Workload Host and Recordings views against the ebpf-1218 contract JSON: the no-link gate, Read host numbers, catalog and confirm with the exact program, a flame graph and a histogram recording, Cancel, a refused plan and the Health Host card; every endpoint mocked, no SSH."
+      "safety": "OS and eBPF never opens SSH on view open; OS-only collections need no confirmation; eBPF collections use one confirmation showing every command and program and Escape starts nothing.",
+      "reason": "Workload OS and eBPF view against SPEC 5.5 mocks: link/session gates, setup and sudoers/env_keep help, OS-only Start/Stop with live trend charts and zero layout shift, limit reached, multi-recording confirm sheet, flame graph, histogram, events, partial failure, stop retry, poll loss recovery, reload and connection switch during collection, keyboard chart inspection, and Health link; every endpoint mocked, no SSH."
     },
     "host-refresh-all.mjs": {
       "kind": "suite",
       "script": "test:host-refresh-all",
       "timeout": 180,
-      "safety": "Opening Host reads nothing until clicked and Refresh all sends open=false, never opening SSH without explicit user action (lines 251, 268, 309, 325).",
-      "reason": "Refresh all host-session ordering (Server.tsx hostRefreshes): newer Host read beats older Health no_session (sends open=false), newer Health no_session skips Host, and an unread Host is always skipped; every endpoint mocked, no SSH."
+      "safety": "Opening OS and eBPF reads nothing over SSH until Start is clicked and Refresh all sends open=false, never opening SSH without explicit user action.",
+      "reason": "Refresh all host-session ordering (Server.tsx hostRefreshes): OS collection enables Refresh all (open=false), delayed Health no_session does not drop it, backend no_session shows non-error status and keeps previous report; every endpoint mocked, no SSH."
     },
     "update-install.mjs": {
       "kind": "suite",

@@ -1578,7 +1578,7 @@ export function HealthView({
               <section className="health-host-note" data-host-state="no_session" aria-label="Host">
                 <p className="hint">
                   Host: not read.{hostNoSession.reason ? ` ${hostNoSession.reason}` : ""}{" "}
-                  <button type="button" className="text-button" data-action="open-host" onClick={() => onOpenView("host")}>Open Host</button>
+                  <button type="button" className="text-button" data-action="open-host" onClick={() => onOpenView("host")}>Open OS and eBPF</button>
                 </p>
               </section>
             )}

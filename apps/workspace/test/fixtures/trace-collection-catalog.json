@@ -1,0 +1,89 @@
+[
+  {
+    "id": "cpu_profile",
+    "title": "CPU profile",
+    "question": "Where does mysqld spend CPU, per thread kind?",
+    "kind": "stacks",
+    "overhead": "low",
+    "enabled": null,
+    "why_not": null,
+    "options": {
+      "seconds": { "min": 5, "max": 120, "default": 30 }
+    }
+  },
+  {
+    "id": "off_cpu",
+    "title": "Off-CPU wait",
+    "question": "Where do mysqld threads block off CPU?",
+    "kind": "stacks",
+    "overhead": "low",
+    "enabled": null,
+    "why_not": null,
+    "options": {
+      "seconds": { "min": 5, "max": 120, "default": 30 }
+    }
+  },
+  {
+    "id": "fsync_by_file",
+    "title": "fsync latency by file",
+    "question": "How long do fsync calls take for the redo log and the binary log?",
+    "kind": "histogram",
+    "overhead": "medium",
+    "enabled": null,
+    "why_not": null,
+    "options": {
+      "seconds": { "min": 5, "max": 600, "default": 30 }
+    }
+  },
+  {
+    "id": "slow_fs_ops",
+    "title": "Slow file reads and writes",
+    "question": "Which file reads or writes took longer than the threshold?",
+    "kind": "events",
+    "overhead": "medium",
+    "enabled": null,
+    "why_not": null,
+    "options": {
+      "seconds": { "min": 5, "max": 120, "default": 30 },
+      "min_ms": { "min": 1, "max": 5000, "default": 10 }
+    }
+  },
+  {
+    "id": "tcp_sessions",
+    "title": "TCP sessions on the MySQL port",
+    "question": "Which hosts open and close TCP connections to mysqld?",
+    "kind": "table",
+    "overhead": "low",
+    "enabled": null,
+    "why_not": null,
+    "options": {
+      "seconds": { "min": 5, "max": 600, "default": 30 },
+      "port": { "min": 1, "max": 65535, "default": 3306 }
+    }
+  },
+  {
+    "id": "page_faults_oom",
+    "title": "Page faults and OOM",
+    "question": "Is mysqld hitting major page faults or OOM kills?",
+    "kind": "events",
+    "overhead": "low",
+    "enabled": null,
+    "why_not": null,
+    "options": {
+      "seconds": { "min": 5, "max": 600, "default": 30 }
+    }
+  },
+  {
+    "id": "syscalls",
+    "title": "Syscall summary",
+    "question": "Which syscalls do mysqld threads make, and how slow are they?",
+    "kind": "table",
+    "overhead": "high",
+    "enabled": null,
+    "why_not": null,
+    "options": {
+      "seconds": { "min": 5, "max": 30, "default": 10 },
+      "acknowledge_overhead": { "type": "bool", "required": true }
+    }
+  }
+]

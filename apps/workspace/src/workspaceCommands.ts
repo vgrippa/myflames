@@ -64,7 +64,7 @@ export function buildWorkspaceCommands(actions: WorkspaceActions, queryText: str
       label: v.label,
       group: `Workload · ${v.group}`,
       icon: v.icon,
-      keywords: `${v.label} ${v.group} workload`,
+      keywords: `${v.label} ${v.group} workload${v.keywords ? ` ${v.keywords}` : ""}`,
       run: () => { go("workload"); actions.chooseServerView(v.id); },
     })),
     ...THEME_CHOICES.map(theme => ({

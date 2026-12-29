@@ -159,15 +159,14 @@ const SessionsView = lazyComponent(() => import("./Sessions").then((m) => m.Sess
 const MemoryView = lazyComponent(() => import("./Memory").then((m) => m.MemoryView));
 const WaitsView = lazyComponent(() => import("./Waits").then((m) => m.WaitsView));
 const IoView = lazyComponent(() => import("./IoStats").then((m) => m.IoView));
-const HostView = lazyComponent(() => import("./Host").then((m) => m.HostView));
-const RecordingsView = lazyComponent(() => import("./Recordings").then((m) => m.RecordingsView));
+const CollectView = lazyComponent(() => import("./Collect").then((m) => m.CollectView));
 const IndexesView = lazyComponent(() => import("./Indexes").then((m) => m.IndexesView));
 const TablesView = lazyComponent(() => import("./Tables").then((m) => m.TablesView));
 const ConfigView = lazyComponent(() => import("./Config").then((m) => m.ConfigView));
 const SchemaDiagramView = lazyComponent(() => import("./SchemaDiagram").then((m) => m.SchemaDiagramView));
 const AccountsView = lazyComponent(() => import("./Accounts").then((m) => m.AccountsView));
 const ExtensionsView = lazyComponent(() => import("./Extensions").then((m) => m.ExtensionsView));
-const LAZY_VIEWS = [InnodbView, TuningView, SessionsView, MemoryView, WaitsView, IoView, HostView, RecordingsView, IndexesView, TablesView, ConfigView, SchemaDiagramView, AccountsView];
+const LAZY_VIEWS = [InnodbView, TuningView, SessionsView, MemoryView, WaitsView, IoView, CollectView, IndexesView, TablesView, ConfigView, SchemaDiagramView, AccountsView];
 /** Focuses the element with *id* after this task, or once it appears: a view
  * whose chunk is still loading mounts its heading a moment later (up to 2 s). */
 /** A view's title, for focus. A view with tabs keeps every tab mounted
@@ -713,9 +712,14 @@ export function Server({
   const [memory, setMemory] = useState<Bound<MemoryReport> | null>(null);
   const [waits, setWaits] = useState<Bound<WaitsReport> | null>(null);
   const [io, setIo] = useState<Bound<IoReport> | null>(null);
-  // Host: read only on a click (it opens SSH). Its seconds are not saved with the session.
+  // Host: Refresh all reading (/api/remote/host, shown as Last reading) plus
+  // connections that started or finished an OS collection (hostRefreshes).
   const [host, setHost] = useState<Bound<HostResponse> | null>(null);
-  const [hostInterval, setHostInterval] = useState(10);
+  const [hostCollected, setHostCollected] = useState<Record<string, object>>({});
+  const markHostCollected = useCallback((key: string, marker: object) => {
+    setHostCollected((prev) => (prev[key] === marker ? prev : { ...prev, [key]: marker }));
+  }, []);
+  const hostInterval = 10;
   const [locks, setLocks] = useState<Bound<LocksReport> | null>(null);
   const [indexes, setIndexes] = useState<Bound<IndexesReport> | null>(null);
   const [tables, setTables] = useState<Bound<TablesReport> | null>(null);
@@ -878,8 +882,7 @@ export function Server({
     memory: memory?.key || "",
     waits: waits?.key || "",
     io: io?.key || "",
-    host: host?.key || "",
-    recordings: "",
+    host: host?.key || activeKey,
     locks: locks?.key || "",
     indexes: indexes?.key || "",
     tables: tables?.key || "",
@@ -1036,11 +1039,11 @@ export function Server({
   // shell, so Refresh all and the loop banner below still cover it.
   const [keptViews, setKeptViews] = useState<ServerKind[]>(() => {
     const list: ServerKind[] = [];
-    if (initial?.kind && ["maintenance", "service", "tables", "instruments", "accounts", "config", "recordings"].includes(initial.kind)) list.push(initial.kind);
+    if (initial?.kind && ["maintenance", "service", "tables", "instruments", "accounts", "config", "host"].includes(initial.kind)) list.push(initial.kind);
     return list;
   });
   function keepMounted(view: ServerKind) {
-    if (["maintenance", "service", "tables", "instruments", "accounts", "config", "recordings"].includes(view))
+    if (["maintenance", "service", "tables", "instruments", "accounts", "config", "host"].includes(view))
       setKeptViews((list) => (list.includes(view) ? list : [...list, view]));
   }
   /** A link from a report may read with that report's schema or table only
@@ -1208,8 +1211,7 @@ export function Server({
         memory: memory?.report,
         waits: waits?.report,
         io: io?.report,
-        host: host?.report,
-        recordings: null,
+        host: host?.report || hostCollected[activeKey] || null,
         locks: locks?.report,
         indexes: indexes?.report,
         tables: tables?.report,
@@ -1224,12 +1226,12 @@ export function Server({
     );
   const reportOfRef = useRef(reportOf);
   reportOfRef.current = reportOf;
-  /** Host is in Refresh all whenever it was read successfully on this
-   * connection by a click; Refresh all always sends open: false (never opens
-   * SSH), regardless of Health's host line. */
+  /** OS and eBPF is in Refresh all whenever this connection already read the
+   * host or started/finished an OS collection; Refresh all always sends
+   * open: false (never opens SSH), regardless of Health's host line. */
   function hostRefreshes(key: string): boolean {
-    // Host metrics need no bpftrace or sudo: a successful read is enough.
-    return !!host && host.key === key && !!host.report.host;
+    // Host metrics need no bpftrace or sudo: a successful read or OS collection is enough.
+    return (!!host && host.key === key && !!host.report.host) || !!hostCollected[key];
   }
   /** Read every section with its current settings, whether or not it has
    * been opened. Imported diagrams remain local documents and are never replaced. */
@@ -1431,7 +1433,7 @@ export function Server({
             stopped
               ? { state: "stopped", report }
               : noSession
-                ? { state: "skipped", error: "SSH session closed. Read host on Host to reopen it.", report }
+                ? { state: "skipped", error: "SSH session closed. Start a collection in OS and eBPF to reopen it.", report }
                 : { state: "failed", error: (e as Error).message, report },
           );
           if (!stopped && current.view === "cluster" && connectionKey(currentConnection()) === readKey) propOnClusterFailed?.(readKey, (e as Error).message);
@@ -1699,7 +1701,7 @@ export function Server({
   // Counting does not allocate request closures or inspect in-flight reads on
   // every render; build the actual tasks only when Refresh all starts.
   // Service reads over SSH only on view open or its own Refresh, never in Refresh all.
-  const refreshableCount = ALL_SERVER_VIEWS.length - 3 - (villagesql ? 0 : 1) + EXTRA_REFRESH_SECTIONS.length +
+  const refreshableCount = ALL_SERVER_VIEWS.length - 2 - (villagesql ? 0 : 1) + EXTRA_REFRESH_SECTIONS.length +
     (hostRefreshes(activeKey) ? 1 : 0) +
     (refreshDiagramDatabase(diagram, diagramDatabase, activeKey) ? 1 : 0);
   const refreshDone = refreshHere ? refreshHere.views.filter((v) => outcome(v) === "ok").length : 0;
@@ -2395,19 +2397,6 @@ export function Server({
             onOpenTop={(name, from) => openView("top", name, from)}
           />
         );
-      case "host":
-        return (
-          <HostView
-            {...common}
-            selection={selection("host")}
-            interval={hostInterval}
-            onIntervalChange={setHostInterval}
-            report={host}
-            onReport={setHost}
-            onOpenRemoteSetup={onOpenRemoteSetup}
-            onOpenView={openView}
-          />
-        );
       case "locks":
         return (
           <LocksView
@@ -2446,7 +2435,7 @@ export function Server({
       // is its own place (choose() routes there).
       case "replication":
       case "cluster":
-      case "recordings":
+      case "host":
       case "maintenance":
       case "service":
       case "tables":
@@ -2486,8 +2475,9 @@ export function Server({
                   <>
                     <p>
                       Live views of the connection in use for query workload and resource consumption:
-                      Top statements, Processlist, Waits, and I/O. Each view reads when you open it;
-                      Refresh reads again or retries a failed read. Its numbers stay in memory until you close the workspace.
+                      Top statements, Processlist, Memory, Waits, I/O, and OS and eBPF. SQL views read when you open
+                      them; Refresh reads again or retries a failed read. OS and eBPF opens SSH only when Start is
+                      pressed. Numbers stay in memory until you close the workspace.
                     </p>
                     <p>
                       They only read, except Kill in Processlist (with explicit confirmation).
@@ -2802,16 +2792,20 @@ export function Server({
                   </ViewSwitcherContext.Provider>
                 </div>
               )}
-              {keptViews.includes("recordings") && (
-                <div className="server-keep" hidden={kind !== "recordings"}>
-                  <ViewSwitcherContext.Provider value={switcherFor("recordings")}>
-                  <ViewOnScreenContext.Provider value={onScreen && kind === "recordings" && !(compact && showList)}>
-                  <RecordingsView
+              {keptViews.includes("host") && (
+                <div className="server-keep" hidden={kind !== "host"}>
+                  <ViewSwitcherContext.Provider value={switcherFor("host")}>
+                  <ViewOnScreenContext.Provider value={onScreen && kind === "host" && !(compact && showList)}>
+                  <InspectorContext.Provider value={{ ...inspector, open: inspector.open && kind === "host" }}>
+                  <CollectView
                     {...common}
-                    hostReadiness={host && host.key === activeKey ? host.report.readiness : null}
+                    selection={selection("host")}
+                    lastReading={host}
+                    onHostCollected={markHostCollected}
                     onOpenRemoteSetup={onOpenRemoteSetup}
                     onOpenView={openView}
                   />
+                  </InspectorContext.Provider>
                   </ViewOnScreenContext.Provider>
                   </ViewSwitcherContext.Provider>
                 </div>
