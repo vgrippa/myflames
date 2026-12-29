@@ -67,6 +67,7 @@ whose names come from the lab facts of 2026-12-18.
 """
 import contextlib
 import datetime
+import math
 import posixpath
 import re
 import struct
@@ -349,9 +350,11 @@ def _int(value, default=None):
 
 def _float(value, default=None):
     try:
-        return float(value)
+        number = float(value)
     except (TypeError, ValueError):
         return default
+    # A host file can say "nan" or "inf"; JSON has neither.
+    return number if math.isfinite(number) else default
 
 
 def _single_int(text):

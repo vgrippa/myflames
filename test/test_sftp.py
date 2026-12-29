@@ -1099,6 +1099,26 @@ class TestAuthentication(Isolated):
             session.stat('/log')
         self.assertNotIn('very-private-password', str(caught.exception))
 
+    def test_long_failure_text_is_never_cut_inside_a_line(self):
+        # The caller redacts the database password from this text. Half of it
+        # would not be recognized any more.
+        password = 'db-secret-long-value-42'
+        cases = ['x' * 395 + password,
+                 'first line\n' + 'x' * 380 + password + ' tail',
+                 password + '\n' + 'y' * 16375 + '\nlast line',
+                 'z' * 20000 + password]
+        for text in cases:
+            server = PipeServer(failure=text)
+            self.addCleanup(self.check_server, server)
+            with self.subTest(length=len(text)), self.assertRaises(sftp.SftpError) as caught:
+                sftp.SftpSession(SPEC, _process=server)
+            shown = str(caught.exception).replace(password, '')
+            for size in range(4, len(password)):
+                self.assertNotIn(password[:size], shown)
+                self.assertNotIn(password[-size:], shown)
+            self.assertLess(len(shown), 460)
+        self.assertNotIn('xxx', shown)
+
     def test_key_auth_failure_has_plain_actionable_error(self):
         server = PipeServer(failure='reader@example.test: Permission denied (publickey).')
         self.addCleanup(self.check_server, server)

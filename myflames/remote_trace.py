@@ -26,6 +26,9 @@ from .connector import ConnectorError
 OPERATION = 'remote_trace'
 OUTPUT_CAP = galera_host.TRACE_OUTPUT_CAP
 MAX_RESULTS = 64
+# 3600 s at 2 s per sample, with room for a limit timer that fires late.
+MAX_SAVED_POINTS = 1900
+MAX_SAVED_SCAN = 512  # Saved files of every connection, newest first.
 SPAWN_WINDOW_S = 30
 STOP_TIMEOUT_S = 15
 SHUTDOWN_STOP_TIMEOUT_S = 3
@@ -1420,11 +1423,19 @@ def _send_stop_signal(workspace, job, timeout_s=STOP_TIMEOUT_S, repeat=False):
         reason = str(exc)
     finally:
         with _LOCK:
-            if sent:
+            # The last recording can exit while this command runs. Then there
+            # is nothing left to stop, and a finished collection never changes.
+            live = _live_early_runners(job)
+            if public['state'] in TERMINAL:
+                pass
+            elif sent:
                 public['stop'].update(signal='sent', message=None)
-                for runner in _live_early_runners(job):
+                for runner in live:
                     if runner['public']['state'] == 'running':
                         runner['public']['state'] = 'resolving'
+            elif not live:
+                if public['stop']['signal'] is None:
+                    public['stop'].update(signal='not_needed', message=None)
             elif reason is not None and public['stop']['signal'] != 'sent':
                 public['stop'].update(signal='failed', message=_redact_text(
                     reason + ' The recordings keep running until their timers. myflames tries again by itself.', known))
@@ -1584,8 +1595,9 @@ def _run_item(workspace, job, runner, audit, remote, conn):
     def spawned():
         nonlocal timer
         now = time.monotonic()
-        runner['spawned'], runner['started'], runner['ends_at'] = True, now, time.time() + item['kill_budget_s']
         first = not job['spawned']
+        with _LOCK:  # The coordinator reads these together.
+            runner['started'], runner['ends_at'], runner['spawned'] = now, time.time() + item['kill_budget_s'], True
         job['spawned'] = True
         if first:
             job['first_spawn'] = now
@@ -2006,25 +2018,35 @@ def list_collections(payload, workspace):
     target = _target(workspace, payload['connection'])
     with _LOCK:
         jobs = _registry(workspace)['jobs']
+        in_memory = set(jobs)
         summaries = [_view(job, summary=True) for job in jobs.values()
                      if job['pre']['target']['identity'] == target['identity']]
-        folder = workspace.store.path.parent / 'recordings'
-        if folder.exists():
-            secret_store._ensure_private_directory(folder)
-            seen = 0
-            for path in folder.iterdir():
-                if re.fullmatch(r'[0-9a-f]{32}\.json', path.name) is None or path.stem in jobs:
-                    continue
-                seen += 1
-                if seen > MAX_RESULTS:
+    # Files are read without the lock: a running collection keeps going.
+    folder = workspace.store.path.parent / 'recordings'
+    if folder.exists():
+        secret_store._ensure_private_directory(folder)
+        found = []
+        for path in folder.iterdir():
+            if re.fullmatch(r'[0-9a-f]{32}\.json', path.name) is not None and path.stem not in in_memory:
+                try:
+                    found.append((path.lstat().st_mtime, path.stem))
+                except OSError:
+                    continue  # Deleted since the folder was listed.
+        kept = 0
+        for _mtime, key in sorted(found, reverse=True)[:MAX_SAVED_SCAN]:
+            try:
+                saved = _read_saved(workspace, key)
+            except (ValueError, OSError):
+                continue  # One damaged file never hides the others.
+            if saved is not None and saved['pre']['target']['identity'] == target['identity']:
+                summaries.append(_view(saved, summary=True))
+                kept += 1
+                if kept >= MAX_RESULTS:
                     break
-                saved = _read_saved(workspace, path.stem)
-                if saved is not None and saved['pre']['target']['identity'] == target['identity']:
-                    summaries.append(_view(saved, summary=True))
-        catalog = copy.deepcopy(ebpf_catalog.entries(None))
-        for entry in catalog:
-            entry.update(enabled=None, why_not=None)
-        return {'collections': summaries, 'catalog': catalog}
+    catalog = copy.deepcopy(ebpf_catalog.entries(None))
+    for entry in catalog:
+        entry.update(enabled=None, why_not=None)
+    return {'collections': summaries, 'catalog': catalog}
 
 
 def get(payload, workspace):
@@ -2115,7 +2137,7 @@ def _validate_saved_public(public, key):
     part = public['os']
     if part is not None:
         if (not isinstance(part, dict) or set(part) != {'state', 'sections', 'points', 'next', 'report', 'family', 'message', 'late_samples'}
-                or part['state'] not in ('done', 'failed') or not isinstance(part['points'], list) or len(part['points']) > 1801
+                or part['state'] not in ('done', 'failed') or not isinstance(part['points'], list) or len(part['points']) > MAX_SAVED_POINTS
                 or not isinstance(part['sections'], list) or not part['sections']
                 or any(not isinstance(v, str) or v not in host_metrics.SECTIONS for v in part['sections'])
                 or any(not isinstance(v, dict) for v in part['points'])
@@ -2167,7 +2189,7 @@ def delete(payload, workspace):
             os.close(fd)
             path.unlink()
         _registry(workspace)['jobs'].pop(key, None)
-        return {'deleted': True}
+        return {'collection_id': key, 'deleted': True}
 
 
 def shutdown(workspace):
@@ -2181,6 +2203,12 @@ def shutdown(workspace):
         for job in jobs:
             if 'closing' in job:
                 job['closing'] = True
+    # First no collection may start another recording; then each host gets its
+    # Stop, one after the other.
+    for job in jobs:
+        for name in ('stop_event', 'starter_wake', 'context_wake', 'wake'):
+            if name in job:
+                job[name].set()
     for job in jobs:
         _request_stop(workspace, job, ended_by='closed', timeout_s=SHUTDOWN_STOP_TIMEOUT_S)
         job['stop_event'].set()

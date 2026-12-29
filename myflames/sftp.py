@@ -827,7 +827,11 @@ class SftpSession(object):
                     break
                 with self._stderr_lock:
                     self._stderr.extend(data)
-                    del self._stderr[:-16384]
+                    if len(self._stderr) > 16384:
+                        # Drop whole lines only: see _failure().
+                        del self._stderr[:-16384]
+                        end = self._stderr.find(b'\n')
+                        del self._stderr[:end + 1 if end >= 0 else len(self._stderr)]
         except (OSError, ValueError):
             pass
 
@@ -856,7 +860,16 @@ class SftpSession(object):
                       'password': 'the saved password'}[self.auth]
             return SftpAuthError('SSH sign-in failed for %s: the server did not accept %s.' % (target, method))
         if detail:
-            return SftpError('SSH file transfer stopped. ' + detail[:400])
+            # Never cut inside a line. This session knows only its own secret:
+            # half of another password would pass the caller's redaction.
+            shown, size = [], 0
+            for line in detail.split('\n'):
+                size += len(line) + 1
+                if size > 401:
+                    break
+                shown.append(line)
+            return SftpError('SSH file transfer stopped. ' + ('\n'.join(shown).strip()
+                                                              or 'The server sent a longer message than myflames shows.'))
         if self._ready:
             return SftpError('The SSH connection to %s was lost.' % target)
         # ssh at LogLevel=ERROR says nothing when the server drops the
