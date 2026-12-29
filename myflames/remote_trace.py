@@ -1971,13 +1971,13 @@ def _execute(workspace, job, audit):
                 if item['state'] == 'planned':
                     item.update(state='cancelled', ended_at=_iso(), message=_redact_text('Stopped before this recording started.', job['known']))
             has_os = public['os'] is not None and (public['os']['report'] is not None or bool(public['os']['points']))
-            public.update(state='done' if has_os or any(item['has_result'] for item in public['items']) else 'failed', finished_at=_iso())
+            state = 'done' if has_os or any(item['has_result'] for item in public['items']) else 'failed'
             if public['ended_by'] is None:
                 public['ended_by'] = 'error'
         try:
             if audit is not None:
-                status = 'refused' if not job['spawned'] else 'unknown' if not all_exits else 'ok' if public['state'] == 'done' else 'error'
-                audit.complete(status, outcome=public['state'], message='Collection finished.')
+                status = 'refused' if not job['spawned'] else 'unknown' if not all_exits else 'ok' if state == 'done' else 'error'
+                audit.complete(status, outcome=state, message='Collection finished.')
         finally:
             with _LOCK:
                 key = public['collection_id']
@@ -1995,6 +1995,9 @@ def _execute(workspace, job, audit):
                 # Programs and transport material are not results and are never
                 # retained after the worker and limit timer have finished.
                 job['pre']['programs'].clear()
+                # Last: a finished collection can be kept, deleted, or followed
+                # by another Start, so nothing may still be held here.
+                public.update(state=state, finished_at=_iso())
 
 
 def list_collections(payload, workspace):
@@ -2124,7 +2127,7 @@ def save(payload, workspace):
     with _LOCK:
         job = _job(payload, workspace, 'save')
         public = job['public']
-        if public['state'] != 'done' or (job.get('worker') is not None and job['worker'].is_alive()):
+        if public['state'] != 'done':
             _refuse('Only a finished collection with parsed results can be saved.', 'not_finished')
         if public['saved']:
             return _view(job)
@@ -2155,7 +2158,7 @@ def save(payload, workspace):
 def delete(payload, workspace):
     with _LOCK:
         job = _job(payload, workspace, 'delete')
-        if job['public']['state'] not in TERMINAL or job.get('worker') and job['worker'].is_alive():
+        if job['public']['state'] not in TERMINAL:
             _refuse('Stop this collection before deleting it.', 'busy')
         key = job['public']['collection_id']
         if job['public']['saved']:

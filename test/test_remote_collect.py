@@ -14,7 +14,7 @@ import time
 from unittest import mock
 
 from myflames import ebpf_catalog as real_catalog
-from myflames import galera_host, health, host_metrics as real_metrics
+from myflames import dbops, galera_host, health, host_metrics as real_metrics
 from myflames import read_cancel, remote_actions, remote_trace, ssh_connections
 from test_remote_trace import TraceHarness
 
@@ -193,6 +193,25 @@ class CollectionTests(CollectHarness):
             view = self.finish(self.start(review))
         self.assertEqual(view['state'], 'done', view)
         self.assertEqual(self.trace_commands[0][1]['stdin_bytes'], program.encode('utf-8'))
+
+    def test_done_is_shown_only_when_keep_delete_and_start_are_possible(self):
+        in_audit, release = threading.Event(), threading.Event()
+        complete = dbops.AuditTrail.complete
+        def slow(audit, *args, **kwargs):
+            in_audit.set()
+            self.assertTrue(release.wait(5))
+            return complete(audit, *args, **kwargs)
+        with mock.patch.object(dbops.AuditTrail, 'complete', slow):
+            started = self.start(self.planned())
+            self.assertTrue(in_audit.wait(5))
+            self.assertNotIn(self.get(started)['state'], remote_trace.TERMINAL)
+            release.set()
+            self.wait_for(lambda: self.get(started)['state'] in remote_trace.TERMINAL)
+        # No join: the state alone promises that these three work.
+        self.assertTrue(remote_trace.save({'collection_id': started['collection_id']}, self.workspace)['saved'])
+        second = self.start(self.planned())
+        self.assertEqual(self.finish(second)['state'], 'done')
+        remote_trace.delete({'collection_id': started['collection_id']}, self.workspace)
 
     def test_failed_claim_cleanup_still_ends_the_collection(self):
         class BrokenClaim(object):
