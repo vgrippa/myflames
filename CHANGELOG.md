@@ -18,4 +18,6 @@ This file lists the changes merged since the last release. Add an entry under [U
 
 ### Bug fixes
 
+- **Latency recordings**: the charts of **Run queue latency**, **Block I/O latency** and **fsync by file kind** now show the calls that took 0 or 1 µs, which were counted in the totals but had no bar, and no longer show empty rows such as "3 to 4 µs" between two neighboring ranges. Recordings saved by earlier releases are shown correctly too.
+- **Memory chart**: the axis now uses round binary steps, and wide axis labels are no longer cut off.
 - **Service actions on MariaDB Galera nodes with a slow recovery**: Restart, Stop and Rolling restart no longer refuse a healthy node with "The service start time differs by more than 10 seconds from SQL time minus Uptime". MariaDB 10.6.28, 10.11.19, 11.4.13, 11.8.9, 12.3.3, 13.0.2 and 13.1.1, and later releases of each series, run Galera recovery before the server starts, inside the same service process, and a recovery longer than 10 seconds made the **Same server** check fail until the next restart. The check now accepts a server that started while its service was starting, when the process ID and the full hostname also match. The same check also blocked **Host** and **Recordings** on those nodes.

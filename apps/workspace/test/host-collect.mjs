@@ -562,6 +562,12 @@ try {
     return labels.length <= 1 || [...labels].every((label) => label.querySelector("[data-trend-latest]"));
   })), "all multi-series legends pair each label with a latest value");
   assert.ok(await page.$(`${view("host")} [data-trend-card="memory"] .trend-card-latest`), "single-series chart keeps the large latest value");
+  assert.deepEqual(await page.$$eval(`${view("host")} [data-trend-card="memory"] .time-chart-tick[text-anchor="end"]:not([data-time-tick])`,
+    (els) => els.map((e) => e.textContent)), ["0 B", "1.5 GiB", "3 GiB"], "a byte axis has round binary ticks");
+  assert.ok(await page.$$eval(`${view("host")} .time-chart-svg`, (charts) => charts.every((svg) => {
+    const left = svg.getBoundingClientRect().left;
+    return [...svg.querySelectorAll(".time-chart-tick")].every((tick) => tick.getBoundingClientRect().left >= left - 0.5);
+  })), "no axis label is cut off at the left edge");
   assert.doesNotMatch(await text(`${cpuCard} [data-trend-stats]`), /Lowest|Highest/, "multi-series extrema go in the table under series names");
   assert.deepEqual(await page.$$eval(`${cpuCard} [data-time-tick]`, (els) => els.map((el) => el.textContent)),
     ["0:00", "0:05", "0:10", "0:15", "0:20"], "round ticks begin at zero instead of the first sample");
@@ -785,6 +791,7 @@ try {
     base: getComputedStyle(el).getPropertyValue("--text-base").trim(),
   })));
   assert.ok(resultSizes.length > 0 && resultSizes.every(({ size, base }) => size === base), "histogram labels, counts and notes use workspace text size");
+  assert.equal(await page.$$eval(`${view("host")} .rec-hist-row[data-empty]`, (els) => els.length), 0, "neighboring buckets have no empty row between them");
   assert.deepEqual(
     await page.$$eval(`${view("host")} .rec-notes li`, (els) => els.map((e) => e.textContent)),
     histRec.result.notes,

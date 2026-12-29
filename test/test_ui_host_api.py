@@ -57,7 +57,8 @@ class HostApiTests(TraceHarness):
                 self.assertEqual(self.post(path, payload)[0], 200)
                 dispatch.assert_called_once()
         self.assertIn('/api/remote/trace/run', ui._WRITE_PATHS)
-        self.assertIn('/api/remote/trace/cancel', ui._SQL_OUTCOME_PATHS)
+        self.assertIn('/api/remote/trace/stop', ui._SQL_OUTCOME_PATHS)
+        self.assertNotIn('/api/remote/trace/cancel', remote_trace.PATHS)
         for path in remote_trace.PATHS:
             self.assertNotIn(path, ui._CONNECTION_PATHS)
 
@@ -93,7 +94,8 @@ class HostApiTests(TraceHarness):
 
         cases = (('/api/remote/trace/readiness', {'open': True}, 200, 'state'),
                  ('/api/remote/host', {'open': True, 'interval': 5}, 400, 'code'),
-                 ('/api/remote/trace/plan', {'catalog_id': 'cpu_profile', 'options': {'seconds': 5}}, 400, 'code'))
+                 ('/api/remote/trace/plan', {'os': [], 'recordings': [{'catalog_id': 'cpu_profile', 'options': {}}],
+                                             'limit_s': 10, 'interval_s': 2}, 400, 'code'))
         with mock.patch.object(self.metrics, 'session_for', real_host_metrics.session_for), \
                 mock.patch.object(sftp_api, '_lease', side_effect=changed), \
                 mock.patch.object(ssh_connections, 'open_session') as opener:
@@ -114,7 +116,8 @@ class HostApiTests(TraceHarness):
 
         cases = (('/api/remote/trace/readiness', {'open': True}, 200, 'state'),
                  ('/api/remote/host', {'open': True, 'interval': 5}, 400, 'code'),
-                 ('/api/remote/trace/plan', {'catalog_id': 'cpu_profile', 'options': {'seconds': 5}}, 400, 'code'))
+                 ('/api/remote/trace/plan', {'os': [], 'recordings': [{'catalog_id': 'cpu_profile', 'options': {}}],
+                                             'limit_s': 10, 'interval_s': 2}, 400, 'code'))
         with mock.patch.object(self.metrics, 'session_for', real_host_metrics.session_for), \
                 mock.patch.object(sftp_api, '_lease', side_effect=deleted), \
                 mock.patch.object(ssh_connections, 'open_session') as opener:
@@ -176,8 +179,9 @@ class HostApiTests(TraceHarness):
             self.assertEqual(passive_ready['state'], 'no_session')
             for path, payload in (('/api/remote/trace/readiness', {'connection': self._conn_dict(), 'open': True}),
                                   ('/api/remote/host', {'connection': self._conn_dict(), 'interval': 5, 'open': True}),
-                                  ('/api/remote/trace/plan', {'connection': self._conn_dict(),
-                                                              'catalog_id': 'cpu_profile', 'options': {'seconds': 5}})):
+                                  ('/api/remote/trace/plan', {'connection': self._conn_dict(), 'os': [],
+                                                              'recordings': [{'catalog_id': 'cpu_profile', 'options': {}}],
+                                                              'limit_s': 10, 'interval_s': 2})):
                 with self.subTest(path=path):
                     err_status, err_result = self.post(path, payload)
                     self.assertEqual(err_status, 400, err_result)
@@ -201,20 +205,26 @@ class HostApiTests(TraceHarness):
         self.assertFalse(self.sql_opens)
 
     def test_plan_run_get_save_delete_and_replay_through_http(self):
-        payload = {'connection': self._conn_dict(), 'catalog_id': 'cpu_profile', 'options': {'seconds': 5}}
+        payload = {'connection': self._conn_dict(), 'os': [],
+                   'recordings': [{'catalog_id': 'cpu_profile', 'options': {}}],
+                   'limit_s': 10, 'interval_s': 2}
         status, plan = self.post('/api/remote/trace/plan', payload)
         self.assertEqual(status, 200, plan)
         status, started = self.post('/api/remote/trace/run', {'token': plan['token']})
         self.assertEqual(status, 200, started)
         self.assertEqual(self.finish(started)['state'], 'done')
-        status, result = self.post('/api/remote/trace/get', {'recording_id': started['recording_id']})
+        status, result = self.post('/api/remote/trace/get', {'collection_id': started['collection_id'], 'after': 0})
         self.assertEqual(status, 200, result)
         self.assertEqual(result['state'], 'done')
-        self.assertIsNotNone(result['result'])
+        self.assertTrue(result['items'][0]['has_result'])
+        status, parsed = self.post('/api/remote/trace/result',
+                                   {'collection_id': started['collection_id'], 'catalog_id': 'cpu_profile'})
+        self.assertEqual(status, 200, parsed)
+        self.assertIsNotNone(parsed['result'])
         self.assertIn('context', result)
         self.assertEqual(self.post('/api/remote/trace/run', {'token': plan['token']})[0], 400)
         for action in ('save', 'delete'):
-            status, result = self.post('/api/remote/trace/' + action, {'recording_id': started['recording_id']})
+            status, result = self.post('/api/remote/trace/' + action, {'collection_id': started['collection_id']})
             self.assertEqual(status, 200, result)
 
     def test_health_without_session_returns_reason_and_never_opens_ssh(self):

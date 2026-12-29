@@ -30,11 +30,12 @@ const SERIES_STYLES: readonly SeriesStyle[] = [
 
 const SVG_W = 480;
 const SVG_H = 164;
+/** The least room left of the plot; wider tick labels get more. */
 const PAD_L = 56;
+const TICK_CHAR_W = 7.2;
 const PAD_R = 14;
 const PAD_T = 14;
 const PAD_B = 28;
-const PLOT_W = SVG_W - PAD_L - PAD_R;
 const PLOT_H = SVG_H - PAD_T - PAD_B;
 
 function niceCeiling(rawMax: number, floorMax = 1): number {
@@ -45,6 +46,13 @@ function niceCeiling(rawMax: number, floorMax = 1): number {
   const frac = target / base;
   const step = frac <= 1 ? 1 : frac <= 2 ? 2 : frac <= 2.5 ? 2.5 : frac <= 5 ? 5 : 10;
   return step * base;
+}
+
+/** Byte axes end on a binary step, so the middle tick is round too (1 GiB, 512 MiB, 0 B). */
+function byteCeiling(rawMax: number): number {
+  if (!Number.isFinite(rawMax) || rawMax <= 1024) return 1024;
+  const step = 2 ** Math.ceil(Math.log2(rawMax));
+  return rawMax <= step * 0.75 ? step * 0.75 : step;
 }
 
 function seriesSegments(points: readonly SamplePoint[]): { lines: SamplePoint[][]; singles: SamplePoint[] } {
@@ -75,6 +83,7 @@ export function TimeChart({
   help,
   yAxisLabel,
   yCeilingHint,
+  byteAxis = false,
   summarySeriesIndex = 0,
   emptyText = "Waiting for the first sample...",
 }: {
@@ -89,6 +98,8 @@ export function TimeChart({
   yAxisLabel: string;
   /** Optional ceiling cap hint (for example 100 for percentage charts). */
   yCeilingHint?: number;
+  /** The values are bytes: end the axis on a binary step. */
+  byteAxis?: boolean;
   summarySeriesIndex?: number;
   emptyText?: string;
 }) {
@@ -119,7 +130,7 @@ export function TimeChart({
       return { series: s, sampled, segments: seriesSegments(sampled) };
     });
 
-    const ceil = yCeilingHint && maxVal > 0 && maxVal <= yCeilingHint
+    const ceil = byteAxis ? byteCeiling(maxVal) : yCeilingHint && maxVal > 0 && maxVal <= yCeilingHint
       ? Math.min(yCeilingHint, niceCeiling(maxVal, yCeilingHint === 100 ? 10 : 1))
       : niceCeiling(maxVal, yCeilingHint === 100 ? 10 : 1);
 
@@ -143,10 +154,13 @@ export function TimeChart({
     const highest = primaryNums.length ? Math.max(...primaryNums) : null;
 
     return { prepared, ceil, hasValue, xMin, xMax, xSpan, xTicks, latest, lowest, highest };
-  }, [series, times, count, yCeilingHint, summarySeriesIndex]);
+  }, [series, times, count, yCeilingHint, byteAxis, summarySeriesIndex]);
 
+  const yTicks = [0, computed.ceil / 2, computed.ceil].map((value) => ({ value, label: tickFormat(value) }));
+  const padL = Math.max(PAD_L, Math.ceil(Math.max(...yTicks.map((tick) => tick.label.length)) * TICK_CHAR_W) + 10);
+  const plotW = SVG_W - padL - PAD_R;
   const xPos = (t: number) => {
-    return PAD_L + ((t - computed.xMin) / computed.xSpan) * PLOT_W;
+    return padL + ((t - computed.xMin) / computed.xSpan) * plotW;
   };
   const yPos = (v: number) => PAD_T + PLOT_H * (1 - Math.max(0, v) / computed.ceil);
 
@@ -164,12 +178,12 @@ export function TimeChart({
     const rect = svgRef.current.getBoundingClientRect();
     if (rect.width <= 0) return;
     const svgX = ((e.clientX - rect.left) / rect.width) * SVG_W;
-    const clamped = Math.max(PAD_L, Math.min(PAD_L + PLOT_W, svgX));
+    const clamped = Math.max(padL, Math.min(padL + plotW, svgX));
     if (count === 1) {
       setHoverIndex(0);
       return;
     }
-    const targetT = computed.xMin + ((clamped - PAD_L) / PLOT_W) * computed.xSpan;
+    const targetT = computed.xMin + ((clamped - padL) / plotW) * computed.xSpan;
     let best = 0;
     let bestDist = Infinity;
     for (let i = 0; i < count; i++) {
@@ -211,7 +225,6 @@ export function TimeChart({
   }
 
   const xTicks = computed.xTicks;
-  const yTicks = [0, computed.ceil / 2, computed.ceil];
   const titleId = `trend-${id}-title`;
 
   return (
@@ -289,20 +302,20 @@ export function TimeChart({
         >
           {/* Horizontal gridlines and y-axis ticks */}
           {yTicks.map((tick, idx) => {
-            const y = yPos(tick);
+            const y = yPos(tick.value);
             return (
               <g key={idx}>
-                <line className="time-chart-grid" x1={PAD_L} x2={PAD_L + PLOT_W} y1={y} y2={y} />
-                <text className="time-chart-tick" x={PAD_L - 6} y={y + 4} textAnchor="end">
-                  {tickFormat(tick)}
+                <line className="time-chart-grid" x1={padL} x2={padL + plotW} y1={y} y2={y} />
+                <text className="time-chart-tick" x={padL - 6} y={y + 4} textAnchor="end">
+                  {tick.label}
                 </text>
               </g>
             );
           })}
 
           {/* Axes */}
-          <line className="time-chart-axis" x1={PAD_L} x2={PAD_L} y1={PAD_T} y2={PAD_T + PLOT_H} />
-          <line className="time-chart-axis" x1={PAD_L} x2={PAD_L + PLOT_W} y1={PAD_T + PLOT_H} y2={PAD_T + PLOT_H} />
+          <line className="time-chart-axis" x1={padL} x2={padL} y1={PAD_T} y2={PAD_T + PLOT_H} />
+          <line className="time-chart-axis" x1={padL} x2={padL + plotW} y1={PAD_T + PLOT_H} y2={PAD_T + PLOT_H} />
 
           {/* X-axis ticks (m:ss) */}
           {xTicks.map((t, idx) => {
@@ -315,7 +328,7 @@ export function TimeChart({
             );
           })}
           {count === 0 && (
-            <text className="time-chart-empty" x={PAD_L + PLOT_W / 2} y={PAD_T + PLOT_H / 2 + 4} textAnchor="middle">
+            <text className="time-chart-empty" x={padL + plotW / 2} y={PAD_T + PLOT_H / 2 + 4} textAnchor="middle">
               {emptyText}
             </text>
           )}

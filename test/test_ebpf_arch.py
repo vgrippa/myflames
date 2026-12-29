@@ -109,7 +109,8 @@ class TestArchPlanAndSyscallsParse(TraceHarness):
                     )
 
                 self.catalog.parse.reset_mock()
-                result = self.finish(self.start(planned))
+                started = self.start(planned)
+                result = self.finish(started)
                 self.assertEqual(result['state'], 'done', result)
                 self.catalog.parse.assert_called_once()
                 _, kwargs = self.catalog.parse.call_args
@@ -122,7 +123,8 @@ class TestArchPlanAndSyscallsParse(TraceHarness):
         }
         self.catalog.parse.return_value = {'error': 'attach failed', 'retryable': False}
         planned = self.planned(catalog_id='syscalls', options={'seconds': 5, 'acknowledge_overhead': True})
-        result = self.finish(self.start(planned))
+        started = self.start(planned)
+        result = self.finish(started)
         self.assertEqual(result['state'], 'failed')
         self.catalog.parse.assert_called_once()
         _, kwargs = self.catalog.parse.call_args
@@ -141,16 +143,20 @@ class TestArchPlanAndSyscallsParse(TraceHarness):
 
         self.ebpf['arch'] = 'x86_64'
         p_x86 = self.planned(catalog_id='syscalls', options={'seconds': 5, 'acknowledge_overhead': True})
-        r_x86 = self.finish(self.start(p_x86))
-        self.assertEqual(r_x86['result']['rows'][0]['syscall'], 'fsync')
-        self.assertEqual(r_x86['result']['notes'], [
+        started_x86 = self.start(p_x86)
+        self.finish(started_x86)
+        r_x86 = self.recording_result(started_x86, 'syscalls')['result']
+        self.assertEqual(r_x86['rows'][0]['syscall'], 'fsync')
+        self.assertEqual(r_x86['notes'], [
             'Thread kinds come from OS thread names only: Performance Schema is off.'])
 
         self.ebpf['arch'] = 'aarch64'
         p_arm = self.planned(catalog_id='syscalls', options={'seconds': 5, 'acknowledge_overhead': True})
-        r_arm = self.finish(self.start(p_arm))
-        self.assertEqual(r_arm['result']['rows'][0]['syscall'], 'syscall 74')
-        self.assertTrue(any('only for x86_64' in n for n in r_arm['result'].get('notes', [])))
+        started_arm = self.start(p_arm)
+        self.finish(started_arm)
+        r_arm = self.recording_result(started_arm, 'syscalls')['result']
+        self.assertEqual(r_arm['rows'][0]['syscall'], 'syscall 74')
+        self.assertTrue(any('only for x86_64' in n for n in r_arm.get('notes', [])))
 
 
 class TestSyscallsCatalogArch(unittest.TestCase):

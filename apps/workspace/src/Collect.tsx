@@ -129,6 +129,7 @@ const fmtPages = (v: number) => {
 };
 const fmtNumTick = (v: number) => (v < 10 && !Number.isInteger(v) ? v.toFixed(1) : String(Math.round(v)));
 const fmtBytes = (v: number) => bytes(v);
+const fmtBytesTick = (v: number) => bytes(v).replace(".0 ", " ");
 
 function collectionPartsSummary(c: CollectionView, catalog: readonly CatalogEntry[]): string {
   const parts: string[] = [];
@@ -237,6 +238,8 @@ function LiveOsCharts({ sections, points }: { sections: readonly OsSection[]; po
         times={times}
         series={[{ id: "available", label: "Available", values: points.map((p) => p.mem_available_bytes ?? null) }]}
         formatValue={fmtBytes}
+        formatTick={fmtBytesTick}
+        byteAxis
         yAxisLabel="Available memory"
         direction="Higher is better."
         help={

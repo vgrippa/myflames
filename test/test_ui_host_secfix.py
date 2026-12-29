@@ -194,7 +194,8 @@ class UiHostSecfixTests(TraceHarness):
         self.assertEqual(body.get('code'), 'unproved')
 
         status, body = self.post('/api/remote/trace/plan', {
-            'connection': self._conn_dict(), 'catalog_id': 'cpu_profile', 'options': {'seconds': 5},
+            'connection': self._conn_dict(), 'os': [],
+            'recordings': [{'catalog_id': 'cpu_profile', 'options': {}}], 'limit_s': 10, 'interval_s': 2,
         })
         self.assertEqual(status, 400, body)
         self.assertEqual(body.get('code'), 'unproved')

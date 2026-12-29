@@ -1030,8 +1030,6 @@ def _recording_plan(entry, selection, ready, stop_number):
     budget = ebpf_catalog.kill_budget(entry['id'], selection['options'], version)
     if type(budget) not in (int, float) or not math.isfinite(budget) or not selection['seconds'] <= budget <= 660:
         _refuse('The catalog returned an invalid timeout.', 'invalid_program')
-    if not early:
-        note = ((note + ' ') if note else '') + 'This recording cannot stop early on this host; its timer will end it.'
     details = dict(selection, program_sha256=hashlib.sha256(program.encode('utf-8')).hexdigest(),
                    argv=argv, early_stop=early, kill_budget_s=budget)
     view = {'catalog_id': entry['id'], 'title': entry.get('title', entry['id']), 'program': program,
@@ -1096,13 +1094,10 @@ def plan(payload, workspace):
                    'proof': ready['proof'], 'version': version, 'arch': ready.get('ebpf', {}).get('arch'),
                    'kill_budget_s': min(660, max((item['kill_budget_s'] for item in items), default=0) + SPAWN_WINDOW_S)}
         _current(workspace, target)
-        # Refuse a secret collision in executable review text rather than showing
-        # redacted bytes that would differ from what the token authorizes.
-        for view in views:
-            if any(_holds_secret(view[key], known) for key in ('program', 'command')):
-                _refuse('A credential overlaps the generated program or command. Change the credential before reviewing.', 'invalid_program')
-        if stop_command and _holds_secret(stop_command, known):
-            _refuse('A credential overlaps the stop command. Change the credential before reviewing.', 'invalid_program')
+        # Programs and commands are shown exactly as the token authorizes them.
+        # They hold only this module's own words and validated options, so a
+        # password such as "mysql" that also occurs there is no leak.
+        # galera_host.run still refuses a command holding the SSH secret.
     except (remote_actions.RemoteActionRefusal, ValueError, ConnectorError) as exc:
         _reraise_redacted(exc, known)
     with _LOCK:

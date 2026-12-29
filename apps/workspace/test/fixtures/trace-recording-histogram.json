@@ -17,22 +17,22 @@
     "buckets": [
      {
       "low": 256,
-      "high": 512,
+      "high": 511,
       "count": 1300
      },
      {
       "low": 512,
-      "high": 1024,
+      "high": 1023,
       "count": 900
      },
      {
       "low": 1024,
-      "high": 2048,
+      "high": 2047,
       "count": 200
      },
      {
       "low": 2048,
-      "high": 4096,
+      "high": 4095,
       "count": 50
      }
     ]
@@ -47,22 +47,22 @@
     "buckets": [
      {
       "low": 512,
-      "high": 1024,
+      "high": 1023,
       "count": 310
      },
      {
       "low": 1024,
-      "high": 2048,
+      "high": 2047,
       "count": 200
      },
      {
       "low": 2048,
-      "high": 4096,
+      "high": 4095,
       "count": 90
      },
      {
       "low": 4096,
-      "high": 8192,
+      "high": 8191,
       "count": 10
      }
     ]

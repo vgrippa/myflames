@@ -8,6 +8,7 @@ import copy
 import datetime
 import json
 import os
+import sqlite3
 import threading
 import time
 from unittest import mock
@@ -180,6 +181,53 @@ class CollectionTests(CollectHarness):
         tail = self.get(started, after=1)['os']
         self.assertEqual(tail['points'], view['os']['points'][1:])
         self.assertEqual(tail['next'], view['os']['next'])
+
+    def test_password_that_is_also_a_word_of_the_program_does_not_block_recording(self):
+        # The review shows the exact program. Its words are this module's own.
+        with mock.patch.object(remote_trace, '_collection_secrets', return_value=['mysql', 'comm', 'kill']):
+            review = self.planned()
+            program = review['recordings'][0]['program']
+            self.assertIn('comm', program)
+            self.assertEqual(self.workspace.remote_traces['plans'][review['token']]['programs'],
+                             {'cpu_profile': program})
+            view = self.finish(self.start(review))
+        self.assertEqual(view['state'], 'done', view)
+        self.assertEqual(self.trace_commands[0][1]['stdin_bytes'], program.encode('utf-8'))
+
+    def test_failed_claim_cleanup_still_ends_the_collection(self):
+        class BrokenClaim(object):
+            in_transaction = True
+
+            def __init__(self, claim):
+                self.claim = claim
+
+            def execute(self, sql, *args):
+                if sql == 'ROLLBACK':
+                    raise sqlite3.OperationalError('disk I/O error')
+                return self.claim.execute(sql, *args)
+
+            def close(self):
+                self.claim.close()
+                raise sqlite3.OperationalError('disk I/O error')
+
+        prepare = remote_trace._prepare_collection_spawn
+
+        def login_fails(argv, ssh, secret, timeout, **kwargs):
+            if not kwargs.get('trace'):
+                return self._fake_host_run(argv, ssh, secret, timeout, **kwargs)
+            kwargs['before_login']()
+            raise RuntimeError('login failed')
+
+        review = self.planned(ids=('cpu_profile', 'fsync_by_file'))
+        with mock.patch.object(remote_trace, '_prepare_collection_spawn',
+                               side_effect=lambda *args: BrokenClaim(prepare(*args))), \
+                mock.patch.object(galera_host, 'run', side_effect=login_fails):
+            view = self.finish(self.start(review))
+        # A kept spawn gate would block the second recording and every later Stop.
+        self.assertEqual([item['state'] for item in view['items']], ['failed', 'failed'])
+        self.assertTrue(all('login failed' in item['message'] for item in view['items']), view['items'])
+        self.assertFalse(remote_trace._CONNECTION_BUSY)
+        self.assertFalse(remote_trace._BUSY)
 
     def test_three_recordings_and_os_share_connections_token_and_audit(self):
         self.trace_release.clear()

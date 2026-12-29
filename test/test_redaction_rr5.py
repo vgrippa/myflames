@@ -51,7 +51,10 @@ class RedactionRR5EndToEndTests(TraceHarness):
                 mock.patch.object(remote_trace, 'ebpf_catalog', ebpf_catalog, create=True), \
                 mock.patch.dict('sys.modules', {'myflames.ebpf_catalog': ebpf_catalog}):
             plan = self.planned(catalog_id='cpu_profile', options={'seconds': 5})
-            return self.finish(self.start(plan))
+            started = self.start(plan)
+            view = self.finish(started)
+            view['recording_result'] = self.recording_result(started)
+            return view
 
     def test_finding1_crlf_multiline_secret_hidden_after_terminal_text(self):
         secret = 'Sec1Head\nSec1Tail'
@@ -75,8 +78,8 @@ class RedactionRR5EndToEndTests(TraceHarness):
         note_raw = _stack_map(('104,mysqld,\n\t0x10 work (/app/bin)\n,', 3)) + '\nWARNING: Sec1Head\r\nSec1Tail\r\n'
         done = self._run_real(_galera_style_result(note_raw, 'ssh-rr5-secret', outcome='ok'))
         self.assertEqual(done['state'], 'done', done)
-        saved = remote_trace.save({'recording_id': done['recording_id']}, self.workspace)
-        saved_path = self.store.path.parent / 'recordings' / (done['recording_id'] + '.json')
+        saved = remote_trace.save({'collection_id': done['collection_id']}, self.workspace)
+        saved_path = self.store.path.parent / 'recordings' / (done['collection_id'] + '.json')
         note_blobs = [
             json.dumps(done),
             json.dumps(saved),
@@ -94,7 +97,7 @@ class RedactionRR5EndToEndTests(TraceHarness):
             reason='The host command exited with status 1.',
         ))
         self.assertEqual(failed['state'], 'failed', failed)
-        self.assertIn('[redacted]', failed['message'])
+        self.assertIn('[redacted]', failed['items'][0]['message'])
         for blob in (json.dumps(failed), json.dumps(self.store.audit_records())):
             self.assertNotIn('Sec1Head', blob)
             self.assertNotIn('Sec1Tail', blob)

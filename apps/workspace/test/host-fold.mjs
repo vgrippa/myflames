@@ -61,12 +61,15 @@ assert.equal(Math.round(capped.nodes.find((n) => n.id === capped.root_id).total_
 
 // ---- histogram bins: gaps become an empty bin, order is fast to slow -----------------------
 const series = { label: "x", count: 60, p50: 1, p95: 2, p99: 3, buckets: [
-  { low: 1024, high: 2048, count: 10 }, { low: 256, high: 512, count: 40 }, { low: 512, high: 1024, count: 0 }, { low: 4096, high: 8192, count: 10 },
+  { low: 1024, high: 2047, count: 10 }, { low: 256, high: 511, count: 40 }, { low: 512, high: 1023, count: 0 }, { low: 4096, high: 8191, count: 10 },
 ] };
 const bins = seriesBins(series, "us");
 assert.deepEqual(bins.map((b) => b.count), [40, 0, 10, 0, 10]);
 assert.deepEqual(bins.map((b) => [b.low_ms, b.high_ms]), [[0.256, 0.512], [0.512, 1.024], [1.024, 2.048], [2.048, 4.096], [4.096, 8.192]]);
 assert.deepEqual(seriesBins({ ...series, buckets: [] }, "us"), []);
+// The fastest buckets hold one value each. They stay, and no empty bin appears between neighbors.
+const fast = seriesBins({ ...series, buckets: [[0, 0, 74], [1, 1, 108], [2, 3, 150], [4, 7, 276]].map(([low, high, count]) => ({ low, high, count })) }, "ms");
+assert.deepEqual(fast.map((b) => [b.low_ms, b.high_ms, b.count]), [[0, 1, 74], [1, 2, 108], [2, 4, 150], [4, 8, 276]]);
 assert.equal(unitToMs("ns"), 1e-6);
 assert.equal(unitToMs("us"), 1e-3);
 assert.equal(unitToMs("ms"), 1);
